@@ -57,6 +57,11 @@ namespace pyrowave::protocol {
   constexpr int SHARD_OVERHEAD_BYTES = 16;
   /// The short frame header occupies the start of the first shard's payload.
   constexpr std::size_t FRAME_HEADER_BYTES = 8;
+  constexpr std::size_t CAPTURE_TIMING_BYTES = sizeof(std::uint64_t);
+
+  constexpr std::size_t frame_header_bytes(bool capture_timing) {
+    return FRAME_HEADER_BYTES + (capture_timing ? CAPTURE_TIMING_BYTES : 0);
+  }
 
   /// `NV_VIDEO_PACKET::extraFlags` bit set on a record-framed shard whose frame data
   /// starts with a record, where a client that lost a record header resumes parsing.

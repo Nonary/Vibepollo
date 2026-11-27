@@ -1,5 +1,6 @@
 // Supplementary native policy replay; runtime controls are linked production.
 #include "stream_protocol.h"
+#include "src/pyrowave_protocol.h"
 #include "src/video_policy.h"
 #include "src/stream_broadcast_runtime.h"
 #include "src/sync.h"
@@ -30,9 +31,7 @@ namespace pacing = stream::pacing;
 constexpr int MAX_RTP_HEADER_SIZE = 16, SS_ENC_VIDEO = 4, START_PACING_REJECTED = -2;
 struct video_packet_raw_t { char bytes[32]; };
 struct video_packet_enc_prefix_t { char bytes[32]; };
-struct video_short_frame_header_t { char bytes[8]; };
 namespace pyrowave {
-  namespace protocol { constexpr int BITSTREAM_FORMAT = 3; }
   namespace policy { @DETAIL_MAX@ }
 }
 namespace config {
@@ -46,6 +45,7 @@ struct config_t {
            bool input_only = false;
            int pyrowave_link_bitrate_limit_kbps = 0; } monitor;
   int packetsize = 1392, encryptionFlagsEnabled = 0, minRequiredFecPackets = 2;
+  bool capture_timing = false;
 };
 struct session_t;
 struct control_server_t { sync_util::sync_t<std::vector<session_t *>> _sessions; };
@@ -123,7 +123,7 @@ std::pair<size_t, size_t> pace(int cap, bool encrypted = false, bool pyro = fals
                                      (monitor.client_requested_bitrate > 0 ? monitor.client_requested_bitrate : monitor.bitrate) :
                                      (monitor.bitrate > 0 ? monitor.bitrate : monitor.client_requested_bitrate);
   session->video.pacing_bitrate_kbps.store(pyrowave_session ? pacing_bitrate_kbps : stream_kbps, std::memory_order_relaxed);
-  video_short_frame_header_t frame_header{};
+  const auto frame_header_size = pyrowave::protocol::frame_header_bytes(session->config.capture_timing);
   const std::size_t payload_blocksize = blocksize - sizeof(video_packet_raw_t);
   const std::size_t min_parity_shards = session->config.minRequiredFecPackets;
   for (int once = 0; once != 1; ++once) {
@@ -316,6 +316,23 @@ TEST(VideoPacingIntegration, FeasibleSubPacketRatesReachStartupAndFractionalSend
     EXPECT_LT((total - 1) * 8001, bit_time);
     EXPECT_EQ(sender_delay(8000, encrypted, true), sender_delay(8000, encrypted));
   }
+}
+TEST(VideoPacingIntegration, CaptureTimingReservesExtendedHeaderBytes) {
+  reset(976);
+  config::stream.fec_percentage = 0;
+  config_t config;
+  config.packetsize = 984;
+  config.monitor.bitrate = 481;
+  config.monitor.framerate = 60;
+  config.monitor.encodingFramerate = 60000;
+  config.monitor.framerateX100 = 6000;
+
+  const auto legacy = pacing_reservation_for_config(config);
+  config.capture_timing = true;
+  const auto capture_timing = pacing_reservation_for_config(config);
+  EXPECT_TRUE(legacy.admissible);
+  EXPECT_FALSE(capture_timing.admissible);
+  EXPECT_GT(capture_timing.packets_per_second, legacy.packets_per_second);
 }
 TEST(VideoPacingIntegration, FractionalMultiSessionChangesStayAtomicAndReleaseCapacity) {
   for (const bool encrypted : {false, true}) {
