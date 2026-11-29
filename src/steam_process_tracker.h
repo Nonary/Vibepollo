@@ -66,6 +66,9 @@ namespace platf::steam::lifecycle {
     association_outcome outcome = association_outcome::untrackable;
     tracked_tree tree;
     std::string reason;
+    // For a failed association, the processes that explain it. Kept apart
+    // from reason, which callers match, because it contains process paths.
+    std::string detail;
 
     bool associated() const { return outcome == association_outcome::associated; }
   };
@@ -112,6 +115,9 @@ namespace platf::steam::lifecycle {
     // snapshots conservatively retain the prior running state.
     bool has_live_processes(const process_snapshot &current) const;
     const tracked_tree &tree() const { return tree_; }
+    // The last finish() result's reason and detail, for logging why a launch
+    // was never associated.
+    const std::string &last_reason() const { return last_reason_; }
     void clear();
 
   private:
@@ -120,6 +126,7 @@ namespace platf::steam::lifecycle {
     std::filesystem::path install_dir_;
     association_options options_;
     tracked_tree tree_;
+    std::string last_reason_;
     bool begun_ = false;
   };
 

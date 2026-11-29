@@ -239,6 +239,67 @@ TEST(SteamProcessTracker, ReportsBaselineOnlyAndUntrackableSeparately) {
             lifecycle::association_outcome::untrackable);
 }
 
+TEST(SteamProcessTracker, GameGivenAReusedBaselinePidIsAssociated) {
+  const auto root = std::filesystem::path("/games/Example");
+  auto exited_helper = process(92400, 1, "/usr/bin/helper", "/tmp");
+  exited_helper.start_time_ticks = 100;
+  auto game = process(92400, 1, "/games/Example/game", root.string().c_str());
+  game.start_time_ticks = 200;
+  const auto result = lifecycle::associate(snapshot({exited_helper}), snapshot({game}), root);
+  ASSERT_TRUE(result.associated());
+  EXPECT_TRUE(result.tree.processes.contains(92400));
+}
+
+TEST(SteamProcessTracker, BaselinePidWithoutProofOfReuseStaysExcludedAndIsReported) {
+  const auto root = std::filesystem::path("/games/Example");
+  auto already_open = process(60, 1, "/games/Example/game", root.string().c_str());
+  for (const std::uint64_t baseline_start : {0ULL, 300ULL}) {
+    auto before = already_open;
+    before.start_time_ticks = baseline_start;
+    auto after = already_open;
+    after.start_time_ticks = 300;
+    const auto result = lifecycle::associate(snapshot({before}), snapshot({after}), root);
+    EXPECT_EQ(result.outcome, lifecycle::association_outcome::baseline_only);
+    EXPECT_NE(result.detail.find("install-directory processes from before the launch: pid=60 exe="),
+              std::string::npos)
+      << result.detail;
+  }
+}
+
+TEST(SteamProcessTracker, UntrackableDetailNamesNewProcessesWithoutAReadablePath) {
+  const auto root = std::filesystem::path("/games/Example");
+  const auto after = snapshot({process(70, 1, "WellDweller.exe"), process(71, 1, "/usr/bin/editor", "/tmp"),
+                               process(72, 1, "steamwebhelper.exe")});
+  const auto result = lifecycle::associate({}, after, root);
+  EXPECT_EQ(result.outcome, lifecycle::association_outcome::untrackable);
+  EXPECT_EQ(result.detail, "new processes without a readable path: pid=70 exe=WellDweller.exe");
+  EXPECT_EQ(result.reason.find("WellDweller"), std::string::npos);
+}
+
+TEST(SteamProcessTracker, TrackerKeepsTheLastReasonForLogging) {
+  struct provider_t final : lifecycle::process_snapshot_provider {
+    std::vector<std::optional<lifecycle::process_snapshot>> snapshots;
+    std::optional<lifecycle::process_snapshot> snapshot() override {
+      auto next = snapshots.front();
+      snapshots.erase(snapshots.begin());
+      return next;
+    }
+  };
+  const auto root = std::filesystem::path("/games/Example");
+  auto provider = std::make_shared<provider_t>();
+  provider->snapshots = {snapshot({}), snapshot({process(70, 1, "WellDweller.exe")}), std::nullopt};
+  lifecycle::tracker tracker {provider};
+  ASSERT_TRUE(tracker.begin(root));
+  EXPECT_FALSE(tracker.finish().associated());
+  EXPECT_EQ(tracker.last_reason(),
+            "new processes had no install-directory or compatibility-runtime evidence; "
+            "new processes without a readable path: pid=70 exe=WellDweller.exe");
+  EXPECT_FALSE(tracker.finish().associated());
+  EXPECT_EQ(tracker.last_reason(), "post-launch process snapshot is unavailable");
+  tracker.clear();
+  EXPECT_TRUE(tracker.last_reason().empty());
+}
+
 TEST(SteamProcessTracker, UsesAvailableRecordsFromAnIncompleteProcSnapshot) {
   const auto root = std::filesystem::path("/games/Example");
   const auto baseline = lifecycle::process_snapshot {};
