@@ -3024,7 +3024,11 @@ namespace proc {
       const bool allow_launcher_handoff = _app.auto_detach && now - _app_launch_time < auto_detach_window;
       constexpr auto tracking_poll_interval = 100ms;
       std::optional<platf::steam::lifecycle::association_result> polled;
-      if (_steam_last_tracking_poll.time_since_epoch().count() == 0 || now - _steam_last_tracking_poll >= tracking_poll_interval) {
+      // Once the launch window has closed, poll before giving up, so detaching
+      // never rests on a poll from before the deadline.
+      const bool launch_window_closed = !previously_associated && now >= _steam_tracking_deadline;
+      if (_steam_last_tracking_poll.time_since_epoch().count() == 0 || now - _steam_last_tracking_poll >= tracking_poll_interval ||
+          launch_window_closed) {
         _steam_last_tracking_poll = now;
         polled = _steam_tracker.finish();
       }
@@ -3046,8 +3050,8 @@ namespace proc {
           return _app_id;
         case launch_poll_action::detach:
           BOOST_LOG(warning) << provider_name << " app " << provider_id
-                             << " process tree remained untrackable after the 15 second launch window."
-                             << " Keeping the stream open in detached mode.";
+                             << " process tree remained untrackable after the 15 second launch window ("
+                             << _steam_tracker.last_reason() << "). Keeping the stream open in detached mode.";
           _steam_tracking_active = false;
           placebo = true;
           return _app_id;
