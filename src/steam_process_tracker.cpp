@@ -413,12 +413,17 @@ association_result associate(const process_snapshot &baseline,
   // Install-directory processes kept out as baseline processes. They explain
   // an association that never succeeds, such as a game that was already open.
   std::vector<const process_info *> preexisting_install_processes;
+  // Baseline PIDs that now belong to a new process, logged when they join a tree.
+  std::set<process_id_t> reused_pids;
   for (const auto &[pid, process] : after.processes) {
     // PID reuse is conservative: a PID present in the baseline is attributed
     // to this launch only when known start times show it is a new process.
     const auto before = baseline.processes.find(pid);
-    if (before == baseline.processes.end() || reused_baseline_pid(before->second, process)) {
+    if (before == baseline.processes.end()) {
       fresh.emplace(pid, process);
+    } else if (reused_baseline_pid(before->second, process)) {
+      fresh.emplace(pid, process);
+      reused_pids.insert(pid);
     } else if (!is_protected_steam_process(process, options) &&
                direct_install_evidence(process, result.tree.install_dir)) {
       preexisting_install_processes.push_back(&process);
@@ -484,6 +489,7 @@ association_result associate(const process_snapshot &baseline,
                        std::string("new processes without a readable path: ") +
                        describe_processes(unreadable);
     }
+    result.detail += std::string(result.detail.empty() ? "" : "; ") + "new processes in all: " + std::to_string(fresh.size());
     return result;
   }
 
@@ -500,7 +506,22 @@ association_result associate(const process_snapshot &baseline,
     }
   }
   result.reason = "associated new game process tree";
+  std::ostringstream reused_detail;
+  for (const auto pid : selected) {
+    if (reused_pids.contains(pid)) {
+      reused_detail << (reused_detail.tellp() == 0 ? "reused baseline PIDs: " : ", ") << pid;
+    }
+  }
+  result.detail = reused_detail.str();
   return result;
+}
+
+std::string describe_tree(const tracked_tree &tree) {
+  std::vector<const process_info *> processes;
+  for (const auto &[pid, process] : tree.processes) {
+    processes.push_back(&process.info);
+  }
+  return "root pid=" + std::to_string(tree.root_pid) + "; " + describe_processes(processes);
 }
 
 std::optional<process_snapshot> snapshot_processes() {
@@ -598,7 +619,7 @@ association_result tracker::finish() {
   if (!after) {
     association_result result;
     result.reason = "post-launch process snapshot is unavailable";
-    last_reason_ = result.reason;
+    remember_reason(result);
     return result;
   }
   return finish(*after);
@@ -659,8 +680,14 @@ association_result tracker::finish(const process_snapshot &after) {
       tree_ = {};
     }
   }
-  last_reason_ = result.detail.empty() ? result.reason : result.reason + "; " + result.detail;
+  remember_reason(result);
   return result;
+}
+
+void tracker::remember_reason(const association_result &result) {
+  auto reason = result.detail.empty() ? result.reason : result.reason + "; " + result.detail;
+  last_reason_changed_ = reason != last_reason_;
+  last_reason_ = std::move(reason);
 }
 
 bool tracker::has_live_processes(const process_snapshot &current) const {
@@ -686,6 +713,7 @@ void tracker::clear() {
   options_ = {};
   tree_ = {};
   last_reason_.clear();
+  last_reason_changed_ = false;
   begun_ = false;
 }
 

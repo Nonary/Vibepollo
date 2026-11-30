@@ -87,6 +87,9 @@ namespace platf::steam::lifecycle {
                                const std::filesystem::path &install_dir,
                                const association_options &options = {});
 
+  // The tree's root and up to five of its processes, as "pid=N exe=PATH", for logs.
+  std::string describe_tree(const tracked_tree &tree);
+
   bool path_is_within(const std::filesystem::path &path,
                       const std::filesystem::path &directory);
   bool is_protected_steam_process(const process_info &process,
@@ -118,6 +121,10 @@ namespace platf::steam::lifecycle {
     // The last finish() result's reason and detail, for logging why a launch
     // was never associated.
     const std::string &last_reason() const { return last_reason_; }
+    // Whether the last finish() changed last_reason(), so a caller polling
+    // during the launch window logs each new state once.
+    bool last_reason_changed() const { return last_reason_changed_; }
+    std::size_t baseline_size() const { return baseline_.processes.size(); }
     void clear();
 
   private:
@@ -127,7 +134,10 @@ namespace platf::steam::lifecycle {
     association_options options_;
     tracked_tree tree_;
     std::string last_reason_;
+    bool last_reason_changed_ = false;
     bool begun_ = false;
+
+    void remember_reason(const association_result &result);
   };
 
   enum class signal_kind { terminate, kill };

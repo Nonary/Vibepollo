@@ -248,6 +248,8 @@ TEST(SteamProcessTracker, GameGivenAReusedBaselinePidIsAssociated) {
   const auto result = lifecycle::associate(snapshot({exited_helper}), snapshot({game}), root);
   ASSERT_TRUE(result.associated());
   EXPECT_TRUE(result.tree.processes.contains(92400));
+  EXPECT_EQ(result.detail, "reused baseline PIDs: 92400");
+  EXPECT_EQ(lifecycle::describe_tree(result.tree), "root pid=92400; pid=92400 exe=/games/Example/game");
 }
 
 TEST(SteamProcessTracker, BaselinePidWithoutProofOfReuseStaysExcludedAndIsReported) {
@@ -272,7 +274,7 @@ TEST(SteamProcessTracker, UntrackableDetailNamesNewProcessesWithoutAReadablePath
                                process(72, 1, "steamwebhelper.exe")});
   const auto result = lifecycle::associate({}, after, root);
   EXPECT_EQ(result.outcome, lifecycle::association_outcome::untrackable);
-  EXPECT_EQ(result.detail, "new processes without a readable path: pid=70 exe=WellDweller.exe");
+  EXPECT_EQ(result.detail, "new processes without a readable path: pid=70 exe=WellDweller.exe; new processes in all: 3");
   EXPECT_EQ(result.reason.find("WellDweller"), std::string::npos);
 }
 
@@ -287,17 +289,25 @@ TEST(SteamProcessTracker, TrackerKeepsTheLastReasonForLogging) {
   };
   const auto root = std::filesystem::path("/games/Example");
   auto provider = std::make_shared<provider_t>();
-  provider->snapshots = {snapshot({}), snapshot({process(70, 1, "WellDweller.exe")}), std::nullopt};
+  const auto unreadable = snapshot({process(1, 0, "/sbin/init"), process(70, 1, "WellDweller.exe")});
+  provider->snapshots = {snapshot({process(1, 0, "/sbin/init")}), unreadable, unreadable, std::nullopt};
   lifecycle::tracker tracker {provider};
   ASSERT_TRUE(tracker.begin(root));
+  EXPECT_EQ(tracker.baseline_size(), 1U);
   EXPECT_FALSE(tracker.finish().associated());
   EXPECT_EQ(tracker.last_reason(),
             "new processes had no install-directory or compatibility-runtime evidence; "
-            "new processes without a readable path: pid=70 exe=WellDweller.exe");
+            "new processes without a readable path: pid=70 exe=WellDweller.exe; new processes in all: 1");
+  EXPECT_TRUE(tracker.last_reason_changed());
+  // The same state on the next poll is not new.
+  EXPECT_FALSE(tracker.finish().associated());
+  EXPECT_FALSE(tracker.last_reason_changed());
   EXPECT_FALSE(tracker.finish().associated());
   EXPECT_EQ(tracker.last_reason(), "post-launch process snapshot is unavailable");
+  EXPECT_TRUE(tracker.last_reason_changed());
   tracker.clear();
   EXPECT_TRUE(tracker.last_reason().empty());
+  EXPECT_FALSE(tracker.last_reason_changed());
 }
 
 TEST(SteamProcessTracker, UsesAvailableRecordsFromAnIncompleteProcSnapshot) {
