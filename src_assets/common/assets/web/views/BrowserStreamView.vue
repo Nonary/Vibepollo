@@ -1159,6 +1159,12 @@ function sendLockedMouseMove(event: MouseEvent): void {
   });
 }
 
+function preventStreamMouseNavigation(event: MouseEvent): void {
+  if (inputReady.value && (event.button === 3 || event.button === 4)) {
+    event.preventDefault();
+  }
+}
+
 function sendPointerMove(event: PointerEvent): void {
   if (!inputReady.value || mouseLocked.value) return;
   if (event.pointerType === 'touch' && !touchPointerGestures.has(event.pointerId)) {
@@ -2010,6 +2016,9 @@ onBeforeUnmount(() => {
         :aria-label="t('ui.browser_stream.stream_surface')"
         @keydown="sendKey($event, 'key_down')"
         @keyup="sendKey($event, 'key_up')"
+        @mousedown="preventStreamMouseNavigation"
+        @mouseup="preventStreamMouseNavigation"
+        @auxclick="preventStreamMouseNavigation"
         @pointerdown="sendPointerButton($event, 'mouse_down')"
         @pointermove="sendPointerMove"
         @pointerup="sendPointerButton($event, 'mouse_up')"

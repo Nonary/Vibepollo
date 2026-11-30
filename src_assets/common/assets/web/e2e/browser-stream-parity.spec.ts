@@ -864,6 +864,30 @@ test('gaming mouse lock forwards relative motion and releases held buttons on Es
   expect((await pointerMessages(page)).at(-1)).toMatchObject({ type: 'mouse_up', button: 0 });
 });
 
+test('stream side buttons cancel local navigation and forward to the host', async ({ page }) => {
+  await startTouchStream(page);
+  for (const button of [3, 4]) {
+    const canceled = await page.locator('.stream-surface').evaluate((surface, button) => {
+      const bounds = surface.querySelector('video')!.getBoundingClientRect();
+      const options = {
+        bubbles: true, cancelable: true, button,
+        clientX: bounds.left + bounds.width / 2,
+        clientY: bounds.top + bounds.height / 2,
+      };
+      surface.dispatchEvent(new PointerEvent('pointerdown', { ...options, pointerType: 'mouse' }));
+      const down = !surface.dispatchEvent(new MouseEvent('mousedown', options));
+      surface.dispatchEvent(new PointerEvent('pointerup', { ...options, pointerType: 'mouse' }));
+      const up = !surface.dispatchEvent(new MouseEvent('mouseup', options));
+      const click = !surface.dispatchEvent(new MouseEvent('auxclick', options));
+      return { down, up, click };
+    }, button);
+    expect(canceled).toEqual({ down: true, up: true, click: true });
+    const messages = await pointerMessages(page);
+    expect(messages).toContainEqual(expect.objectContaining({ type: 'mouse_down', button }));
+    expect(messages).toContainEqual(expect.objectContaining({ type: 'mouse_up', button }));
+  }
+});
+
 test('gaming mouse lock reports permission denial', async ({ page }) => {
   await page.addInitScript(() => {
     Element.prototype.requestPointerLock = () => Promise.reject(new Error('Denied'));
