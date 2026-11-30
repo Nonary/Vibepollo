@@ -888,6 +888,22 @@ test('stream side buttons cancel local navigation and forward to the host', asyn
   }
 });
 
+test('stream right click suppresses the client menu and forwards to the host', async ({ page }) => {
+  await startTouchStream(page);
+  const surface = page.locator('.stream-surface');
+  await surface.click({ button: 'right' });
+  const messages = await pointerMessages(page);
+  expect(messages).toContainEqual(expect.objectContaining({ type: 'mouse_down', button: 2 }));
+  expect(messages).toContainEqual(expect.objectContaining({ type: 'mouse_up', button: 2 }));
+  expect(await surface.evaluate((element) => !element.dispatchEvent(
+    new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 }),
+  ))).toBe(true);
+  await page.getByRole('checkbox', { name: 'Forward browser input' }).uncheck();
+  expect(await surface.evaluate((element) => element.dispatchEvent(
+    new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 }),
+  ))).toBe(true);
+});
+
 test('gaming mouse lock reports permission denial', async ({ page }) => {
   await page.addInitScript(() => {
     Element.prototype.requestPointerLock = () => Promise.reject(new Error('Denied'));

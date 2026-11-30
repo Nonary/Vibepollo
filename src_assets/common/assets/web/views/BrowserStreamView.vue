@@ -1160,7 +1160,10 @@ function sendLockedMouseMove(event: MouseEvent): void {
 }
 
 function preventStreamMouseNavigation(event: MouseEvent): void {
-  if (inputReady.value && (event.button === 3 || event.button === 4)) {
+  if (
+    inputReady.value &&
+    (event.type === 'contextmenu' || event.button === 3 || event.button === 4)
+  ) {
     event.preventDefault();
   }
 }
@@ -2019,6 +2022,7 @@ onBeforeUnmount(() => {
         @mousedown="preventStreamMouseNavigation"
         @mouseup="preventStreamMouseNavigation"
         @auxclick="preventStreamMouseNavigation"
+        @contextmenu="preventStreamMouseNavigation"
         @pointerdown="sendPointerButton($event, 'mouse_down')"
         @pointermove="sendPointerMove"
         @pointerup="sendPointerButton($event, 'mouse_up')"
