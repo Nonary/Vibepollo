@@ -827,6 +827,52 @@ async function startTouchStream(page: Page) {
   await expect(page.locator('.stream-stage__input-status')).toHaveAttribute('data-ready', 'true');
 }
 
+test('gaming mouse lock forwards relative motion and releases held buttons on Escape', async ({ page }) => {
+  await page.addInitScript(() => {
+    let locked: Element | null = null;
+    Object.defineProperty(document, 'pointerLockElement', { get: () => locked, configurable: true });
+    Element.prototype.requestPointerLock = function () {
+      locked = this;
+      document.dispatchEvent(new Event('pointerlockchange'));
+      return Promise.resolve();
+    };
+    document.exitPointerLock = () => {
+      locked = null;
+      document.dispatchEvent(new Event('pointerlockchange'));
+    };
+  });
+  await startTouchStream(page);
+  await page.keyboard.press('Control+Alt+Shift+KeyZ');
+  await expect(page.getByRole('button', { name: 'Release Mouse (Escape / Ctrl+Alt+Shift+Z)' })).toBeVisible();
+  await page.locator('.stream-surface').evaluate((surface) => {
+    document.dispatchEvent(new MouseEvent('mousemove', {
+      bubbles: true, movementX: 31, movementY: -17, clientX: -100, clientY: -100,
+    }));
+    surface.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }));
+  });
+  const messages = await page.evaluate(() => (window as any).__browserStreamInputs);
+  expect(messages).toContainEqual({ type: 'mouse_move_relative', dx: 31, dy: -17 });
+  const down = messages.findLast((message: any) => message.type === 'mouse_down');
+  expect(down).not.toHaveProperty('x');
+  expect(down).not.toHaveProperty('y');
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('button', { name: 'Lock Mouse', exact: true })).toBeVisible();
+  await page.keyboard.press('Control+Alt+Shift+KeyZ');
+  await expect(page.getByRole('button', { name: 'Release Mouse (Escape / Ctrl+Alt+Shift+Z)' })).toBeVisible();
+  await page.keyboard.press('Control+Alt+Shift+KeyZ');
+  await expect(page.getByRole('button', { name: 'Lock Mouse', exact: true })).toBeVisible();
+  expect((await pointerMessages(page)).at(-1)).toMatchObject({ type: 'mouse_up', button: 0 });
+});
+
+test('gaming mouse lock reports permission denial', async ({ page }) => {
+  await page.addInitScript(() => {
+    Element.prototype.requestPointerLock = () => Promise.reject(new Error('Denied'));
+  });
+  await startTouchStream(page);
+  await page.getByRole('button', { name: 'Lock Mouse', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('Mouse lock was denied');
+});
+
 test.describe('v2 touch browser gestures', () => {
   test.use({ hasTouch: true });
 

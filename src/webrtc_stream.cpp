@@ -1603,6 +1603,22 @@ namespace webrtc_stream {
       auto &gamepad_mutex = input_state->gamepad_mutex;
       auto &webrtc_gamepads = input_state->gamepads;
 
+      if (type == "mouse_move_relative") {
+        const double dx = message.value("dx", 0.0);
+        const double dy = message.value("dy", 0.0);
+        if (!std::isfinite(dx) || !std::isfinite(dy)) {
+          return;
+        }
+        NV_REL_MOUSE_MOVE_PACKET packet {};
+        packet.header.size = util::endian::big<std::uint32_t>(sizeof(packet) - sizeof(packet.header.size));
+        packet.header.magic = util::endian::little<std::uint32_t>(MOUSE_MOVE_REL_MAGIC_GEN5);
+        packet.deltaX = util::endian::big(static_cast<int16_t>(std::lround(std::clamp(dx, -32768.0, 32767.0))));
+        packet.deltaY = util::endian::big(static_cast<int16_t>(std::lround(std::clamp(dy, -32768.0, 32767.0))));
+        std::vector<uint8_t> data(sizeof(packet));
+        std::memcpy(data.data(), &packet, sizeof(packet));
+        input::passthrough(input_ctx, std::move(data), input_permission);
+        return;
+      }
       if (type == "mouse_move") {
         const double x = message.value("x", 0.0);
         const double y = message.value("y", 0.0);
