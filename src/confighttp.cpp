@@ -2344,7 +2344,36 @@ namespace confighttp {
 
     print_req(request);
 
-    proc::proc.terminate();
+    // Match the native tray's immediate termination without stopping the host.
+    // Empty/null bodies and {} retain the existing graceful-close behavior.
+    bool force = false;
+    if (request->content.size() > 0) {
+      try {
+        const auto input = nlohmann::json::parse(request->content);
+        if (!input.is_null()) force = input.value("force", false);
+      } catch (const std::exception &error) {
+        bad_request(response, request, error.what());
+        return;
+      }
+    }
+    if (force) {
+      // Close launch admission across both transport drain and app teardown.
+      // Session joins take lifecycle themselves, so do not hold it here.
+      const bool closed = host_stream_control::terminate([] { return true; }, [&] {
+        rtsp_stream::terminate_sessions(false);
+        webrtc_stream::shutdown_all_sessions();
+        proc::proc.terminate(true);
+      });
+      if (!closed) {
+        nlohmann::json output_tree;
+        output_tree["status"] = false;
+        output_tree["error"] = "Timed out waiting for active stream operations";
+        send_response(response, output_tree);
+        return;
+      }
+    } else {
+      proc::proc.terminate(false);
+    }
     nlohmann::json output_tree;
     output_tree["status"] = true;
     send_response(response, output_tree);
@@ -6952,3 +6981,4 @@ namespace confighttp {
     response->write(SimpleWeb::StatusCode::success_ok, tree.dump(), headers);
   }
 }  // namespace confighttp
+
