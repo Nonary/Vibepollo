@@ -1187,6 +1187,20 @@ namespace webrtc_stream {
     }
 
     std::optional<short> map_dom_code_to_vk(std::string_view code, std::string_view key) {
+      // Firmware Fn combinations may report a media key with an unidentified
+      // physical code. Prefer its semantic key before interpreting F1-F24.
+      if (code == "MediaTrackNext" || key == "MediaTrackNext") {
+        return 0xB0;
+      }
+      if (code == "MediaTrackPrevious" || key == "MediaTrackPrevious") {
+        return 0xB1;
+      }
+      if (code == "MediaStop" || key == "MediaStop") {
+        return 0xB2;
+      }
+      if (code == "MediaPlayPause" || key == "MediaPlayPause") {
+        return 0xB3;
+      }
       if (code.size() == 4 && code.rfind("Key", 0) == 0) {
         char letter = static_cast<char>(std::toupper(static_cast<unsigned char>(code[3])));
         return static_cast<short>(letter);
