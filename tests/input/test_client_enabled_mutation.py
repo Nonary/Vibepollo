@@ -80,16 +80,31 @@ api_edges=r'''
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <sstream>
+#include <tuple>
 #include <unordered_map>
 namespace crypto {enum class PERM:unsigned {_no=0,_all=0x07ffffff};}
 namespace util {template<class T> T get_non_string_json_value(const nlohmann::json &j,const std::string &key,T fallback) {return j.value(key,fallback);}}
 int full_updates=0;
+struct {std::string name;unsigned perm=0;std::size_t do_cmds=0;bool legacy_ordering=false;bool client_commands=true;} last_update;
 namespace nvhttp {
  using ::set_client_enabled;
  bool set_client_hdr_profile(const std::string&,const std::string&) {return true;}
  bool set_client_sleep_allowed(const std::string&,bool) {return true;}
- std::vector<int> extract_command_entries(const nlohmann::json&,const std::string&) {return {};}
- template<class... T> bool update_device_info(T&&...) {++full_updates;return true;}
+ std::vector<int> extract_command_entries(const nlohmann::json &j,const std::string &key) {return std::vector<int>(j.contains(key)?j.at(key).size():0);}
+ // The stored record deliberately differs from every handler default.
+ nlohmann::json get_all_clients() {
+  auto clients=nlohmann::json::array();
+  for(auto &p:client_root.named_devices) clients.push_back({{"uuid",p->uuid},{"name","Stored "+p->uuid},{"perm",p->perm},{"display_mode","1920x1080x60"},{"enable_legacy_ordering",false},{"allow_client_commands",false},{"do",{{{"cmd","stored"},{"elevated",false}}}}});
+  return clients;
+ }
+ template<class... T> bool update_device_info(T&&...args) {
+  ++full_updates;
+  if constexpr(sizeof...(T)==13) {
+   auto fields=std::forward_as_tuple(args...);
+   last_update={std::get<1>(fields),static_cast<unsigned>(std::get<6>(fields)),std::get<4>(fields).size(),std::get<7>(fields),std::get<8>(fields)};
+  }
+  return true;
+ }
 }
 struct Response {nlohmann::json output;bool bad=false;};
 struct Request {std::stringstream content;};
@@ -118,6 +133,15 @@ void test_api() {
  CHECK(response.output["status"]==true && !first->enabled && first->perm==4 && full_updates==0);
  response=request({{"uuid","first"},{"enabled",true},{"name","Edited name"},{"perm",4}});
  CHECK(response.output["status"]==true && response.output["enabled_updated"]==true && first->enabled && full_updates==1);
+ CHECK(last_update.name=="Edited name" && last_update.perm==4);
+ // Fields the caller supplies win; fields it omits keep their stored values.
+ CHECK(last_update.do_cmds==1 && !last_update.legacy_ordering && !last_update.client_commands);
+ response=request({{"uuid","second"},{"config_overrides",{{"max_bitrate","20000"}}}});
+ CHECK(!response.bad && response.output["status"]==true && full_updates==3);
+ CHECK(last_update.name=="Stored second" && last_update.perm==8 && last_update.do_cmds==1);
+ CHECK(!last_update.legacy_ordering && !last_update.client_commands);
+ response=request({{"uuid","second"},{"perm",0},{"do",nlohmann::json::array()},{"allow_client_commands",true}});
+ CHECK(last_update.name=="Stored second" && last_update.perm==0 && last_update.do_cmds==0 && last_update.client_commands);
  response=request({{"uuid","missing"},{"enabled",false}});
  CHECK(response.output["status"]==false);
  std::cout<<"production client access HTTP handler tests passed\n";
