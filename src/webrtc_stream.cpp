@@ -1331,6 +1331,9 @@ namespace webrtc_stream {
       if (code == "Backslash") {
         return 0xDC;
       }
+      if (code == "IntlBackslash") {
+        return 0xE2;
+      }
       if (code == "Semicolon") {
         return 0xBA;
       }
