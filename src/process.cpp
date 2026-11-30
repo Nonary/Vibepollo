@@ -2837,7 +2837,7 @@ namespace proc {
         } else {
           BOOST_LOG(debug) << provider_name << " app " << provider_id
                            << " process baseline captured for install directory ["
-                           << provider_directory << "]";
+                           << provider_directory << "] (" << _steam_tracker.baseline_size() << " processes)";
         }
       }
       BOOST_LOG(info) << "Executing: ["sv << _app.cmd << "] in ["sv << working_dir << ']';
@@ -3042,11 +3042,18 @@ namespace proc {
           if (!previously_associated && polled) {
             BOOST_LOG(info) << provider_name << " app " << provider_id
                             << " associated with " << polled->tree.processes.size()
-                            << " tracked process(es).";
+                            << " tracked process(es): " << platf::steam::lifecycle::describe_tree(polled->tree)
+                            << (polled->detail.empty() ? "" : "; ") << polled->detail;
           }
           placebo = false;
           return _app_id;
         case launch_poll_action::keep_waiting:
+          if (!previously_associated && polled && _steam_tracker.last_reason_changed()) {
+            // Log each new state of an association still in progress, so a
+            // launch that is never tracked leaves a timeline of why.
+            BOOST_LOG(debug) << provider_name << " app " << provider_id
+                             << " not associated yet: " << _steam_tracker.last_reason();
+          }
           return _app_id;
         case launch_poll_action::detach:
           BOOST_LOG(warning) << provider_name << " app " << provider_id
