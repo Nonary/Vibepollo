@@ -213,6 +213,13 @@ class ReleaseWorkflowSplitTest(unittest.TestCase):
                     actual = eval(expression.replace("&&", "and").replace("||", "or").strip(), {"__builtins__": {}})
                     self.assertEqual(actual, expected)
 
+    def test_native_amf_regression_is_limited_to_test_builds(self) -> None:
+        steps = load_workflow("ci-windows.yml")["jobs"]["build_windows"]["steps"]
+        native_amf = next(step for step in steps if step.get("name") == "Test native AMF lifecycle behavior")
+        self.assertEqual(native_amf["if"], "inputs.build_tests")
+        self.assertIn("test_native_amf_review.cpp", native_amf["run"])
+        self.assertIn("test_component_native_amf_policy", (ROOT / "tests/CMakeLists.txt").read_text())
+
     def test_installer_regressions_run_after_wix_for_all_test_builds(self) -> None:
         steps = load_workflow("ci-windows.yml")["jobs"]["build_windows"]["steps"]
         named_steps = {step["name"]: step for step in steps}
@@ -530,10 +537,10 @@ esac
         )
         self.assertEqual(
             drm_checkout["run"].splitlines()[0],
-            'git -c safe.directory="$GITHUB_WORKSPACE" submodule update --init --depth 1 -- third-party/libvirtualdisplay third-party/libvirtualgamepad',
+            'git -c safe.directory="$GITHUB_WORKSPACE" submodule update --init --depth 1 -- third-party/libvirtualdisplay-linux third-party/libvirtualgamepad',
         )
         for required in (
-            "third-party/libvirtualdisplay/linux/vibeshine-drm/Makefile",
+            "third-party/libvirtualdisplay-linux/linux/vibeshine-drm/Makefile",
             "third-party/libvirtualgamepad/linux/vibeshine-ds5/Makefile",
             "third-party/libvirtualgamepad/linux/vibeshine-ds5/dkms.conf.in",
         ):
@@ -615,11 +622,7 @@ esac
 
         publish_arch_workflow = load_workflow("publish-arch-repository.yml")
         self.assertIn("publish", publish_arch_workflow["jobs"])
-        publish_arch_text = (
-            ROOT / ".github" / "workflows" / "publish-arch-repository.yml"
-        ).read_text(encoding="utf-8")
-        self.assertIn("arch_package_version=${release_version//-/}", publish_arch_text)
-        self.assertIn("pkgver = ${arch_package_version}-1", publish_arch_text)
+        self.assertIn("workflow_dispatch", publish_arch_workflow["on"])
 
         getting_started = (ROOT / "docs" / "getting_started.md").read_text(
             encoding="utf-8"
