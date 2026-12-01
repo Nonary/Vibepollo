@@ -14,6 +14,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstddef>
+#include <cstdlib>
+#include <cstring>
+#include <cerrno>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -30,6 +34,12 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <variant>
+#ifdef __linux__
+  #include <sys/socket.h>
+  #include <sys/un.h>
+  #include <poll.h>
+  #include <unistd.h>
+#endif
 
 // lib includes
 #include <boost/algorithm/string.hpp>
@@ -2355,6 +2365,14 @@ namespace confighttp {
    *
    * @api_examples{/api/apps/close| POST| null}
    */
+  bool force_close_session() {
+    return host_stream_control::terminate([] { return true; }, [&] {
+      rtsp_stream::terminate_sessions(false);
+      webrtc_stream::shutdown_all_sessions();
+      proc::proc.terminate(true);
+    });
+  }
+
   void closeApp(resp_https_t response, req_https_t request) {
     if (!validateContentType(response, request, "application/json") || !authenticate(response, request)) {
       return;
@@ -2377,11 +2395,7 @@ namespace confighttp {
     if (force) {
       // Close launch admission across both transport drain and app teardown.
       // Session joins take lifecycle themselves, so do not hold it here.
-      const bool closed = host_stream_control::terminate([] { return true; }, [&] {
-        rtsp_stream::terminate_sessions(false);
-        webrtc_stream::shutdown_all_sessions();
-        proc::proc.terminate(true);
-      });
+      const bool closed = force_close_session();
       if (!closed) {
         nlohmann::json output_tree;
         output_tree["status"] = false;
@@ -6672,6 +6686,64 @@ namespace confighttp {
     api_token_manager.load_api_tokens();
     session_token_manager.load_session_tokens();
     std::thread tcp {accept_and_run, &server};
+
+#ifdef __linux__
+    // The abstract socket has no writable filesystem entry. Both endpoints
+    // authenticate their peer with SO_PEERCRED; only the selected desktop UID
+    // can request the one supported operation.
+    std::jthread local_control([shutdown_event]() {
+      const char *uid_text = std::getenv("VIBEPOLLO_SESSION_UID");
+      if (!std::getenv("VIBEPOLLO_MACHINE_HOST") || !uid_text || !*uid_text) return;
+      char *end = nullptr;
+      errno = 0;
+      unsigned long parsed = std::strtoul(uid_text, &end, 10);
+      if (errno || !end || *end || parsed < 1000 || parsed > UINT32_MAX) return;
+      const uid_t desktop_uid = static_cast<uid_t>(parsed);
+      const std::string name = "vibepollo-tray-v1-" + std::to_string(desktop_uid);
+      sockaddr_un address {};
+      address.sun_family = AF_UNIX;
+      if (name.size() + 1 > sizeof(address.sun_path)) return;
+      std::memcpy(address.sun_path + 1, name.data(), name.size());
+      const int listener = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+      if (listener < 0) return;
+      const auto length = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + name.size());
+      if (bind(listener, reinterpret_cast<sockaddr *>(&address), length) || listen(listener, 4)) {
+        BOOST_LOG(warning) << "Could not start local tray control socket";
+        close(listener);
+        return;
+      }
+      while (!shutdown_event->peek()) {
+        pollfd ready {listener, POLLIN, 0};
+        if (poll(&ready, 1, 250) <= 0 || !(ready.revents & POLLIN)) continue;
+        const int client = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
+        if (client < 0) continue;
+        ucred peer {};
+        socklen_t peer_size = sizeof(peer);
+        if (!getsockopt(client, SOL_SOCKET, SO_PEERCRED, &peer, &peer_size) &&
+            peer_size == sizeof(peer) && peer.uid == desktop_uid && peer.pid > 0) {
+          pollfd input {client, POLLIN, 0};
+          if (poll(&input, 1, 1000) > 0 && (input.revents & POLLIN)) {
+            char request[32] {};
+            const auto count = recv(client, request, sizeof(request), 0);
+            if (count == 5 && std::string_view(request, 5) == "force") {
+              bool closed = false;
+              try {
+                closed = force_close_session();
+              } catch (const std::exception &exception) {
+                BOOST_LOG(error) << "Local tray force close failed: " << exception.what();
+              } catch (...) {
+                BOOST_LOG(error) << "Local tray force close failed";
+              }
+              const char *reply = closed ? "ok" : "error";
+              send(client, reply, std::strlen(reply), MSG_NOSIGNAL);
+            }
+          }
+        }
+        close(client);
+      }
+      close(listener);
+    });
+#endif
 
     // Start a background task to clean up expired session tokens every hour
     util::jthread cleanup_thread([shutdown_event]() {

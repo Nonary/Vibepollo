@@ -5,7 +5,8 @@ Adapted from funkyotc's Nonary/Vibepollo PR601, commit
 38525645ef25482a66fc010cea26fd67996b8aa8 (GPL-3.0-only).
 
 Requires PySide6. Service actions retain systemd/polkit authorization; stream
-actions use a user-supplied, scoped Web API token over certificate-pinned TLS.
+status and graceful stop use a scoped Web API token over certificate-pinned TLS;
+force close uses a peer-authenticated local socket.
 """
 
 import argparse
@@ -13,8 +14,10 @@ import hashlib
 import http.client
 import json
 import os
+import pwd
 import re
 import stat
+import struct
 from pathlib import Path
 import socket
 import ssl
@@ -40,6 +43,20 @@ class CertificateChanged(Exception):
 
 class ApiError(Exception):
     pass
+
+
+def force_close_local():
+    expected_uid = pwd.getpwnam("vibepollo").pw_uid
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as connection:
+        connection.settimeout(30)
+        connection.connect("\0vibepollo-tray-v1-" + str(os.getuid()))
+        pid, uid, _ = struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        if pid <= 0 or uid != expected_uid:
+            raise ApiError("Local Vibepollo service identity could not be verified")
+        connection.sendall(b"force")
+        if connection.recv(16) != b"ok":
+            raise ApiError("Vibepollo could not close the session")
+    return {"status": True}
 
 
 def certificate_fingerprint(port):
@@ -474,7 +491,7 @@ def main(argv=None):
     def close_application(force=False):
         if "close" in busy or "service" in busy:
             return
-        if not settings.get("token"):
+        if not force and not settings.get("token"):
             connect_token()
             return
         title = "Force close client?" if force else "Stop current application?"
@@ -487,8 +504,8 @@ def main(argv=None):
         epoch.advance()
         close_action.setEnabled(False)
         force_action.setEnabled(False)
-        submit("close", lambda: api_request(args.port, snapshot.get("fingerprint"),
-                                            snapshot["token"], "/api/apps/close", "POST", force=force))
+        submit("close", lambda: force_close_local() if force else api_request(
+            args.port, snapshot.get("fingerprint"), snapshot["token"], "/api/apps/close", "POST"))
 
     def connect_token():
         submit("certificate", lambda: certificate_fingerprint(args.port))
@@ -603,9 +620,7 @@ def main(argv=None):
             start_action.setEnabled(controller_state in ("inactive", "failed"))
             restart_action.setEnabled(controller_state in ("active", "failed"))
             stop_action.setEnabled(controller_state == "active")
-            force_action.setEnabled(host_active and "close" not in busy and "service" not in busy
-                                    and (not settings.get("token") or bool(session and (
-                                        session.get("appRunning") or session.get("activeSessions", 0) > 0))))
+            force_action.setEnabled(host_active and "close" not in busy and "service" not in busy)
             can_close = bool(session and session.get("appRunning"))
             close_action.setEnabled(can_close and "close" not in busy)
             close_action.setText("Stop " + str(session.get("appName") or "current application")[:160]

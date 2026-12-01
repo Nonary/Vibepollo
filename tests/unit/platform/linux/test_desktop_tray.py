@@ -222,7 +222,7 @@ class TrayTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             tray.api_request(1, self.pin, "private-token", "/api/session/status", force=True)
 
-    def test_force_close_menu_calls_api_and_keeps_services_running(self):
+    def test_force_close_menu_calls_local_service_and_keeps_services_running(self):
         active = {tray.HOST: "active", tray.CONTROLLER: "active"}
         session = {"status": True, "activeSessions": 1, "appRunning": True, "appName": "Desktop"}
         for confirm, app_running in ((True, True), (False, True), (True, False)):
@@ -237,10 +237,8 @@ class TrayTests(unittest.TestCase):
                         desktop.dispatch()  # Close completion requests a fresh poll.
                         desktop.dispatch()  # Fresh status completion.
                     posts = [call for call in calls if call[0] == "POST"]
-                    self.assertEqual(len(posts), int(confirm))
-                    if posts:
-                        self.assertEqual(posts[0][1], "/api/apps/close")
-                        self.assertEqual(json.loads(posts[0][3]), {"force": True})
+                    self.assertEqual(len(posts), 0)
+                    self.assertEqual(local_close.call_count, int(confirm))
                     return 0
 
                 desktop = DesktopStandins(scenario)
@@ -253,7 +251,8 @@ class TrayTests(unittest.TestCase):
                         patch.object(tray.os, "geteuid", return_value=1000), \
                         patch.object(tray, "Settings") as settings, \
                         patch.object(tray, "read_services", return_value=active), \
-                        patch.object(tray, "run_service_action") as service_action:
+                        patch.object(tray, "run_service_action") as service_action, \
+                        patch.object(tray, "force_close_local", return_value={"status": True}) as local_close:
                     settings.return_value.load.return_value = {"token": "private-token", "fingerprint": self.pin}
                     self.assertEqual(tray.main(["--port", str(port), "--no-notifications"]), 0)
                     service_action.assert_not_called()

@@ -11,8 +11,9 @@ parser.add_argument('--compiler', default='c++')
 parser.add_argument('--json-include', required=True)
 args = parser.parse_args()
 source = (args.repository_root / 'src/confighttp.cpp').read_text()
-start = source.index('  void closeApp(resp_https_t response, req_https_t request) {')
-end = source.index('\n  }', start) + len('\n  }')
+start = source.index('  bool force_close_session() {')
+handler_start = source.index('  void closeApp(resp_https_t response, req_https_t request) {', start)
+end = source.index('\n  }', handler_start) + len('\n  }')
 handler = source[start:end]
 harness = r'''
 #include "src/host_stream_control.h"

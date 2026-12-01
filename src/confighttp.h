@@ -38,6 +38,7 @@ namespace confighttp {
   constexpr auto SESSION_EXPIRE_DURATION = 24h * 15;
   std::string get_web_ui_url(std::string_view path = {});
   void start();
+  bool force_close_session();
 
   // Token scopes for API tokens used by clients.
   using TokenScope = policy::TokenScope;
