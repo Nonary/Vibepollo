@@ -11,6 +11,7 @@ bind = source[start:source.index("            direct_import_required", start)]
 refresh = function(source, "      inline capture_e refresh(")
 frame_checks = refresh[refresh.index("        // Sample the framebuffer"):refresh.index("        if (pending_exported_frame) {")]
 program = r"""
+#include "src/platform/linux/kmsgrab_framebuffer.h"
 #include <algorithm>
 #include <cassert>
 #include <chrono>
@@ -24,7 +25,8 @@ program = r"""
 using namespace std::literals;
 #define BOOST_LOG(level) std::ostringstream()
 namespace linux_display { bool hyprland_kms_session() { return false; } }
-enum class capture_e { ok, reinit, timeout };
+using platf::kms::framebuffer_gap_t;
+enum class capture_e { ok, reinit, timeout, error };
 constexpr int DRM_MODE_CONNECTED = 1;
 struct property_t { std::string name; };
 using prop_t = std::shared_ptr<property_t>;
@@ -69,6 +71,8 @@ struct capture {
   std::optional<std::uint64_t> hdr_metadata_blob_id;
   struct { capture_e refresh(int, auto, auto, bool) { return capture_e::ok; } } hdr_metadata_generation;
   bool sdr_capture_allowed() { return true; }
+  framebuffer_gap_t framebuffer_gap;
+""" + function(source, "      capture_e framebuffer_status(") + """
   int open(bool card_qualified) {
     struct selected { std::string connector_name; };
     std::optional<selected> selected_monitor {selected {"DP-1"}};
@@ -108,5 +112,5 @@ int main() {
 with tempfile.TemporaryDirectory() as work:
     cpp, binary = Path(work) / "route.cpp", Path(work) / "route"
     cpp.write_text(program)
-    subprocess.run([sys.argv[2], "-std=c++20", cpp, "-o", binary], check=True)
+    subprocess.run([sys.argv[2], "-std=c++20", "-I", str(Path(sys.argv[1]).resolve()), cpp, "-o", binary], check=True)
     subprocess.run([binary], check=True)
