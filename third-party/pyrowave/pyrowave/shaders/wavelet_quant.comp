@@ -121,7 +121,7 @@ float compute_square_error(mat2x4 v, int q, out uint num_significant_values)
                 num_significant_values++;
     iv[0] += mix(vec4(0.0), vec4(0.5), notEqual(iv[0], vec4(0.0)));
     iv[1] += mix(vec4(0.0), vec4(0.5), notEqual(iv[1], vec4(0.0)));
-    iv = mat2x4(trunc(ldexp(iv[0], ivec4(q))), trunc(ldexp(iv[1], ivec4(q))));
+    iv = mat2x4(ldexp(iv[0], ivec4(q)), ldexp(iv[1], ivec4(q)));
     mat2x4 err = v - iv;
     num_significant_values = subgroupClusteredAdd(num_significant_values, 8);
     return dot(err[0], err[0]) + dot(err[1], err[1]);
@@ -206,6 +206,8 @@ void encode_payload(ivec2 block_index_8x8, mat2x4 texels)
     int msb = findMSB(max_absolute_value);
 
     QuantResult result = compute_quant_stats(texels, 0, msb, block4x2_max, distortion_scale);
+    // The decoder reconstructs even the finest nonzero bin at its midpoint.
+    float q0_distortion = subgroupClusteredAdd(result.square_error, 8);
     int scan = scan_clustered8(result.encode_cost_early);
 
     uint global_offset = 0;
@@ -234,7 +236,7 @@ void encode_payload(ivec2 block_index_8x8, mat2x4 texels)
         block_meta.meta[block_index] = BlockMeta(code_word, global_offset);
         block_stats.stats[block_index].num_planes = msb + 1;
         block_stats.stats[block_index].errors[0] = QuantStats(
-            float16_t(0.0), // We don't care about distortion from 0 quant since we've already made that decision.
+            float16_t(min(q0_distortion, 60000.0)),
             uint16_t(result.encode_cost_late_bits));
     }
 
