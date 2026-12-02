@@ -9,7 +9,7 @@ source = (Path(sys.argv[1]) / "src/platform/linux/kmsgrab.cpp").read_text()
 start = source.index("            qualified_connector = card_qualified;")
 bind = source[start:source.index("            direct_import_required", start)]
 refresh = function(source, "      inline capture_e refresh(")
-frame_checks = refresh[refresh.index("        // Sample the framebuffer"):refresh.index("        if (pending_exported_frame) {")]
+frame_checks = refresh[refresh.index("        fb_t fb;"):refresh.index("        if (pending_exported_frame) {")]
 program = r"""
 #include "src/platform/linux/kmsgrab_framebuffer.h"
 #include <algorithm>
@@ -32,7 +32,8 @@ struct property_t { std::string name; };
 using prop_t = std::shared_ptr<property_t>;
 using props_t = std::vector<std::pair<prop_t, std::uint64_t>>;
 prop_t drmModeGetProperty(int, unsigned id) { return std::make_shared<property_t>(id == 1 ? "CRTC_ID" : "HDR_OUTPUT_METADATA"); }
-using fb_t = std::shared_ptr<int>;
+struct framebuffer { unsigned handles[4] = {123}; };
+using fb_t = std::shared_ptr<framebuffer>;
 struct plane { unsigned crtc_id, fb_id = 123; };
 using plane_t = std::shared_ptr<plane>;
 unsigned plane_crtc = 7;
@@ -55,7 +56,7 @@ struct card_t {
   std::optional<encoder_t> encoder(unsigned) { ++encoder_reads; return encoder_t {route}; }
   auto monitors() { return ports; }
   props_t connector_props(unsigned) { return {}; }
-  fb_t fb(plane *) { ++frame_reads; if (reroute_at_sample) route = 8; return std::make_shared<int>(123); }
+  fb_t fb(plane *) { ++frame_reads; if (reroute_at_sample) route = 8; return std::make_shared<framebuffer>(); }
 """
 for signature in ("      std::vector<std::pair<prop_t, std::uint64_t>> read_properties(",
                   "      std::optional<std::uint64_t> prop_value_by_name(",
@@ -72,7 +73,9 @@ struct capture {
   struct { capture_e refresh(int, auto, auto, bool) { return capture_e::ok; } } hdr_metadata_generation;
   bool sdr_capture_allowed() { return true; }
   framebuffer_gap_t framebuffer_gap;
-""" + function(source, "      capture_e framebuffer_status(") + """
+  std::chrono::steady_clock::time_point next_gap_topology_check;
+  bool gap_topology_changed() { return false; }
+""" + function(source, "      capture_e framebuffer_status(") + "\n" + function(source, "      capture_e acquire_plane_framebuffer(") + """
   int open(bool card_qualified) {
     struct selected { std::string connector_name; };
     std::optional<selected> selected_monitor {selected {"DP-1"}};
@@ -105,6 +108,7 @@ int main() {
   }
   plane_crtc = 8;
   assert(mirrored.frame() == capture_e::reinit && mirrored.card.frame_reads == 0);
+  plane_crtc = 7;
   capture normal; normal.card.ports = {normal.card.replacement};
   assert(normal.open(false) == 0 && normal.frame() == capture_e::ok && normal.card.live_reads == 0);
 }

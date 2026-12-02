@@ -182,10 +182,13 @@ namespace platf {
     struct card_t {
       struct { int el=7; } fd;
       struct connector_t { int crtc_id=1; unsigned connector_id=91; bool connected=true; std::string name="Virtual-1"; int connection=DRM_MODE_CONNECTED; unsigned encoder_id=4; };
-      std::vector<connector_t> monitors() { return {{1,probe::connector_id}}; }
+      std::vector<connector_t> monitors() {
+        // Cloned outputs share this CRTC. Only the middle connector was requested.
+        return {{1,80,true,"Virtual-2"}, {1,probe::connector_id}, {1,81,true,"Virtual-3"}};
+      }
       using properties_t=std::vector<std::pair<std::shared_ptr<int>,uint64_t>>;
       std::optional<properties_t> routed_connector_props(unsigned id, unsigned) { return connector_props(id); }
-      properties_t connector_props(unsigned) { return probe::current_id ? properties_t{{std::make_shared<int>(1),*probe::current_id}} : properties_t{}; }
+      properties_t connector_props(unsigned id) { assert(id==probe::connector_id); return probe::current_id ? properties_t{{std::make_shared<int>(1),*probe::current_id}} : properties_t{}; }
       std::optional<uint64_t> prop_value_by_name(const properties_t& properties, std::string_view) { return properties.empty()? std::nullopt : std::optional<uint64_t>(properties.front().second); }
       std::optional<connector_t> connector(unsigned) { return connector_t{}; }
       struct encoder_t { unsigned crtc_id=1; };

@@ -1002,7 +1002,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             add_test(NAME test_component_linux_kmsgrab_hdr_event
                 COMMAND "${SUNSHINE_TEST_PYTHON_EXECUTABLE}"
                     "${CMAKE_CURRENT_LIST_DIR}/unit/platform/linux/test_kmsgrab_hdr_event.py"
-                    "${SUNSHINE_TEST_REPOSITORY_ROOT}" "${CMAKE_CXX_COMPILER}")
+                    "${SUNSHINE_TEST_REPOSITORY_ROOT}" "${CMAKE_CXX_COMPILER}"
+                    --uapi-dir "$<TARGET_PROPERTY:sunshine_libvirtualdisplay_uapi,INTERFACE_INCLUDE_DIRECTORIES>")
             set_tests_properties(test_component_linux_kmsgrab_hdr_event PROPERTIES LABELS "component" TIMEOUT 45)
         endif()
         add_test(NAME test_component_host_stream_route_composition
