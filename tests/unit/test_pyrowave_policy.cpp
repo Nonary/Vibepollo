@@ -1,5 +1,6 @@
 #include "../tests_common.h"
 
+#include "src/pyrowave_bandwidth.h"
 #include "src/pyrowave_policy.h"
 #include "src/pyrowave_protocol.h"
 
@@ -764,7 +765,8 @@ TEST(PyroWavePolicy, StableFrameBudgetLeavesCadenceSavingsForFec) {
   // Faster submissions still get less budget; no overspend above negotiated FPS.
   now += microseconds(4000);
   budget.on_frame(now);
-  EXPECT_EQ(budget.bytes_per_frame(), 143096u);
+  // 400 Mbps for 4 ms fits 131 packets: 109 data plus 22 critical parity.
+  EXPECT_EQ(budget.bytes_per_frame(), 109 * SHARD - protocol::FRAME_HEADER_BYTES);
   budget.on_frame(now);
   EXPECT_EQ(budget.bytes_per_frame(), 0u);
 }
@@ -872,6 +874,27 @@ TEST(PyroWavePolicy, RecordWireBudgetIncludesBaselineFecAt800Mbps) {
             }
           }
         }
+      }
+    }
+  }
+}
+
+TEST(PyroWavePolicy, RecommendationReservesOnlyParityThatTheSenderCanUse) {
+  namespace bw = pyrowave::bandwidth;
+  for (int rate : {0, 1, 20, 100, 101, 255}) {
+    for (std::size_t minimum : {2u, 10u, 254u, 255u}) {
+      const bw::transport_t transport {PACKET_SIZE, rate, minimum};
+      std::size_t worst_parity = 0;
+      for (std::size_t data = 1; data <= 300; ++data) {
+        const auto parity = parity_shards(data, rate, minimum);
+        if (data + parity <= 255) {
+          worst_parity = std::max(worst_parity, parity);
+        }
+        const auto image = data * SHARD - protocol::FRAME_HEADER_BYTES;
+        const auto wire = (data + worst_parity) * (PACKET_SIZE + bw::wire_overhead);
+        ASSERT_EQ(bw::wire_bytes(image, transport), wire);
+        ASSERT_EQ(bw::image_bytes(wire, transport), image);
+        ASSERT_LT(bw::image_bytes(wire - 1, transport), image);
       }
     }
   }
