@@ -2295,6 +2295,14 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET libinputtino)
     endif()
 endif()
 
+if(TARGET pyrowave::capi)
+    add_executable(test_pyrowave_static_detail test_pyrowave_static_detail.cpp)
+    target_link_libraries(test_pyrowave_static_detail PRIVATE pyrowave::capi GTest::gtest_main)
+    add_test(NAME pyrowave_static_detail COMMAND test_pyrowave_static_detail)
+    set_tests_properties(pyrowave_static_detail PROPERTIES LABELS "integration;gpu" TIMEOUT 60
+        SKIP_REGULAR_EXPRESSION "\\[  SKIPPED \\]")
+endif()
+
 if(WIN32 AND TARGET pyrowave::capi)
     add_executable(test_pyrowave_windows_shaders test_pyrowave_windows_shaders.cpp)
     target_compile_definitions(test_pyrowave_windows_shaders PRIVATE

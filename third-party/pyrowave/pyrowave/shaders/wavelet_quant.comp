@@ -124,7 +124,7 @@ float compute_square_error(mat2x4 v, int q, out uint num_significant_values)
     iv = mat2x4(trunc(ldexp(iv[0], ivec4(q))), trunc(ldexp(iv[1], ivec4(q))));
     mat2x4 err = v - iv;
     num_significant_values = subgroupClusteredAdd(num_significant_values, 8);
-    return (dot(err[0], err[0]) + dot(err[1], err[1])) * registers.rdo_distortion_scale;
+    return dot(err[0], err[0]) + dot(err[1], err[1]);
 }
 
 struct QuantResult
@@ -136,14 +136,14 @@ struct QuantResult
     int quality_planes;
 };
 
-QuantResult compute_quant_stats(mat2x4 v, int q, int msb, int block4x2_max, float inv_quant_squared)
+QuantResult compute_quant_stats(mat2x4 v, int q, int msb, int block4x2_max, float distortion_scale)
 {
     block4x2_max >>= q;
 
     uint wave8_num_significants;
     QuantResult result;
 
-    result.square_error = compute_square_error(v, q, wave8_num_significants) * inv_quant_squared;
+    result.square_error = compute_square_error(v, q, wave8_num_significants) * distortion_scale;
     result.block4x2_shifted = block4x2_max;
 
     result.encode_cost_early = block4x2_max > 0 ? 1 : 0;
@@ -182,7 +182,8 @@ void encode_payload(ivec2 block_index_8x8, mat2x4 texels)
 
     float overall_quant_scale = registers.quant_resolution * quant_scale;
     float inv_quant = 1.0 / overall_quant_scale;
-    float inv_quant_squared = inv_quant * inv_quant;
+    // Compare every candidate, including dropping the entire block, in the same weighted distortion units.
+    float distortion_scale = (inv_quant * inv_quant) * registers.rdo_distortion_scale;
     ivec4 abs_quant_texels0 = abs(ivec4(texels[0]));
     ivec4 abs_quant_texels1 = abs(ivec4(texels[1]));
     int max_absolute_value = int(max_wave_texels);
@@ -204,7 +205,7 @@ void encode_payload(ivec2 block_index_8x8, mat2x4 texels)
 
     int msb = findMSB(max_absolute_value);
 
-    QuantResult result = compute_quant_stats(texels, 0, msb, block4x2_max, inv_quant_squared);
+    QuantResult result = compute_quant_stats(texels, 0, msb, block4x2_max, distortion_scale);
     int scan = scan_clustered8(result.encode_cost_early);
 
     uint global_offset = 0;
@@ -239,7 +240,7 @@ void encode_payload(ivec2 block_index_8x8, mat2x4 texels)
 
     for (int q = 1; q <= msb; q++)
     {
-        QuantResult quant_result = compute_quant_stats(texels, q, msb, block4x2_max, inv_quant_squared);
+        QuantResult quant_result = compute_quant_stats(texels, q, msb, block4x2_max, distortion_scale);
         float square_error = subgroupClusteredAdd(quant_result.square_error, 8);
 
         if ((gl_SubgroupInvocationID & 7u) == 0)
@@ -251,7 +252,7 @@ void encode_payload(ivec2 block_index_8x8, mat2x4 texels)
     }
 
     // Record distortion for throwing away everything.
-    float square_error = subgroupClusteredAdd((dot(texels[0], texels[0]) + dot(texels[1], texels[1])) * inv_quant_squared, 8);
+    float square_error = subgroupClusteredAdd((dot(texels[0], texels[0]) + dot(texels[1], texels[1])) * distortion_scale, 8);
     if ((gl_SubgroupInvocationID & 7u) == 0)
         block_stats.stats[block_index].errors[msb + 1] = QuantStats(float16_t(min(60000.0, square_error)), uint16_t(0));
 

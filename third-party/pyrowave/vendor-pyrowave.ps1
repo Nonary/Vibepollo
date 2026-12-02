@@ -141,6 +141,10 @@ sign bits and word-alignment tails on the GPU so identical coefficients produce
 identical records. It changes no decoded values or
 Vulkan feature requirements. scripts/regenerate-pyrowave-block-packing.py
 refreshes only the packing program, preserving all other programs/reflection.
+
+Local patch 0012-weight-discarded-wavelet-blocks.patch applies the encoder's
+band weight when it considers dropping a block's last coefficients. Regenerate
+its embedded shader with scripts/regenerate-pyrowave-block-packing.py --program wavelet_quant.
 "@ | Set-Content -Encoding utf8 (Join-Path (Split-Path $Destination) "VENDOR.txt")
 
 Write-Host "PyroWave vendored into $Destination"
