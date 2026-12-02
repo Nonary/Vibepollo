@@ -2,7 +2,7 @@
 
 # Only checks out what is necessary to build standalone.
 #
-GRANITE_COMMIT=b6cffd5ce81f540f0855e6778428483e14763d9b
+GRANITE_COMMIT=53090429539bf3404250d18fe58db971f0907c04
 
 if [ -d Granite ]; then
 	cd Granite

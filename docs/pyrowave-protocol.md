@@ -16,12 +16,11 @@ and `Vibepollo/docs/pyrowave-protocol.md`). Change both together.
 
 Both ends vendor upstream PyroWave at the same commit through
 `pyrowave/vendor-pyrowave.ps1` (moonlight-qt) and `third-party/pyrowave`
-(Vibepollo); see `VENDOR.txt`. The PyroWave bitstream has no version field, so the
-host advertises the vendored commit (below) and the client warns on a mismatch.
+(Vibepollo); see `VENDOR.txt`. The current library implements the frozen upstream v1 bitstream. Hosts and clients retain the original wire identifier so previously deployed peers can negotiate the same format.
 
 | Name | Value |
 |---|---|
-| `PYROWAVE_BITSTREAM_ID` | `186f0393` (first 8 hex digits of the vendored pyrowave commit) |
+| `PYROWAVE_BITSTREAM_ID` | `186f0393` (GameStream compatibility identifier for this bitstream) |
 
 Local patches retain the native bitstream layout. The deterministic-padding encoder patch
 initializes unused sign bits and word-alignment bytes so identical coefficients

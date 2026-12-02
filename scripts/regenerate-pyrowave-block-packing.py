@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Refresh one of the vendored PyroWave encoder shaders.
 
-Block packing uses glslangValidator and spirv-opt. Wavelet quantization uses
-glslc. Both require spirv-val on PATH.
+Block packing uses glslangValidator and spirv-opt. Wavelet quantization and
+rate analysis use glslc. All programs require spirv-val on PATH.
 All other SPIR-V programs and every reflection byte are preserved; only their
 bank offsets move. Descriptor bindings, push constants and specialization
 constants remain unchanged. Full slangmosh regeneration is also supported.
@@ -24,7 +24,7 @@ def main():
         default_shaders = root / "third-party/pyrowave/pyrowave/shaders"
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--shaders", type=Path, default=default_shaders)
-    parser.add_argument("--program", choices=("block_packing", "wavelet_quant"), default="block_packing")
+    parser.add_argument("--program", choices=("block_packing", "wavelet_quant", "analyze_rate_control"), default="block_packing")
     args = parser.parse_args()
     shaders = args.shaders.resolve()
     program = args.program
@@ -48,7 +48,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="pyrowave-shader-") as directory:
         binary = Path(directory) / f"{program}.spv"
         source = shaders / f"{program}.comp"
-        if program == "wavelet_quant":
+        if program != "block_packing":
             subprocess.run(["glslc", "-O", "--target-env=vulkan1.1", f"-I{shaders}",
                             str(source), "-o", str(binary)], check=True)
         else:
