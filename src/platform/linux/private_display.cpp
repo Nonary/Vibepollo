@@ -1343,7 +1343,9 @@ namespace platf::linux_private_display {
     const bool app_requests_virtual = session.virtual_display;
     result.requested = app_requests_virtual || client_requests_virtual || (config_requests_virtual && !explicit_physical);
     if (session.output_name_override && !session.output_name_override->empty() && !app_requests_virtual && !client_requests_virtual) {
-      result.requested = false;
+      // An app's virtual output alias must respect the paired client's earlier physical choice.
+      result.requested = session.display_preparation_client_virtual_override != false &&
+                         proc::display_policy::virtual_display_override(session).value_or(false);
     }
 
     session.virtual_display = false;

@@ -2060,6 +2060,13 @@ if(Python3_Interpreter_FOUND)
 endif()
 find_program(SUNSHINE_TEST_GXX NAMES g++)
 if(Python3_Interpreter_FOUND AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_library(sunshine_test_linux_display_selection_dependencies INTERFACE)
+    target_link_libraries(sunshine_test_linux_display_selection_dependencies INTERFACE Boost::algorithm Boost::property_tree)
+    add_test(NAME regression_linux_client_display_selection
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_client_display_warning.py"
+            --compiler "${CMAKE_CXX_COMPILER}"
+            --include-dir "$<TARGET_PROPERTY:sunshine_test_linux_display_selection_dependencies,INTERFACE_INCLUDE_DIRECTORIES>")
+
     add_test(NAME regression_wgc_screensaver_capture
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/platform/windows/test_wgc_screensaver_capture.py"
             "${SUNSHINE_TEST_REPOSITORY_ROOT}" "${CMAKE_CXX_COMPILER}")
