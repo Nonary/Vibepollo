@@ -67,15 +67,18 @@ struct img_descriptor_t: platf::img_t { using gamma_lut_t=std::vector<std::array
 struct R { std::array<int,1> tex{42}; }; using rgb_t=std::shared_ptr<R>;
 rgb_t create_blank(platf::img_t&) { return std::make_shared<R>(); }
 bool fail_import=false, upload_success=false;
-std::optional<rgb_t> import_source(int,int) { if(fail_import) return {}; return std::make_shared<R>(); }
-std::optional<rgb_t> upload_source(int,int) { if(upload_success) return std::make_shared<R>(); return {}; }
-template<class I,class U> std::optional<rgb_t> import_source_with_cpu_fallback(int s,I i,U u) { auto r=i(s); return r ? r : u(s); }
+struct rgb_import_t {
+ std::optional<rgb_t> prepare(int, int, int) {
+   if (fail_import && !upload_success) return {};
+   return std::make_shared<R>();
+ }
+};
 struct sws_t { std::array<int,1> output_lut{99}; std::uint64_t output_lut_serial=std::numeric_limits<std::uint64_t>::max(); int loads=0, conversions=0, uploads_at_convert=0;
  void apply_output_lut(const std::shared_ptr<const img_descriptor_t::gamma_lut_t>& lut,std::uint64_t serial) LUT_BODY
  void load_vram(img_descriptor_t&,int,int,int){++loads;} void convert(int){++conversions; uploads_at_convert=gl::ctx.uploads;}
 }; }
 struct Target {int buf=0;}; struct Display {int get(){return 0;}};
-struct VA { egl::sws_t sws; std::shared_ptr<Target> nv12=std::make_shared<Target>(); std::uint64_t sequence=0; egl::rgb_t rgb; Display display; int offset_x=0,offset_y=0;
+struct VA { egl::sws_t sws; std::shared_ptr<Target> nv12=std::make_shared<Target>(); std::uint64_t sequence=0; egl::rgb_import_t rgb_import; egl::rgb_t rgb; Display display, gbm; int offset_x=0,offset_y=0;
  int convert(platf::img_t &img) CONVERT_BODY
 };
 int main(){
@@ -102,6 +105,9 @@ int main(){
  assert(va.convert(img)==0 && gl::ctx.data==*b); // CPU-upload fallback gets the same LUT
  int before=gl::ctx.uploads, renders=va.sws.conversions; img.sequence=3; egl::upload_success=false;
  assert(va.convert(img)==-1 && gl::ctx.uploads==before && va.sws.conversions==renders); // failed import never renders
+ assert(va.sequence==2);
+ egl::upload_success=true;
+ assert(va.convert(img)==0 && va.sequence==3 && va.sws.conversions==renders+1);
 }
 '''
 
