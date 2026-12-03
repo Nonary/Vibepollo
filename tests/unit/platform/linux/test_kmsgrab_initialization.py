@@ -10,6 +10,8 @@ import tempfile
 
 root = pathlib.Path(sys.argv[1]).resolve()
 compiler = sys.argv[2] if len(sys.argv) > 2 else "g++-15"
+boost_includes = sys.argv[3].split(";") if len(sys.argv) > 3 else []
+boost_flags = [flag for path in boost_includes if path for flag in ("-I", path)]
 kms = (root / "src/platform/linux/kmsgrab.cpp").read_text()
 misc = (root / "src/platform/linux/misc.cpp").read_text()
 
@@ -326,5 +328,5 @@ with tempfile.TemporaryDirectory(prefix="kmsgrab-initialization-") as work:
     work = pathlib.Path(work)
     cpp, binary = work / "fixture.cpp", work / "fixture"
     cpp.write_text(program)
-    subprocess.run([compiler, "-std=c++23", "-O0", "-pthread", "-I", str(root), str(cpp), "-o", str(binary)], check=True, timeout=20)
+    subprocess.run([compiler, "-std=c++23", "-O0", "-pthread", "-I", str(root), *boost_flags, str(cpp), "-o", str(binary)], check=True, timeout=20)
     subprocess.run([str(binary)], check=True, timeout=10)

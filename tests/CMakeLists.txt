@@ -1082,10 +1082,13 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
                 "${CMAKE_CURRENT_LIST_DIR}/unit/platform/linux/test_private_capture_resume.py"
                 "${SUNSHINE_TEST_REPOSITORY_ROOT}" "${CMAKE_CXX_COMPILER}")
         set_tests_properties(test_component_linux_private_capture_resume PROPERTIES LABELS "component" TIMEOUT 30)
+        add_library(sunshine_test_kmsgrab_initialization_dependencies INTERFACE)
+        target_link_libraries(sunshine_test_kmsgrab_initialization_dependencies INTERFACE Boost::algorithm)
         add_test(NAME test_component_linux_kmsgrab_initialization
             COMMAND "${SUNSHINE_TEST_PYTHON_EXECUTABLE}"
                 "${CMAKE_CURRENT_LIST_DIR}/unit/platform/linux/test_kmsgrab_initialization.py"
-                "${SUNSHINE_TEST_REPOSITORY_ROOT}" "${CMAKE_CXX_COMPILER}")
+                "${SUNSHINE_TEST_REPOSITORY_ROOT}" "${CMAKE_CXX_COMPILER}"
+                "$<TARGET_PROPERTY:sunshine_test_kmsgrab_initialization_dependencies,INTERFACE_INCLUDE_DIRECTORIES>")
         set_tests_properties(test_component_linux_kmsgrab_initialization PROPERTIES LABELS "component" TIMEOUT 30)
         add_test(NAME test_component_linux_kwin_screencast_output
             COMMAND "${SUNSHINE_TEST_PYTHON_EXECUTABLE}"
