@@ -31,6 +31,7 @@ PRELUDE = r'''
 #include "src/video_policy.h"
 #include "src/input_geometry_policy.h"
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <deque>
@@ -54,6 +55,7 @@ namespace probe {
   std::string scenario;
   unsigned enumerations = 0, wrong_frames = 0;
   std::vector<std::string> opened_outputs;
+  unsigned relay_attempts = 0, failed_kms_opens = 0;
   std::optional<int> switch_request;
   unsigned frames_per_generation = 8, wanted_frames = 24, forced_restarts = 2;
   std::optional<uint64_t> current_id = 10;
@@ -118,6 +120,7 @@ namespace config {
 namespace input { struct touch_port_t {}; }
 namespace platf {
   struct img_t {
+    std::shared_ptr<void> capture_qualification;
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp, host_processing_timestamp, capture_pacing_timestamp;
   };
   enum class thread_priority_e { critical };
@@ -148,7 +151,16 @@ namespace platf {
     bool rtx_hdr_active{}, hdr_metadata_valid{};
     SS_HDR_METADATA hdr_metadata{};
   };
+  struct capture_qualification_t {};
+  namespace linux_private_display {
+    auto geometry_gate=std::make_shared<capture_qualification_t>();
+    std::shared_ptr<capture_qualification_t> encoded_frame_gate(const auto &source) {
+      assert(source.name == "Virtual-1" && source.connector_id == probe::connector_id);
+      return geometry_gate;
+    }
+  }
   struct display_t {
+    std::atomic<std::shared_ptr<capture_qualification_t>> input_geometry_owner;
     std::uint64_t recovery_capture_instance = 0;
     std::string captured_connector;
     virtual ~display_t() = default;
@@ -179,7 +191,18 @@ namespace platf {
       explicit operator bool() const { return p != nullptr; }
       auto operator->() const { return p; }
     };
+    // Simulate the fd identity and the independently discovered broker connector.
+    struct simulated_source_t { std::string sysfs_card, name; unsigned connector_id; };
+    std::optional<simulated_source_t> find_managed_connector(const std::string &name) {
+      if (name != "Virtual-1") return {};
+      return simulated_source_t{"/sys/devices/faux/vibeshine/drm/card4", name,
+                                probe::connector_id + (probe::scenario == "managed-source-wrong-id")};
+    }
     struct card_t {
+      bool requires_presentation_events() const { return !probe::scenario.starts_with("hyprland-"); }
+      bool matches_sysfs_card(const std::string &sysfs_card) const {
+        return sysfs_card == "/sys/devices/faux/vibeshine/drm/card4" && probe::scenario != "managed-source-wrong-card";
+      }
       struct { int el=7; } fd;
       struct connector_t { int crtc_id=1; unsigned connector_id=91; bool connected=true; std::string name="Virtual-1"; int connection=DRM_MODE_CONNECTED; unsigned encoder_id=4; };
       std::vector<connector_t> monitors() {
@@ -196,6 +219,8 @@ namespace platf {
     };
     struct display_probe_t: platf::display_t {
       int crtc_id=1; card_t card;
+      std::optional<simulated_source_t> managed_capture_source;
+@@KMS_CURRENT_GATE@@
       struct selected_t { std::string connector_name="Virtual-1"; };
       std::optional<selected_t> selected_monitor=selected_t{};
 @@KMS_MEMBERS@@
@@ -285,7 +310,7 @@ namespace video {
   auto capture_config_for_consumers(auto&,auto) { return std::optional<config_t>(test_config); }
   bool same_capture_pacing(auto&,auto&,auto) { return true; }
   bool same_capture_demand(auto&,auto&,auto) { return true; }
-  template<class... T> void refresh_displays(int, std::vector<std::string> &names, int &index, T&&...) { names=probe::scenario.starts_with("private-") ? platf::display_names(0) : std::vector<std::string>{"Virtual-1"}; index=0; }
+  template<class... T> bool refresh_displays(int, std::vector<std::string> &names, int &index, T&&...) { names=probe::scenario.starts_with("private-") ? platf::display_names(0) : std::vector<std::string>{"Virtual-1"}; index=0; return true; }
   bool ensure_virtual_display_ready(auto&,int,bool) { return true; }
   void wait_before_display_retry(size_t&) { test_queue->stop(); }
   auto make_black_display(const config_t&) { return std::shared_ptr<platf::display_t>{}; }
@@ -305,6 +330,7 @@ namespace platf {
       return {"card0:HDMI-A-1"};
     }
     if (probe::scenario == "private-missing" || probe::scenario == "private-cancel" ||
+        probe::scenario == "private-relay-missing" ||
         (probe::scenario == "private-reconnect" && attempt == 1) ||
         (probe::scenario == "private-reinit" && attempt == 2)) {
       if (probe::scenario == "private-cancel") video::test_queue->stop();
@@ -343,6 +369,16 @@ namespace platf {
     result->captured_connector = name;
     if (name == "HDMI-A-1" && probe::scenario == "private-public-wrong") result->captured_connector = "DP-3";
     if (name == "1" && probe::scenario == "private-public-indexed") result->captured_connector = "HDMI-A-1";
+    if (probe::scenario.starts_with("managed-source-")) {
+      const bool expected=probe::scenario == "managed-source-match";
+      assert(result->managed_capture_source.has_value() == expected);
+      assert(result->input_geometry_owner.load() == (expected ? linux_private_display::geometry_gate : nullptr));
+      if (expected) {
+        const auto &source=*result->managed_capture_source;
+        assert(source.connector_id == probe::connector_id && source.name == "Virtual-1");
+        assert(source.sysfs_card == "/sys/devices/faux/vibeshine/drm/card4");
+      }
+    }
     if(!result->sdr_capture_allowed(true)) return {};
     return result;
   }
@@ -351,7 +387,21 @@ namespace platf {
     return make_test_display(name);
   }
   std::shared_ptr<display_t> kms_display(int,const std::string& name,const video::config_t&, const capture_deadline_t & = {}) {
+    if (probe::scenario == "private-relay-import-failure") {
+      assert(name == "card2:Virtual-1");
+      ++probe::failed_kms_opens;
+      return {};
+    }
     return make_test_display(name);
+  }
+  namespace session_kwin_capture {
+    std::shared_ptr<display_t> open(int, const std::string &target, const video::config_t &config) {
+      assert(target == "card2:Virtual-1");
+      ++probe::relay_attempts;
+      if (!probe::scenario.starts_with("private-relay-")) return {};
+      assert(!config.dynamicRange);
+      return make_test_display(target);
+    }
   }
 }
 namespace video {
@@ -414,6 +464,9 @@ int main(int argc,char **argv) {
   if (probe::scenario == "private-reinit" || probe::scenario == "private-manual" || probe::scenario.starts_with("private-public-")) {
     probe::forced_restarts = 1;
     expected_generations = expected_hdr = 2;
+  } else if (probe::scenario.starts_with("private-relay-")) {
+    video::test_config.dynamicRange = 0;
+    probe::eotf = 0; expected_hdr = 0; expected_sdr = 1;
   } else if (probe::scenario == "initial-faults") {
     probe::fail_initial=true;
     probe::forced_restarts=2;
@@ -519,7 +572,10 @@ int main(int argc,char **argv) {
       if (probe::enumerations != 2) return 10;
     }
     if (probe::opened_outputs != expected) return 7;
-    if (probe::scenario == "private-healthy" && probe::enumerations != 1) return 8;
+    if (probe::scenario == "private-healthy" && (probe::enumerations != 1 || probe::relay_attempts)) return 8;
+    if (probe::scenario.starts_with("private-relay-") &&
+        (probe::enumerations != 1 || probe::relay_attempts != 1 ||
+         probe::failed_kms_opens != (probe::scenario == "private-relay-import-failure"))) return 13;
     if ((probe::scenario == "private-reconnect" || probe::scenario == "private-other-card") && probe::enumerations != 2) return 9;
   }
   if(probe::scenario.starts_with("hyprland-second-")) {
@@ -531,7 +587,7 @@ int main(int argc,char **argv) {
       probe::restarts != (probe::sync_mode ? expected_generations - 1 : expected_hdr + expected_sdr - 1)) return 1;
   for (size_t i=0; i<video::selections.size(); ++i) {
     auto selection=video::selections[i];
-    const bool expect_hdr=probe::scenario == "nonpq-hdr-transitions" ? i % 2 == 1 : probe::scenario != "sdr" && probe::scenario != "hyprland-sdr" && !probe::scenario.starts_with("nonpq-churn-") && !((probe::scenario == "selected-recovery" || probe::scenario == "persistent-selected-faults") && i == 0);
+    const bool expect_hdr=probe::scenario == "nonpq-hdr-transitions" ? i % 2 == 1 : probe::scenario != "sdr" && probe::scenario != "hyprland-sdr" && !probe::scenario.starts_with("private-relay-") && !probe::scenario.starts_with("nonpq-churn-") && !((probe::scenario == "selected-recovery" || probe::scenario == "persistent-selected-faults") && i == 0);
     if (selection.hdr != expect_hdr) return 2;
     if (expect_hdr) {
       if (probe::scenario == "nonpq-hdr-transitions") {
@@ -612,6 +668,7 @@ def main():
         '@@COLOR_TYPES@@': function(types, '  enum class colorspace_e {') + ';\n' + function(types, '  struct sunshine_colorspace_t {') + ';',
         '@@COLOR_FUNCTIONS@@': function(color, '  bool colorspace_is_hdr(') + '\n' + function(color, '  sunshine_colorspace_t colorspace_from_client_config('),
         '@@KMS_MEMBERS@@': members,
+        '@@KMS_CURRENT_GATE@@': function(kms, '      std::shared_ptr<platf::capture_qualification_t> current_encoded_frame_gate() const') if ' current_encoded_frame_gate() const' in kms else '',
         '@@KMS_STRICT@@': function(kms, '      bool sdr_capture_allowed('),
         '@@KMS_INITIALIZE@@': init,
         '@@KMS_GETTERS@@': function(kms, '      bool is_hdr() {') + '\n' + function(kms, '      bool get_hdr_metadata(SS_HDR_METADATA &metadata) {'),
@@ -633,7 +690,7 @@ def main():
         cpp, binary = output / 'worker.cpp', output / 'worker'
         cpp.write_text(program)
         flags = shlex.split(subprocess.check_output(['pkg-config', '--cflags', '--libs', 'libdrm'], text=True))
-        command = [args.compiler, '-std=c++23', '-DSUNSHINE_BUILD_DRM', '-pthread', '-I', str(root), str(cpp), str(root / 'src/video_policy.cpp'), *flags, '-o', str(binary)]
+        command = [args.compiler, '-std=c++23', '-DSUNSHINE_BUILD_DRM', '-DSUNSHINE_BUILD_SESSION_KWIN_CAPTURE', '-pthread', '-I', str(root), str(cpp), str(root / 'src/video_policy.cpp'), *flags, '-o', str(binary)]
         if args.sanitizers:
             command[1:1] = ['-O1', '-g', '-fsanitize=address,undefined', '-fno-omit-frame-pointer']
         compiled = subprocess.run(command, capture_output=True, text=True)
@@ -649,7 +706,9 @@ def main():
             scenarios += ['private-healthy', 'private-missing', 'private-open-retry', 'private-reconnect',
                           'private-reinit', 'private-manual', 'private-shortcut', 'private-cancel', 'private-backend', 'private-other-card',
                           'private-public-reserved', 'private-public-physical', 'private-public-open-failed',
-                          'private-public-wrong', 'private-public-indexed', 'private-slow-discovery']
+                          'private-public-wrong', 'private-public-indexed', 'private-slow-discovery',
+                          'private-relay-missing', 'private-relay-import-failure']
+            scenarios += ['managed-source-match', 'managed-source-wrong-card', 'managed-source-wrong-id']
         for scenario in scenarios:
             for mode in [[], ["sync"]]:
                 result = subprocess.run([str(binary), scenario, *mode], capture_output=True, text=True, timeout=10, env=os.environ.copy())

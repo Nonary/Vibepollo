@@ -324,6 +324,7 @@ namespace egl {
 
     void reset() {
       reset_surface(sd);
+      borrowed_dmabuf = false;
     }
 
     surface_descriptor_t sd;
@@ -342,6 +343,9 @@ namespace egl {
     bool y_invert {false};
 
     // PipeWire metadata
+    // PipeWire or its snapshot pool can immediately reuse this storage after
+    // the last reader drops the frame. Finish GPU reads before returning it.
+    bool borrowed_dmabuf = false;
     std::optional<uint64_t> pts;
     std::optional<uint64_t> seq;
     std::optional<bool> pw_damage;

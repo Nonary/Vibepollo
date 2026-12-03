@@ -56,9 +56,10 @@ running kernel are required: installing headers for a newer kernel is not enough
 The script verifies the virtual-display module after package installation and
 builds it if necessary; a missing module or build failure stops installation.
 
-The KWin bridge routes managed virtual-display scanout allocations through GBM.
-On Arch and CachyOS, package hooks check the installed KWin interface and
-activate the package-built bridge for the next compositor launch. A running
+The KWin bridge allocates managed scanout buffers on a real render GPU through
+GBM. Software buffers use the virtual KMS device. On Arch and CachyOS, package
+hooks verify the renderer function the bridge calls against the installed KWin
+headers and library, then activate the bridge for the next compositor launch. A running
 compositor keeps the bridge it already loaded. After the first upgrade from
 an older bridge, sign out and back in once or reboot to load the new bridge.
 
@@ -66,6 +67,19 @@ KMS capture tries direct DMA-BUF import, then a GPU copy into an
 encoder-compatible buffer, then CPU upload for framebuffers with a known
 linear layout. The GPU copy remains available before you sign out and when
 the installed KWin interface cannot activate the bridge.
+
+For a normal exclusive stream, the host makes the reserved virtual output
+primary and keeps the physical displays lit while the client negotiates its
+encoder. It disables those displays only after the encoder produces a packet
+from a real frame on that connector at the requested mode. HDR requires PQ
+metadata and a high-bit-depth framebuffer. The host checks the connector again
+after the layout changes and restores the previous displays if that check fails.
+
+During an ordinary SDR desktop session, the host can recover through KWin's
+8-bit screencast. The session worker matches the published output to the leased
+DRM connector by name and EDID, verifies its mode and captures only that output.
+HDR and VRR keep their event-driven KMS path. The host logs the recovery path
+and waits for the same connector if it disappears.
 
 ### Legacy driver-source leftovers
 

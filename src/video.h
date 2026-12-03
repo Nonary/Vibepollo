@@ -100,6 +100,8 @@ namespace video {
     bool shared_capture_pyrowave = false;
     // Route/peer link ceiling, independent of the initial PyroWave wire budget.
     int pyrowave_link_bitrate_limit_kbps = 0;
+    // Permission for this negotiated encoder to qualify the pending display transaction.
+    std::shared_ptr<platf::capture_qualification_t> capture_qualification;
   };
 
   platf::mem_type_e map_base_dev_type(AVHWDeviceType type);

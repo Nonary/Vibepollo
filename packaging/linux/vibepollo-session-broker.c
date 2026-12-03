@@ -5,6 +5,7 @@
 #include "vibepollo-touch-map-policy.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -1392,6 +1393,75 @@ static bool hyprland_request_supported(const struct session_identity *identity, 
                                      !strcmp(operation, "lutris")));
 }
 
+static bool capture_connector_name(const char *name) {
+  unsigned long number;
+  return !strncmp(name, "Virtual-", 8) && name[8] >= '1' && name[8] <= '9' &&
+         parse_number(name + 8, 1, INT_MAX, &number);
+}
+
+static bool kwin_capture_request(int argc, char **argv, const struct session_identity *identity) {
+  unsigned long width, height, fps;
+  return argc == 6 && !strcmp(argv[1], "kwin-capture") &&
+         !strcmp(identity->role, "desktop") && !strcmp(identity->backend, "kwin") &&
+         capture_connector_name(argv[2]) && parse_number(argv[3], 1, UINT32_MAX, &width) &&
+         parse_number(argv[4], 1, UINT32_MAX, &height) && parse_number(argv[5], 1, UINT32_MAX, &fps) &&
+         vibepollo_session_capture_mode_valid(width, height, fps);
+}
+
+/* The public DRM name can differ from the configfs slot after hotplug. The
+ * VKMS control service keys its owner files by slot, not by public name. */
+static bool resolve_capture_slot(const char *pool, const char *connector, char slot[24]) {
+  DIR *entries = opendir(pool);
+  if (!entries) return false;
+  slot[0] = '\0';
+  bool valid = true;
+  for (;;) {
+    errno = 0;
+    struct dirent *entry = readdir(entries);
+    if (!entry) { valid = !errno; break; }
+    if (!capture_connector_name(entry->d_name)) continue;
+    int directory = openat(dirfd(entries), entry->d_name, O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (directory < 0) { valid = false; break; }
+    int name_fd = openat(directory, "drm_name", O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    close(directory);
+    if (name_fd < 0) { valid = false; break; }
+    char name[24];
+    ssize_t count = read(name_fd, name, sizeof(name));
+    close(name_fd);
+    if (count <= 0 || count >= (ssize_t)sizeof(name)) { valid = false; break; }
+    if (name[count - 1] == '\n') --count;
+    if (count != (ssize_t)strlen(connector) || memcmp(name, connector, (size_t)count)) continue;
+    if (slot[0]) { valid = false; break; }
+    memcpy(slot, entry->d_name, strlen(entry->d_name) + 1);
+  }
+  closedir(entries);
+  return valid && slot[0];
+}
+
+/* The control helper publishes an owner file by rename each time a connector is
+ * leased. Hold its inode so release or reassignment revokes this worker even
+ * when the same service UID later acquires the same connector name. */
+static int open_capture_lease(const char *pool, const char *lease_root, const char *connector, uid_t service_uid) {
+  char slot[24], path[PATH_MAX], expected[24], contents[24];
+  struct stat info;
+  if (!resolve_capture_slot(pool, connector, slot)) return -1;
+  const int path_len = snprintf(path, sizeof(path), "%s/%s.owner", lease_root, slot);
+  const int length = snprintf(expected, sizeof(expected), "%lu\n", (unsigned long)service_uid);
+  if (path_len <= 0 || path_len >= (int)sizeof(path) || length <= 0 || length >= (int)sizeof(expected)) return -1;
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+  if (fd < 0) return -1;
+  if (!fstat(fd, &info) && S_ISREG(info.st_mode) && info.st_uid == 0 &&
+      !(info.st_mode & 0077) && info.st_nlink == 1 && info.st_size == length &&
+      read(fd, contents, sizeof(contents)) == length && !memcmp(contents, expected, length)) return fd;
+  close(fd);
+  return -1;
+}
+
+static bool capture_lease_current(int lease_fd) {
+  struct stat lease;
+  return !fstat(lease_fd, &lease) && lease.st_nlink == 1;
+}
+
 static int execute_request(int argc, char **argv,
                            const struct session_identity *identity,
                            gid_t service_gid) {
@@ -1401,7 +1471,7 @@ static int execute_request(int argc, char **argv,
     DISPLAY_QUERY, DISPLAY_APPLY, DISPLAY_OBSERVE, DISPLAY_POWER, DISPLAY_WAKE, DISPLAY_INHIBIT, DISPLAY_RETAIN, TOUCH_MAP, AUDIO_GET_DEFAULT, AUDIO_LIST_SINKS, AUDIO_SET_DEFAULT,
     AUDIO_CREATE_NULL, AUDIO_REMOVE_NULL, AUDIO_CAPTURE, STEAM, STEAM_BIG_PICTURE, STEAM_DIRECT, GLOBAL_LIMITER, LUTRIS, LUTRIS_WAYLAND_HDR, MANAGED_FOCUS,
     PROVIDER_STEAM_SCAN, PROVIDER_LUTRIS_SCAN, PROVIDER_STEAM_ARTWORK, PROVIDER_LUTRIS_ARTWORK, RTX_HDR_FOREGROUND, APP, APP_WAYLAND_HDR,
-    APP_ELEVATED
+    APP_ELEVATED, KWIN_CAPTURE
   } operation;
   unsigned long first_number = 0, second_number = 0, third_number = 0;
   unsigned char channel_mapping[8] = {0};
@@ -1418,6 +1488,7 @@ static int execute_request(int argc, char **argv,
     if (!vibepollo_stream_environment_is_safe(stream_environment_count, stream_environment)) return 126;
   }
   if (!strcmp(argv[1], "display-query") && argc == 2) operation = DISPLAY_QUERY;
+  else if (kwin_capture_request(argc, argv, identity)) operation = KWIN_CAPTURE;
 #ifdef VIBEPOLLO_HAVE_WAYLAND_OBSERVER
   else if (display_observe_arguments_are_safe(argc, argv)) operation = DISPLAY_OBSERVE;
 #endif
@@ -1503,6 +1574,12 @@ static int execute_request(int argc, char **argv,
   }
 
   switch (operation) {
+    case KWIN_CAPTURE: {
+      char *const arguments[] = {"/usr/bin/vibepollo", "--session-kwin-capture",
+                                 argv[2], argv[3], argv[4], argv[5], NULL};
+      execv(arguments[0], arguments);
+      break;
+    }
     case TOUCH_MAP: {
       char *const arguments[] = {"vibepollo-touch-map", argv[2], argv[3], NULL};
       execv("/usr/libexec/vibeshine/vibepollo-touch-map", arguments);
@@ -1851,7 +1928,9 @@ static pid_t spawn_worker(struct decoded_request *request,
                           gid_t service_gid, int output_fd[2]) {
   int output[2] = {-1, -1}, error_output[2] = {-1, -1};
   const bool borrow=display_borrow_request(request->argc,request->argv);
-  const bool output_ready=borrow?socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC|SOCK_NONBLOCK,0,output)==0:make_output_pipe(output);
+  const bool packet_channel = borrow || kwin_capture_request(request->argc, request->argv, identity);
+  const bool output_ready = packet_channel ?
+    socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, output) == 0 : make_output_pipe(output);
   if (!output_ready || !make_output_pipe(error_output)) {
     if (output[0] >= 0) close(output[0]);
     if (output[1] >= 0) close(output[1]);
@@ -1960,7 +2039,7 @@ static int display_worker_completion_status(int status, bool cancelled, bool dis
 static int relay_worker(int socket_fd, pid_t worker, int output_fd[2],
                         const struct session_identity *identity,
                         gid_t service_gid, bool display_request, bool display_mutating,
-                        int mutation_lock, bool native_mutation) {
+                        int mutation_lock, bool native_mutation, int capture_lease_fd) {
   bool worker_exited = false;
   int status = 126 << 8;
   const char *cancellation_reason = NULL;
@@ -1975,6 +2054,10 @@ static int relay_worker(int socket_fd, pid_t worker, int output_fd[2],
       break;
     }
     if (!now || !last_identity_check || now - last_identity_check >= 250) {
+      if (capture_lease_fd >= 0 && !capture_lease_current(capture_lease_fd)) {
+        cancellation_reason = "Managed capture connector lease ended.\n";
+        break;
+      }
       if (!identity_is_current(identity, service_gid)) {
         cancellation_reason = "Vibepollo session changed; request cancelled.\n";
         break;
@@ -2036,7 +2119,7 @@ static int relay_worker(int socket_fd, pid_t worker, int output_fd[2],
     }
   }
 
-  if (!worker_exited) (void) terminate_worker(worker, &worker_exited, &status, display_request);
+  if (!worker_exited) (void) terminate_worker(worker, &worker_exited, &status, display_request || capture_lease_fd >= 0);
   if (output_fd[0] >= 0) close(output_fd[0]);
   if (output_fd[1] >= 0) close(output_fd[1]);
   if (!client_connected) return 126;
@@ -2065,6 +2148,23 @@ static int relay_worker(int socket_fd, pid_t worker, int output_fd[2],
 }
 
 #include "vibepollo-display-borrow-relay.h"
+
+static bool send_capture_channel(int control_fd, int channel_fd, uint64_t generation) {
+  const struct vibepollo_session_message header = {
+    .magic = VIBEPOLLO_SESSION_PROTOCOL_MAGIC, .version = VIBEPOLLO_SESSION_PROTOCOL_VERSION,
+    .type = VIBEPOLLO_SESSION_CAPTURE_CHANNEL, .generation = generation,
+  };
+  union { struct cmsghdr align; unsigned char bytes[CMSG_SPACE(sizeof(int))]; } rights = {0};
+  struct iovec iov = {.iov_base = (void *)&header, .iov_len = sizeof(header)};
+  struct msghdr message = {.msg_iov = &iov, .msg_iovlen = 1,
+                           .msg_control = rights.bytes, .msg_controllen = sizeof(rights.bytes)};
+  struct cmsghdr *cmsg = CMSG_FIRSTHDR(&message);
+  cmsg->cmsg_level = SOL_SOCKET;
+  cmsg->cmsg_type = SCM_RIGHTS;
+  cmsg->cmsg_len = CMSG_LEN(sizeof(channel_fd));
+  memcpy(CMSG_DATA(cmsg), &channel_fd, sizeof(channel_fd));
+  return sendmsg(control_fd, &message, MSG_NOSIGNAL | MSG_DONTWAIT) == sizeof(header);
+}
 
 int main(int argc, char **argv) {
   if (!sanitize_startup_capabilities()) return 126;
@@ -2127,8 +2227,19 @@ int main(int argc, char **argv) {
     const int result=relay_display_borrow(STDIN_FILENO,0,output_fd,&identity,service_gid,request.argv[2],mutation_lock);
     close(mutation_lock);close(DISPLAY_BORROW_LOCK_FD);free(packet);return result;
   }
+  int capture_lease_fd = -1;
+  if (request.argc >= 2 && !strcmp(request.argv[1], "kwin-capture")) {
+    if (!kwin_capture_request(request.argc, request.argv, &identity) ||
+        (capture_lease_fd = open_capture_lease("/sys/kernel/config/vibeshine-drm/vibeshine/connectors",
+                                             "/run/vibeshine/vkms-leases", request.argv[2], service_uid)) < 0) {
+      send_rejection(STDIN_FILENO, identity.generation, "Managed KWin capture request or connector lease is unavailable.\n");
+      free(packet);
+      return 126;
+    }
+  }
   const pid_t worker = spawn_worker(&request, &identity, service_gid, output_fd);
   if (worker < 0) {
+    if (capture_lease_fd >= 0) close(capture_lease_fd);
     if(borrow || native_mutation)(void)display_borrow_clear_uncertainty(mutation_lock);
     if(mutation_lock>=0) {close(mutation_lock);close(DISPLAY_BORROW_LOCK_FD);}
     send_rejection(STDIN_FILENO, request.header.generation,
@@ -2142,8 +2253,26 @@ int main(int argc, char **argv) {
   }
   const bool display_request = display_request_uses_bounded_reply(request.argc, request.argv);
   const bool display_mutating = request.argc >= 2 && display_request_is_mutating(request.argv[1]);
+  if (capture_lease_fd >= 0) {
+    const int flags = fcntl(STDIN_FILENO, F_GETFL);
+    /* Send only the channel created before fork. The capture worker retains
+     * its own Wayland and PipeWire connections. A stalled reader must never
+     * block the supervisor's generation and disconnect checks. */
+    if (flags < 0 || fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK) ||
+        !send_capture_channel(STDIN_FILENO, output_fd[0], identity.generation)) {
+      bool exited = false;
+      int status = 0;
+      (void)terminate_worker(worker, &exited, &status, true);
+      close(output_fd[0]); close(output_fd[1]); close(capture_lease_fd);
+      free(packet);
+      return 126;
+    }
+    close(output_fd[0]);
+    output_fd[0] = -1;
+  }
   const int result = relay_worker(STDIN_FILENO, worker, output_fd, &identity, service_gid,
-                                 display_request, display_mutating, mutation_lock, native_mutation);
+                                 display_request, display_mutating, mutation_lock, native_mutation, capture_lease_fd);
+  if (capture_lease_fd >= 0) close(capture_lease_fd);
   if(mutation_lock>=0) {
     close(mutation_lock);close(DISPLAY_BORROW_LOCK_FD);
   }

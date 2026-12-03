@@ -515,6 +515,9 @@ namespace cuda {
       }
 
       // Perform the color conversion and scaling in GL
+      auto finish_source_read = util::fail_guard([&] {
+        if (descriptor.borrowed_dmabuf) gl::ctx.Finish();
+      });
       sws.load_vram(descriptor, offset_x, offset_y, rgb->tex[0]);
       sws.apply_output_lut(descriptor.crtc_gamma_lut, descriptor.crtc_gamma_lut_serial);
 #ifdef SUNSHINE_ENABLE_NV_TRUEHDR
@@ -602,9 +605,11 @@ namespace cuda {
 
   class gl_cuda_nvenc_t: public platf::nvenc_encode_device_t {
   public:
+    explicit gl_cuda_nvenc_t(bool system_memory): system_memory {system_memory} {}
+
     bool supports_rtx_hdr() const override {
 #ifdef SUNSHINE_ENABLE_NV_TRUEHDR
-      return true;
+      return !system_memory;
 #else
       return false;
 #endif
@@ -816,20 +821,37 @@ namespace cuda {
         return -1;
       }
 
-      auto &descriptor = static_cast<egl::img_descriptor_t &>(img);
-      if (descriptor.sequence == 0) {
-        rgb = egl::create_blank(img);
-      } else if (descriptor.sequence > sequence) {
-        auto imported = rgb_import.prepare(display.get(), gbm.get(), descriptor.sd);
-        if (!imported) {
+      bool borrowed_dmabuf = false;
+      auto finish_source_read = util::fail_guard([&] {
+        if (borrowed_dmabuf) gl::ctx.Finish();
+      });
+      if (system_memory) {
+        if (!img.data || img.width != width || img.height != height ||
+            img.pixel_pitch != 4 || img.row_pitch != std::int64_t(width) * 4) {
           return -1;
         }
-        rgb = std::move(*imported);
-        sequence = descriptor.sequence;
-      }
+        sws.load_ram(img);
+        if (gl::ctx.GetError() != GL_NO_ERROR) {
+          BOOST_LOG(error) << "Couldn't upload SDR frame to the native NVENC converter";
+          return -1;
+        }
+      } else {
+        auto &descriptor = static_cast<egl::img_descriptor_t &>(img);
+        borrowed_dmabuf = descriptor.borrowed_dmabuf;
+        if (descriptor.sequence == 0) {
+          rgb = egl::create_blank(img);
+        } else if (descriptor.sequence > sequence) {
+          auto imported = rgb_import.prepare(display.get(), gbm.get(), descriptor.sd);
+          if (!imported) {
+            return -1;
+          }
+          rgb = std::move(*imported);
+          sequence = descriptor.sequence;
+        }
 
-      sws.load_vram(descriptor, offset_x, offset_y, rgb->tex[0]);
-      sws.apply_output_lut(descriptor.crtc_gamma_lut, descriptor.crtc_gamma_lut_serial);
+        sws.load_vram(descriptor, offset_x, offset_y, rgb->tex[0]);
+        sws.apply_output_lut(descriptor.crtc_gamma_lut, descriptor.crtc_gamma_lut_serial);
+      }
 #ifdef SUNSHINE_ENABLE_NV_TRUEHDR
       if (truehdr) {
         try {
@@ -897,6 +919,7 @@ namespace cuda {
     CUcontext cuda_context {};
     CUstream stream {};
     bool primary_context_retained {false};
+    const bool system_memory;
 
     int width {};
     int height {};
@@ -1050,13 +1073,14 @@ namespace cuda {
     int height,
     int offset_x,
     int offset_y,
-    platf::pix_fmt_e pix_fmt
+    platf::pix_fmt_e pix_fmt,
+    bool system_memory
   ) {
-    if (init()) {
+    if ((system_memory && pix_fmt != platf::pix_fmt_e::nv12) || init()) {
       return nullptr;
     }
 
-    auto cuda = std::make_unique<gl_cuda_nvenc_t>();
+    auto cuda = std::make_unique<gl_cuda_nvenc_t>(system_memory);
     if (cuda->init(width, height, offset_x, offset_y, pix_fmt)) {
       return nullptr;
     }

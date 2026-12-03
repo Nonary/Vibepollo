@@ -12,6 +12,7 @@ refresh = function(source, "      inline capture_e refresh(")
 frame_checks = refresh[refresh.index("        fb_t fb;"):refresh.index("        if (pending_exported_frame) {")]
 program = r"""
 #include "src/platform/linux/kmsgrab_framebuffer.h"
+#include "src/platform/linux/private_display_encoded_frame.h"
 #include <algorithm>
 #include <cassert>
 #include <chrono>
@@ -26,6 +27,18 @@ using namespace std::literals;
 #define BOOST_LOG(level) std::ostringstream()
 namespace linux_display { bool hyprland_kms_session() { return false; } }
 using platf::kms::framebuffer_gap_t;
+using platf::kms::managed_connector_t;
+const managed_connector_t broker_output {"/sys/devices/faux/vibeshine/drm/card2", "Virtual-1", 17};
+std::optional<managed_connector_t> find_managed_connector(const std::string &name) {
+  return name == broker_output.name ? std::optional {broker_output} : std::nullopt;
+}
+namespace linux_private_display {
+  using platf::linux_private_display::encoded_frame_gate_t;
+  std::shared_ptr<encoded_frame_gate_t> pending_retirement;
+  std::shared_ptr<platf::capture_qualification_t> encoded_frame_gate(const managed_connector_t &source) {
+    return pending_retirement && pending_retirement->matches(source, false) ? pending_retirement : nullptr;
+  }
+}
 enum class capture_e { ok, reinit, timeout, error };
 constexpr int DRM_MODE_CONNECTED = 1;
 struct property_t { std::string name; };
@@ -44,6 +57,10 @@ struct card_t {
   std::vector<port> ports {original};
   struct { int el = 9; } fd;
   bool connected = true, atomic = true, reroute_at_sample = false;
+  std::filesystem::path sysfs_card;
+  bool presentation_events = false;
+  bool matches_sysfs_card(const std::filesystem::path &expected) const { return sysfs_card == expected; }
+  bool requires_presentation_events() const { return presentation_events; }
   unsigned route = 7, live_reads = 0, encoder_reads = 0, frame_reads = 0;
   std::uint32_t ids[2] {1, 2};
   std::uint64_t values[2] {7, 0};
@@ -69,16 +86,18 @@ struct capture {
   bool qualified_connector = false, pending_exported_frame = false;
   unsigned crtc_id = 7, plane_id = 2;
   std::optional<unsigned> connector_id;
+  std::optional<managed_connector_t> managed_capture_source;
+  std::atomic<std::shared_ptr<platf::capture_qualification_t>> input_geometry_owner;
   std::optional<std::uint64_t> hdr_metadata_blob_id;
   struct { capture_e refresh(int, auto, auto, bool) { return capture_e::ok; } } hdr_metadata_generation;
   bool sdr_capture_allowed() { return true; }
   framebuffer_gap_t framebuffer_gap;
   std::chrono::steady_clock::time_point next_gap_topology_check;
   bool gap_topology_changed() { return false; }
-""" + function(source, "      capture_e framebuffer_status(") + "\n" + function(source, "      capture_e acquire_plane_framebuffer(") + """
-  int open(bool card_qualified) {
+""" + function(source, "      std::shared_ptr<platf::capture_qualification_t> current_encoded_frame_gate() const") + "\n" + function(source, "      capture_e framebuffer_status(") + "\n" + function(source, "      capture_e acquire_plane_framebuffer(") + """
+  int open(bool card_qualified, const std::string &name = "DP-1") {
     struct selected { std::string connector_name; };
-    std::optional<selected> selected_monitor {selected {"DP-1"}};
+    std::optional<selected> selected_monitor {selected {name}};
 """ + bind + """
     return 0;
   }
@@ -93,6 +112,25 @@ int main() {
   assert(lost.open(true) == -1);
   capture mirrored; mirrored.card.ports.push_back(mirrored.card.replacement);
   assert(mirrored.open(true) == 0 && mirrored.connector_id == mirrored.card.original.connector_id);
+  auto check_private_connector = [](const std::filesystem::path &card, unsigned id, bool events, bool recognized, bool owns_geometry) {
+    capture managed;
+    managed.card.sysfs_card = card;
+    managed.card.presentation_events = events;
+    // The clone on the same CRTC precedes the selected broker output.
+    managed.card.ports = {managed.card.replacement, {7, id, true, broker_output.name}};
+    assert(managed.open(true, broker_output.name) == 0 && managed.connector_id == id);
+    assert(managed.managed_capture_source == (recognized ? std::optional {broker_output} : std::nullopt));
+    assert(managed.input_geometry_owner.load() == (owns_geometry ? linux_private_display::pending_retirement : nullptr));
+  };
+  auto &retirement = linux_private_display::pending_retirement;
+  retirement = std::make_shared<linux_private_display::encoded_frame_gate_t>(broker_output, false);
+  check_private_connector(broker_output.sysfs_card, 17, true, true, true);
+  check_private_connector("/sys/devices/faux/vibeshine/drm/card0", 17, true, false, false);
+  check_private_connector(broker_output.sysfs_card, 19, true, false, false);
+  check_private_connector(broker_output.sysfs_card, 17, false, false, false);
+  retirement->cancel();
+  check_private_connector(broker_output.sysfs_card, 17, true, true, false);
+
   for (bool atomic : {true, false}) {
     for (bool event : {true, false}) {
       capture live; live.card.atomic = atomic; live.pending_exported_frame = event;

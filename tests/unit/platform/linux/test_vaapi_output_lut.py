@@ -11,6 +11,7 @@ import sys
 import tempfile
 
 root = pathlib.Path(sys.argv[1]).resolve()
+json_include = ["-I", sys.argv[3]] if len(sys.argv) > 3 else []
 compiler = sys.argv[2] if len(sys.argv) > 2 else "c++"
 
 
@@ -39,6 +40,7 @@ if convert.count(call) != 1:
     raise AssertionError("Expected exactly one LUT dispatch in the VAAPI conversion method")
 
 fixture = r'''
+#include "src/utility.h"
 #include <array>
 #include <cassert>
 #include <cstdint>
@@ -51,6 +53,9 @@ using GLsizei=int;
 constexpr int GL_TEXTURE1=1, GL_TEXTURE0=0, GL_TEXTURE_2D=2, GL_RGB16=3, GL_RGB=4, GL_UNSIGNED_SHORT=5;
 namespace gl {
 struct Context { int active=-1, uploads=0, width=0; std::vector<std::array<std::uint16_t,3>> data;
+ int finishes=0;
+ bool read_pending=false;
+ void Finish(){++finishes; read_pending=false;}
  void ActiveTexture(int v){active=v;}
  void BindTexture(int target,int texture){assert(target==GL_TEXTURE_2D && active==GL_TEXTURE1 && texture==99);}
  void TexImage2D(int target,int level,int internal,int w,int h,int border,int format,int type,const void* p) {
@@ -63,7 +68,7 @@ struct Context { int active=-1, uploads=0, width=0; std::vector<std::array<std::
 }
 namespace platf { struct img_t {virtual ~img_t()=default;}; }
 namespace egl {
-struct img_descriptor_t: platf::img_t { using gamma_lut_t=std::vector<std::array<std::uint16_t,3>>; std::shared_ptr<const gamma_lut_t> crtc_gamma_lut; std::uint64_t crtc_gamma_lut_serial=0, sequence=0; int sd=0; };
+struct img_descriptor_t: platf::img_t { using gamma_lut_t=std::vector<std::array<std::uint16_t,3>>; std::shared_ptr<const gamma_lut_t> crtc_gamma_lut; std::uint64_t crtc_gamma_lut_serial=0, sequence=0; int sd=0; bool borrowed_dmabuf=false; };
 struct R { std::array<int,1> tex{42}; }; using rgb_t=std::shared_ptr<R>;
 rgb_t create_blank(platf::img_t&) { return std::make_shared<R>(); }
 bool fail_import=false, upload_success=false;
@@ -75,7 +80,7 @@ struct rgb_import_t {
 };
 struct sws_t { std::array<int,1> output_lut{99}; std::uint64_t output_lut_serial=std::numeric_limits<std::uint64_t>::max(); int loads=0, conversions=0, uploads_at_convert=0;
  void apply_output_lut(const std::shared_ptr<const img_descriptor_t::gamma_lut_t>& lut,std::uint64_t serial) LUT_BODY
- void load_vram(img_descriptor_t&,int,int,int){++loads;} void convert(int){++conversions; uploads_at_convert=gl::ctx.uploads;}
+ void load_vram(img_descriptor_t&,int,int,int){++loads;} void convert(int){++conversions; uploads_at_convert=gl::ctx.uploads; gl::ctx.read_pending=true;}
 }; }
 struct Target {int buf=0;}; struct Display {int get(){return 0;}};
 struct VA { egl::sws_t sws; std::shared_ptr<Target> nv12=std::make_shared<Target>(); std::uint64_t sequence=0; egl::rgb_import_t rgb_import; egl::rgb_t rgb; Display display, gbm; int offset_x=0,offset_y=0;
@@ -103,11 +108,14 @@ int main(){
  assert(va.convert(img)==0 && gl::ctx.data==*a); // dummy frame
  img.sequence=2; img.crtc_gamma_lut=b; img.crtc_gamma_lut_serial=16; egl::fail_import=true; egl::upload_success=true;
  assert(va.convert(img)==0 && gl::ctx.data==*b); // CPU-upload fallback gets the same LUT
+ assert(gl::ctx.finishes==0); // KMS images do not force synchronous completion
+ img.borrowed_dmabuf=true;
  int before=gl::ctx.uploads, renders=va.sws.conversions; img.sequence=3; egl::upload_success=false;
  assert(va.convert(img)==-1 && gl::ctx.uploads==before && va.sws.conversions==renders); // failed import never renders
- assert(va.sequence==2);
+ assert(va.sequence==2 && gl::ctx.finishes==1);
  egl::upload_success=true;
  assert(va.convert(img)==0 && va.sequence==3 && va.sws.conversions==renders+1);
+ assert(gl::ctx.finishes==2 && !gl::ctx.read_pending); // borrowed source finished after its last GPU read
 }
 '''
 
@@ -118,7 +126,7 @@ def compile_and_run(directory, name, convert_body):
     binary_path = directory / name
     source_path.write_text(code)
     subprocess.run(
-        [compiler, "-std=c++23", "-Wall", "-Wextra", "-Werror", str(source_path), "-o", str(binary_path)],
+        [compiler, "-I", str(root), *json_include, "-std=c++23", "-Wall", "-Wextra", "-Werror", str(source_path), "-o", str(binary_path)],
         check=True,
     )
     return subprocess.run([str(binary_path)], capture_output=True, text=True)

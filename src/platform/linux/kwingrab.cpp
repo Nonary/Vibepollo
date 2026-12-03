@@ -19,6 +19,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 
 // lib includes
 #include <pipewire/pipewire.h>
@@ -37,6 +38,16 @@
 #include "private_display.h"
 #include "private_display_capture_policy.h"
 #include "wayland_observation.h"
+#ifdef __linux__
+  #include "kwin_capture_relay.h"
+  #include "kwin_output_identity.h"
+  #include <dlfcn.h>
+  #include "misc.h"
+  #include "packaging/linux/vibepollo-session-protocol.h"
+  #include <charconv>
+  #include <sys/mman.h>
+  #include <sys/stat.h>
+#endif
 #include "src/platform/common.h"
 #include "src/video.h"
 
@@ -242,9 +253,11 @@ namespace kwin {
 
   // Output parameters
   struct output_parameter_t {
+    uint32_t registry_name = 0;
     std::string name = "";
     int width = 0;
     int height = 0;
+    int refresh_millihz = 0;
     int pos_x = 0;
     int pos_y = 0;
     // order is needed to get a sorted output list and should be updated before sorting to have current values
@@ -353,7 +366,8 @@ namespace kwin {
         sorted_outputs.emplace_back(output_parameter);
       }
       std::ranges::sort(sorted_outputs, [](const auto &a, const auto &b) {
-        return a->order < b->order || a->pos_x < b->pos_x || a->pos_y < b->pos_y;
+        return std::tie(a->order, a->pos_x, a->pos_y, a->name) <
+               std::tie(b->order, b->pos_x, b->pos_y, b->name);
       });
       std::vector<std::string> output_names;
       for (const auto &output_parameter : sorted_outputs) {
@@ -387,21 +401,24 @@ namespace kwin {
         BOOST_LOG(error) << "[kwingrab] no wl_output found"sv;
         return -1;
       }
-      struct wl_output *output = nullptr;
+      auto selected = outputs.begin();
       if (!output_name.empty()) {
-        for (auto const &[output_, params_] : outputs) {
-          if (params_->name == output_name) {
-            output = output_;
-            out_params = params_;
+        selected = outputs.end();
+        for (auto it = outputs.begin(); it != outputs.end(); ++it) {
+          if (it->second->name != output_name) continue;
+          if (selected != outputs.end()) {
+            BOOST_LOG(error) << "[kwingrab] multiple outputs match ["sv << output_name << "]";
+            return -1;
           }
+          selected = it;
+        }
+        if (selected == outputs.end()) {
+          BOOST_LOG(error) << "[kwingrab] requested output ["sv << output_name << "] is unavailable";
+          return -1;
         }
       }
-      // Fall back to first element from the map in case of error
-      if (!output || !out_params) {
-        const auto output_ = outputs.begin();
-        output = output_->first;
-        out_params = output_->second;
-      }
+      auto *output = selected->first;
+      out_params = selected->second;
 
       // Request a stream for the chosen output with embedded cursor
       if (kde_screencast_v1_) {
@@ -451,6 +468,20 @@ namespace kwin {
     uint32_t out_node_id = PW_ID_ANY;
     uint64_t out_objectserial = SPA_ID_INVALID;
     std::shared_ptr<output_parameter_t> out_params = nullptr;
+
+    // Dispatch hot-unplug, rename, mode-change and stream-closed events on the
+    // same connection that created this screencast. Never rebind by name here.
+    bool stream_matches(std::string_view name, const platf::kwin_capture_relay::mode_t &mode, int original_millihz) {
+      if (wl_display_dispatch_pending(wl_display) < 0) return false;
+      pollfd descriptor {wl_display_get_fd(wl_display), POLLIN, 0};
+      const int ready = poll(&descriptor, 1, 0);
+      if (ready < 0 && errno != EINTR) return false;
+      if (descriptor.revents & (POLLERR | POLLHUP | POLLNVAL)) return false;
+      if ((descriptor.revents & POLLIN) && wl_display_dispatch(wl_display) < 0) return false;
+      return stream_ready && !stream_failed && out_params && out_params->name == name &&
+             std::ranges::count_if(outputs | std::views::values, [&](const auto &out) { return out->name == name; }) == 1 &&
+             mode.matches_output(out_params->width, out_params->height, out_params->refresh_millihz, original_millihz);
+    }
 
   private:
     // Wayland objects
@@ -527,8 +558,9 @@ namespace kwin {
           wl_registry_bind(reg, name, &wl_output_interface, bind_ver)
         );
 
-        const auto [_, inserted] = self->outputs.try_emplace(output, std::make_shared<output_parameter_t>());
+        const auto [it, inserted] = self->outputs.try_emplace(output, std::make_shared<output_parameter_t>());
         if (inserted) {
+          it->second->registry_name = name;
           wl_output_add_listener(output, &output_listener, self);
           BOOST_LOG(debug) << "[kwingrab] bound wl_output version "sv << bind_ver << " instance: "sv << output;
         } else {
@@ -539,8 +571,18 @@ namespace kwin {
       }
     }
 
-    static void on_registry_global_remove(void *data [[maybe_unused]], struct wl_registry *reg [[maybe_unused]], uint32_t name [[maybe_unused]]) {
-      // We don't handle output hot-unplug during init
+    static void on_registry_global_remove(void *data, struct wl_registry *reg [[maybe_unused]], uint32_t name) {
+      auto *self = static_cast<screencast_t *>(data);
+      const auto removed = std::ranges::find_if(self->outputs, [name](const auto &entry) {
+        return entry.second->registry_name == name;
+      });
+      if (removed == self->outputs.end()) return;
+      if (removed->second == self->out_params) {
+        self->stream_failed = true;
+        self->stream_error_msg = "requested output was removed";
+      }
+      wl_output_destroy(removed->first);
+      self->outputs.erase(removed);
     }
 
     static constexpr struct wl_registry_listener registry_listener = {
@@ -556,7 +598,7 @@ namespace kwin {
       output_parameter->pos_y = y;
     }
 
-    static void on_output_mode(void *data, struct wl_output *output, uint32_t flags, int32_t width, int32_t height, int32_t refresh [[maybe_unused]]) {
+    static void on_output_mode(void *data, struct wl_output *output, uint32_t flags, int32_t width, int32_t height, int32_t refresh) {
       if (!(flags & WL_OUTPUT_MODE_CURRENT)) {
         return;
       }
@@ -564,6 +606,7 @@ namespace kwin {
       const auto output_parameter = self->outputs.at(output);
       output_parameter->width = width;
       output_parameter->height = height;
+      output_parameter->refresh_millihz = refresh;
     }
 
     static void on_output_done(void *data [[maybe_unused]], struct wl_output *output [[maybe_unused]]) {
@@ -611,7 +654,7 @@ namespace kwin {
     static void on_stream_closed(void *data, struct zkde_screencast_stream_unstable_v1 *stream [[maybe_unused]]) {
       auto *self = static_cast<screencast_t *>(data);
       BOOST_LOG(warning) << "[kwingrab] stream closed by server"sv;
-      self->stream_failed = false;
+      self->stream_failed = true;
       self->stream_ready = false;
       self->stream_error_msg = "stream closed by server";
     }
@@ -619,7 +662,6 @@ namespace kwin {
     static void on_stream_created(void *data, struct zkde_screencast_stream_unstable_v1 *stream [[maybe_unused]], const uint32_t node) {
       auto *self = static_cast<screencast_t *>(data);
       self->out_node_id = node;
-      self->stream_failed = false;
       self->stream_ready = true;
       BOOST_LOG(debug) << "[kwingrab] created event, node_id="sv << node;
     }
@@ -684,6 +726,157 @@ namespace kwin {
     std::unique_ptr<screencast_t> screencast;
   };
 }  // namespace kwin
+
+#if defined(__linux__) && !defined(SUNSHINE_BUILD_STEAMOS)
+namespace platf::kwin_capture_relay {
+  namespace {
+    bool number(std::string_view value, unsigned low, unsigned high, unsigned &result) {
+      if (value.empty() || (value.size() > 1 && value.front() == '0')) return false;
+      const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), result);
+      return error == std::errc {} && end == value.data() + value.size() && result >= low && result <= high;
+    }
+
+    bool broker_endpoint(int fd) {
+      sockaddr_storage address {};
+      socklen_t address_size = sizeof(address);
+      int type = 0;
+      socklen_t type_size = sizeof(type);
+      ucred peer {};
+      socklen_t peer_size = sizeof(peer);
+      return getuid() != 0 && getuid() == geteuid() && getgid() == getegid() &&
+             getsockname(fd, reinterpret_cast<sockaddr *>(&address), &address_size) == 0 &&
+             address.ss_family == AF_UNIX &&
+             getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &type_size) == 0 && type == SOCK_SEQPACKET &&
+             getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &peer_size) == 0 &&
+             peer_size == sizeof(peer) && peer.uid == 0 && peer.pid > 0;
+    }
+
+    bool send_frame(int endpoint, const frame_t &frame, const std::vector<uint8_t> &pixels, size_t pitch) {
+      file_t sample {memfd_create("vibepollo-sdr-frame", MFD_CLOEXEC | MFD_ALLOW_SEALING)};
+      const size_t size = static_cast<size_t>(frame.stride) * frame.height;
+      if (sample.el < 0 || ftruncate(sample.el, size) != 0) return false;
+      auto *base = static_cast<uint8_t *>(mmap(nullptr, size, PROT_WRITE, MAP_SHARED, sample.el, 0));
+      if (base == MAP_FAILED) return false;
+      if (pitch == frame.stride) {
+        std::memcpy(base, pixels.data(), size);
+      } else {
+        for (unsigned y = 0; y < frame.height; ++y) {
+          std::memcpy(base + y * size_t(frame.stride), pixels.data() + y * pitch, frame.stride);
+        }
+      }
+      if (munmap(base, size) != 0 ||
+          fcntl(sample.el, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) < 0) return false;
+      alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(int))> control {};
+      iovec payload {const_cast<frame_t *>(&frame), sizeof(frame)};
+      msghdr packet {};
+      packet.msg_iov = &payload;
+      packet.msg_iovlen = 1;
+      packet.msg_control = control.data();
+      packet.msg_controllen = control.size();
+      auto *header = CMSG_FIRSTHDR(&packet);
+      header->cmsg_level = SOL_SOCKET;
+      header->cmsg_type = SCM_RIGHTS;
+      header->cmsg_len = CMSG_LEN(sizeof(int));
+      std::memcpy(CMSG_DATA(header), &sample.el, sizeof(int));
+      return sendmsg(endpoint, &packet, MSG_NOSIGNAL | MSG_DONTWAIT) == sizeof(frame);
+    }
+
+    bool acknowledge(int fd, uint64_t sequence) {
+      uint64_t received = 0;
+      iovec data {&received, sizeof(received)};
+      msghdr packet {};
+      packet.msg_iov = &data;
+      packet.msg_iovlen = 1;
+      return recvmsg(fd, &packet, MSG_DONTWAIT) == sizeof(received) &&
+             !(packet.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) && received == sequence;
+    }
+  }
+
+  int run_worker(int argc, char **argv) {
+    if (argc != 6 || !broker_endpoint(STDOUT_FILENO)) return 126;
+    const std::string_view output {argv[2]};
+    unsigned index, width, height, fps;
+    if (!output.starts_with("Virtual-") || !number(output.substr(8), 1, INT_MAX, index) ||
+        !number(argv[3], 1, UINT_MAX, width) || !number(argv[4], 1, UINT_MAX, height) ||
+        !number(argv[5], 1, UINT_MAX, fps) ||
+        !vibepollo_session_capture_mode_valid(width, height, fps)) return 2;
+
+    file_t endpoint {fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3)};
+    if (endpoint.el < 0 || dup2(STDERR_FILENO, STDOUT_FILENO) < 0) return 1;
+    pollfd channel {endpoint.el, POLLIN, 0};
+    const auto connected = [&]() {
+      const int ready = poll(&channel, 1, 0);
+      return (ready >= 0 || errno == EINTR) && !(channel.revents & (POLLERR | POLLHUP | POLLNVAL));
+    };
+    const mode_t mode {width, height, fps};
+    void *module = dlopen("/usr/lib/vibepollo/kwin-output-identity.so", RTLD_LOCAL | RTLD_NOW);
+    if (!module) {
+      BOOST_LOG(warning) << "[kwingrab] The native libKScreen output identity observer is unavailable";
+      return 1;
+    }
+    // QtDBus retains process-wide callbacks; the module lives until worker exit.
+    auto observe = reinterpret_cast<decltype(&vibepollo_kwin_output_identity_v1)>(dlsym(module, "vibepollo_kwin_output_identity_v1"));
+    kwin_output_identity_v1 identity {};
+    if (!observe || !observe(argv[2], &identity)) return 1;
+    auto release = util::fail_guard([&] { identity.destroy(identity.context); });
+    const auto until = std::chrono::steady_clock::now() + 3s;
+    int status;
+    while ((status = identity.poll(identity.context)) == 0) {
+      if (!connected() || std::chrono::steady_clock::now() >= until) return 1;
+      std::this_thread::sleep_for(5ms);
+    }
+    if (status < 0) return 1;
+    kwin::screencast_t screencast;
+    if (screencast.init_until(std::chrono::steady_clock::now() + 5s, connected) != 0 ||
+        identity.poll(identity.context) <= 0 || screencast.start(output) != 0 || !screencast.out_params ||
+        (screencast.out_objectserial & SPA_ID_INVALID) == SPA_ID_INVALID) return 1;
+    const int original_millihz = screencast.out_params->refresh_millihz;
+    const auto output_matches = [&] {
+      return identity.poll(identity.context) > 0 && screencast.stream_matches(output, mode, original_millihz);
+    };
+    if (!output_matches()) return 1;
+#ifndef PW_KEY_TARGET_OBJECT
+    return 1;
+#else
+    pw_init(nullptr, nullptr);
+    auto state = std::make_shared<pipewire::shared_state_t>();
+    auto capture = std::make_shared<pipewire::pipewire_t>();
+    capture->configure_session_relay(mode);
+    if (capture->init(-1, PW_ID_ANY, screencast.out_objectserial, state) != 0 ||
+        capture->ensure_stream(mem_type_e::system, width, height, fps, nullptr, 0, false) != 0) return 1;
+    frame_t frame {.sequence = 0, .width = width, .height = height, .stride = width * 4U, .fourcc = 0};
+    std::vector<uint8_t> pixels;
+    bool pending_ack = false;
+    auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (connected() && !state->stream_dead && output_matches()) {
+      if (std::chrono::steady_clock::now() >= deadline && (pending_ack || !frame.sequence)) return 1;
+      if (channel.revents & POLLIN) {
+        if (!pending_ack || !acknowledge(endpoint.el, frame.sequence)) return 1;
+        pending_ack = false;
+      }
+      if (pending_ack) {
+        if (poll(&channel, 1, 100) < 0 && errno != EINTR) return 1;
+        continue;
+      }
+      {
+        std::unique_lock lock(capture->frame_mutex());
+        capture->frame_cv().wait_for(lock, 100ms, [&] { return capture->is_frame_ready() || state->stream_dead; });
+      }
+      size_t pitch = 0;
+      const auto status = capture->take_sdr_memory_frame(width, height, pixels, pitch, frame.fourcc);
+      if (status == capture_e::timeout) continue;
+      if (status != capture_e::ok || !output_matches()) return 1;
+      state->initializing.store(false);
+      ++frame.sequence;
+      if (!send_frame(endpoint.el, frame, pixels, pitch)) return 1;
+      pending_ack = true;
+      deadline = std::chrono::steady_clock::now() + 5s;
+    }
+    return 0;
+#endif
+  }
+}
+#endif
 
 // Public API for misc.cpp
 namespace platf {

@@ -421,6 +421,9 @@ namespace va {
   public:
     int convert(platf::img_t &img) override {
       auto &descriptor = (egl::img_descriptor_t &) img;
+      auto finish_source_read = util::fail_guard([&] {
+        if (descriptor.borrowed_dmabuf) gl::ctx.Finish();
+      });
 
       if (descriptor.sequence == 0) {
         // For dummy images, use a blank RGB texture instead of importing a DMA-BUF
