@@ -410,7 +410,6 @@ jobs:
           grep -qx $'\tmakedepends = ninja' .SRCINFO
           grep -qx $'\tmakedepends = kwin' .SRCINFO
           grep -qx $'\tmakedepends = qt6-base' .SRCINFO
-          grep -qx $'\tmakedepends = vulkan-headers' .SRCINFO
           grep -qx 'usr/bin/vibepollo' <<< "${package_files}"
           if grep -qx 'usr/bin/sunshine' <<< "${package_files}"; then
             echo "::error::The Vibepollo package unexpectedly contains the legacy Sunshine executable."

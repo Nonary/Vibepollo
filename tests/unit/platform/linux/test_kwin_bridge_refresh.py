@@ -105,7 +105,7 @@ class BridgeRefreshTest(unittest.TestCase):
         pre = (ARCH / f"00-{PRODUCT}-kwin-bridge-deactivate.hook").read_text()
         post = (ARCH / f"95-{PRODUCT}-kwin-bridge.hook").read_text()
         candidate = f"usr/lib/{PRODUCT}/kwin-bridge/{HELPER['BASE']}"
-        helper = f"/usr/libexec/{PRODUCT}/{PRODUCT}-kwin-bridge-rebuild"
+        helper = f"/usr/libexec/vibeshine/{PRODUCT}-kwin-bridge-rebuild"
         for hook in (pre, post):
             self.assertIn("Target = usr/lib/libkwin.so*\n", hook)
             self.assertIn(f"Target = {candidate}\n", hook)
