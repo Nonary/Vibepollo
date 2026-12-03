@@ -2836,6 +2836,9 @@ namespace rtsp_stream {
             nvhttp::end_remote_monitor_transport(client_uuid, session->role_generation, "Remote Monitor transport is incompatible");
           }
         } else {
+          // The original pending launch owns this layout. Transfer it once to
+          // the admitted encoder while holding the lifecycle lock.
+          config.monitor.capture_qualification = std::move(session->capture_qualification);
           try {
             stream_session = stream::session::alloc(config, *launch_session);
             const auto result = stream::session::start(*stream_session, remote_address);
@@ -2864,6 +2867,7 @@ namespace rtsp_stream {
             nvhttp::notify_remote_monitor_started(session->client_uuid, session->role_generation, session_ids);
           }
         }
+        if (startup_failed && config.monitor.capture_qualification) config.monitor.capture_qualification->cancel();
         if (failed_before_control_registration) server->retire_failed_monitor_start_locked(launch_session);
         // Ownership is published, so drop the gate before the local reference goes out of
         // scope. A failed start can hold the last reference, and ~session_t may then run

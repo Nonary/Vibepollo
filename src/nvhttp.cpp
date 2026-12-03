@@ -748,9 +748,10 @@ namespace nvhttp {
           if (!active_stream_uses_private || (device.m_device_id != active_stream_output && device.m_display_name != active_stream_output) || std::find(managed_outputs.begin(), managed_outputs.end(), device.m_device_id) != managed_outputs.end()) {
             continue;
           }
-        } else if (active_stream_uses_private) {
-          // An existing private stream defines the desktop being extended; do
-          // not expose physical outputs that its exclusive policy hid.
+        } else if (active_stream_uses_private &&
+                   !platf::linux_private_display::preserve_physical_for_encoded_owner(device.m_device_id)) {
+          // A pending exclusive stream still shares the desktop with its lit
+          // physical screens until its own encoder accepts the reserved source.
           continue;
         }
 

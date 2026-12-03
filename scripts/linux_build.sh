@@ -5,9 +5,6 @@ set -e
 # Version requirements - centralized for easy maintenance
 cmake_min="3.25.0"
 target_cmake_version="3.30.1"
-doxygen_min="1.10.0"
-_doxygen_min="${doxygen_min//\./_}"  # Convert dots to underscores for URL
-doxygen_max="1.12.0"
 default_cuda_version="12.9.1"
 default_cuda_build="575.57.08"
 
@@ -33,7 +30,6 @@ step="all"
 
 # constants
 AARCH64="aarch64"
-DOXYGEN="doxygen"
 
 function setup_cuda_system_package_environment() {
   if [[ "$cuda_system_package" == 1 ]]; then
@@ -268,11 +264,9 @@ function add_arch_deps() {
     'base-devel'
     'cmake'
     'curl'
-    'doxygen'
     "gcc${gcc_version}"
     "gcc${gcc_version}-libs"
     'git'
-    'graphviz'
     'libayatana-appindicator'
     'libcap'
     'libdrm'
@@ -313,17 +307,13 @@ function add_debian_based_deps() {
   dependencies+=(
     "appstream"
     "appstream-util"
-    "bison"  # required if we need to compile doxygen
     "build-essential"
     "cmake"
     "desktop-file-utils"
-    "${DOXYGEN}"
     "file"
-    "flex"  # required if we need to compile doxygen
     "gcc-${gcc_version}"
     "g++-${gcc_version}"
     "git"
-    "graphviz"
     "libayatana-appindicator3-dev"
     "libcap-dev"  # KMS
     "libcurl4-openssl-dev"
@@ -411,11 +401,9 @@ function add_fedora_deps() {
     "appstream"
     "cmake"
     "desktop-file-utils"
-    "${DOXYGEN}"
     "gcc${gcc_version}"
     "gcc${gcc_version}-c++"
     "git"
-    "graphviz"
     "libappindicator-gtk3-devel"
     "libappstream-glib"
     "libcap-devel"
@@ -600,26 +588,6 @@ function run_step_deps() {
     cmake --version
   fi
 
-  # compile doxygen if version is too low
-  if ! check_version "${DOXYGEN}" "$doxygen_min" "$doxygen_max"; then
-    if [[ "${SUNSHINE_COMPILE_DOXYGEN}" == "true" ]]; then
-      echo "Compiling doxygen"
-      doxygen_url="https://github.com/doxygen/doxygen/releases/download/Release_${_doxygen_min}/${DOXYGEN}-${doxygen_min}.src.tar.gz"
-      echo "${DOXYGEN} url: ${doxygen_url}"
-      pushd "${build_dir}"
-        wget "$doxygen_url" --progress=bar:force:noscroll -q --show-progress -O "${DOXYGEN}.tar.gz"
-        tar -xzf "${DOXYGEN}.tar.gz"
-        cd "${DOXYGEN}-${doxygen_min}"
-        cmake -DCMAKE_BUILD_TYPE=Release -G="Ninja" -B="build" -S="."
-        ninja -C "build" -j"${num_processors}"
-        ${sudo_cmd} ninja -C "build" -j"${num_processors}" install
-      popd
-    else
-      echo "${DOXYGEN} version not in range, skipping docs"
-      # Note: cmake_args will be set in cmake step
-    fi
-  fi
-
   # run the cuda install
   if [[ "$skip_cuda" == 0 ]]; then
     install_cuda
@@ -656,6 +624,7 @@ function run_step_cmake() {
     "-G=Ninja"
     "-S=."
     "-DBUILD_TESTS=ON"
+    "-DBUILD_DOCS=OFF"
     "-DBUILD_WERROR=ON"
     "-DCMAKE_BUILD_TYPE=Release"
     "-DCMAKE_INSTALL_PREFIX=/usr"
@@ -681,11 +650,6 @@ function run_step_cmake() {
   fi
   if [[ -n "$publisher_issue_url" ]]; then
     cmake_args+=("-DSUNSHINE_PUBLISHER_ISSUE_URL='${publisher_issue_url}'")
-  fi
-
-  # Handle doxygen docs flag
-  if ! check_version "${DOXYGEN}" "$doxygen_min" "$doxygen_max" && [[ "${SUNSHINE_COMPILE_DOXYGEN}" != "true" ]]; then
-    cmake_args+=("-DBUILD_DOCS=OFF")
   fi
 
   # Handle CUDA

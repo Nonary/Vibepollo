@@ -14,6 +14,7 @@ def section(source, start, end):
     return source[begin:source.index(end, begin)]
 
 
+reservation = section(private, "    struct reservation_t {", "    struct pending_retirement_t {")
 lookup = section(private, "    std::string connector_sysfs_path(", "    bool connector_is_connected(")
 reserve = section(private, "    std::optional<std::string> reserve_output(", "  }  // namespace")
 prepare = section(private, "      const auto previous = manager.reservations.find(identity);",
@@ -21,6 +22,7 @@ prepare = section(private, "      const auto previous = manager.reservations.fin
 rollback = section(backend, "  void prepared_display_t::rollback(", "  const backend_t &backend()")
 program = r"""
 #include "src/platform/linux/private_display_capture_policy.h"
+#include "src/platform/linux/kmsgrab_managed_connector.h"
 #include <cassert>
 #include <chrono>
 #include <cctype>
@@ -35,8 +37,11 @@ namespace restore_policy {
 enum class connection_result_e { failed, published, pending };
 template<class... Args> connection_result_e connect_with_snapshot_and_publication(Args&&...) { std::abort(); }
 }
+"""
+program += reservation
+program += r"""
 struct state_t {
-  std::map<std::string, std::string> reservations;
+  std::map<std::string, reservation_t> reservations;
   linux_private_display_capture::reserved_connector_t reserved_capture;
   std::set<std::string> newly_connected_reservations;
   int snapshot {};
@@ -53,12 +58,15 @@ bool enabled(int) { return true; }
 bool snapshot_configuration_if_needed(state_t &, int) { std::abort(); }
 bool connect_managed_output(const std::string &) { std::abort(); }
 bool wait_for_output_publication(const std::string &) { std::abort(); }
-bool is_managed_output(const std::string &) { return false; }
-std::vector<std::string> configured_outputs() { return {"DP-1"}; }
+namespace linux_display {
+bool hyprland_kms_session() { return false; }
+}
+std::vector<std::string> discover_managed_outputs() { return {}; }
 namespace config {
 struct video_t {
   enum class virtual_display_layout_e { exclusive };
   virtual_display_layout_e virtual_display_layout {virtual_display_layout_e::exclusive};
+  struct { std::vector<std::string> virtual_display_outputs {"DP-1"}; } dd;
   std::string capture;
 } video;
 }
@@ -128,7 +136,7 @@ int main(int, char **argv) {
   status(0, "disconnected");
   published = false;
   assert(!prepare(manager, "owner", target, reused));
-  assert(manager.reservations.at("owner") == "DP-1");
+  assert(manager.reservations.at("owner").name == "DP-1");
   published = true;
   fail_read = 2; // KScreen confirms the reservation, then its validation query fails.
   assert(!prepare(manager, "owner", target, reused));

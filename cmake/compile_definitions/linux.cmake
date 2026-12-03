@@ -298,6 +298,10 @@ if(PIPEWIRE_FOUND AND WAYLAND_FOUND AND ${SUNSHINE_ENABLE_KWIN})
     GEN_WAYLAND("${CMAKE_SOURCE_DIR}/third-party/plasma-wayland-protocols/src/protocols" "" zkde-screencast-unstable-v1)
     list(APPEND PLATFORM_TARGET_FILES
             "${CMAKE_SOURCE_DIR}/src/platform/linux/kwingrab.cpp")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND LIBDRM_FOUND AND LIBCAP_FOUND)
+        add_compile_definitions(SUNSHINE_BUILD_SESSION_KWIN_CAPTURE)
+        list(APPEND PLATFORM_TARGET_FILES "${CMAKE_SOURCE_DIR}/src/platform/linux/session_kwin_capture.cpp")
+    endif()
 elseif(${SUNSHINE_ENABLE_KWIN} AND NOT WAYLAND_FOUND)
     message(FATAL_ERROR "SUNSHINE_ENABLE_KWIN requires SUNSHINE_ENABLE_WAYLAND — KWin capture disabled")
 endif()
@@ -389,7 +393,10 @@ list(APPEND PLATFORM_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/platform/linux/host_stats.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/linux/audio.cpp")
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    list(APPEND SUNSHINE_EXTERNAL_LIBRARIES glad_gles2)
     list(APPEND PLATFORM_TARGET_FILES
+            "${CMAKE_SOURCE_DIR}/src/platform/linux/gpu_snapshot.cpp"
+            "${CMAKE_SOURCE_DIR}/src/platform/linux/gpu_snapshot.h"
             "${CMAKE_SOURCE_DIR}/src/platform/linux/routed_link.h"
             "${CMAKE_SOURCE_DIR}/src/platform/linux/routed_link.cpp"
             "${CMAKE_SOURCE_DIR}/src/platform/linux/display_power.cpp"

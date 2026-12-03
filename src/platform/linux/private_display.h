@@ -6,6 +6,11 @@
 
 #include "src/remote_display_topology.h"
 #include "src/display_target_lease.h"
+#include "kmsgrab_managed_connector.h"
+#include "src/video_capture_qualification.h"
+#ifdef SUNSHINE_BUILD_SESSION_KWIN_CAPTURE
+  #include "session_kwin_capture.h"
+#endif
 
 #include <chrono>
 #include <display_device/types.h>
@@ -50,6 +55,12 @@ namespace platf::linux_private_display {
   /** Report a private connector lost between display setup and stream admission. */
   std::optional<std::string> capture_start_error(const rtsp_stream::launch_session_t &session);
 
+  /** Carry lit physical outputs into composed layouts while their normal owner is unqualified. */
+  bool preserve_physical_for_encoded_owner(const std::string &name);
+
+  /** Ticket for a real frame from the prepared exclusive output and capture backend. */
+  std::shared_ptr<capture_qualification_t> encoded_frame_gate(const kms::managed_connector_t &source, bool session_sdr = false);
+
   /** Apply resolution, refresh, HDR, scale, primary-output, and layout policy. */
   bool apply_session(rtsp_stream::launch_session_t &session);
   /** Publish verified current HDR/readiness state after a composed apply. */
@@ -85,6 +96,14 @@ namespace platf::linux_private_display {
 
   /** Inspect stable ownership while constructing the Remote Monitor baseline. */
   bool is_private_output(const std::string &output_name);
+  /** A reservation remains authoritative while the connector is absent during a modeset. */
+  bool is_reserved_output(const std::string &output_name);
+#ifdef SUNSHINE_BUILD_SESSION_KWIN_CAPTURE
+  bool session_sdr_reservation_current(const std::string &name);
+  /** Resolve a current, enabled SDR mode on a reserved session connector. */
+  std::optional<session_kwin_capture::output_t> session_sdr_output(const std::string &name);
+  bool session_sdr_frame_published(const std::string &name, int fps);
+#endif
   /** Identify an output backed by the managed kernel driver. */
   bool is_kernel_output(const std::string &output_name);
   std::optional<std::string> output_for_client(const std::string &client_uuid);

@@ -7,7 +7,7 @@ set(SUNSHINE_PUBLISHER_ISSUE_URL "https://github.com/Nonary/Vibepollo/issues"
         CACHE STRING "The URL of the publisher's support site or issue tracker.
         If you provide a modified version of Sunshine, we kindly request that you use your own url.")
 
-option(BUILD_DOCS "Build documentation" OFF)
+option(BUILD_DOCS "Build API documentation" OFF)
 option(BUILD_TESTS "Build unit tests." ON)
 option(BUILD_WERROR "Enable -Werror flag." OFF)
 

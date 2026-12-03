@@ -51,6 +51,7 @@ namespace probe {
   unsigned waits=0, dequeues=0, empty_exports=0, holds=0;
   unsigned eotf=2, luminance=1000, cll=900, reads=0;
   bool fail=false, pending=false;
+  std::shared_ptr<int> pending_gate;
   std::string scenario;
 }
 extern "C" drmModePropertyBlobPtr drmModeGetPropertyBlob(int,uint32_t) {
@@ -89,6 +90,7 @@ namespace platf {
      }
      int frame(vibeshine_drm_frame &request) {
        ++probe::dequeues;
+       if (probe::scenario == "new-owner-during-frame") probe::pending_gate = std::make_shared<int>(2);
        std::ranges::fill(request.dma_buf_fds,-1);
        std::ranges::fill(request.sync_file_fds,-1);
        if (probe::empty_exports) {
@@ -134,6 +136,9 @@ namespace platf {
   // Synthetic descriptors have no backing file in this probe.
   struct file_t { int el=-1; };
   @@EXPORTED_FRAME@@
+  std::shared_ptr<void> encoded_frame_ticket;
+  std::atomic<std::shared_ptr<void>> input_geometry_owner;
+  std::shared_ptr<void> current_encoded_frame_gate() const { return probe::pending_gate; }
   std::optional<exported_frame_t> pending_exported_frame;
   std::optional<std::chrono::steady_clock::time_point> last_presentation_timestamp;
   void drain_presentation_trace() {}
@@ -168,7 +173,19 @@ int main(int argc,char**argv) {
  const bool churn=scenario.starts_with("nonpq-churn-");
  if(churn) probe::eotf=std::stoul(scenario.substr(12));
  if(scenario=="nonpq-hdr-transitions") probe::eotf=0;
- kms::event_probe_t p; bool cursor=false; unsigned delivered=0,restarts=0;
+ kms::event_probe_t p;
+ if (scenario == "new-owner-during-frame") {
+   const auto initial = std::make_shared<int>(1);
+   probe::pending_gate = initial;
+   assert(p.dequeue_presentation_frame() == kms::event_probe_t::frame_export_e::ready);
+   assert(p.encoded_frame_ticket == initial);
+   const auto next = probe::pending_gate;
+   assert(next != initial);
+   assert(p.dequeue_presentation_frame() == kms::event_probe_t::frame_export_e::ready);
+   assert(p.encoded_frame_ticket == next && p.input_geometry_owner.load() == next);
+   return 0;
+ }
+ bool cursor=false; unsigned delivered=0,restarts=0;
  auto pull=[](std::shared_ptr<img_t>& out){out=std::make_shared<img_t>();return true;};
  auto push=[&](std::shared_ptr<img_t>&& out,bool captured){
    if(!captured && scenario.starts_with("empty-")) {
@@ -281,6 +298,7 @@ def main():
         '      capture_e capture_presentation_events(',
         '      static bool source_lost(',
         '      capture_e wait_for_presentation(',
+        '      static frame_export_e read_presentation_frame(',
         '      frame_export_e dequeue_presentation_frame(',
         '      capture_e framebuffer_status(',
         '      capture_e pending_hang_status() {',
@@ -304,7 +322,7 @@ def main():
             print(compiled.stdout + compiled.stderr)
             return compiled.returncode
         results, failed = [], False
-        for scenario in ['nonpq-churn-0', 'nonpq-churn-1', 'nonpq-churn-3', 'nonpq-hdr-transitions', 'teardown-recovery', 'hyprland-sdr', 'hyprland-second-pq', 'hyprland-second-gamma', 'hyprland-second-hlg', 'hyprland-second-unknown', 'empty-then-recovered', 'empty-then-device-lost', 'empty-then-export-lost', 'empty-then-invalid-wait', 'empty-then-invalid-export', 'empty-lasting', 'empty-pending', 'pending-without-gap']:
+        for scenario in ['nonpq-churn-0', 'nonpq-churn-1', 'nonpq-churn-3', 'nonpq-hdr-transitions', 'teardown-recovery', 'hyprland-sdr', 'hyprland-second-pq', 'hyprland-second-gamma', 'hyprland-second-hlg', 'hyprland-second-unknown', 'empty-then-recovered', 'empty-then-device-lost', 'empty-then-export-lost', 'empty-then-invalid-wait', 'empty-then-invalid-export', 'empty-lasting', 'empty-pending', 'pending-without-gap', 'new-owner-during-frame']:
             result = subprocess.run([str(binary), scenario], capture_output=True, text=True, timeout=10, env=os.environ.copy())
             results.append(result.stdout + result.stderr)
             failed |= result.returncode != 0

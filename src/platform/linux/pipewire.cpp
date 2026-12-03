@@ -4,9 +4,11 @@
  */
 // standard includes
 #include <fstream>
+#include <utility>
 
 // lib includes
 #include <gio/gio.h>
+#include <fcntl.h>
 #include <gio/gunixfdlist.h>
 #include <libdrm/drm_fourcc.h>
 #include <pipewire/pipewire.h>
@@ -18,6 +20,8 @@
 #include "cuda.h"
 #include "graphics.h"
 #include "hdr_policy.h"
+#include "kwin_capture_sample.h"
+#include "pipewire_buffer_pool.h"
 #include "pipewire_cuda_policy.h"
 #include "pipewire_format.h"
 #include "private_display.h"
@@ -47,6 +51,11 @@ namespace pipewire {
   struct image_t: egl::img_descriptor_t {
     // CPU frames remain owned by the image until the encoder returns it.
     std::vector<uint8_t> pixels;
+#ifdef __linux__
+    // The snapshot's EGL display and GBM device must outlive its allocations.
+    std::shared_ptr<egl::snapshot_device_t> snapshot_device;
+    egl::gpu_snapshot_t snapshot;
+#endif
   };
 
   struct format_map_t {
@@ -84,11 +93,13 @@ namespace pipewire {
     struct spa_hook stream_listener {};
     struct spa_video_info format {};
     struct pw_buffer *current_buffer = nullptr;
+    buffer_pool_t producer_buffers;
     std::chrono::steady_clock::time_point current_buffer_processing_start;
     uint64_t drm_format = 0;
     std::shared_ptr<shared_state_t> shared;
     std::mutex frame_mutex;
     std::condition_variable frame_cv;
+    std::optional<platf::kwin_capture_relay::mode_t> relay_mode;
     size_t local_stride = 0;
     bool frame_ready = false;
     // Two distinct memory pools
@@ -102,6 +113,15 @@ namespace pipewire {
     stream_data_t():
         front_buffer(&buffer_a),
         back_buffer(&buffer_b) {}
+
+    // Called under the PipeWire loop lock and frame_mutex. remove_buffer
+    // clears a destroyed buffer separately, without returning it to the pool.
+    void return_pending_frame() {
+      frame_ready = false;
+      if (auto *pending = std::exchange(current_buffer, nullptr)) {
+        pw_stream_queue_buffer(stream, pending);
+      }
+    }
   };
 
   struct dmabuf_format_info_t {
@@ -110,7 +130,30 @@ namespace pipewire {
     int n_modifiers;
   };
 
-  class pipewire_t {
+  class pipewire_t: public std::enable_shared_from_this<pipewire_t> {
+    // The capture image pool retains its own reference after all encoders
+    // have consumed a frame. Attach the buffer to the published reference,
+    // so returning the buffer never depends on when the pool reuses an image.
+    struct frame_lease_t {
+      std::shared_ptr<pipewire_t> connection;
+      std::shared_ptr<platf::img_t> image;
+      buffer_pool_t::loan_t loan;
+
+      ~frame_lease_t() {
+        pw_thread_loop_lock(connection->loop);
+        if (auto *buffer = connection->stream_data.producer_buffers.release(loan)) {
+          pw_stream_queue_buffer(connection->stream_data.stream, buffer);
+        }
+        pw_thread_loop_unlock(connection->loop);
+
+        // A synchronous encoder can receive the pooled image again on a
+        // timeout when a new session joins. Its old pixels are now recycled.
+        auto &descriptor = static_cast<image_t &>(*image);
+        descriptor.reset();
+        descriptor.sequence = 0;
+      }
+    };
+
   public:
     pipewire_t():
         loop(pw_thread_loop_new("Pipewire thread", nullptr)) {
@@ -226,8 +269,7 @@ namespace pipewire {
         BOOST_LOG(debug) << "[pipewire] Stop fill_img"sv;
         {
           std::scoped_lock lock(stream_data.frame_mutex);
-          stream_data.frame_ready = false;
-          stream_data.current_buffer = nullptr;
+          stream_data.return_pending_frame();
         }
 
         if (stream_data.stream) {
@@ -252,6 +294,15 @@ namespace pipewire {
         }
 
         struct pw_properties *props = pw_properties_new(PW_KEY_MEDIA_TYPE, "Video", PW_KEY_MEDIA_CATEGORY, "Capture", PW_KEY_MEDIA_ROLE, "Screen", nullptr);
+        if (!props) {
+          pw_thread_loop_unlock(loop);
+          return -1;
+        }
+        if (stream_data.relay_mode) {
+          pw_properties_set(props, "node.dont-fallback", "true");
+          pw_properties_set(props, "node.dont-move", "true");
+          pw_properties_set(props, PW_KEY_NODE_DONT_RECONNECT, "true");
+        }
 #ifdef PW_KEY_TARGET_OBJECT
         // If pipewire supports setting a PW_KEY_TARGET_OBJECT via object serial and the serial is valid (lower 32-bits not SPA_ID_INVALID, see PW_KEY_OBJECT_SERIAL docs), use it.
         if ((object_serial & SPA_ID_INVALID) != SPA_ID_INVALID) {
@@ -263,6 +314,10 @@ namespace pipewire {
 
         BOOST_LOG(debug) << "[pipewire] Create PW stream"sv;
         stream_data.stream = pw_stream_new(core, "Apollo Video Capture", props);
+        if (!stream_data.stream) {
+          pw_thread_loop_unlock(loop);
+          return -1;
+        }
         pw_stream_add_listener(stream_data.stream, &stream_data.stream_listener, &stream_events, &stream_data);
 
         std::array<uint8_t, SPA_POD_BUFFER_SIZE> buffer;
@@ -309,7 +364,8 @@ namespace pipewire {
         if (n_params == 0 || std::any_of(params.begin(), params.begin() + n_params, [](const auto *param) {
               return param == nullptr;
             }) ||
-            pw_stream_connect(stream_data.stream, PW_DIRECTION_INPUT, node, (enum pw_stream_flags)(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS), params.data(), n_params) < 0) {
+            pw_stream_connect(stream_data.stream, PW_DIRECTION_INPUT, node, (enum pw_stream_flags)(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS |
+                (stream_data.relay_mode ? PW_STREAM_FLAG_DONT_RECONNECT : 0)), params.data(), n_params) < 0) {
           pw_thread_loop_unlock(loop);
           return -1;
         }
@@ -348,33 +404,39 @@ namespace pipewire {
       img_descriptor->pw_damage = (damage && damage->region.size.width > 0 && damage->region.size.height > 0) ? std::optional<bool>(true) : std::nullopt;
     }
 
-    static void fill_img_dmabuf(egl::img_descriptor_t *img_descriptor, struct spa_buffer *buf, const stream_data_t &d) {
+    static bool fill_img_dmabuf(egl::img_descriptor_t *img_descriptor, struct spa_buffer *buf, const stream_data_t &d) {
+      if (buf->n_datas > std::size(img_descriptor->sd.fds)) return false;
       img_descriptor->sd.width = d.format.info.raw.size.width;
       img_descriptor->sd.height = d.format.info.raw.size.height;
       img_descriptor->sd.modifier = d.format.info.raw.modifier;
       img_descriptor->sd.fourcc = d.drm_format;
-      for (int i = 0; i < MIN(buf->n_datas, 4); i++) {
-        img_descriptor->sd.fds[i] = dup(buf->datas[i].fd);
+      for (uint32_t i = 0; i < buf->n_datas; i++) {
+        if (!buf->datas[i].chunk || buf->datas[i].type != SPA_DATA_DmaBuf ||
+            (img_descriptor->sd.fds[i] = fcntl(buf->datas[i].fd, F_DUPFD_CLOEXEC, 0)) < 0) {
+          close_img_fds(img_descriptor);
+          return false;
+        }
         img_descriptor->sd.pitches[i] = buf->datas[i].chunk->stride;
         img_descriptor->sd.offsets[i] = buf->datas[i].chunk->offset;
       }
+      return true;
     }
 
-    void fill_img(platf::img_t *img) {
+    bool fill_img(std::shared_ptr<platf::img_t> &published_image) {
+      auto *img = published_image.get();
       pw_thread_loop_lock(loop);
+      auto unlock = util::fail_guard([&] { pw_thread_loop_unlock(loop); });
       std::scoped_lock lock(stream_data.frame_mutex);
 
       if (stream_data.shared && stream_data.shared->stream_dead.load()) {
         img->data = nullptr;
         close_img_fds(static_cast<egl::img_descriptor_t *>(img));
-        pw_thread_loop_unlock(loop);
-        return;
+        return false;
       }
 
       if (!stream_data.current_buffer) {
         img->data = nullptr;
-        pw_thread_loop_unlock(loop);
-        return;
+        return false;
       }
 
       struct spa_buffer *buf = stream_data.current_buffer->buffer;
@@ -383,7 +445,14 @@ namespace pipewire {
         fill_img_metadata(img_descriptor, buf);
         img_descriptor->host_processing_timestamp = stream_data.current_buffer_processing_start;
         if (buf->datas[0].type == SPA_DATA_DmaBuf) {
-          fill_img_dmabuf(img_descriptor, buf, stream_data);
+          if (!fill_img_dmabuf(img_descriptor, buf, stream_data)) return false;
+          auto lease = std::make_shared<frame_lease_t>();
+          lease->connection = shared_from_this();
+          lease->image = published_image;
+          const bool last_buffer = stream_data.producer_buffers.lend(*std::exchange(stream_data.current_buffer, nullptr), lease->loan);
+          img_descriptor->borrowed_dmabuf = true;
+          published_image = std::shared_ptr<platf::img_t>(std::move(lease), img);
+          return last_buffer;
         } else {
           auto *owned_image = static_cast<image_t *>(img);
           owned_image->pixels.swap(*stream_data.front_buffer);
@@ -391,8 +460,7 @@ namespace pipewire {
           img->row_pitch = stream_data.local_stride;
         }
       }
-
-      pw_thread_loop_unlock(loop);
+      return false;
     }
 
     void set_negotiate_maxframerate(bool negotiate_maxframerate) {
@@ -410,6 +478,39 @@ namespace pipewire {
     void set_force_sdr_formats(bool enabled) {
       force_sdr_formats_ = enabled;
     }
+
+    void configure_session_relay(platf::kwin_capture_relay::mode_t mode) {
+      stream_data.relay_mode = mode;
+      force_sdr_formats_ = true;
+      negotiate_maxframerate_ = true;
+    }
+
+#if defined(__linux__) && defined(SUNSHINE_BUILD_KWIN)
+    // Transfer an owned CPU sample and its negotiated format together. A
+    // renegotiation or disconnect cannot replace either while the loop is locked.
+    platf::capture_e take_sdr_memory_frame(uint32_t width, uint32_t height,
+                                           std::vector<uint8_t> &pixels, size_t &stride, uint32_t &fourcc) {
+      pw_thread_loop_lock(loop);
+      auto unlock = util::fail_guard([&] { pw_thread_loop_unlock(loop); });
+      std::scoped_lock lock(stream_data.frame_mutex);
+      if (stream_data.shared->stream_dead.load()) return platf::capture_e::error;
+      if (!std::exchange(stream_data.frame_ready, false) || !stream_data.current_buffer) {
+        return platf::capture_e::timeout;
+      }
+      const auto &raw = stream_data.format.info.raw;
+      const auto *buffer = stream_data.current_buffer->buffer;
+      if (!stream_data.relay_mode || !stream_data.relay_mode->matches_format(raw) ||
+          buffer->n_datas != 1 || stream_data.local_stride != width * 4U ||
+          stream_data.front_buffer->size() != stream_data.local_stride * height) {
+        return platf::capture_e::error;
+      }
+      stride = stream_data.local_stride;
+      fourcc = raw.format == SPA_VIDEO_FORMAT_BGRA ? DRM_FORMAT_ARGB8888 : DRM_FORMAT_XRGB8888;
+      pixels.swap(*stream_data.front_buffer);
+      pw_stream_queue_buffer(stream_data.stream, std::exchange(stream_data.current_buffer, nullptr));
+      return platf::capture_e::ok;
+    }
+#endif
 
   private:
     static bool is_sdr_format(int32_t format) {
@@ -441,12 +542,16 @@ namespace pipewire {
       spa_pod_builder_add(b, SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video), 0);
       spa_pod_builder_add(b, SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw), 0);
       spa_pod_builder_add(b, SPA_FORMAT_VIDEO_format, SPA_POD_Id(format), 0);
-      spa_pod_builder_add(b, SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(&sizes[0], &sizes[1], &sizes[2]), 0);
+      if (stream_data.relay_mode) {
+        spa_pod_builder_add(b, SPA_FORMAT_VIDEO_size, SPA_POD_Rectangle(&sizes[0]), 0);
+      } else {
+        spa_pod_builder_add(b, SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(&sizes[0], &sizes[1], &sizes[2]), 0);
+      }
       if (gamescope_requested_size_) {
         // Valve's private SPA_FORMAT_VIDEO_requested_size property.
         spa_pod_builder_add(b, 0x70000, SPA_POD_Rectangle(&sizes[0]), 0);
       }
-      add_framerate_parameters(b, negotiate_maxframerate_);
+      add_framerate_parameters(b, negotiate_maxframerate_, stream_data.relay_mode ? refresh_rate : 0);
 
       if (format == SPA_VIDEO_FORMAT_xBGR_210LE) {
         spa_pod_builder_add(b, SPA_FORMAT_VIDEO_colorPrimaries, SPA_POD_Id(SPA_VIDEO_COLOR_PRIMARIES_BT2020), 0);
@@ -498,8 +603,7 @@ namespace pipewire {
           if (d->shared && old == PW_STREAM_STATE_STREAMING && !d->shared->initializing.load()) {
             {
               std::scoped_lock lock(d->frame_mutex);
-              d->frame_ready = false;
-              d->current_buffer = nullptr;
+              d->return_pending_frame();
               d->shared->stream_dead.store(true);
               d->shared->current_state = state;
               d->shared->previous_state = old;
@@ -527,6 +631,21 @@ namespace pipewire {
       }
     }
 
+    static void on_add_buffer(void *user_data, pw_buffer *buffer) {
+      auto &data = *static_cast<stream_data_t *>(user_data);
+      data.producer_buffers.add(*buffer);
+    }
+
+    static void on_remove_buffer(void *user_data, pw_buffer *buffer) {
+      auto &data = *static_cast<stream_data_t *>(user_data);
+      std::scoped_lock lock(data.frame_mutex);
+      if (data.current_buffer == buffer) {
+        data.current_buffer = nullptr;
+        data.frame_ready = false;
+      }
+      data.producer_buffers.remove(*buffer);
+    }
+
     static void on_process(void *user_data) {
       const auto processing_start = std::chrono::steady_clock::now();
       const auto d = static_cast<struct stream_data_t *>(user_data);
@@ -544,10 +663,19 @@ namespace pipewire {
         return;
       }
 
-      if (!b->buffer || b->buffer->n_datas == 0 || !b->buffer->datas[0].chunk ||
+      if (!d->format.info.raw.size.width || !d->format.info.raw.size.height ||
+          !b->buffer || b->buffer->n_datas == 0 || !b->buffer->datas[0].chunk ||
           b->buffer->datas[0].chunk->size == 0 ||
           (b->buffer->datas[0].chunk->flags & SPA_CHUNK_FLAG_CORRUPTED)) {
         pw_stream_queue_buffer(d->stream, b);
+        return;
+      }
+
+      if (d->relay_mode && (b->buffer->n_datas != 1 ||
+          !d->relay_mode->copy_frame(b->buffer->datas[0], *d->back_buffer))) {
+        pw_stream_queue_buffer(d->stream, b);
+        d->shared->stream_dead = true;
+        d->frame_cv.notify_all();
         return;
       }
 
@@ -564,19 +692,19 @@ namespace pipewire {
       // 3. Optimized Path: Software/MemPtr
       else if (b->buffer->datas[0].data != nullptr) {
         const auto &data = b->buffer->datas[0];
-        const size_t size = data.chunk->size;
-        const size_t offset = data.chunk->offset;
-        if (offset > data.maxsize || size > data.maxsize - offset || data.chunk->stride <= 0 ||
-            static_cast<uint64_t>(data.chunk->stride) * d->format.info.raw.size.height > size) {
-          pw_stream_queue_buffer(d->stream, b);
-          return;
+        size_t local_stride = d->format.info.raw.size.width * 4U;
+        if (!d->relay_mode) {
+          const size_t size = data.chunk->size;
+          const size_t offset = data.chunk->offset;
+          if (offset > data.maxsize || size > data.maxsize - offset || data.chunk->stride <= 0 ||
+              static_cast<uint64_t>(data.chunk->stride) * d->format.info.raw.size.height > size) {
+            pw_stream_queue_buffer(d->stream, b);
+            return;
+          }
+          if (d->back_buffer->size() < size) d->back_buffer->resize(size);
+          std::memcpy(d->back_buffer->data(), static_cast<const uint8_t *>(data.data) + offset, size);
+          local_stride = data.chunk->stride;
         }
-
-        // Perform the copy to the BACK buffer while NOT holding the lock
-        if (d->back_buffer->size() < size) {
-          d->back_buffer->resize(size);
-        }
-        std::memcpy(d->back_buffer->data(), static_cast<const uint8_t *>(data.data) + offset, size);
 
         {
           // Lock only for the pointer swap and state update
@@ -586,7 +714,7 @@ namespace pipewire {
           }
           std::swap(d->front_buffer, d->back_buffer);
 
-          d->local_stride = b->buffer->datas[0].chunk->stride;
+          d->local_stride = local_stride;
           d->frame_ready = true;
           d->current_buffer = b;
           d->current_buffer_processing_start = processing_start;
@@ -602,22 +730,37 @@ namespace pipewire {
     }
 
     static void on_param_changed(void *user_data, uint32_t id, const struct spa_pod *param) {
+      if (id != SPA_PARAM_Format) return;
       const auto d = static_cast<struct stream_data_t *>(user_data);
 
-      d->current_buffer = nullptr;
-
-      if (param == nullptr || id != SPA_PARAM_Format) {
+      {
+        std::scoped_lock lock(d->frame_mutex);
+        d->return_pending_frame();
+      }
+      spa_video_info format {};
+      if (!param || spa_format_parse(param, &format.media_type, &format.media_subtype) < 0 ||
+          format.media_type != SPA_MEDIA_TYPE_video || format.media_subtype != SPA_MEDIA_SUBTYPE_raw ||
+          spa_format_video_raw_parse(param, &format.info.raw) < 0) {
+        d->format = {};
+        d->drm_format = 0;
+        if (d->shared) {
+          d->shared->negotiated_width.store(0);
+          d->shared->negotiated_height.store(0);
+          d->shared->pixel_format.store(SPA_VIDEO_FORMAT_UNKNOWN);
+          d->shared->color_primaries.store(SPA_VIDEO_COLOR_PRIMARIES_UNKNOWN);
+          d->shared->transfer_function.store(SPA_VIDEO_TRANSFER_UNKNOWN);
+          d->shared->color_range.store(SPA_VIDEO_COLOR_RANGE_UNKNOWN);
+          d->shared->color_matrix.store(SPA_VIDEO_COLOR_MATRIX_UNKNOWN);
+        }
         return;
       }
-      if (spa_format_parse(param, &d->format.media_type, &d->format.media_subtype) < 0) {
+      if (d->relay_mode && !d->relay_mode->matches_format(format.info.raw)) {
+        d->format = {};
+        d->shared->stream_dead = true;
+        d->frame_cv.notify_all();
         return;
       }
-      if (d->format.media_type != SPA_MEDIA_TYPE_video || d->format.media_subtype != SPA_MEDIA_SUBTYPE_raw) {
-        return;
-      }
-      if (spa_format_video_raw_parse(param, &d->format.info.raw) < 0) {
-        return;
-      }
+      d->format = format;
 
       BOOST_LOG(info) << "[pipewire] Video format: "sv << d->format.info.raw.format;
       BOOST_LOG(info) << "[pipewire] Size: "sv << d->format.info.raw.size.width << "x"sv << d->format.info.raw.size.height;
@@ -693,6 +836,8 @@ namespace pipewire {
       .version = PW_VERSION_STREAM_EVENTS,
       .state_changed = on_stream_state_changed,
       .param_changed = on_param_changed,
+      .add_buffer = on_add_buffer,
+      .remove_buffer = on_remove_buffer,
       .process = on_process,
     };
   };
@@ -785,6 +930,9 @@ namespace pipewire {
         BOOST_LOG(info) << "[pipewire] Requested frame rate [" << framerate << "fps]";
       }
       mem_type = hwdevice_type;
+#ifdef __linux__
+      retained_inputs = config.shared_capture_pyrowave || ::video::consumer_is_pyrowave(config);
+#endif
       source_is_private_display = platf::linux_private_display::is_private_output(display_name);
 
       if (get_dmabuf_modifiers() < 0) {
@@ -899,7 +1047,40 @@ namespace pipewire {
         img_egl->pts.reset();
         img_egl->seq.reset();
         img_egl->pw_flags.reset();
-        pipewire.fill_img(img_egl);
+#ifdef __linux__
+        auto pooled_image = img_out;
+        if (pipewire.fill_img(img_out) && retained_inputs) {
+          // Clients can retain different last images while repeating frames.
+          // Always leave the producer a buffer for its next presentation.
+          auto &image = static_cast<image_t &>(*pooled_image);
+          if (!image.snapshot_device) image.snapshot_device = snapshot_device;
+          if (render_node.empty()) render_node = platf::resolve_render_device();
+          egl::owned_surface_t owned;
+          const bool copied = image.snapshot_device->copy(image.snapshot, render_node, img_egl->sd, [&](const auto &output) {
+            owned.sd = output;
+            std::fill_n(owned.sd.fds, std::size(owned.sd.fds), -1);
+            for (size_t i = 0; i < std::size(output.fds); ++i) {
+              if (output.fds[i] >= 0 && (owned.sd.fds[i] = fcntl(output.fds[i], F_DUPFD_CLOEXEC, 0)) < 0) {
+                egl::reset_surface(owned.sd);
+                return false;
+              }
+            }
+            return true;
+          });
+          img_out = std::move(pooled_image);  // Releases the producer buffer after the copy completed.
+          if (!copied) {
+            BOOST_LOG(error) << "[pipewire] Could not copy the final producer DMA-BUF for a retained frame"sv;
+            return platf::capture_e::error;
+          }
+          img_egl->sd = owned.release();
+          // The pooled snapshot is writable again as soon as its last reader returns.
+          img_egl->borrowed_dmabuf = true;
+        }
+#else
+        // The Linux PyroWave encoder retains last frames indefinitely. BSD's
+        // encoders return their loans on completion and use normal backpressure.
+        pipewire.fill_img(img_out);
+#endif
 
         // A dock change or compositor downscale can renegotiate while capture
         // is running. Recreate encoder surfaces before consuming that size.
@@ -916,6 +1097,7 @@ namespace pipewire {
         }
 
         // No valid frame yet, or it was a duplicate
+        img_out.reset();
         retries++;
       }
       return platf::capture_e::timeout;
@@ -1174,6 +1356,27 @@ namespace pipewire {
       if (!egl_display) {
         return -1;
       }
+#ifdef __linux__
+      if (retained_inputs) {
+        // Optional Khronos device queries may be absent on older EGL stacks.
+        // Resolve them on the compositor's EGL display, whose DMA-BUF layouts
+        // we advertise, so a copy on a hybrid host stays on its render GPU.
+        using query_display_t = EGLBoolean (GLAD_API_PTR *)(EGLDisplay, EGLint, EGLAttrib *);
+        using query_device_t = const char *(GLAD_API_PTR *)(EGLDeviceEXT, EGLint);
+        constexpr EGLint device_attribute = 0x322c;  // EGL_DEVICE_EXT
+        constexpr EGLint render_node_attribute = 0x3377;  // EGL_DRM_RENDER_NODE_FILE_EXT
+        const auto query_display = reinterpret_cast<query_display_t>(eglGetProcAddress("eglQueryDisplayAttribEXT"));
+        const auto query_device = reinterpret_cast<query_device_t>(eglGetProcAddress("eglQueryDeviceStringEXT"));
+        EGLAttrib device = 0;
+        if (query_display && query_device && query_display(egl_display.get(), device_attribute, &device) && device) {
+          const auto egl_device = reinterpret_cast<EGLDeviceEXT>(device);
+          const char *extensions = query_device(egl_device, EGL_EXTENSIONS);
+          if (extensions && std::string_view(extensions).find("EGL_EXT_device_drm_render_node") != std::string_view::npos) {
+            if (const char *node = query_device(egl_device, render_node_attribute)) render_node = node;
+          }
+        }
+      }
+#endif
 
       // Trust the active Wayland EGL device rather than the machine-wide GPU
       // inventory. A KWin session can run on NVIDIA while an inactive Intel GPU
@@ -1203,6 +1406,11 @@ namespace pipewire {
     int n_dmabuf_infos {0};
     bool display_is_nvidia = false;  // Track if display GPU is NVIDIA
     bool source_is_private_display = false;
+#ifdef __linux__
+    bool retained_inputs = false;
+    std::string render_node;
+    std::shared_ptr<egl::snapshot_device_t> snapshot_device = std::make_shared<egl::snapshot_device_t>();
+#endif
     std::chrono::nanoseconds delay;
     std::optional<std::uint64_t> last_pts {};
     std::optional<std::uint64_t> last_seq {};
@@ -1227,7 +1435,8 @@ namespace pipewire {
     }
 
     // Allow subclasses to access for pipewire requirements setup and stream dead checks
-    pipewire_t pipewire;
+    std::shared_ptr<pipewire_t> connection = std::make_shared<pipewire_t>();
+    pipewire_t &pipewire = *connection;
     std::shared_ptr<shared_state_t> shared_state;
   };
 }  // namespace pipewire
