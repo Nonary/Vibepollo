@@ -2260,7 +2260,29 @@ namespace nvhttp {
         capture_config.capture_source = video::capture_source_e::exact_output;
         capture_config.capture_output = config::video.output_name;
       }
-      const auto initial = video::probe_capture(capture_config);
+      auto probe_session_capture = [&] {
+        if (!session->virtual_display) {
+          return video::probe_capture(capture_config);
+        }
+
+        // A normal capture probe can succeed on the physical desktop while the
+        // session's virtual display is still missing from the Windows topology.
+        const auto output = display_device::active_display_name_for_device_id(session->virtual_display_device_id);
+        if (!output) {
+          return video::capture_probe_result_e::display_unavailable;
+        }
+        auto virtual_capture_config = capture_config;
+        virtual_capture_config.capture_source = video::capture_source_e::exact_output;
+        virtual_capture_config.capture_output = *output;
+        const auto result = video::probe_capture(virtual_capture_config);
+        if (result == video::capture_probe_result_e::capture_failed &&
+            display_device::active_display_name_for_device_id(session->virtual_display_device_id) != output) {
+          // WGC can report a generic failure if its output disappears during open.
+          return video::capture_probe_result_e::display_unavailable;
+        }
+        return result;
+      };
+      const auto initial = probe_session_capture();
       if (initial != video::capture_probe_result_e::display_unavailable) {
         // Preserve locked-desktop and transient backend recovery. Encoder
         // failures are handled by the independent encoder-validation path.
@@ -2351,12 +2373,8 @@ namespace nvhttp {
       if (!video::has_successful_encoder_probe() && video::probe_encoders()) {
         return false;
       }
-      // A delayed or deferred APPLY must still get a real capture retry. Pin
-      // that open to the created display so physical index zero cannot turn a
-      // missing/unpublished VDD into a false recovery success.
-      capture_config.capture_source = video::capture_source_e::exact_output;
-      capture_config.capture_output = session->virtual_display_device_id;
-      const auto retry = video::probe_capture(capture_config);
+      // A delayed or deferred APPLY still needs a capture check on the recovered output.
+      const auto retry = probe_session_capture();
       // Secure-desktop/IPC failures retain the normal runtime retry behavior;
       // only another display failure (or a missing encoder) rejects recovery.
       return retry == video::capture_probe_result_e::ready ||
@@ -6144,7 +6162,7 @@ namespace nvhttp {
       if (!launch_session->input_only && !recover_failed_capture_for_session(launch_session, request_audio_hold, pending_output_override, pending_adapter_hint, true, dispatch::include_request_identity_log_fields(trace_id), revert_display_configuration)) {
         tree.put("root.gamesession", 0);
         tree.put("root.<xmlattr>.status_code", launch_session->normal_vdd_capacity_rejected ? 409 : 503);
-        tree.put("root.<xmlattr>.status_message", "Failed to initialize capture after exclusive virtual display recovery.");
+        tree.put("root.<xmlattr>.status_message", "The requested display is unavailable for capture. Try again.");
         return;
       }
 #endif
@@ -7020,7 +7038,7 @@ namespace nvhttp {
       if (!launch_session->input_only && !recover_failed_capture_for_session(launch_session, request_audio_hold, pending_output_override, pending_adapter_hint, !joining_existing_game_output, dispatch::include_request_identity_log_fields(trace_id), revert_display_configuration, &retained_resume_recovery_rearm)) {
         tree.put("root.resume", 0);
         tree.put("root.<xmlattr>.status_code", launch_session->normal_vdd_capacity_rejected ? 409 : 503);
-        tree.put("root.<xmlattr>.status_message", "Failed to initialize capture after exclusive virtual display recovery.");
+        tree.put("root.<xmlattr>.status_message", "The requested display is unavailable for capture. Try again.");
         return;
       }
 #endif
