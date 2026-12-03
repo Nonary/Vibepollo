@@ -27,8 +27,10 @@ def change_dependency(path, output_dir):
     # A fixed delay can stay within the same two-second filesystem timestamp
     # bucket. Observe a strictly newer dependency instead, without setting a
     # future mtime that could make the subsequent no-op builds rerun npm.
+    # Compare whole seconds: GNU Make 3.81 (/usr/bin/make on macOS) ignores
+    # sub-second timestamps, so a newer mtime in the same second looks unchanged.
     deadline = time.monotonic() + 10
-    while path.stat().st_mtime_ns <= newest_output:
+    while path.stat().st_mtime_ns // 1_000_000_000 <= newest_output // 1_000_000_000:
         if time.monotonic() >= deadline:
             raise AssertionError(f"Dependency mtime did not advance beyond output mtime {newest_output}: {path}")
         time.sleep(0.05)
