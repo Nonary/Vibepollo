@@ -1168,20 +1168,19 @@ dualsense_haptics_gain = 1.5
     <tr><td>Example</td><td colspan="2"><code>audio_format = ac3</code></td></tr>
 </table>
 
-### high_quality_audio
+For AC-3 and E-AC-3, the client requests the audio quality for each stream using
+`x-nv-audio.surround.AudioQuality`. The requested quality selects the Dolby bitrate:
 
-<table>
-    <tr>
-        <td>Description</td>
-        <td colspan="2">
-            When AC-3 or E-AC-3 is accepted by the client, selects a higher Dolby bitrate at the cost of increased
-            network bandwidth. Stereo uses 128 kbit/s by default or 192 kbit/s with high quality; AC-3 5.1 uses
-            384 or 640 kbit/s; E-AC-3 5.1 uses 192 or 384 kbit/s. This setting has no effect when Opus is selected.
-        </td>
-    </tr>
-    <tr><td>Default</td><td colspan="2"><code>disabled</code></td></tr>
-    <tr><td>Example</td><td colspan="2"><code>high_quality_audio = enabled</code></td></tr>
-</table>
+| Format | Standard quality | High quality |
+| --- | ---: | ---: |
+| AC-3 or E-AC-3 stereo | 128 kbit/s | 192 kbit/s |
+| AC-3 5.1 | 384 kbit/s | 640 kbit/s |
+| E-AC-3 5.1 | 192 kbit/s | 384 kbit/s |
+
+**Upgrading:** Remove `high_quality_audio` from the host configuration. Vibepollo ignores
+this setting. If you previously used `high_quality_audio = enabled`, select high audio
+quality on the client if it offers that choice. A client requesting standard quality
+(`AudioQuality=0`) now receives 128 kbit/s for stereo AC-3 even if the old setting is enabled.
 
 ### install_steam_audio_drivers
 
