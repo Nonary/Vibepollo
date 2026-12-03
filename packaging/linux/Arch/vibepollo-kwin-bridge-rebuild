@@ -66,12 +66,14 @@ def exports(library, work, worker):
 
 def verify_native_abi(kwin, header, work, worker):
     symbols = exports(kwin, work, worker)
-    legacy = LEGACY_ALLOCATOR in symbols and NATIVE_ALLOCATOR not in symbols
-    native = NATIVE_ALLOCATOR in symbols and LEGACY_ALLOCATOR not in symbols and RENDER_HOOK in symbols
-    if not (legacy or native):
-        raise ValueError("the installed KWin allocator interface is unsupported")
-    if RENDER_HOOK not in symbols:
+    if LEGACY_ALLOCATOR in symbols:
+        if NATIVE_ALLOCATOR in symbols or RENDER_HOOK in symbols:
+            raise ValueError("the installed KWin exposes both legacy and modern routing interfaces")
         return
+    # Modern scanout allocation uses the public GBM ABI. The bridge calls
+    # only this KWin method, regardless of how its allocator is constructed.
+    if RENDER_HOOK not in symbols:
+        raise ValueError("the installed KWin allocator interface is unsupported")
     cflags = shlex.split(command(
         ["/usr/bin/pkg-config", "--cflags", "libdrm", "gbm", "Qt6Gui"], work, worker))
     # The mangled symbol does not encode its return type.
