@@ -125,8 +125,17 @@ int start_result=0;bool start_exception=false;
 int start(session_t &s,const std::string &) {if(start_exception)throw std::runtime_error("partial registration");if(start_result)return start_result;++running;armed=true;s.state=state_e::RUNNING;return 0;}
 }
 }
-namespace config { struct {int fec_percentage=0,packetsize=0;std::chrono::seconds ping_timeout{5};} stream; struct {bool limit_framerate=false;int max_bitrate=0;} video; @PACKET_CONSTANTS@ constexpr int ENCRYPTION_MODE_MANDATORY=1; void maybe_apply_deferred() {} std::shared_mutex apply_gate; std::shared_lock<std::shared_mutex> acquire_apply_read_gate(){return std::shared_lock(apply_gate);}}
-namespace config {struct {std::string format="opus";bool high_quality_audio=false;} audio;}
+namespace config {
+@PACKET_CONSTANTS@
+struct {int fec_percentage=0,packetsize=0;std::chrono::seconds ping_timeout{5};} stream;
+struct {bool limit_framerate=false;int max_bitrate=0;} video;
+constexpr int ENCRYPTION_MODE_MANDATORY=1;
+void maybe_apply_deferred() {}
+// Match the production gate's shared-lock ownership and explicit unlock API.
+std::shared_mutex apply_gate;
+std::shared_lock<std::shared_mutex> acquire_apply_read_gate(){return std::shared_lock(apply_gate);}
+}
+namespace config {struct {std::string format="opus";} audio;}
 namespace video {int active_hevc_mode=3,active_av1_mode=3,active_pyrowave_mode=2;}
 namespace net {int encryption_mode_for_address(int) {return 0;}}
 namespace platf {std::uint64_t routed_link_bps(int,int){return 0;}}
@@ -177,11 +186,18 @@ struct Request {int sequenceNumber=1;char *payload=nullptr;int payloadLength=0;O
 struct Address {operator int() const{return 0;} std::string to_string() const{return "local";}};
 struct Endpoint {Address address() const{return {};}};
 struct Socket {Endpoint local_endpoint(boost::system::error_code &) {return {};} Endpoint remote_endpoint(boost::system::error_code &) {return {};} Endpoint remote_endpoint(){return {};}};
+// Production ANNOUNCE helpers use tcp::socket; the harness substitutes its controlled socket.
+namespace tcp { using socket = Socket; }
 struct socket_t {Socket sock;};
-int response_status=0;std::string response_audio_codec;
+int response_status=0;std::string response_audio_codec,response_audio_quality;
 void respond(Socket &,launch_session_t &,OPTION_ITEM *option,int status,const char *,int,std::initializer_list<int>) {
- response_status=status;
- for(;option;option=option->next)if(option->option && std::string_view(option->option)=="X-SS-Audio-Codec")response_audio_codec=option->content;
+ response_status=status;response_audio_codec.clear();response_audio_quality.clear();
+ for(;option;option=option->next) {
+   if(!option->option)continue;
+   const std::string_view name(option->option);
+   if(name=="X-SS-Audio-Codec")response_audio_codec=option->content;
+   if(name=="x-nv-audio.surround.AudioQuality")response_audio_quality=option->content;
+ }
 }
 struct Pool {std::vector<std::function<void()>> queue;template<class F> void push(F f){queue.emplace_back(std::move(f));} void run(){auto q=std::move(queue);queue.clear();for(auto &f:q)f();}};
 int monitor_lost=0;
@@ -240,8 +256,21 @@ struct rtsp_server_t {
 @SESSION_RAISE@
 };
 rtsp_server_t server;
+namespace rtsp_stream {
+// Keep the RTSP audio policy composition aligned with the production transport helpers.
+@RTSP_AUDIO_POLICY@
+@RTSP_AUDIO_QUALITY_POLICY@
+@CSEQ_HEADER@
+@ANNOUNCE_ATTRIBUTES@
+@ANNOUNCE_PYROWAVE@
+@ANNOUNCE_AUDIO@
+@ANNOUNCE_BITRATE@
+@ANNOUNCE_STREAM_CONFIG@
+@ANNOUNCE_DYNAMIC_RANGE@
+@ANNOUNCE_VALIDATION@
 @STILL_RUNNING@
 @ANNOUNCE@
+}
 namespace rtsp_stream {void terminate_sessions(bool p){server.clear(true,p);}bool has_pending_launch_or_startup(){return server.has_pending_launch_or_startup();}bool has_other_pending_launch_or_startup(std::uint32_t id){return server.has_other_pending_launch_or_startup(id);}int session_count_no_cleanup(){return server._session_state->sessions.size();}}
 namespace rtsp_stream {
 auto get_sessions_snapshot() {
@@ -292,7 +321,7 @@ namespace nvhttp {
 void reset() {
  stream::session::start_result=0;stream::session::start_exception=false;monitor_lost=0;config::stream={};stream::session::allocated_packetsize=0;
  physical=false;terminal_entered=false;late_ordinary=false;armed=true;running=0;finalizer_calls=0;config_applies=0;
- audio::ac3_encoder=true;audio::eac3_encoder=true;config::audio={};stream::session::allocated_audio={};response_status=0;response_audio_codec.clear();
+ audio::ac3_encoder=true;audio::eac3_encoder=true;config::audio={};stream::session::allocated_audio={};response_status=0;response_audio_codec.clear();response_audio_quality.clear();
  join_pause.reset(false);expiry_pause.reset(false);parser_pause.reset(false);peer_pause.reset(false);
  server.raised_timer.cancel();server._session_state->sessions.clear();server._launch_sessions.clear();server.startup_pool.queue.clear();server.io_context.queue.clear();proc::proc.rtsp_pause=proc::rtsp_pause_e::ready;
  topology.shutdown(true);topology.set_runtime_callbacks({});
@@ -323,7 +352,7 @@ int main() {
  std::string payload;
  for(auto key:{"x-nv-audio.surround.numChannels","x-nv-audio.surround.channelMask","x-nv-audio.surround.AudioQuality","x-nv-video[0].packetSize","x-nv-video[0].clientViewportHt","x-nv-video[0].clientViewportWd","x-nv-video[0].maxFPS","x-nv-vqos[0].bw.maximumBitrateKbps","x-nv-video[0].videoEncoderSlicesPerFrame","x-nv-video[0].maxNumReferenceFrames"}) payload+="a="+std::string(key)+":2\n";
  auto request=std::make_shared<Request>();request->payload=payload.data();request->payloadLength=payload.size();
- auto announce=std::async(std::launch::async,[&]{return cmd_announce(&server,std::make_shared<socket_t>(),session,std::move(request));});parser_pause.reached();terminal();const int calls=finalizer_calls;parser_pause.resume();check(!announce.get(),"actual target ANNOUNCE claim rejects removed launch after parser cancellation");server.startup_pool.run();server.io_context.run();
+ auto announce=std::async(std::launch::async,[&]{return rtsp_stream::cmd_announce(&server,std::make_shared<socket_t>(),session,std::move(request));});parser_pause.reached();terminal();const int calls=finalizer_calls;parser_pause.resume();check(!announce.get(),"actual target ANNOUNCE claim rejects removed launch after parser cancellation");server.startup_pool.run();server.io_context.run();
  check(running==0 && finalizer_calls==calls,"actual pre-parser ANNOUNCE ticket prevents late runtime finalizer");
  parser_pause.reset(false);
  // Target ANNOUNCE also has an early identity/claim check. Keep a real pending
@@ -332,7 +361,7 @@ int main() {
  std::promise<void> entered,release;auto entered_future=entered.get_future();auto released=release.get_future();
  auto inflight=std::async(std::launch::async,[&]{host_stream_control::activity_guard_t activity;entered.set_value();released.wait();});entered_future.wait();
  request=std::make_shared<Request>();request->payload=payload.data();request->payloadLength=payload.size();
- announce=std::async(std::launch::async,[&]{return cmd_announce(&server,std::make_shared<socket_t>(),session,std::move(request));});parser_pause.reached();
+ announce=std::async(std::launch::async,[&]{return rtsp_stream::cmd_announce(&server,std::make_shared<socket_t>(),session,std::move(request));});parser_pause.reached();
  check(!host_stream_control::terminate([]{return true;},[]{physical=true;},5ms) && !physical,"bounded drain failure leaves physical recovery unattempted");
  release.set_value();inflight.get();parser_pause.resume();check(announce.get(),"actual target ANNOUNCE queues old parser only as canceled response after failed drain");
  server.startup_pool.run();server.io_context.run();check(running==0 && finalizer_calls==0,"actual target pre-parser ticket rejects old pending identity after failed drain");
@@ -346,7 +375,7 @@ int main() {
  pending->display_power_guard=pending->audio_context_guard;
  server._launch_sessions.entries().push_back(rtsp_server_t::pending_launches_t::entry_t{pending,std::chrono::steady_clock::now()+1s});
  auto queued_request=std::make_shared<Request>();queued_request->payload=payload.data();queued_request->payloadLength=payload.size();
- check(cmd_announce(&server,std::make_shared<socket_t>(),pending,std::move(queued_request)),"actual ANNOUNCE queues metadata with pending resource owner");
+ check(rtsp_stream::cmd_announce(&server,std::make_shared<socket_t>(),pending,std::move(queued_request)),"actual ANNOUNCE queues metadata with pending resource owner");
  terminal();check(resource.expired(),"pending socket/queued aliases release runtime holds before recovery");
  server.startup_pool.run();server.io_context.run();pending.reset();check(!late_resource,"canceled queued/socket destruction has no late resource finalizer");
  // Control: a legitimate worker transfers its holds to active capture; map
@@ -354,7 +383,7 @@ int main() {
  reset();pending=std::make_shared<launch_session_t>();pending->audio_context_guard=std::make_shared<int>(1);resource=pending->audio_context_guard;
  server._launch_sessions.entries().push_back(rtsp_server_t::pending_launches_t::entry_t{pending,std::chrono::steady_clock::now()+1s});
  auto valid_request=std::make_shared<Request>();valid_request->payload=payload.data();valid_request->payloadLength=payload.size();
- check(cmd_announce(&server,std::make_shared<socket_t>(),pending,std::move(valid_request)),"fresh ANNOUNCE is accepted");server.startup_pool.run();check(running==1 && !resource.expired(),"active capture retains admitted resource handoff");terminal();check(resource.expired(),"terminal joins active resource handoff before recovery");server.io_context.run();
+ check(rtsp_stream::cmd_announce(&server,std::make_shared<socket_t>(),pending,std::move(valid_request)),"fresh ANNOUNCE is accepted");server.startup_pool.run();check(running==1 && !resource.expired(),"active capture retains admitted resource handoff");terminal();check(resource.expired(),"terminal joins active resource handoff before recovery");server.io_context.run();
  // The actual ANNOUNCE worker must publish on the registry object, so later
  // expiry skips transport-loss handling owned by the admitted stream.
  reset();
@@ -369,7 +398,7 @@ int main() {
    check(!server.has_pending_monitor_launch("other-client",42),"replay requires the owning client");
  }
  auto monitor_request=std::make_shared<Request>();monitor_request->payload=payload.data();monitor_request->payloadLength=payload.size();
- check(cmd_announce(&server,std::make_shared<socket_t>(),published_monitor,std::move(monitor_request)),"monitor ANNOUNCE accepted");
+ check(rtsp_stream::cmd_announce(&server,std::make_shared<socket_t>(),published_monitor,std::move(monitor_request)),"monitor ANNOUNCE accepted");
  server.startup_pool.run();
  check(published_monitor->monitor_stream_published,"production worker publishes on original pending monitor");
  {
@@ -391,7 +420,7 @@ int main() {
    server._launch_sessions.entries().push_back(rtsp_server_t::pending_launches_t::entry_t{failed,std::chrono::steady_clock::now()+1s});
    auto request=std::make_shared<Request>();request->payload=payload.data();request->payloadLength=payload.size();
    stream::session::start_result=failure;stream::session::start_exception=failure==99;
-   check(cmd_announce(&server,std::make_shared<socket_t>(),failed,std::move(request)),"failed monitor ANNOUNCE queued");
+   check(rtsp_stream::cmd_announce(&server,std::make_shared<socket_t>(),failed,std::move(request)),"failed monitor ANNOUNCE queued");
    server.startup_pool.run();
    check(!failed->capture_qualification && rejected_qualification->cancellations==1,"failed admitted startup claims and cancels its layout qualification once");
    if(failure==99)check(server._launch_sessions.size()==1 && monitor_lost==0,"unknown partial startup retains monitor identity");
@@ -430,7 +459,7 @@ int main() {
    server._launch_sessions.entries().push_back(rtsp_server_t::pending_launches_t::entry_t{pending,std::chrono::steady_clock::now()+1s});
    auto packet_payload=payload;packet_payload.replace(packet_payload.find("packetSize:2"),12,"packetSize:1200");
    auto packet_request=std::make_shared<Request>();packet_request->payload=packet_payload.data();packet_request->payloadLength=packet_payload.size();
-   check(cmd_announce(&server,std::make_shared<socket_t>(),pending,std::move(packet_request)),"packet override ANNOUNCE is accepted");
+   check(rtsp_stream::cmd_announce(&server,std::make_shared<socket_t>(),pending,std::move(packet_request)),"packet override ANNOUNCE is accepted");
    server.startup_pool.run();server.io_context.run();
    check(response_status==200 && stream::session::allocated_packetsize==expected,"packet override preserves validated downward-only negotiation");
    terminal();
@@ -474,19 +503,24 @@ int main() {
    {"AC3","AC3","",8,true,false,400},
    {"","EAC3","Opus",2,true,false,200},
  }}) {
-   reset();audio::ac3_encoder=test.encoder;audio::eac3_encoder=test.encoder;config::audio.high_quality_audio=test.quality;
+   reset();audio::ac3_encoder=test.encoder;audio::eac3_encoder=test.encoder;
    pending=std::make_shared<launch_session_t>();pending->audio_codec_offered=test.offered;
    pending->audio_context_guard=std::make_shared<int>(1);resource=pending->audio_context_guard;
    server._launch_sessions.entries().push_back(rtsp_server_t::pending_launches_t::entry_t{pending,std::chrono::steady_clock::now()+1s});
-   auto audio_payload=payload;const auto channels=audio_payload.find("numChannels:2");audio_payload.replace(channels,13,"numChannels:"+std::to_string(test.channels));
+   auto audio_payload=payload;const auto quality=audio_payload.find("AudioQuality:2");audio_payload.replace(quality,std::string("AudioQuality:2").size(),"AudioQuality:"+std::to_string(test.quality?1:0));const auto channels=audio_payload.find("numChannels:2");audio_payload.replace(channels,13,"numChannels:"+std::to_string(test.channels));
    if(*test.accepted)audio_payload+="a=x-ss-audio-codec-accept:"+std::string(test.accepted)+"\n";
    auto audio_request=std::make_shared<Request>();audio_request->payload=audio_payload.data();audio_request->payloadLength=audio_payload.size();
-   const bool admitted=cmd_announce(&server,std::make_shared<socket_t>(),pending,std::move(audio_request));
+   const bool admitted=rtsp_stream::cmd_announce(&server,std::make_shared<socket_t>(),pending,std::move(audio_request));
    check(admitted==(test.status==200),"actual ANNOUNCE rejects accepted Dolby with unavailable encoder or unsupported channels");
    server.startup_pool.run();server.io_context.run();
-   check(response_status==test.status && response_audio_codec==test.expected,"actual ANNOUNCE response reports the negotiated codec or rejection");
+   const bool dolby = test.status == 200 &&
+                     (std::string_view(test.expected) == "AC3" ||
+                      std::string_view(test.expected) == "EAC3");
+   check(response_status==test.status && response_audio_codec==(dolby?test.expected:"") &&
+         response_audio_quality==(dolby?(test.quality?"1":"0"):""),
+         "actual ANNOUNCE reports negotiated Dolby codec and host-confirmed quality, omitting both headers for Opus");
    if(admitted) {
-     const auto &selected=stream::session::allocated_audio;const bool dolby=std::string_view(test.expected)!="Opus";
+     const auto &selected=stream::session::allocated_audio;
      check(selected.use_ac3==(std::string_view(test.expected)=="AC3") && selected.use_eac3==(std::string_view(test.expected)=="EAC3") &&
            selected.high_quality_dolby==(dolby && test.quality) && selected.packetDuration==(dolby?32:5) &&
            (!dolby || (selected.flags[audio::config_t::HIGH_QUALITY] && !selected.flags[audio::config_t::CUSTOM_SURROUND_PARAMS])),
@@ -631,7 +665,7 @@ int main() {
    server.io_context.run();
    const bool deferred=app_pauses==0&&(proc::proc.rtsp_pause==proc::rtsp_pause_e::deferred);
    bool held_for_worker=true;
-   const auto announce_kept=[&]{auto r=std::make_shared<Request>();r->payload=payload.data();r->payloadLength=payload.size();return cmd_announce(&server,std::make_shared<socket_t>(),kept,std::move(r));};
+   const auto announce_kept=[&]{auto r=std::make_shared<Request>();r->payload=payload.data();r->payloadLength=payload.size();return rtsp_stream::cmd_announce(&server,std::make_shared<socket_t>(),kept,std::move(r));};
    if(path==0) server.disconnect_client("gone",false,{});
    else if(path==1) server.disconnect_remote_role("gone",remote_session::role_e::input,1);
    else if(path==2) terminal();
@@ -650,7 +684,7 @@ int main() {
    const bool queued=server._launch_sessions.add(next,now,10s,8)==rtsp_server_t::pending_launches_t::add_result_e::added;
    proc::proc.rtsp_pause=proc::rtsp_pause_e::deferred;
    auto r=std::make_shared<Request>();r->payload=payload.data();r->payloadLength=payload.size();
-   const bool announced=cmd_announce(&server,std::make_shared<socket_t>(),next,std::move(r));
+   const bool announced=rtsp_stream::cmd_announce(&server,std::make_shared<socket_t>(),next,std::move(r));
    server.startup_pool.run();server.io_context.run();
    const bool handed_off=running==1&&!(proc::proc.rtsp_pause==proc::rtsp_pause_e::deferred);
    server.session_clear(61);
@@ -683,7 +717,7 @@ int main() {
    auto next=std::make_shared<launch_session_t>();next->id=99;next->unique_id="launch-99";server.session_raise(next);
    proc::proc.rtsp_pause=proc::rtsp_pause_e::deferred;
    auto r=std::make_shared<Request>();r->payload=payload.data();r->payloadLength=payload.size();
-   check(cmd_announce(&server,std::make_shared<socket_t>(),next,std::move(r)),"worker queued before launch removal");
+   check(rtsp_stream::cmd_announce(&server,std::make_shared<socket_t>(),next,std::move(r)),"worker queued before launch removal");
    server.session_clear(99);
    bool first=true;
    host_stream_control::terminate([&]{return std::exchange(first,false);},[]{});
@@ -696,7 +730,7 @@ int main() {
    auto next=std::make_shared<launch_session_t>();next->id=109;next->unique_id="launch-109";server.session_raise(next);
    auto old=std::make_shared<stream::session_t>();old->launch_session_id=108;server._session_state->sessions.insert(old);++running;
    auto r=std::make_shared<Request>();r->payload=payload.data();r->payloadLength=payload.size();
-   check(cmd_announce(&server,std::make_shared<socket_t>(),next,std::move(r)),"worker queued alongside live session");
+   check(rtsp_stream::cmd_announce(&server,std::make_shared<socket_t>(),next,std::move(r)),"worker queued alongside live session");
    rtsp_stream::terminate_sessions(false);
    server.startup_pool.run();server.io_context.run();
    check(app_pauses==0&&proc::proc.rtsp_pause==proc::rtsp_pause_e::terminating,"quit suppresses pause across joins and worker retirement");
