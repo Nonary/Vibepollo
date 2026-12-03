@@ -156,6 +156,7 @@ jobs:
             -B build \
             -S . \
             -DBUILD_WERROR=ON \
+            -DBUILD_DOCS=OFF \
             -DCMAKE_BUILD_TYPE=Release \
             -DICU_ROOT="$(brew --prefix icu4c@78 2>/dev/null)" \
             -DOPENSSL_ROOT_DIR="${RUNNER_TEMP}/openssl" \
