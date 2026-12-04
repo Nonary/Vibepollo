@@ -3402,6 +3402,31 @@ PyroWave is unchanged. Example: `pacing_group_demand_limit = true`.
     </tr>
 </table>
 
+### pyrowave_high_priority
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Requests HIGH global priority for the Windows and Linux PyroWave Vulkan encode queue.
+            If the driver lacks support or refuses the request, the host uses MEDIUM.
+            The session log reports the requested and effective priority.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            enabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            pyrowave_high_priority = disabled
+            @endcode</td>
+    </tr>
+</table>
+
 ### capture
 
 <table>

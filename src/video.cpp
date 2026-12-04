@@ -6772,6 +6772,7 @@ namespace video {
     params.yuv444 = config.chromaSamplingType == 1;
     params.colorspace = colorspace;
     params.rtx_hdr = config.rtx_hdr_active;
+    params.high_queue_priority = config::get_pyrowave_high_priority();
     params.framerate = config.framerate;
     params.bitrate_kbps = config.bitrate;
     params.framing = config.pyrowave_framing;

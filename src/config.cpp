@@ -1140,6 +1140,7 @@ namespace config {
     // Only completed applies publish this setting; the control thread never
     // reads the mutable/reset-in-progress configuration objects.
     std::atomic<std::uint32_t> g_control_peer_timeout_ms {0};
+    std::atomic<bool> g_pyrowave_high_priority {true};
 
     hardware_metrics_config_t g_hardware_metrics_config;
 
@@ -1181,6 +1182,10 @@ namespace config {
 
   std::chrono::milliseconds get_control_peer_timeout() {
     return std::chrono::milliseconds {g_control_peer_timeout_ms.load(std::memory_order_acquire)};
+  }
+
+  bool get_pyrowave_high_priority() {
+    return g_pyrowave_high_priority.load(std::memory_order_acquire);
   }
 
   hardware_metrics_settings_t get_hardware_metrics_settings() {
@@ -1805,6 +1810,8 @@ namespace config {
     int_between_f(vars, "hevc_mode", video.hevc_mode, {0, 3});
     int_between_f(vars, "av1_mode", video.av1_mode, {0, 3});
     bool_f(vars, "pyrowave", video.pyrowave);
+    bool pyrowave_high_priority = true;
+    bool_f(vars, "pyrowave_high_priority", pyrowave_high_priority);
     int_f(vars, "min_threads", video.min_threads);
     string_f(vars, "sw_preset", video.sw.sw_preset);
     if (!video.sw.sw_preset.empty()) {
@@ -2466,6 +2473,7 @@ namespace config {
     // Publish the completed timeout after configuration parsing and side effects succeed.
     // A pending CONNECT can keep using the last completed policy during apply.
     g_control_peer_timeout_ms.store(static_cast<std::uint32_t>(control_peer_timeout.count()), std::memory_order_release);
+    g_pyrowave_high_priority.store(pyrowave_high_priority, std::memory_order_release);
 
     // Publish only after parsing and apply_config side effects succeed. Reset
     // and failed applies leave the preceding completed settings visible.

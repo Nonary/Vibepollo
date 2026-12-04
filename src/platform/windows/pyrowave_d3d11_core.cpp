@@ -336,8 +336,9 @@ namespace pyrowave::d3d11 {
         return false;
       }
 
+      const auto priority = config.high_queue_priority ? VK_QUEUE_GLOBAL_PRIORITY_HIGH : VK_QUEUE_GLOBAL_PRIORITY_MEDIUM;
       const auto luid = std::bit_cast<pyrowave_luid>(desc.AdapterLuid);
-      auto result = pyrowave_create_device_by_compat(0, 0, nullptr, nullptr, &luid, VK_QUEUE_GLOBAL_PRIORITY_MEDIUM, &pw_device);
+      auto result = pyrowave_create_device_by_compat(0, 0, nullptr, nullptr, &luid, priority, &pw_device);
       if (result != PYROWAVE_SUCCESS) {
         error(std::string("no Vulkan device matches the capture adapter: ") + pyrowave_result_string(result));
         return false;
@@ -353,6 +354,8 @@ namespace pyrowave::d3d11 {
       // Sunshine is a separate process from the game, which keeps the graphics
       // queue busy; async compute (when the GPU has it) keeps the encode clear of it.
       (void) pyrowave_device_set_queue_type(pw_device, VK_QUEUE_COMPUTE_BIT);
+      info(std::string("Vulkan encode queue priority: requested ") + (config.high_queue_priority ? "HIGH" : "MEDIUM") +
+        ", using " + (pyrowave_device_get_global_priority(pw_device) == VK_QUEUE_GLOBAL_PRIORITY_HIGH ? "HIGH" : "MEDIUM"));
 
       pyrowave_encoder_create_info encoder_info {};
       encoder_info.device = pw_device;

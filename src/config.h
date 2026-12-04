@@ -540,6 +540,8 @@ namespace config {
   extern stream_t stream;
   // One snapshot of the last completed apply; 0 preserves ENet defaults.
   std::chrono::milliseconds get_control_peer_timeout();
+  // Last completed apply, sampled when a PyroWave session creates its encoder.
+  bool get_pyrowave_high_priority();
   extern nvhttp_t nvhttp;
   extern input_t input;
   extern frame_limiter_t frame_limiter;

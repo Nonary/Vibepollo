@@ -69,6 +69,7 @@ namespace pyrowave::d3d11 {
     // is released before this callback; its borrowed SRV must survive encode().
     std::function<bool(ID3D11Texture2D *, source_t &)> transform_rgb;
     bool d3d12_conversion = false;  ///< Convert on a D3D12 compute queue; falls back to D3D11 with a warning.
+    bool high_queue_priority = false;
   };
 
   /// Caller attestation, not a generic shared_ptr guarantee. Every writer of

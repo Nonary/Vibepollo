@@ -1100,11 +1100,28 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
 	if ((flags & video_context_flags) != 0 && has_extension(VK_KHR_VIDEO_QUEUE_EXTENSION_NAME))
 		ext.supports_video_queue = true;
 
-	if (ext.device_api_core_version >= VK_API_VERSION_1_4)
+	VkPhysicalDeviceGlobalPriorityQueryFeaturesKHR priority_query =
+		{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GLOBAL_PRIORITY_QUERY_FEATURES_KHR };
+	bool query_global_priorities = false;
+
+	if (!inherit_info &&
+	    (flags & (CONTEXT_CREATION_ENABLE_COMPUTE_HIGH_GLOBAL_PRIORITY_BIT |
+	              CONTEXT_CREATION_ENABLE_COMPUTE_REALTIME_GLOBAL_PRIORITY_BIT)) != 0)
 	{
-		VkPhysicalDeviceFeatures2 features2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &ext.vk14_features };
-		ext.vk14_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES;
-		vkGetPhysicalDeviceFeatures2(gpu, &features2);
+		VkPhysicalDeviceFeatures2 features2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+		if (ext.device_api_core_version >= VK_API_VERSION_1_4)
+		{
+			ext.vk14_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES;
+			features2.pNext = &ext.vk14_features;
+			vkGetPhysicalDeviceFeatures2(gpu, &features2);
+			query_global_priorities = ext.vk14_features.globalPriorityQuery;
+		}
+		else if (has_extension(VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME))
+		{
+			features2.pNext = &priority_query;
+			vkGetPhysicalDeviceFeatures2(gpu, &features2);
+			query_global_priorities = priority_query.globalPriorityQuery;
+		}
 	}
 
 	for (uint32_t i = 0; i < queue_family_count; i++)
@@ -1118,7 +1135,7 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
 			video_queue_props2[i].sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_VIDEO_PROPERTIES_KHR;
 		}
 
-		if (ext.vk14_features.globalPriorityQuery)
+		if (query_global_priorities)
 		{
 			global_prio_support[i].pNext = queue_props[i].pNext;
 			queue_props[i].pNext = &global_prio_support[i];
@@ -1132,7 +1149,7 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
 	vkGetPhysicalDeviceQueueFamilyProperties2(gpu, &queue_family_count, queue_props.data());
 
 #ifdef VULKAN_DEBUG
-	if (ext.vk14_features.globalPriorityQuery)
+	if (query_global_priorities)
 		for (uint32_t i = 0; i < queue_family_count; i++)
 			for (uint32_t j = 0; j < global_prio_support[i].priorityCount; j++)
 				LOGI("Queue family %u supports global priority %u.\n", i, global_prio_support[i].priorities[j]);
@@ -1209,11 +1226,10 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
 		queue_indices[QUEUE_INDEX_COMPUTE] = queue_indices[QUEUE_INDEX_GRAPHICS];
 	}
 
-	if ((flags & (CONTEXT_CREATION_ENABLE_COMPUTE_REALTIME_GLOBAL_PRIORITY_BIT |
-	              CONTEXT_CREATION_ENABLE_COMPUTE_HIGH_GLOBAL_PRIORITY_BIT)) != 0)
+	if ((flags & CONTEXT_CREATION_ENABLE_COMPUTE_REALTIME_GLOBAL_PRIORITY_BIT) != 0)
 	{
-		// If we're requesting high-prio compute queue, alias transfer on top of that.
-		// We don't want to risk failing realtime request due to requesting too many queues.
+		// Avoid allocating too many queues for REALTIME. HIGH keeps the usual
+		// transfer queue selection so a retry at MEDIUM uses its normal layout.
 		queue_info.family_indices[QUEUE_INDEX_TRANSFER] = queue_info.family_indices[QUEUE_INDEX_COMPUTE];
 		queue_indices[QUEUE_INDEX_TRANSFER] = queue_indices[QUEUE_INDEX_COMPUTE];
 	}
@@ -1263,6 +1279,7 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
 	VkDeviceQueueGlobalPriorityCreateInfo global_prio_info =
 		{ VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO };
 	global_prio_info.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_MEDIUM;
+	size_t prioritized_queue_index = 0;
 
 	if (flags & CONTEXT_CREATION_ENABLE_COMPUTE_REALTIME_GLOBAL_PRIORITY_BIT)
 		flags |= CONTEXT_CREATION_ENABLE_COMPUTE_HIGH_GLOBAL_PRIORITY_BIT;
@@ -1301,6 +1318,7 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
 
 			if (global_prio_info.globalPriority != VK_QUEUE_GLOBAL_PRIORITY_MEDIUM)
 			{
+				prioritized_queue_index = queue_infos.size();
 				global_prio_info.pNext = info.pNext;
 				info.pNext = &global_prio_info;
 			}
@@ -2310,6 +2328,21 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
 		vpGetProfileProperties(profile.profile, &props);
 #endif
 
+	const auto *base_device_features = device_info.pNext;
+	const bool use_priority_extension = priority_query.globalPriorityQuery &&
+	                                    global_prio_info.globalPriority != VK_QUEUE_GLOBAL_PRIORITY_MEDIUM;
+	const bool add_priority_extension = use_priority_extension &&
+		std::none_of(enabled_extensions.begin(), enabled_extensions.end(), [](const char *name) {
+			return strcmp(name, VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME) == 0;
+		});
+	if (use_priority_extension)
+	{
+		priority_query.pNext = const_cast<void *>(base_device_features);
+		device_info.pNext = &priority_query;
+		if (add_priority_extension)
+			enabled_extensions.push_back(VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME);
+	}
+
 	if (inherit_info)
 	{
 		device_info.enabledExtensionCount = inherit_info->enabledExtensionCount;
@@ -2326,65 +2359,50 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
 		LOGI("Enabling device extension: %s.\n", device_info.ppEnabledExtensionNames[i]);
 #endif
 
+	const auto create_requested_device = [&]() -> VkResult {
 #ifdef GRANITE_VULKAN_PROFILES
-	if (!required_profile.empty())
-	{
-		if (create_device_from_profile(device_info, &device) != VK_SUCCESS)
-			return false;
-	}
-	else
+		if (!required_profile.empty())
+			return create_device_from_profile(device_info, &device);
 #endif
-	{
 		if (device_factory)
 		{
 			device = device_factory->create_device(gpu, &device_info);
-
-			// Driver is allowed to fail device creation if the priority is not supported.
-			if (device == VK_NULL_HANDLE && global_prio_info.globalPriority == VK_QUEUE_GLOBAL_PRIORITY_REALTIME)
-			{
-				// Driver must fail the call if the priority is not marked as supported.
-				global_prio_info.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_HIGH;
-				device = device_factory->create_device(gpu, &device_info);
-			}
-
-			if (device == VK_NULL_HANDLE && global_prio_info.globalPriority == VK_QUEUE_GLOBAL_PRIORITY_HIGH)
-			{
-				// This must be supported (or everything is broken).
-				global_prio_info.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_MEDIUM;
-				device = device_factory->create_device(gpu, &device_info);
-			}
-
-			if (device == VK_NULL_HANDLE)
-				return false;
+			return device != VK_NULL_HANDLE ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
 		}
-		else
+		return vkCreateDevice(gpu, &device_info, nullptr, &device);
+	};
+
+	const auto priority_refused = [](VkResult result) {
+		return result == VK_ERROR_NOT_PERMITTED || result == VK_ERROR_INITIALIZATION_FAILED;
+	};
+
+	VkResult result = create_requested_device();
+	if (priority_refused(result) && global_prio_info.globalPriority == VK_QUEUE_GLOBAL_PRIORITY_REALTIME)
+	{
+		device = VK_NULL_HANDLE;
+		global_prio_info.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_HIGH;
+		result = create_requested_device();
+	}
+
+	if (priority_refused(result) && global_prio_info.globalPriority == VK_QUEUE_GLOBAL_PRIORITY_HIGH)
+	{
+		device = VK_NULL_HANDLE;
+		global_prio_info.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_MEDIUM;
+		queue_infos[prioritized_queue_index].pNext = global_prio_info.pNext;
+		device_info.pNext = base_device_features;
+		if (add_priority_extension)
 		{
-			VkResult vr = vkCreateDevice(gpu, &device_info, nullptr, &device);
-
-			if ((vr == VK_ERROR_INITIALIZATION_FAILED || vr == VK_ERROR_NOT_PERMITTED) &&
-			    global_prio_info.globalPriority == VK_QUEUE_GLOBAL_PRIORITY_REALTIME)
-			{
-				// Driver must fail the call if the priority is not marked as supported.
-				device = VK_NULL_HANDLE;
-				global_prio_info.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_HIGH;
-				vr = vkCreateDevice(gpu, &device_info, nullptr, &device);
-			}
-
-			if ((vr == VK_ERROR_INITIALIZATION_FAILED || vr == VK_ERROR_NOT_PERMITTED) &&
-			    global_prio_info.globalPriority == VK_QUEUE_GLOBAL_PRIORITY_HIGH)
-			{
-				// Driver must fail the call if the priority is not marked as supported.
-				device = VK_NULL_HANDLE;
-				global_prio_info.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_MEDIUM;
-				vr = vkCreateDevice(gpu, &device_info, nullptr, &device);
-			}
-
-			if (vr != VK_SUCCESS)
-			{
-				device = VK_NULL_HANDLE;
-				return false;
-			}
+			enabled_extensions.pop_back();
+			device_info.enabledExtensionCount = uint32_t(enabled_extensions.size());
+			device_info.ppEnabledExtensionNames = enabled_extensions.empty() ? nullptr : enabled_extensions.data();
 		}
+		result = create_requested_device();
+	}
+
+	if (result != VK_SUCCESS)
+	{
+		device = VK_NULL_HANDLE;
+		return false;
 	}
 
 	ext.global_compute_priority = global_prio_info.globalPriority;

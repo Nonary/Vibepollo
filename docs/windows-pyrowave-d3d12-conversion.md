@@ -10,9 +10,10 @@ work. The aim is to keep conversion from waiting behind it; the benefit is not
 yet measured on hardware (see Status). The D3D12 compute queue is created at `D3D12_COMMAND_QUEUE_PRIORITY_HIGH`, so the scheduler runs it ahead
 of the game's compute work. If the driver refuses HIGH, the queue is created at
 NORMAL and the host log says so. `GLOBAL_REALTIME` is never requested: it needs
-a privilege and can starve the desktop. The Vulkan encoder queue is created at
-HIGH global priority the same way (REALTIME is never requested; the log
-reports the granted priority).
+a privilege and can starve the desktop. The Vulkan encoder queue independently
+requests HIGH global priority and falls back to MEDIUM. Set
+`pyrowave_high_priority = disabled` to use MEDIUM for Vulkan encoding.
+The session log reports the requested and effective Vulkan priority.
 
 Selection and fallback, decided once at session start and logged:
 

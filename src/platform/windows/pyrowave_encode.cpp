@@ -283,6 +283,7 @@ namespace pyrowave::host {
         config.capture_wait = std::chrono::ceil<std::chrono::milliseconds>(std::chrono::duration<double>(1.0 / params.framerate));
         config.yuv444 = params.yuv444;
         config.ten_bit = params.colorspace.bit_depth > 8;
+        config.high_queue_priority = params.high_queue_priority;
         config.color_matrix = color_matrix_for(params.colorspace);
         if (params.rtx_hdr) {
 #ifdef SUNSHINE_ENABLE_NV_TRUEHDR

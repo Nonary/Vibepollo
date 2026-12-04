@@ -26,6 +26,7 @@ namespace pyrowave::host {
       c.yuv444 = p.yuv444;
       c.ten_bit = p.colorspace.bit_depth > 8;
       c.hdr = video::colorspace_is_hdr(p.colorspace);
+      c.high_queue_priority = p.high_queue_priority;
 #ifdef SUNSHINE_ENABLE_NV_TRUEHDR
       if (p.rtx_hdr) {
         c.truehdr_runtime = SUNSHINE_TRUEHDR_RUNTIME_DIR;
@@ -126,7 +127,9 @@ namespace pyrowave::host {
             BOOST_LOG(error) << "PyroWave: " << detail;
             return -1;
           }
-          BOOST_LOG(info) << "PyroWave encoder ready (Linux Vulkan)";
+          BOOST_LOG(info) << "PyroWave encoder ready (Linux Vulkan). Encode queue priority requested "
+                         << (config.high_queue_priority ? "HIGH" : "MEDIUM") << ", using "
+                         << (core->using_high_queue_priority() ? "HIGH" : "MEDIUM");
         }
         bool records = params.framing == policy::framing_e::records;
         auto boundary = records ? std::size_t(UINT32_MAX) : protocol::LENGTH_PREFIXED_PACKET_BOUNDARY;
