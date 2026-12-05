@@ -31,6 +31,7 @@ common = r'''
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 #define BOOST_LOG(level) std::ostringstream()
 namespace video {
@@ -203,6 +204,14 @@ man_t *man = nullptr;
 }
 bool active = false, protected_peer = false;
 bool has_stream_session_activity() { return active; }
+bool selected_display_active = true, recovery_display_active = true, lose_display_during_open = false;
+namespace display_device {
+std::optional<std::string> active_display_name_for_device_id(const std::string &device_id) {
+ if (device_id == "selected-virtual" && selected_display_active) return "selected-display";
+ if (device_id == "virtual" && recovery_display_active) return "virtual";
+ return std::nullopt;
+}
+}
 struct remote_display_topology {
  static remote_display_topology &instance() { static remote_display_topology t; return t; }
  void rollback_normal_game_identity(const std::string &, unsigned) {}
@@ -221,6 +230,7 @@ capture_probe_result_e probe_capture(const config_t &config) {
  } else {
   first_probed_output = config.capture_source == capture_source_e::exact_output ? config.capture_output : std::nullopt;
  }
+ if (config.capture_output == "selected-display" && lose_display_during_open) selected_display_active = false;
  auto result = results.front(); results.erase(results.begin()); return result;
 }
 bool clear_pending_virtual_display_adapter_hint(unsigned) { calls.push_back("clear_hint"); return true; }
@@ -275,11 +285,18 @@ int main() {
  audio::display_change_hold_t audio;
  bool last_preapplied = false;
  unsigned last_identity_token = 0;
- auto run = [&](std::vector<video::capture_probe_result_e> results, bool may_change = true, bool input = false, bool secondary = false, bool use_pin = true) {
+ auto run = [&](std::vector<video::capture_probe_result_e> results, bool may_change = true, bool input = false, bool secondary = false, bool use_pin = true, std::optional<std::string> virtual_id = std::nullopt) {
   calls.clear(); video::results = std::move(results);
   auto session = std::make_shared<rtsp_stream::launch_session_t>();
   session->input_only = input; session->secondary_game_client = secondary;
   std::optional<std::string> output = use_pin ? std::optional<std::string>{"physical"} : std::nullopt; config::output = output;
+  if (virtual_id) {
+   session->virtual_display = true;
+   session->virtual_display_device_id = *virtual_id;
+   session->display_config_preapplied = false;
+   output = *virtual_id;
+   config::output = output;
+  }
   std::optional<unsigned> hint = 7;
   bool revert = false;
   VDISPLAY::policy::retained_resume_recovery_rearm_t rearm;
@@ -292,6 +309,27 @@ int main() {
  };
  assert(run({ready})); assert((calls == std::vector<std::string>{"capture"}));
  assert(run({capture_failed})); assert((calls == std::vector<std::string>{"capture"}));
+ auto run_virtual = [&](std::vector<video::capture_probe_result_e> results, std::string device_id = "selected-virtual") {
+  video::first_probed_output.reset();
+  return run(std::move(results), true, false, false, true, device_id);
+ };
+ assert(run_virtual({ready}));
+ assert(video::first_probed_output == "selected-display" && calls.size() == 1);
+ assert(run_virtual({capture_failed})); // An active virtual display may be on the secure desktop.
+ assert(video::first_probed_output == "selected-display" && calls.size() == 1);
+ lose_display_during_open = true;
+ assert(run_virtual({capture_failed, ready}));
+ assert(video::first_probed_output == "selected-display" && std::count(calls.begin(), calls.end(), "create") == 1);
+ lose_display_during_open = false;
+ assert(run_virtual({ready})); // A physical fallback must never satisfy the missing virtual target.
+ assert(video::first_probed_output == "virtual" && std::count(calls.begin(), calls.end(), "create") == 1);
+ assert(run_virtual({ready}, "")); // An unpublished identity must also go through recovery.
+ assert(video::first_probed_output == "virtual" && std::count(calls.begin(), calls.end(), "create") == 1);
+ recovery_display_active = false;
+ assert(!run_virtual({}));
+ assert(std::count(calls.begin(), calls.end(), "create") == 1);
+ assert(std::count(calls.begin(), calls.end(), "capture") == 0);
+ recovery_display_active = selected_display_active = true;
  config::video.output_name = "missing-configured-display";
  assert(run({display_unavailable, ready}, true, false, false, false));
  assert(video::first_probed_output == "missing-configured-display" && last_identity_token == 7);
@@ -422,28 +460,44 @@ call_sites = common + r'''
 namespace audio { struct display_change_hold_t {}; }
 namespace rtsp_stream { struct launch_session_t { bool input_only=false, normal_vdd_capacity_rejected=false; }; }
 namespace dispatch { bool include_request_identity_log_fields(int) { return false; } }
-struct Tree { int status=0; template<class T> void put(const char *name, T value) { if(std::string(name)=="root.<xmlattr>.status_code") status=static_cast<int>(value); } void put(const char *, const char *) {} };
-int probes=0; bool may_change_seen=true;
-bool recover_failed_capture_for_session(const std::shared_ptr<rtsp_stream::launch_session_t> &, audio::display_change_hold_t &, std::optional<std::string> &, std::optional<unsigned> &, bool may_change, bool, bool &, int * = nullptr) { ++probes;may_change_seen=may_change;return true; }
-void launch_call(bool input, bool joining=false) {
+struct Tree {
+ int status = 0, accepted = 1;
+ std::string message;
+ void put(const char *name, int value) {
+  if (std::string_view(name) == "root.<xmlattr>.status_code") status = value;
+  else accepted = value;
+ }
+ void put(const char *, const char *value) { message = value; }
+};
+int probes=0; bool may_change_seen=true, recovery_succeeded=true;
+bool recover_failed_capture_for_session(const std::shared_ptr<rtsp_stream::launch_session_t> &, audio::display_change_hold_t &, std::optional<std::string> &, std::optional<unsigned> &, bool may_change, bool, bool &, int * = nullptr) { ++probes;may_change_seen=may_change;return recovery_succeeded; }
+void launch_call(bool input, Tree &tree) {
  auto launch_session=std::make_shared<rtsp_stream::launch_session_t>();launch_session->input_only=input;
  audio::display_change_hold_t request_audio_hold;
  std::optional<std::string> pending_output_override;std::optional<unsigned> pending_adapter_hint;
- bool revert_display_configuration=false;int trace_id=0;Tree tree;(void)joining;
+ bool revert_display_configuration=false;int trace_id=0;
 ''' + function((root/'src/nvhttp.cpp').read_text(), '      if (!launch_session->input_only && !recover_failed_capture_for_session(') + r'''
 }
-void resume_call(bool input, bool joining_existing_game_output) {
+void resume_call(bool input, bool joining_existing_game_output, Tree &tree) {
  auto launch_session=std::make_shared<rtsp_stream::launch_session_t>();launch_session->input_only=input;
  audio::display_change_hold_t request_audio_hold;
  std::optional<std::string> pending_output_override;std::optional<unsigned> pending_adapter_hint;
- bool revert_display_configuration=false;int trace_id=0,retained_resume_recovery_rearm=0;Tree tree;
+ bool revert_display_configuration=false;int trace_id=0,retained_resume_recovery_rearm=0;
 ''' + resume_statement + r'''
 }
 int main() {
- launch_call(true);resume_call(true,false);assert(probes==0);
- launch_call(false);assert(probes==1 && may_change_seen);
- resume_call(false,true);assert(probes==2 && !may_change_seen);
- resume_call(false,false);assert(probes==3 && may_change_seen);
+ Tree launch, resume;
+ launch_call(true,launch);resume_call(true,false,resume);assert(probes==0);
+ launch_call(false,launch);assert(probes==1 && may_change_seen);
+ resume_call(false,true,resume);assert(probes==2 && !may_change_seen);
+ resume_call(false,false,resume);assert(probes==3 && may_change_seen);
+ recovery_succeeded = false;
+ launch_call(false,launch);
+ resume_call(false,false,resume);
+ for (const auto &response : {launch, resume}) {
+  assert(response.status == 503 && response.accepted == 0);
+  assert(response.message == "The requested display is unavailable for capture. Try again.");
+ }
 }
 '''
 
