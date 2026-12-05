@@ -4199,10 +4199,6 @@ namespace stream {
       return session.launch_session_id;
     }
 
-    bool control_peer_attached(const session_t &session) {
-      return session.control.peer != nullptr;
-    }
-
     void mark_client_disconnected(session_t &session) {
       session.client_disconnected.store(true, std::memory_order_release);
     }
@@ -4236,7 +4232,7 @@ namespace stream {
       request_stop(session, stop_reason_e::graceful);
     }
 
-    void join(session_t &session, const bool lifecycle_lock_held) {
+    void join(session_t &session, const bool lifecycle_lock_held, const bool defer_pause_until_unlock) {
       bool teardown_reserved = true;
       teardown_sessions.fetch_add(1, std::memory_order_acq_rel);
       auto teardown_reservation = util::fail_guard([&]() {
@@ -4366,18 +4362,21 @@ namespace stream {
       if (last_rtsp_session) {
         webrtc_stream::set_rtsp_sessions_active(false);
         // A session that stopped before its control stream attached still holds
-        // its own renewed launch here, as may other sessions clear() removed,
-        // until their posted cleanups run. Only other launches keep the app up.
+        // its renewed launch until expiry processes the departed entry.
         const bool rtsp_pending = rtsp_stream::has_other_pending_launch_or_startup(session.launch_session_id);
         const bool webrtc_active =
           webrtc_stream::has_active_or_pending_sessions() ||
           webrtc_stream::has_teardown_in_progress();
-        if (!rtsp_pending && !webrtc_active) {
-          proc::proc.pause(true);
+        if (proc::proc.rtsp_pause != proc::rtsp_pause_e::terminating) {
+          if (webrtc_active) {
+            proc::proc.rtsp_pause = proc::rtsp_pause_e::ready;
+          } else if (rtsp_pending || defer_pause_until_unlock) {
+            proc::proc.rtsp_pause = proc::rtsp_pause_e::deferred;
+          } else {
+            proc::proc.rtsp_pause = proc::rtsp_pause_e::ready;
+            proc::proc.pause(true);
+          }
         }
-        // The pending launch's stream takes the app over. If that launch goes
-        // away without starting one, the RTSP server pauses the app then.
-        rtsp_stream::set_last_session_pause_deferred(rtsp_pending && !webrtc_active);
         const bool is_paused = proc::proc.current_app_id() > 0;
         if (is_paused) {
 #if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1

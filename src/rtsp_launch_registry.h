@@ -43,6 +43,7 @@ namespace rtsp_stream {
       // not expire meanwhile; see pending_policy::launch_entry_expired().
       bool startup_running = false;
       std::string remote_address;
+      bool departed = false;
     };
 
     enum class add_result_e {
@@ -53,7 +54,7 @@ namespace rtsp_stream {
     };
 
     static bool is_live(const entry_t &entry, const time_point now) {
-      return !pending_policy::launch_entry_expired(entry.startup_running, entry.expires_at, now);
+      return !entry.departed && !pending_policy::launch_entry_expired(entry.startup_running, entry.expires_at, now);
     }
 
     /**
@@ -93,6 +94,20 @@ namespace rtsp_stream {
       entry.session = std::move(session);
       entry.expires_at = now + ttl;
       return add_result_e::added;
+    }
+
+    // Only an entry still waiting for control needs cleanup after its session
+    // departs. Retire it through ordinary expiry, including timer retries.
+    bool mark_departed(std::uint32_t id, time_point now) {
+      for (auto &entry : entries_) {
+        if (entry.session && entry.session->id == id) {
+          entry.departed = true;
+          entry.startup_running = false;
+          entry.expires_at = now;
+          return true;
+        }
+      }
+      return false;
     }
 
     bool contains_live(const std::uint32_t id, const std::string_view unique_id, const time_point now) const {
@@ -183,7 +198,7 @@ namespace rtsp_stream {
     template<class Excluded>
     bool contains_other_than(Excluded excluded) const {
       return std::any_of(entries_.begin(), entries_.end(), [&excluded](const entry_t &entry) {
-        return !entry.session || !excluded(entry.session->id);
+        return !entry.departed && (!entry.session || !excluded(entry.session->id));
       });
     }
 

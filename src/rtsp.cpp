@@ -42,6 +42,7 @@ extern "C" {
 #include "logging.h"
 #include "network.h"
 #include "nvhttp.h"
+#include "process.h"
 #include "pyrowave_protocol.h"
 #include "pyrowave_bandwidth.h"
 #if defined(_WIN32)
@@ -947,7 +948,6 @@ namespace rtsp_stream {
         std::lock_guard<std::mutex> lock(_launch_sessions_mutex);
         const auto now = std::chrono::steady_clock::now();
         expired_guids = expire_launch_sessions_locked(now, &expired_owners, &expired_sessions);
-        retire_departed_launch_sessions_locked(expired_guids, expired_sessions);
         switch (_launch_sessions.add(std::move(launch_session), now, config::stream.ping_timeout, remote_session::max_client_vdds * 2)) {
           case pending_launches_t::add_result_e::full:
             BOOST_LOG(error) << "RTSP pending-launch registry is full; refusing launch " << launch_session_id;
@@ -1122,11 +1122,6 @@ namespace rtsp_stream {
         }
         removed = !removed_sessions.empty();
         pending_launches_remain = !_launch_sessions.empty();
-        // clear() keeps a departed session's launch out of the last-session
-        // pause until this removes it. See has_other_pending_launch_or_startup().
-        if (const auto it = std::ranges::find(_departing_launch_ids, launch_session_id); it != _departing_launch_ids.end()) {
-          _departing_launch_ids.erase(it);
-        }
       }
 
       for (const auto &pending : removed_pending_sessions) {
@@ -1154,10 +1149,6 @@ namespace rtsp_stream {
       });
     }
 
-    void set_last_session_pause_deferred(const bool deferred) {
-      _last_session_pause_deferred.store(deferred, std::memory_order_release);
-    }
-
     /**
      * @brief Pause the app if the last session left it running for launches that are gone.
      *
@@ -1169,13 +1160,14 @@ namespace rtsp_stream {
      *
      * @pre The lifecycle gate is held, which orders this against admission and joins.
      */
-    void retry_deferred_last_session_pause() {
-      if (!_last_session_pause_deferred.load(std::memory_order_acquire) ||
+    bool retry_deferred_last_session_pause() {
+      if (proc::proc.rtsp_pause != proc::rtsp_pause_e::deferred ||
           session_count() != 0 || has_pending_launch_or_startup()) {
-        return;
+        return false;
       }
-      _last_session_pause_deferred.store(false, std::memory_order_release);
+      proc::proc.rtsp_pause = proc::rtsp_pause_e::ready;
       stream::session::pause_after_abandoned_launch();
+      return true;
     }
 
     /**
@@ -1190,28 +1182,14 @@ namespace rtsp_stream {
     // Vibepollo stores launch entries separately; this query never expires them,
     // so either mode provides the conservative non-reentrant snapshot.
     bool has_pending_launch_or_startup([[maybe_unused]] bool expire_pending = true) {
-      bool has_pending_launch = false;
-      {
-        std::lock_guard<std::mutex> lock(_launch_sessions_mutex);
-        has_pending_launch = !_launch_sessions.empty();
-      }
-      return has_pending_launch || startup_count() > 0;
+      return has_other_pending_launch_or_startup(0);
     }
 
-    // A session that stopped before its control stream attached still holds its
-    // renewed launch while it is joined. clear() releases the launches of every
-    // session in its batch only after all their joins, through session_clear()
-    // callbacks that may run after a later clear() has joined the last session.
-    // None of those launches may count as a next launch at the last-session pause.
     bool has_other_pending_launch_or_startup(uint32_t launch_session_id) {
-      bool has_pending_launch = false;
-      {
-        std::lock_guard<std::mutex> lock(_launch_sessions_mutex);
-        has_pending_launch = _launch_sessions.contains_other_than([this, launch_session_id](const uint32_t id) {
-          return id == launch_session_id || std::ranges::find(_departing_launch_ids, id) != _departing_launch_ids.end();
-        });
-      }
-      return has_pending_launch || startup_count() > 0;
+      std::lock_guard lock {_launch_sessions_mutex};
+      return _launch_sessions.contains_other_than([launch_session_id](uint32_t id) {
+        return id == launch_session_id;
+      }) || startup_count() > 0;
     }
 
     bool has_launch_session(uint32_t id, std::string_view unique_id) {
@@ -1281,7 +1259,7 @@ namespace rtsp_stream {
         std::lock_guard<std::mutex> lock(_launch_sessions_mutex);
         // Full teardown owns the app lifecycle. A later callback must not
         // replay the previous join's pause hooks during quit or shutdown.
-        set_last_session_pause_deferred(false);
+        proc::proc.rtsp_pause = proc::rtsp_pause_e::terminating;
         raised_timer.cancel();
         const auto canceled = _launch_sessions.clear();
         for (const auto &session : canceled) {
@@ -1359,52 +1337,20 @@ namespace rtsp_stream {
       }
       set_vulkan_hdr_layer_streaming_active(vulkan_hdr_layer_active);
 
-      // Mark the batch's launches as departing, so no last join's pause decision
-      // waits on one of them. A launch cleared below stays marked until its
-      // posted session_clear() removes it, because another clear() can join the
-      // last session before that callback runs. The rest are unmarked on return.
-      std::vector<uint32_t> departing_launch_ids;
-      departing_launch_ids.reserve(to_cleanup.size());
-      for (const auto &slot : to_cleanup) {
-        departing_launch_ids.push_back(stream::session::launch_session_id(*slot));
-      }
+      bool needs_expiry = false;
       {
-        std::lock_guard<std::mutex> lock(_launch_sessions_mutex);
-        _departing_launch_ids.insert(_departing_launch_ids.end(), departing_launch_ids.begin(), departing_launch_ids.end());
-      }
-      auto joined = util::fail_guard([this, &departing_launch_ids]() {
-        std::lock_guard<std::mutex> lock(_launch_sessions_mutex);
-        for (const auto id : departing_launch_ids) {
-          if (const auto it = std::ranges::find(_departing_launch_ids, id); it != _departing_launch_ids.end()) {
-            _departing_launch_ids.erase(it);
-          }
-        }
-      });
-
-      // Stop and join outside the lock
-      std::vector<uint32_t> launches_without_control;
-      for (auto &slot : to_cleanup) {
-        stream::session::stop(*slot);
-        stream::session::join(*slot);
-        if (pending_policy::clear_removed_session_launch(all, preserve_pending_launch, stream::session::control_peer_attached(*slot))) {
-          launches_without_control.push_back(stream::session::launch_session_id(*slot));
+        std::lock_guard lock {_launch_sessions_mutex};
+        const auto now = std::chrono::steady_clock::now();
+        for (const auto &session : to_cleanup) {
+          needs_expiry |= _launch_sessions.mark_departed(stream::session::launch_session_id(*session), now);
         }
       }
-
-      // A started session clears its launch when its control stream attaches, and
-      // finish_launch_startup() renewed the launch for that. If the session stopped
-      // first, including in a broadcast shutdown, clear just its launch so a retry
-      // from the same source is not refused as a duplicate, while launches queued
-      // for the next broadcast survive. session_clear() takes the lifecycle gate,
-      // which some callers of clear() already hold, so run it on the io_context.
-      for (const auto launch_session_id : launches_without_control) {
-        asio::post(io_context, [this, launch_session_id]() {
-          session_clear(launch_session_id);
-        });
-        // The posted session_clear() now owns this launch's departing mark.
-        if (const auto it = std::ranges::find(departing_launch_ids, launch_session_id); it != departing_launch_ids.end()) {
-          departing_launch_ids.erase(it);
-        }
+      for (const auto &session : to_cleanup) {
+        stream::session::stop(*session);
+        stream::session::join(*session);
+      }
+      if (needs_expiry) {
+        asio::post(io_context, [this] { arm_launch_timer(); });
       }
     }
 
@@ -1432,7 +1378,9 @@ namespace rtsp_stream {
       const bool has_uuid = !client_uuid.empty();
       [[maybe_unused]] bool vulkan_hdr_layer_active = false;
       // This stream takes the app over, and its own last join decides the pause.
-      _last_session_pause_deferred.store(false, std::memory_order_release);
+      if (proc::proc.rtsp_pause == proc::rtsp_pause_e::deferred) {
+        proc::proc.rtsp_pause = proc::rtsp_pause_e::ready;
+      }
       {
         auto lg = _session_state.lock();
         _session_state->sessions.emplace(session);
@@ -1539,9 +1487,16 @@ namespace rtsp_stream {
         stream::session::join(*slot);
       }
       if (removed_pending) {
+        stream::session::cleanup_reservation_t cleanup_reservation;
         // After the joins, so a last join here makes the pause decision itself.
         lifecycle_lock.lock();
         retry_deferred_last_session_pause();
+        std::optional<std::array<std::uint8_t, 16>> guid;
+        for (const auto &pending : removed_pending_sessions) {
+          note_virtual_display_guid(pending->virtual_display_guid_bytes, guid);
+        }
+        if (!has_pending_launch_or_startup()) set_pending_vulkan_hdr_layer_stream(false);
+        (void) stream::session::finalize_shared_runtime_if_idle("rtsp_client_disconnected", {.virtual_display_guid_bytes = guid});
         lifecycle_lock.unlock();
       }
       for (const auto &pending : removed_pending_sessions) reconcile_abandoned_monitor(pending);
@@ -1576,7 +1531,7 @@ namespace rtsp_stream {
       const bool all_clients = client_uuid.empty();
       if (all_clients && role == remote_session::role_e::game) {
         // Game-wide disconnect is used by quit and app replacement.
-        set_last_session_pause_deferred(false);
+        proc::proc.rtsp_pause = proc::rtsp_pause_e::terminating;
       }
       {
         std::lock_guard<std::mutex> lock {_launch_sessions_mutex};
@@ -1616,10 +1571,10 @@ namespace rtsp_stream {
 #endif
       for (auto &session : to_cleanup) {
         stream::session::stop(*session);
-        stream::session::join(*session, lifecycle_lock_held);
+        stream::session::join(*session, lifecycle_lock_held, lifecycle_lock_held && !all_clients);
       }
-      if (removed_pending) {
-        if (!pending_launches_remain) {
+      if (removed_pending || (lifecycle_lock_held && !to_cleanup.empty())) {
+        if (removed_pending && !pending_launches_remain) {
           set_pending_vulkan_hdr_layer_stream(false);
         }
         asio::post(io_context, [this]() {
@@ -1632,7 +1587,9 @@ namespace rtsp_stream {
         if (!lifecycle_lock_held) {
           lifecycle_lock.lock();
         }
-        if (removed_pending) {
+        // A caller retaining lifecycle may replace this role before releasing
+        // the gate. The posted timer checks again after that decision.
+        if (removed_pending && !lifecycle_lock_held) {
           retry_deferred_last_session_pause();
         }
         const stream::session::shared_runtime_finalize_context_t finalize_context {
@@ -1930,9 +1887,9 @@ namespace rtsp_stream {
       host_stream_control::activity_guard_t activity;
       if (!activity) {
         // A terminal request may reopen admission without clearing launches.
-        // Keep one bounded retry even if the original deadline already passed.
+        // Keep checking until admission reopens or the server stops.
         std::lock_guard lock {_launch_sessions_mutex};
-        if (!stopping.load(std::memory_order_acquire) && _launch_sessions.next_expiry()) {
+        if (!stopping.load(std::memory_order_acquire)) {
           wait_for_launch_timer_locked(std::chrono::steady_clock::now() + std::chrono::milliseconds(100));
         }
         return;
@@ -1953,6 +1910,11 @@ namespace rtsp_stream {
         arm_launch_timer_locked();
       }
       finalize_expired_launch_sessions(expired_guids, pending_launches_remain, expired_owners, expired_sessions);
+      // The last queued worker can lose its admission ticket after its entry
+      // was removed. Reconcile even when this tick had no launches to expire.
+      if (retry_deferred_last_session_pause()) {
+        (void) stream::session::finalize_shared_runtime_if_idle("rtsp_abandoned_launch");
+      }
     }
 
     std::vector<std::array<std::uint8_t, 16>> expire_launch_sessions_locked(
@@ -1974,36 +1936,6 @@ namespace rtsp_stream {
         }
       }
       return expired_guids;
-    }
-
-    /**
-     * @brief Remove the launches of sessions clear() removed, before admission.
-     *
-     * A session that stopped before its control stream attached keeps its
-     * renewed launch until its posted session_clear() runs, and that callback
-     * can lose the lifecycle gate to a retry's admission. No stream can start
-     * from such a launch any more, so it is retired like an expired one
-     * before the duplicate plaintext source check, or plaintext routing,
-     * can see it. The posted session_clear() then only drops its departing
-     * mark. Launches of other sessions are untouched.
-     *
-     * @pre `_launch_sessions_mutex` and the lifecycle gate are held.
-     */
-    void retire_departed_launch_sessions_locked(
-      std::vector<std::array<std::uint8_t, 16>> &retired_guids,
-      std::vector<std::shared_ptr<launch_session_t>> &retired_sessions
-    ) {
-      if (_departing_launch_ids.empty()) {
-        return;
-      }
-      const auto departed = _launch_sessions.remove_if([this](const launch_session_t &session) {
-        return std::ranges::find(_departing_launch_ids, session.id) != _departing_launch_ids.end();
-      });
-      for (const auto &session : departed) {
-        BOOST_LOG(debug) << "Retiring the launch of a stopped session before admitting another: "sv << session->unique_id;
-        retired_guids.push_back(session->virtual_display_guid_bytes);
-        retired_sessions.push_back(session);
-      }
     }
 
     void arm_launch_timer_locked() {
@@ -2039,14 +1971,6 @@ namespace rtsp_stream {
     sync_util::sync_t<session_state_t> _session_state;
     std::mutex _launch_sessions_mutex;
     pending_launches_t _launch_sessions;
-    // Launch IDs of sessions clear() removed whose launches have not been
-    // released yet, guarded by _launch_sessions_mutex. Entries stay until
-    // clear() returns or, for a launch it clears, until session_clear() runs.
-    // See has_other_pending_launch_or_startup().
-    std::vector<uint32_t> _departing_launch_ids;
-    // The last session's join left the app running for a pending launch.
-    // See retry_deferred_last_session_pause().
-    std::atomic_bool _last_session_pause_deferred {false};
     std::string plaintext_route_warning;
 
     boost::asio::io_context io_context;
@@ -2089,10 +2013,6 @@ namespace rtsp_stream {
 
   bool has_other_pending_launch_or_startup(uint32_t launch_session_id) {
     return server.has_other_pending_launch_or_startup(launch_session_id);
-  }
-
-  void set_last_session_pause_deferred(const bool deferred) {
-    server.set_last_session_pause_deferred(deferred);
   }
 
   void set_vulkan_hdr_layer_pending_stream(bool active) {

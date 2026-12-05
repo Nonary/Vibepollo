@@ -172,6 +172,18 @@ TEST(RtspLaunchRegistry, LastSessionTeardownDefersToAnUnrelatedLaunch) {
   EXPECT_TRUE(registry.contains_other_than(joining));
 }
 
+TEST(RtspLaunchRegistry, DepartedLaunchIsImmediatelyIdleForReconnect) {
+  registry_t registry;
+  const auto now = std::chrono::steady_clock::now();
+  ASSERT_EQ(registry.add(plaintext(1), now, ping_timeout, capacity), add_result_e::added);
+  EXPECT_TRUE(registry.mark_departed(1, now));
+  EXPECT_FALSE(registry.contains_live(1, "launch-1", now));
+  EXPECT_FALSE(registry.contains_other_than([](auto) { return false; }));
+  EXPECT_EQ(registry.next_expiry(), now);
+  EXPECT_EQ(registry.expire(now).size(), 1u);
+  EXPECT_FALSE(registry.mark_departed(1, now));
+}
+
 TEST(RtspLaunchRegistry, UnclaimedLaunchExpiresAtItsDeadline) {
   registry_t registry;
   const auto t0 = std::chrono::steady_clock::now();

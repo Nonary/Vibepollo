@@ -1045,6 +1045,7 @@ namespace proc {
 
   // Custom move operations to allow global proc replacement if ever needed
   proc_t::proc_t(proc_t &&other) noexcept:
+      rtsp_pause(std::exchange(other.rtsp_pause, rtsp_pause_e::ready)),
       _app_id(other._app_id.load(std::memory_order_acquire)),
       _env(std::move(other._env)),
       _pending_catalog_environment(std::move(other._pending_catalog_environment)),
@@ -1101,6 +1102,7 @@ namespace proc {
       stop_lossless_scaling_support();
 #endif
       catalog::move_state(catalog_state(), other.catalog_state());
+      rtsp_pause = std::exchange(other.rtsp_pause, rtsp_pause_e::ready);
       _app_launch_time = other._app_launch_time;
       _active_client_uuid = std::move(other._active_client_uuid);
       _active_client_vdd_identity_token = other._active_client_vdd_identity_token;
@@ -1388,6 +1390,7 @@ namespace proc {
   }
 
   void proc_t::launch_input_only() {
+    rtsp_pause = rtsp_pause_e::ready;
     _app_id = input_only_app_id;
     _app_name = "Remote Input";
     _app.uuid = REMOTE_INPUT_UUID;
@@ -1446,6 +1449,7 @@ namespace proc {
     _stream_owned_environment_keys.clear();
 #endif
 
+    rtsp_pause = rtsp_pause_e::ready;
     _app = app;
     _app_id = util::from_view(app.id);
     audio::app_started();
@@ -3317,6 +3321,8 @@ namespace proc {
       stream_lifecycle_lock =
         std::unique_lock<std::mutex> {nvhttp::stream_lifecycle_mutex()};
     }
+
+    rtsp_pause = rtsp_pause_e::terminating;
 
     // Stop launch-time focus work before tearing down the application.
     _app_focus.reset();
