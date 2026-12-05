@@ -4198,11 +4198,6 @@ namespace stream {
       proc::proc.rtsp_pause = proc::rtsp_pause_e::ready;
       BOOST_LOG(info) << "The last pending stream or teardown ended; pausing the app."sv;
       proc::proc.pause(true);
-#if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
-      if (proc::proc.current_app_id() > 0) {
-        system_tray::update_tray_pausing(proc::proc.get_last_run_app_name());
-      }
-#endif
       return true;
     }
 
@@ -4384,11 +4379,6 @@ namespace stream {
           } else {
             proc::proc.rtsp_pause = proc::rtsp_pause_e::ready;
             proc::proc.pause(true);
-#if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
-            if (proc::proc.current_app_id() > 0) {
-              system_tray::update_tray_pausing(proc::proc.get_last_run_app_name());
-            }
-#endif
           }
         }
 
