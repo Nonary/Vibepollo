@@ -119,6 +119,29 @@ namespace video {
     return true;
   }
 
+  // Codec validation needs tentative flags in the encoder-opening code,
+  // including the legacy AMF worker. Keep them private until validation ends.
+  struct encoder_probe_flags_t {
+    encoder_t::codec_flags_t h264, hevc, av1;
+
+    const encoder_t::codec_flags_t &for_codec(const int format) const {
+      switch (format) {
+        case 1:
+          return hevc;
+        case 2:
+          return av1;
+        default:
+          return h264;
+      }
+    }
+
+    void publish(encoder_t &encoder) const {
+      encoder.h264.capabilities.store(h264.to_ulong(), std::memory_order_relaxed);
+      encoder.hevc.capabilities.store(hevc.to_ulong(), std::memory_order_relaxed);
+      encoder.av1.capabilities.store(av1.to_ulong(), std::memory_order_relaxed);
+    }
+  };
+
   namespace {
 #ifdef _WIN32
     void observe_recovery_capture_frame(const std::string &output, std::uint64_t instance) {
@@ -431,7 +454,18 @@ namespace video {
       probe_adapter_identity_t adapter_identity;
     };
 
+    struct encoder_selection_t {
+      encoder_t *encoder = nullptr;
+      std::optional<platf::adapter_id_t> adapter;
+      encoder_probe_flags_t flags;
+#ifdef _WIN32
+      encoder_probe_flags_t legacy_amf_flags;
+      bool retry_native_amf = false;
+#endif
+    };
+
     struct EncoderProbeCacheState {
+      encoder_selection_t selection;
       std::mutex mutex;
       std::optional<probe_cache_key_t> cache_key;
       std::optional<probe_cache_key_t> attempted_cache_key;
@@ -457,6 +491,12 @@ namespace video {
     EncoderProbeCacheState &encoder_probe_cache_state() {
       static EncoderProbeCacheState state;
       return state;
+    }
+
+    encoder_selection_t current_encoder_selection() {
+      auto &state = encoder_probe_cache_state();
+      std::lock_guard lock(state.mutex);
+      return state.selection;
     }
 
 #ifdef _WIN32
@@ -806,7 +846,7 @@ namespace video {
       append_optional("amd_av1_latency", config::video.amd.amd_av1_latency_mode);
       // Quarantine changes encoder selection, so it belongs in the key. Once the
       // gate latches, `amdvce_experimental` can no longer build a session; a cached success
-      // from before the quarantine would keep handing back `chosen_encoder =
+      // from before the quarantine would keep handing back `encoder =
       // &amdvce_experimental` and every later stream would end before its first packet, even
       // though the software encoder would have validated. Re-key so the next
       // probe re-runs and selection can degrade to software as designed.
@@ -861,7 +901,7 @@ namespace video {
 
     void update_probe_cache(
       const probe_cache_key_t &key,
-      const bool success,
+      encoder_selection_t selection,
       const bool hdr_supported,
       const bool hevc_passed,
       const bool hevc_hdr_supported,
@@ -871,7 +911,8 @@ namespace video {
     ) {
       auto &state = encoder_probe_cache_state();
       std::lock_guard<std::mutex> lock(state.mutex);
-      if (success) {
+      if (selection.encoder) {
+        state.selection = selection;
         if (!key.adapter_identity_resolved) {
           state.valid = false;
           state.cache_key.reset();
@@ -1888,35 +1929,38 @@ namespace video {
     return display;
   }
 
-  // A protocol video stream is still required for Remote Input, but it must
-  // never open a desktop/WGC/DD capture target. Reuse the synthetic D3D source
-  // and feed black frames at the client cadence.
-  std::shared_ptr<platf::display_t> make_black_display(const config_t &config) {
-    auto display = std::make_shared<synthetic_vram_display_t>(config, std::nullopt);
+#endif
+
+  // Remote Input needs a protocol video stream without opening a desktop capture target.
+  std::shared_ptr<platf::display_t> make_black_display(
+    const config_t &config,
+    [[maybe_unused]] const std::optional<platf::adapter_id_t> &probe_adapter
+  ) {
+#ifdef _WIN32
+    auto display = std::make_shared<synthetic_vram_display_t>(config, probe_adapter);
     if (!display->valid()) return {};
     display->client_frame_rate = std::max(1, config.framerate);
     return display;
-  }
 #elif defined(__linux__) && defined(SUNSHINE_BUILD_CUDA)
-  std::shared_ptr<platf::display_t> make_black_display(const config_t &config) {
     return ::cuda::make_black_display(config);
-  }
 #elif defined(__APPLE__)
-  std::shared_ptr<platf::display_t> make_black_display(const config_t &config) {
     return platf::black_display(config);
-  }
 #else
-  std::shared_ptr<platf::display_t> make_black_display(const config_t &) {
     return {};
-  }
 #endif
+  }
 
   struct capture_thread_async_ctx_t {
     std::shared_ptr<safe::queue_t<capture_ctx_t>> capture_ctx_queue;
     std::thread capture_thread;
 
     safe::signal_t reinit_event;
-    const encoder_t *encoder_p;
+    encoder_selection_t selection;
+
+    encoder_selection_t session_selection(capture_source_e source) const {
+      return source == capture_source_e::synthetic_black ? selection : current_encoder_selection();
+    }
+
     sync_util::sync_t<std::weak_ptr<platf::display_t>> display_wp;
   };
 
@@ -2782,7 +2826,6 @@ namespace video {
     &software
   };
 
-  static encoder_t *chosen_encoder;
 #ifdef _WIN32
   // A transient native initialization failure during startup probing does not
   // permanently opt later streams out of the preferred implementation.
@@ -3289,7 +3332,8 @@ namespace video {
     std::shared_ptr<safe::queue_t<capture_ctx_t>> capture_ctx_queue,
     sync_util::sync_t<std::weak_ptr<platf::display_t>> &display_wp,
     safe::signal_t &reinit_event,
-    const encoder_t &encoder
+    const encoder_t &encoder,
+    const std::optional<platf::adapter_id_t> &probe_adapter
   ) {
     std::vector<capture_ctx_t> capture_ctxs;
 
@@ -3354,7 +3398,7 @@ namespace video {
       producer_config = *demand;
       const auto &capture_config = producer_config;
       if (capture_config.capture_source == capture_source_e::synthetic_black) {
-        disp = make_black_display(capture_config);
+        disp = make_black_display(capture_config, probe_adapter);
         if (disp) break;
         BOOST_LOG(error) << "Synthetic black capture is unavailable for the selected encoder backend.";
         return;
@@ -3766,6 +3810,11 @@ namespace video {
               // Release the display before reenumerating displays, since some capture backends
               // only support a single display session per device/application.
               disp.reset();
+
+              if (producer_config.capture_source == capture_source_e::synthetic_black) {
+                disp = make_black_display(producer_config, probe_adapter);
+                break;
+              }
 
               // Refresh display names since a display removal might have caused the reinitialization
               if (capture_ctxs.front().config.capture_target_valid && !capture_ctxs.front().config.capture_target_valid()) return;
@@ -5314,6 +5363,7 @@ namespace video {
     std::unique_ptr<encode_session_t> prepared_session,
     safe::signal_t &reinit_event,
     const encoder_t &encoder,
+    const encoder_t::codec_flags_t &codec_flags,
     hdr_info_t pending_hdr_info,
     void *channel_data,
     std::chrono::steady_clock::time_point initialization_deadline,
@@ -5333,7 +5383,7 @@ namespace video {
                      make_encode_session(
                        disp.get(), encoder, config, disp->width, disp->height,
                        std::move(encode_device), initialization_deadline, initialization_cancelled,
-                       &initialization_was_cancelled, &initialization_gate_contended);
+                       &initialization_was_cancelled, &initialization_gate_contended, nullptr, codec_flags);
 #if defined(__linux__)
     BOOST_LOG(info) << "Linux encoder dimensions: encoder=" << encoder.name
                     << " capture=" << disp->width << 'x' << disp->height
@@ -6258,7 +6308,7 @@ namespace video {
     std::optional<std::string> &pending_switch_output,
     private_capture_t &private_capture
   ) {
-    const auto *enc_ptr = chosen_encoder;
+    const auto *enc_ptr = current_encoder_selection().encoder;
     if (!enc_ptr) {
       BOOST_LOG(error) << "No encoder available for sync encoding"sv;
       return encode_e::error;
@@ -6946,14 +6996,15 @@ namespace video {
         continue;
       }
 
-      auto *enc_ptr = chosen_encoder;
+      // Remote Input's private source and its encoder must use the same probe result.
+      const auto selection = source_ctx.session_selection(config.capture_source);
+      auto *enc_ptr = selection.encoder;
       if (!enc_ptr) {
         BOOST_LOG(error) << "No encoder available for async capture"sv;
         return;
       }
 #ifdef _WIN32
-      if (config::video.encoder.empty() && enc_ptr == &amdvce_ffmpeg &&
-          native_amf_probe_retry_allowed.load(std::memory_order_acquire)) {
+      if (config::video.encoder.empty() && enc_ptr == &amdvce_ffmpeg && selection.retry_native_amf) {
         enc_ptr = &amdvce_experimental;
       }
 #endif
@@ -6979,10 +7030,11 @@ namespace video {
                                     amd.amd_input_queue_size != 0 || amd.amd_smart_access_video ||
                                     amd.amd_lowlatency_mode || amd.amd_high_motion_quality_boost ||
                                     amd.amd_av1_screen_content || amd.amd_av1_latency_mode;
+        const auto &legacy_flags = selection.legacy_amf_flags.for_codec(config.videoFormat);
         const bool compatible = amf::lifecycle::legacy_stream_format_compatible(
           config.videoFormat, config.chromaSamplingType, config.dynamicRange != 0,
           config.enableIntraRefresh == 1, native_options, config.numRefFrames,
-          amdvce_ffmpeg.codec_from_config(config)[encoder_t::REF_FRAMES_RESTRICT]);
+          legacy_flags[encoder_t::REF_FRAMES_RESTRICT]);
         std::optional<sunshine_colorspace_t> native_colorspace;
         std::optional<SS_HDR_METADATA> native_hdr_metadata;
         const auto native = [&]() -> result_t {
@@ -7014,7 +7066,7 @@ namespace video {
             display, config, display->width, display->height,
             std::chrono::steady_clock::now() + 5s, initialization_cancelled,
             initialization_was_cancelled, initialization_gate_contended,
-            native_colorspace, native_hdr_metadata ? &*native_hdr_metadata : nullptr);
+            native_colorspace, native_hdr_metadata ? &*native_hdr_metadata : nullptr, legacy_flags);
           if (bundle && bundle->session) return {std::move(*bundle), failure_e::none};
           return {std::nullopt, initialization_was_cancelled ? failure_e::cancelled :
                                 initialization_gate_contended ? failure_e::busy : failure_e::encoder_init};
@@ -7083,6 +7135,7 @@ namespace video {
         std::move(prepared_session),
         source_ctx.reinit_event,
         session_encoder,
+        selection.flags.for_codec(config.videoFormat),
         std::move(pending_hdr_info),
         channel_data,
         initialization_deadline,
@@ -7176,7 +7229,7 @@ namespace video {
       if (ticket) ticket->cancel();
     });
     // Snapshot the encoder pointer to avoid races with concurrent probe_encoders() calls
-    auto *encoder = chosen_encoder;
+    auto *encoder = current_encoder_selection().encoder;
     if (!encoder) {
       BOOST_LOG(error) << "No encoder available for capture"sv;
       return;
@@ -7422,11 +7475,12 @@ namespace video {
 #ifdef _WIN32
   capture_probe_result_e probe_capture(const config_t &config) {
     std::lock_guard<std::mutex> lock(encoder_probe_mutex);
-    if (!chosen_encoder) {
+    const auto *encoder = current_encoder_selection().encoder;
+    if (!encoder) {
       return capture_probe_result_e::encoder_unavailable;
     }
     display_device::DisplayRecoveryBehaviorGuard skip_recovery(display_device::DisplayRecoveryBehavior::Skip);
-    const auto type = chosen_encoder->platform_formats->dev_type;
+    const auto type = encoder->platform_formats->dev_type;
     std::vector<std::string> outputs;
     int selected = -1;
     if (config.capture_source == capture_source_e::exact_output) {
@@ -7458,29 +7512,6 @@ namespace video {
              capture_probe_result_e::capture_failed;
   }
 #endif
-
-  // Codec validation needs tentative flags in the encoder-opening code,
-  // including the legacy AMF worker. Keep them private until validation ends.
-  struct encoder_probe_flags_t {
-    encoder_t::codec_flags_t h264, hevc, av1;
-
-    const encoder_t::codec_flags_t &for_codec(const int format) const {
-      switch (format) {
-        case 1:
-          return hevc;
-        case 2:
-          return av1;
-        default:
-          return h264;
-      }
-    }
-
-    void publish(encoder_t &encoder) const {
-      encoder.h264.capabilities.store(h264.to_ulong(), std::memory_order_relaxed);
-      encoder.hevc.capabilities.store(hevc.to_ulong(), std::memory_order_relaxed);
-      encoder.av1.capabilities.store(av1.to_ulong(), std::memory_order_relaxed);
-    }
-  };
 
   bool validate_encoder(
     const encoder_t &encoder,
@@ -7899,10 +7930,10 @@ namespace video {
     }
     if (!allow_encoder_probing()) {
       // Error already logged
-      update_probe_cache(cache_key, false, false, false, false, false, false);
+      update_probe_cache(cache_key, {}, false, false, false, false, false);
       return -1;
     }
-    const auto previous_encoder = chosen_encoder;
+    const auto previous_encoder = current_encoder_selection().encoder;
     int hevc_mode = config::video.hevc_mode;
     int av1_mode = config::video.av1_mode;
 #ifdef __linux__
@@ -7934,7 +7965,7 @@ namespace video {
 #endif
 
     // Use a local variable for encoder selection during probing so that
-    // chosen_encoder is never null while concurrent capture threads may read it.
+    // capture can keep using the last successful selection until publication.
     encoder_t *new_encoder = nullptr;
     std::optional<platf::adapter_id_t> candidate_probe_adapter;
     std::optional<platf::adapter_id_t> successful_probe_adapter;
@@ -8114,7 +8145,7 @@ namespace video {
       if (cancelled()) {
         return std::nullopt;
       }
-      update_probe_cache(cache_key, false, false, false, false, false, false);
+      update_probe_cache(cache_key, {}, false, false, false, false, false);
       return -1;
     }
 
@@ -8242,7 +8273,7 @@ namespace video {
         if (cancelled()) {
           return std::nullopt;
         }
-        update_probe_cache(cache_key, false, false, false, false, false, false);
+        update_probe_cache(cache_key, {}, false, false, false, false, false);
         return -1;
       }
       successful_cache_key.adapter_identity = "unresolved-actual-probe-adapter";
@@ -8271,9 +8302,21 @@ namespace video {
       native_amf_probe_retry_allowed.store(amf_retry, std::memory_order_release);
 #endif
     }
+    active_hevc_mode = hevc_mode;
+    active_av1_mode = av1_mode;
+    active_pyrowave_mode = pyrowave_mode;
+    last_encoder_probe_supported_ref_frames_invalidation = (encoder.flags & REF_FRAMES_INVALIDATION);
+    last_encoder_probe_supported_yuv444_for_codec = yuv444_for_codec;
+    encoder_selection_t selection {.encoder = new_encoder, .adapter = successful_probe_adapter, .flags = flags};
+#ifdef _WIN32
+    selection.retry_native_amf = amf_retry;
+    if (const auto legacy = probe_flags.find(&amdvce_ffmpeg); legacy != probe_flags.end()) {
+      selection.legacy_amf_flags = legacy->second;
+    }
+#endif
     update_probe_cache(
       successful_cache_key,
-      true,
+      selection,
       cache_hdr_supported,
       hevc_passed,
       hevc_hdr_supported,
@@ -8281,14 +8324,6 @@ namespace video {
       av1_hdr_supported,
       successful_capabilities
     );
-    // Publish the new encoder only after the probe has fully succeeded,
-    // so concurrent capture threads never observe a null chosen_encoder.
-    active_hevc_mode = hevc_mode;
-    active_av1_mode = av1_mode;
-    active_pyrowave_mode = pyrowave_mode;
-    last_encoder_probe_supported_ref_frames_invalidation = (encoder.flags & REF_FRAMES_INVALIDATION);
-    last_encoder_probe_supported_yuv444_for_codec = yuv444_for_codec;
-    chosen_encoder = new_encoder;
     return 0;
   }
 
@@ -8409,7 +8444,8 @@ namespace video {
 #endif
 
   int start_capture_async(capture_thread_async_ctx_t &capture_thread_ctx) {
-    capture_thread_ctx.encoder_p = chosen_encoder;
+    capture_thread_ctx.selection = current_encoder_selection();
+    if (!capture_thread_ctx.selection.encoder) return -1;
     capture_thread_ctx.reinit_event.reset();
 
     capture_thread_ctx.capture_ctx_queue = std::make_shared<safe::queue_t<capture_ctx_t>>(30);
@@ -8419,7 +8455,8 @@ namespace video {
       capture_thread_ctx.capture_ctx_queue,
       std::ref(capture_thread_ctx.display_wp),
       std::ref(capture_thread_ctx.reinit_event),
-      std::ref(*capture_thread_ctx.encoder_p)
+      std::cref(*capture_thread_ctx.selection.encoder),
+      capture_thread_ctx.selection.adapter
     };
 
     return 0;

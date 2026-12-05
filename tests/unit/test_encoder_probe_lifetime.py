@@ -26,7 +26,7 @@ def main():
         depth += (source[end] == "{") - (source[end] == "}")
     body = source[start:end + 1]
     flags_start = source.index("  struct encoder_probe_flags_t")
-    flags = source[flags_start:start]
+    flags = source[flags_start:source.index('\n  };', flags_start) + len('\n  };')]
     legacy_cache = "\n".join(re.findall(
         r"^  static thread_local .* cached_(?:probe_display|display_type).*;$",
         source, re.MULTILINE))
