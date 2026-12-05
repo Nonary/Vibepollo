@@ -53,6 +53,8 @@ fragments={
 'PAUSE_QUERY':stream[stream.index('        const bool rtsp_pending = rtsp_stream::'):stream.index(';',stream.index('        const bool rtsp_pending = rtsp_stream::'))+1],
 'CANCEL_PENDING':body(rtsp,'    void cancel_pending_launches(','    '),
 'MONITOR_RECONCILIATION':'\n'.join(body(rtsp,signature,'    ') for signature in ('    void reconcile_abandoned_monitor_locked(', '    void retire_failed_monitor_start_locked(', '    void retry_abandoned_monitor(', '    void reconcile_abandoned_monitor(')),
+'ARM_LOCKED':body(rtsp,'    void arm_launch_timer_locked()','    '),
+'WAIT_TIMER':body(rtsp,'    void wait_for_launch_timer_locked(','    '),
 'EXPIRE':body(rtsp,'    void arm_launch_timer()','    '),
 'MONITOR_REPLAY':body(rtsp,'    bool has_pending_monitor_launch(','    '),
 'SESSION_CLEAR':body(rtsp,'    void session_clear(','    '),

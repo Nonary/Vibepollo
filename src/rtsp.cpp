@@ -1279,6 +1279,10 @@ namespace rtsp_stream {
       bool cleared = false;
       {
         std::lock_guard<std::mutex> lock(_launch_sessions_mutex);
+        // Full teardown owns the app lifecycle. A later callback must not
+        // replay the previous join's pause hooks during quit or shutdown.
+        set_last_session_pause_deferred(false);
+        raised_timer.cancel();
         const auto canceled = _launch_sessions.clear();
         for (const auto &session : canceled) {
           removed_pending_sessions.push_back(session);
@@ -1296,13 +1300,11 @@ namespace rtsp_stream {
           nvhttp::notify_remote_input_transport_lost(launch_session->client_uuid, launch_session->role_generation);
         }
       }
-      raised_timer.cancel();
       if (!cleared) {
         return;
       }
 
       set_pending_vulkan_hdr_layer_stream(false);
-      retry_deferred_last_session_pause();
       const stream::session::shared_runtime_finalize_context_t finalize_context {
         .virtual_display_guid_bytes = virtual_display_guid_bytes,
       };
@@ -1572,6 +1574,10 @@ namespace rtsp_stream {
         lifecycle_lock.lock();
       }
       const bool all_clients = client_uuid.empty();
+      if (all_clients && role == remote_session::role_e::game) {
+        // Game-wide disconnect is used by quit and app replacement.
+        set_last_session_pause_deferred(false);
+      }
       {
         std::lock_guard<std::mutex> lock {_launch_sessions_mutex};
         const auto removed_sessions = _launch_sessions.remove_if([&](const launch_session_t &pending) {
@@ -1922,7 +1928,15 @@ namespace rtsp_stream {
 
     void arm_launch_timer() {
       host_stream_control::activity_guard_t activity;
-      if (!activity) return;
+      if (!activity) {
+        // A terminal request may reopen admission without clearing launches.
+        // Keep one bounded retry even if the original deadline already passed.
+        std::lock_guard lock {_launch_sessions_mutex};
+        if (!stopping.load(std::memory_order_acquire) && _launch_sessions.next_expiry()) {
+          wait_for_launch_timer_locked(std::chrono::steady_clock::now() + std::chrono::milliseconds(100));
+        }
+        return;
+      }
       stream::session::cleanup_reservation_t cleanup_reservation;
       std::unique_lock<std::mutex> lifecycle_lock(nvhttp::stream_lifecycle_mutex());
       std::vector<std::array<std::uint8_t, 16>> expired_guids;
@@ -2001,7 +2015,11 @@ namespace rtsp_stream {
         return;
       }
 
-      raised_timer.expires_at(*next_expiry);
+      wait_for_launch_timer_locked(*next_expiry);
+    }
+
+    void wait_for_launch_timer_locked(std::chrono::steady_clock::time_point deadline) {
+      raised_timer.expires_at(deadline);
       raised_timer.async_wait([this](const boost::system::error_code &ec) {
         if (!ec) {
           arm_launch_timer();
