@@ -2105,8 +2105,7 @@ dd_remove_virtual_display_after_restore = disabled
         <td>Description</td>
         <td colspan="2">
             Engine used to apply and restore display settings.
-            In automatic mode the new v2 state-machine engine runs on pre-release builds only;
-            stable releases keep the legacy engine unless you opt in with @code{}v2@endcode.
+            Automatic mode uses v2 on all builds. Select @code{}legacy@endcode to opt into the legacy engine.
             @note{Applies to Windows only.}
         </td>
     </tr>
@@ -2121,7 +2120,7 @@ dd_remove_virtual_display_after_restore = disabled
     <tr>
         <td>Example</td>
         <td colspan="2">@code{}
-            dd_display_helper_engine = v2
+            dd_display_helper_engine = legacy
             @endcode</td>
     </tr>
 </table>
@@ -3206,8 +3205,8 @@ PyroWave is unchanged. Example: `pacing_group_demand_limit = true`.
             and a value greater than 0, and adds at least 2 error correcting packets when the critical data
             and parity fit in one FEC block. Length-prefixed frames and unaligned record frames receive no
             parity; see [PyroWave protocol](pyrowave-protocol.md) for the packet-size requirements.
-            With record framing and a value greater than 0, encoded image size
-            is capped at the encoder bitrate divided by negotiated FPS. At sustained frame rates below negotiated FPS,
+            With record framing and a value greater than 0, the host budgets one frame at the
+            negotiated FPS, then reserves whole packets for headers and critical parity before encoding. At sustained frame rates below negotiated FPS,
             mostly unchanged pictures also receive adaptive protection for finer detail, using only unused
             bitrate and available FEC block space. Detail parity follows the cadence shortfall, up to 50%,
             independently of this setting's critical-packet rate. This targets flicker caused by packet loss;

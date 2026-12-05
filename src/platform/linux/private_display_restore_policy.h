@@ -116,6 +116,29 @@ namespace platf::linux_private_display::restore_policy {
     return std::nullopt;
   }
 
+  /** A working peer cannot qualify a different client's private connector. */
+  template <typename Desired, typename HasFrame>
+  bool capture_ready_for_composition(const Desired &desired, HasFrame has_frame) {
+    bool has_reserved_target = false;
+    for (const auto &output : desired) {
+      if (output.owned_client || output.managed_connector) {
+        if (!has_frame(output)) return false;
+        has_reserved_target = true;
+      }
+    }
+    return has_reserved_target || std::ranges::any_of(desired, has_frame);
+  }
+
+  enum class retirement_e { verified, no_frame, configuration_failed, capture_lost };
+
+  template <typename FrameReady, typename Allowed, typename Retire, typename Verify>
+  retirement_e retire_after_frame(bool needs_frame, FrameReady ready, Allowed allowed, Retire retire, Verify verify) {
+    if (!allowed() || (needs_frame && !ready()) || !allowed()) return retirement_e::no_frame;
+    if (!retire()) return retirement_e::configuration_failed;
+    if (needs_frame && (!allowed() || !verify())) return retirement_e::capture_lost;
+    return retirement_e::verified;
+  }
+
   /** Revalidate a published survivor immediately before disabling an active scanout. */
   template <typename FindGuard, typename GuardActive, typename Allowed, typename Retire>
   bool retire_with_capture_guard(

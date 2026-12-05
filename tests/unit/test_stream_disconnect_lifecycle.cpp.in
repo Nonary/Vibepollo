@@ -60,6 +60,7 @@ struct peer_t {
 };
 struct host_t { std::vector<peer_t *> peers; };
 constexpr int ENET_PACKET_FLAG_RELIABLE = 1;
+[[maybe_unused]] constexpr int ENET_PACKET_FLAG_UNSEQUENCED = 2;
 constexpr int ML_HAPTICS_CHANNEL = 1;
 ENetPacket *enet_packet_create(const void *data, std::size_t size, int flags) {
   require(flags == ENET_PACKET_FLAG_RELIABLE, "termination must remain reliable");
@@ -143,7 +144,9 @@ namespace input {
 }
 
 namespace proc {
+  /* PRODUCTION_PAUSE_STATE */
   struct proc_t {
+    /* PRODUCTION_PAUSE_FIELD */
     int app_id = 42;
     int terminations = 0;
     int pause_continued = 0;
@@ -289,6 +292,7 @@ namespace stream {
       require(session.controlEnd.raised, "join must observe control completion");
       const bool rtsp_pending = !session.broadcast_ref->control_server._sessions->empty();
       const bool webrtc_active = false;
+      [[maybe_unused]] const bool defer_pause_until_unlock = false;
       /* PRODUCTION_PAUSE_GATE */
       session.joined = true;
     }

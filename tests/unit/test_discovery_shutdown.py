@@ -35,7 +35,9 @@ PREFIX = r"""
 #include <vector>
 #include "src/thread_safe.h"
 #include "src/sync.h"
+// Simulate Windows: drop the host platform macros the extracted code branches on.
 #undef __linux__
+#undef __APPLE__
 #define _WIN32
 std::ostringstream log_output;
 #define BOOST_LOG(level) log_output

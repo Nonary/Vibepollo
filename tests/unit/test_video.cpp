@@ -1,5 +1,6 @@
 #include "../tests_common.h"
 
+#include "src/video_capture_qualification.h"
 #include "src/video_policy.h"
 #include "src/thread_safe.h"
 
@@ -23,6 +24,74 @@ namespace {
       return found == values.end() ? video::policy::encoder_capabilities_t {} : found->second;
     }
   };
+}
+
+namespace {
+  struct retirement_observer_t final: platf::capture_qualification_t {
+    unsigned count {};
+
+    void cancel() noexcept override {}
+
+    std::uint32_t submitted(platf::capture_route_e) noexcept override { return 1; }
+    void encoded(std::uint32_t) noexcept override {
+      ++count;
+    }
+  };
+}
+
+TEST(EncodedCaptureQualification, RequiresAnImageFromTheNegotiatingSession) {
+  auto first = std::make_shared<retirement_observer_t>();
+  auto second = std::make_shared<retirement_observer_t>();
+  EXPECT_FALSE(video::matching_qualification({}, {}, platf::capture_route_e::direct));
+  EXPECT_FALSE(video::matching_qualification({}, first, platf::capture_route_e::direct));
+  EXPECT_FALSE(video::matching_qualification(first, {}, platf::capture_route_e::direct));
+  EXPECT_FALSE(video::matching_qualification(first, second, platf::capture_route_e::direct));
+  EXPECT_EQ(video::matching_qualification(second, second, platf::capture_route_e::direct).owner, second);
+}
+
+TEST(EncodedCaptureQualification, DelayedPayloadMustMatchItsOwnInputAndQualifiesOnce) {
+  auto owner = std::make_shared<retirement_observer_t>();
+  auto other = std::make_shared<retirement_observer_t>();
+  video::submitted_qualifications_t submitted;
+
+  submitted.submitted(40, {}); // Encoder warm-up.
+  submitted.submitted(41, video::matching_qualification(owner, other, platf::capture_route_e::direct));
+  submitted.submitted(42, video::matching_qualification(owner, owner, platf::capture_route_e::direct));
+  submitted.submitted(43, {}); // Static repeat with no new image.
+  submitted.submitted(44, video::matching_qualification(owner, owner, platf::capture_route_e::direct));
+  EXPECT_EQ(owner->count, 0u);
+
+  submitted.emitted(43, true);
+  submitted.emitted(40, true);
+  submitted.emitted(41, true);
+  submitted.emitted(-1, true);
+  submitted.emitted(44, false); // The encoder returned no payload.
+  EXPECT_EQ(owner->count, 0u);
+  EXPECT_EQ(other->count, 0u);
+
+  submitted.emitted(42, true);
+  EXPECT_EQ(owner->count, 1u);
+  submitted.emitted(42, true);
+  submitted.emitted(44, true);
+  submitted.submitted(45, {owner, 1});
+  submitted.emitted(45, true);
+  EXPECT_EQ(owner->count, 1u);
+}
+
+TEST(EncodedCaptureQualification, ReinitializedEncoderCannotUsePriorSubmissions) {
+  auto owner = std::make_shared<retirement_observer_t>();
+  {
+    video::submitted_qualifications_t old_encoder;
+    old_encoder.submitted(1, {owner, 1});
+  }
+  video::submitted_qualifications_t new_encoder;
+  new_encoder.emitted(1, true);
+  new_encoder.submitted(2, {});
+  new_encoder.emitted(2, true);
+  EXPECT_EQ(owner->count, 0u);
+  new_encoder.submitted(3, {owner, 1});
+  new_encoder.emitted(3, true);
+  EXPECT_EQ(owner->count, 1u);
 }
 
 TEST(CapturePolicy, ExactAndSyntheticSourcesRejectProcessDisplayOverride) {

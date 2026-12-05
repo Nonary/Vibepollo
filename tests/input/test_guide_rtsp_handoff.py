@@ -22,6 +22,9 @@ from test_guide_session_config import input_harness
 # display owner, history database, crypto operation, mail bus or device backend.
 STUBS = r'''
 #include "src/app_audio_termination.h"
+#include "src/rtsp_launch_registry.h"
+#include "src/video_adaptive_pacing.h"
+#include "src/pyrowave_protocol.h"
 #include <cmath>
 #include <list>
 #include <map>
@@ -29,7 +32,7 @@ STUBS = r'''
 #include <stdexcept>
 #include <string_view>
 #include <functional>
-namespace display_target { struct descriptor_t {}; }
+namespace platf { class capture_qualification_t; }
 namespace input { using input_t = ::input_t; using ::alloc; using ::update_guide_button_permissions; }
 namespace crypto {
   using aes_t = std::vector<unsigned char>;
@@ -46,14 +49,12 @@ namespace config {
     struct dd_t { enum class config_option_e {}; };
   };
   struct { bool remote_monitor_mute_audio = false; } video;
+  struct { bool host_adaptive_pacing = false; } stream;
 }
 namespace remote_session {
-  enum class role_e { game, input, monitor };
-  enum class capture_source_e { synthetic_black, exact_output, invalid, active_output };
-  struct capture_plan_t { capture_source_e source; std::optional<std::string> output; };
   bool exact_target_still_valid(const std::shared_ptr<void> &) { return true; }
   bool uses_audio(role_e, bool) { return false; }
-  capture_plan_t capture_plan(role_e, const std::optional<std::string> &) {
+  capture_plan_t capture_plan(role_e, std::optional<std::string>) {
     return {capture_source_e::active_output, {}};
   }
 }
@@ -61,6 +62,7 @@ namespace video {
   enum class capture_source_e { synthetic_black, exact_output, active_output };
   struct config_t {
     int framerate = 60, encodingFramerate = 60000;
+    int videoFormat = 0, client_requested_bitrate = 0, bitrate = 0, pyrowave_link_bitrate_limit_kbps = 0;
     bool input_only = false;
     capture_source_e capture_source {};
     std::optional<std::string> capture_output;
@@ -90,6 +92,7 @@ namespace mail {
   constexpr int shutdown = 2, hdr = 3, idr = 4, invalidate_ref_frames = 5, dynamic_bitrate = 6;
 }
 constexpr int SS_ENC_VIDEO = 1, RTPA_TOTAL_SHARDS = 4;
+constexpr std::size_t MAX_AUDIO_PACKET_SIZE = 4096;
 namespace stream {
   enum class state_e { STOPPED };
 }
@@ -122,6 +125,9 @@ namespace stream {
       void *peer = nullptr;
     } control;
     struct {
+      std::atomic_int pacing_bitrate_kbps = 0, bitrate_limit_kbps = 0;
+      bool adaptive_pacing_enabled = false;
+      pacing::adaptive_pacing_t adaptive_pacing{};
       int idr_events = 0, invalidate_ref_frames_events = 0, bitrate_events = 0, lowseq = 0;
       std::string ping_payload;
       crypto::cipher::gcm_t cipher;
@@ -282,20 +288,29 @@ bool fixture_retain_pending_holds(const std::shared_ptr<rtsp_stream::launch_sess
     rtsp_source = args.rtsp_source.read_text()
     if 'bool retain_pending_runtime_holds(' in rtsp_source:
         retain = function(rtsp_source, 'bool retain_pending_runtime_holds(')
+        if '_launch_sessions.entries()' in retain:
+            registry_type = 'pending_launches_t'
+            queue_pending = 'registry._launch_sessions.add(pending, now, ttl, 1);'
+        else:
+            # --rtsp-source supports a pre-registry startup snapshot as a negative control.
+            registry_type = 'std::vector<pending_launches_t::entry_t>'
+            queue_pending = 'registry._launch_sessions.push_back({pending, now + ttl});'
         runtime_holds = r"""
 constexpr bool fixture_admitted_runtime_holds = true;
 namespace rtsp_stream {
 struct fixture_pending_registry_t {
   std::mutex _launch_sessions_mutex;
-  struct entry_t { std::shared_ptr<launch_session_t> session; std::chrono::steady_clock::time_point expires_at; };
-  std::vector<entry_t> _launch_sessions;
+  using pending_launches_t = launch_registry_t<launch_session_t>;
+  """ + registry_type + r""" _launch_sessions;
 """ + retain + r"""
 };
 }
 bool fixture_retain_pending_holds(const std::shared_ptr<rtsp_stream::launch_session_t>& snapshot,
  const std::shared_ptr<rtsp_stream::launch_session_t>& pending, bool expired = false) {
  rtsp_stream::fixture_pending_registry_t registry;
- registry._launch_sessions.push_back({pending, std::chrono::steady_clock::now() + (expired ? -std::chrono::hours(1) : std::chrono::hours(1))});
+ const auto now = std::chrono::steady_clock::now();
+ const auto ttl = expired ? -std::chrono::hours(1) : std::chrono::hours(1);
+ """ + queue_pending + r"""
  return registry.retain_pending_runtime_holds(snapshot);
 }
 """
@@ -319,7 +334,7 @@ bool fixture_retain_pending_holds(const std::shared_ptr<rtsp_stream::launch_sess
     with tempfile.TemporaryDirectory(prefix='guide-rtsp-handoff-') as temp:
         cpp, binary = Path(temp) / 'test.cpp', Path(temp) / 'test'
         cpp.write_text(code)
-        subprocess.run(['c++', '-I', str(ROOT), '-std=c++20', '-Wall', '-Wextra', '-Wno-sign-compare', '-Wno-missing-field-initializers', str(cpp), '-o', str(binary)], check=True)
+        subprocess.run(['c++', '-I', str(ROOT), '-std=c++20', '-Wall', '-Wextra', '-Wno-sign-compare', '-Wno-missing-field-initializers', str(cpp), str(ROOT / 'src/rtsp_pending_policy.cpp'), '-o', str(binary)], check=True)
         for case in cases:
             result = subprocess.run([str(binary), case], capture_output=True, text=True)
             print(f'{"PASS" if result.returncode == 0 else "FAIL"}: {case}', flush=True)

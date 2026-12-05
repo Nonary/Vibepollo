@@ -16,6 +16,8 @@
 #include <linux/dma-buf.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
@@ -31,6 +33,8 @@
 #include "kmsgrab_hdr.h"
 #include "kmsgrab_pacing.h"
 #include "kmsgrab_selection.h"
+#include "private_display.h"
+#include "private_display_mode_policy.h"
 #include "scoped_capability.h"
 #include "session_backend.h"
 #include "src/config.h"
@@ -353,7 +357,16 @@ namespace platf {
     public:
       using connector_interal_t = util::safe_ptr<drmModeConnector, drmModeFreeConnector>;
 
-      int init(const char *path) {
+      bool matches_sysfs_card(const fs::path &expected) const {
+        struct stat device {};
+        if (fstat(fd.el, &device) || !S_ISCHR(device.st_mode)) return false;
+        const auto devnum = std::to_string(major(device.st_rdev)) + ":" + std::to_string(minor(device.st_rdev));
+        std::error_code error;
+        const auto actual = fs::canonical(fs::path {"/sys/dev/char"} / devnum, error);
+        return !error && actual == expected;
+      }
+
+      int init(const char *path, const managed_connector_t *managed = nullptr) {
         vulkan_device_path = path;
         linux_security::scoped_effective_capability admin {CAP_SYS_ADMIN};
         if (!admin.active() && !admin.unavailable()) {
@@ -367,6 +380,11 @@ namespace platf {
           return -1;
         }
 
+        if (managed) {
+          // A hotplug can reassign cardN between sysfs lookup and open. Check
+          // the actual character device before issuing any DRM ioctl on it.
+          if (!matches_sysfs_card(managed->sysfs_card)) return -1;
+        }
         version_t ver {drmGetVersion(fd.el)};
         auto validated_driver_name = selection::normalize_driver_name(
           ver ? ver->name : nullptr,
@@ -377,6 +395,7 @@ namespace platf {
           return -1;
         }
         driver_name = std::move(*validated_driver_name);
+        if (managed && !requires_presentation_events()) return -1;
         // Opening any dormant primary node can make capture DRM master, even
         // when we only opened a physical GPU to enumerate its outputs. Never
         // retain that role: logind/KWin must be able to reclaim every GPU on
@@ -418,6 +437,8 @@ namespace platf {
           BOOST_LOG(warning) << "Cursor capture may fail without atomic mode-setting support!"sv;
         }
 
+        // The readiness probe reads the leased CRTC's completed buffer directly.
+        if (managed) return 0;
         plane_res.reset(drmModeGetPlaneResources(fd.el));
         if (!plane_res) {
           BOOST_LOG(error) << "Couldn't get drm plane resources"sv;
@@ -800,6 +821,7 @@ namespace platf {
       enum class frame_export_e {
         ready,
         empty,
+        source_lost,
         unsupported,
       };
 
@@ -1006,18 +1028,24 @@ namespace platf {
             qualified_connector = card_qualified;
             for (auto &connector : card.monitors()) {
               if (connector.crtc_id == crtc_id) {
-                // Mirrored connectors can share a CRTC. This constrained
-                // policy must inspect the explicitly named connector, rather
-                // than whichever connector was enumerated last for that CRTC.
-                if ((qualified_connector || linux_display::hyprland_kms_session()) &&
-                    (!selected_monitor || !connector.connected ||
-                     connector.name != selected_monitor->connector_name)) continue;
+                // Match the public connector name on a cloned CRTC. Numeric
+                // aliases follow the first connector, as in map_crtc_to_monitor().
+                if (selected_monitor && connector.name != selected_monitor->connector_name) continue;
+                if ((qualified_connector || linux_display::hyprland_kms_session()) && (!selected_monitor || !connector.connected)) continue;
                 BOOST_LOG(info) << "Found connector ID ["sv << connector.connector_id << ']';
 
                 connector_id = connector.connector_id;
+                if (selected_monitor && connector.connected && card.requires_presentation_events()) {
+                  const auto source = find_managed_connector(connector.name);
+                  if (source && source->connector_id == *connector_id && card.matches_sysfs_card(source->sysfs_card)) {
+                    managed_capture_source = *source;
+                    input_geometry_owner.store(current_encoded_frame_gate());
+                  }
+                }
 
                 auto connector_props = card.connector_props(*connector_id);
                 hdr_metadata_blob_id = card.prop_value_by_name(connector_props, "HDR_OUTPUT_METADATA"sv);
+                break;
               }
             }
 
@@ -1082,12 +1110,12 @@ namespace platf {
       capture_e capture(const push_captured_image_cb_t &push_captured_image_cb, const pull_free_image_cb_t &pull_free_image_cb, bool *cursor) override {
         if (presentation_mode.event_capture_enabled()) {
           const linux_capture_status::managed_capture_scope observed_capture;
-          if (auto result = capture_presentation_events(push_captured_image_cb, pull_free_image_cb, cursor)) {
-            return *result;
+          const auto status = capture_presentation_events(push_captured_image_cb, pull_free_image_cb, cursor);
+          if (status == capture_e::error) {
+            BOOST_LOG(error) << "Vibepollo DRM event capture failed; refusing fixed-rate KMS fallback."sv;
+            presentation_mode.deactivate();
           }
-          BOOST_LOG(error) << "Vibepollo DRM presentation events became unavailable; refusing fixed-rate KMS fallback."sv;
-          presentation_mode.deactivate();
-          return capture_e::error;
+          return status;
         }
 
         if (!presentation_mode.fixed_rate_allowed()) {
@@ -1360,23 +1388,136 @@ namespace platf {
         }
       }
 
-      inline capture_e refresh(egl::owned_surface_t &surface, std::optional<std::chrono::steady_clock::time_point> &frame_timestamp) {
-        auto *sd = &surface.sd;
-        // Sample the framebuffer before verifying its live connector. The
-        // presentation-event path already owns a frame from the requested CRTC.
-        fb_t fb;
-        if (!pending_exported_frame) {
-          plane_t plane = drmModeGetPlane(card.fd.el, plane_id);
-          frame_timestamp = std::chrono::steady_clock::now();
-          if (!plane || !plane->fb_id || (qualified_connector && plane->crtc_id != crtc_id)) {
-            return capture_e::reinit;
+      // During a gap a disconnected or rebound connector invalidates the saved
+      // capture geometry. An ordinary KMS plane can also be replaced in place.
+      bool gap_topology_changed() {
+        if (connector_id) {
+          auto connector = card.connector(*connector_id);
+          if (!connector) {
+            return errno == ENOENT || errno == ENODEV;
           }
-          fb = card.fb(plane.get());
-          if (!fb) {
-            BOOST_LOG(warning) << "Couldn't get drm fb for plane ["sv << plane->fb_id << "]: "sv << strerror(errno);
-            return capture_e::timeout;
+          if (connector->connection == DRM_MODE_DISCONNECTED) {
+            return true;
+          }
+          if (connector->encoder_id) {
+            auto encoder = card.encoder(connector->encoder_id);
+            if (encoder && encoder->crtc_id && encoder->crtc_id != static_cast<std::uint32_t>(crtc_id)) {
+              return true;
+            }
           }
         }
+
+        // The managed driver exports completed primary frames. A live plane
+        // alone cannot establish that a managed presentation has completed.
+        if (!presentation_mode.event_capture_enabled()) {
+          for (auto plane = std::begin(card); plane != std::end(card); ++plane) {
+            if (!plane->fb_id || plane->plane_id == static_cast<std::uint32_t>(plane_id) ||
+                plane->crtc_id != static_cast<std::uint32_t>(crtc_id)) {
+              continue;
+            }
+            const auto type = card.prop_value_by_name(card.plane_props(plane->plane_id), "type"sv);
+            if (type == DRM_PLANE_TYPE_PRIMARY || type == DRM_PLANE_TYPE_OVERLAY) {
+              auto fb = card.fb(plane.get());
+              if (fb && fb->handles[0]) {
+                return true;
+              }
+            }
+          }
+        }
+        return false;
+      }
+
+      /**
+       * Records what capture found for the captured output, and returns what
+       * capture does: `ok` to capture the framebuffer, `timeout` to hold the
+       * last frame, or `reinit` to end the capture generation. Logs once when a
+       * gap starts and once when it ends, not at the frame rate.
+       */
+      capture_e framebuffer_status(framebuffer_gap_t::frame_e frame) {
+        const auto now = std::chrono::steady_clock::now();
+        switch (framebuffer_gap.observe(frame, now)) {
+          case framebuffer_gap_t::step_e::capture:
+            return capture_e::ok;
+          case framebuffer_gap_t::step_e::skip:
+            return capture_e::timeout;
+          case framebuffer_gap_t::step_e::started:
+            BOOST_LOG(warning) << "KMS CRTC ["sv << crtc_id << "] has no framebuffer; holding the last frame"sv;
+            next_gap_topology_check = now;
+            [[fallthrough]];
+          case framebuffer_gap_t::step_e::holding:
+            if (now >= next_gap_topology_check) {
+              next_gap_topology_check = now + 100ms;
+              if (gap_topology_changed()) {
+                BOOST_LOG(info) << "KMS output changed during a framebuffer gap; reinitializing capture"sv;
+                return capture_e::reinit;
+              }
+            }
+            return capture_e::timeout;
+          case framebuffer_gap_t::step_e::expired:
+            BOOST_LOG(warning) << "KMS CRTC ["sv << crtc_id << "] had no framebuffer for "sv
+                               << framebuffer_gap_t::limit.count() << " seconds; reinitializing capture"sv;
+            return capture_e::reinit;
+          case framebuffer_gap_t::step_e::recovered:
+            BOOST_LOG(info) << "KMS CRTC ["sv << crtc_id << "] framebuffer returned; reinitializing capture to rebuild the output state"sv;
+            return capture_e::reinit;
+        }
+        return capture_e::error;
+      }
+
+      /**
+       * Returns what capture does when a presentation commit stays pending past
+       * PRESENT_PENDING_HANG_TIMEOUT. The driver can report a completed disable
+       * as an empty frame while a later commit stays pending. A commit that
+       * stays pending through a framebuffer gap belongs to that gap, so it
+       * reinitializes capture, which the capture worker retries. Outside a gap,
+       * a pending hang still ends capture with an error.
+       */
+      capture_e pending_hang_status() {
+        if (!framebuffer_gap.active()) {
+          return capture_e::error;
+        }
+        BOOST_LOG(warning) << "KMS CRTC ["sv << crtc_id << "] commit stayed pending through a framebuffer gap; reinitializing capture"sv;
+        return capture_e::reinit;
+      }
+
+      capture_e acquire_plane_framebuffer(fb_t &fb) {
+        plane_t plane = drmModeGetPlane(card.fd.el, plane_id);
+        if (!plane) {
+          return capture_e::reinit;
+        }
+        if (!plane->fb_id) {
+          return framebuffer_status(framebuffer_gap_t::frame_e::missing);
+        }
+        if (plane->crtc_id != static_cast<std::uint32_t>(crtc_id)) {
+          return capture_e::reinit;
+        }
+        fb = card.fb(plane.get());
+        if (!fb) {
+          if (!framebuffer_gap.active()) {
+            BOOST_LOG(warning) << "Couldn't get drm fb for plane ["sv << plane->fb_id << "]: "sv << strerror(errno);
+          }
+          return framebuffer_status(framebuffer_gap_t::frame_e::unreadable);
+        }
+        if (!fb->handles[0]) {
+          BOOST_LOG(error) << "Couldn't get handle for DRM Framebuffer ["sv << plane->fb_id << "]: Probably not permitted"sv;
+          return capture_e::error;
+        }
+        return framebuffer_status(framebuffer_gap_t::frame_e::acquired);
+      }
+
+      inline capture_e refresh(egl::owned_surface_t &surface, std::optional<std::chrono::steady_clock::time_point> &frame_timestamp) {
+        auto *sd = &surface.sd;
+        fb_t fb;
+        if (!pending_exported_frame) {
+          frame_timestamp = std::chrono::steady_clock::now();
+          const auto status = acquire_plane_framebuffer(fb);
+          if (status != capture_e::ok) {
+            return status;
+          }
+        }
+
+        // Only stage HDR for a frame this capture generation can deliver.
+        // After a gap the new display reads both geometry and HDR together.
         // Recheck current connector state before delivering any frame. This
         // also rejects metadata changes that reuse the original blob ID.
         if (!sdr_capture_allowed()) {
@@ -1432,11 +1573,6 @@ namespace platf {
 
           update_cursor();
           return capture_e::ok;
-        }
-
-        if (!fb->handles[0]) {
-          BOOST_LOG(error) << "Couldn't get handle for DRM Framebuffer ["sv << fb->fb_id << "]: Probably not permitted"sv;
-          return capture_e::error;
         }
 
         for (int y = 0; y < 4; ++y) {
@@ -1508,13 +1644,17 @@ namespace platf {
         img.crtc_gamma_lut_serial = crtc_gamma_lut_blob_id;
       }
 
-      enum class presentation_wait_e {
-        changed,
-        timeout,
-        unsupported,
-      };
+      // Device/CRTC removal and a closed capture helper require opening a new
+      // source. Protocol errors and unsupported ioctls keep their fatal status.
+      static bool source_lost(int error) {
+        return error == ENODEV || error == ENOENT || error == EPIPE || error == ECONNRESET || error == ENOTCONN;
+      }
 
-      frame_export_e dequeue_presentation_frame() {
+      static frame_export_e read_presentation_frame(
+        card_t &card, std::uint32_t crtc_id,
+        std::optional<std::chrono::steady_clock::time_point> last_presentation_timestamp,
+        std::optional<exported_frame_t> &frame
+      ) {
         vibeshine_drm_frame request {};
         request.abi_version = VIBESHINE_DRM_FRAME_ABI_VERSION;
         request.crtc_id = static_cast<std::uint32_t>(crtc_id);
@@ -1537,7 +1677,7 @@ namespace platf {
         }
         if (ioctl_error != 0) {
           BOOST_LOG(error) << "Failed to export Vibepollo DRM presentation frame: "sv << strerror(ioctl_error);
-          return frame_export_e::unsupported;
+          return source_lost(ioctl_error) ? frame_export_e::source_lost : frame_export_e::unsupported;
         }
 
         exported_frame_t exported;
@@ -1569,7 +1709,7 @@ namespace platf {
             BOOST_LOG(error) << "Vibepollo DRM returned a malformed empty frame."sv;
             return frame_export_e::unsupported;
           }
-          pending_exported_frame.reset();
+          frame.reset();
           return frame_export_e::empty;
         }
 
@@ -1602,11 +1742,28 @@ namespace platf {
         }
 
         exported.timestamp = *timestamp;
-        presentation_sequence = request.sequence;
-        presentation_timestamp = *timestamp;
-        last_presentation_timestamp = *timestamp;
-        pending_exported_frame = std::move(exported);
+        frame = std::move(exported);
         return frame_export_e::ready;
+      }
+
+      // Read the transaction before GET_FRAME. A frame already buffered for
+      // another launch or display generation cannot acquire the new ticket.
+      std::shared_ptr<platf::capture_qualification_t> current_encoded_frame_gate() const {
+        return managed_capture_source ? linux_private_display::encoded_frame_gate(*managed_capture_source) : nullptr;
+      }
+
+      frame_export_e dequeue_presentation_frame() {
+        encoded_frame_ticket = current_encoded_frame_gate();
+        if (encoded_frame_ticket && input_geometry_owner.load() != encoded_frame_ticket) {
+          input_geometry_owner.store(encoded_frame_ticket);
+        }
+        const auto result = read_presentation_frame(card, crtc_id, last_presentation_timestamp, pending_exported_frame);
+        if (result == frame_export_e::ready) {
+          presentation_sequence = pending_exported_frame->descriptor.sequence;
+          presentation_timestamp = pending_exported_frame->timestamp;
+          last_presentation_timestamp = pending_exported_frame->timestamp;
+        }
+        return result;
       }
 
       void initialize_presentation_events() {
@@ -1616,7 +1773,7 @@ namespace platf {
         }
 
         presentation_sequence = 0;
-        if (wait_for_presentation(0ms) == presentation_wait_e::unsupported) {
+        if (wait_for_presentation(0ms) != capture_e::ok) {
           BOOST_LOG(error) << "The loaded vibeshine_drm module does not provide a valid presentation ABI. Rebuild and reload the module; refusing fixed-rate KMS fallback."sv;
           return;
         }
@@ -1736,7 +1893,8 @@ namespace platf {
         }
       }
 
-      presentation_wait_e wait_for_presentation(std::chrono::milliseconds timeout) {
+      // A successful wait updates the latch, including on an idle timeout.
+      capture_e wait_for_presentation(std::chrono::milliseconds timeout) {
         const auto requested_sequence = presentation_sequence;
         const auto wait_deadline = std::chrono::steady_clock::now() + timeout;
         unsigned int retry_count = 0;
@@ -1749,7 +1907,7 @@ namespace platf {
               if (retry_count > 0) {
                 return wait_for_presentation(0ms);
               }
-              return presentation_wait_e::timeout;
+              return capture_e::ok;
             }
             remaining = std::chrono::ceil<std::chrono::milliseconds>(wait_deadline - now);
           }
@@ -1776,7 +1934,7 @@ namespace platf {
               BOOST_LOG(error) << "Cannot wait for KMS presentation because CAP_SYS_ADMIN "sv
                                << (admin.unavailable() ? "is not permitted"sv : "could not be raised safely"sv);
               presentation_mode.deactivate();
-              return presentation_wait_e::unsupported;
+              return capture_e::error;
             }
             if (::ioctl(card.fd.el, DRM_IOCTL_VIBESHINE_WAIT_PRESENT, &request) < 0) {
               ioctl_error = errno;
@@ -1801,7 +1959,7 @@ namespace platf {
                 return wait_for_presentation(0ms);
               case pacing::presentation_ioctl_error_e::unsupported:
                 presentation_mode.deactivate();
-                return presentation_wait_e::unsupported;
+                return source_lost(ioctl_error) ? capture_e::reinit : capture_e::error;
             }
           }
 
@@ -1810,7 +1968,7 @@ namespace platf {
               request.timeout_ms != requested_timeout_ms ||
               request.reserved[0] != 0 || request.reserved[1] != 0) {
             presentation_mode.deactivate();
-            return presentation_wait_e::unsupported;
+            return capture_e::error;
           }
 
           switch (pacing::classify_response(
@@ -1832,7 +1990,7 @@ namespace platf {
                 );
                 if (!timestamp) {
                   presentation_mode.deactivate();
-                  return presentation_wait_e::unsupported;
+                  return capture_e::error;
                 }
                 const auto missed = request.sequence > requested_sequence ?
                                       request.sequence - requested_sequence - 1 :
@@ -1855,7 +2013,7 @@ namespace platf {
                   (request.flags & VIBESHINE_DRM_PRESENT_PENDING) != 0,
                   std::chrono::steady_clock::now()
                 );
-                return presentation_wait_e::changed;
+                return capture_e::ok;
               }
             case pacing::presentation_response_e::timeout:
               presentation_latch.observe_response(
@@ -1866,18 +2024,18 @@ namespace platf {
               if (timeout > 0ms) {
                 std::this_thread::sleep_until(wait_deadline);
               }
-              return presentation_wait_e::timeout;
+              return capture_e::ok;
             case pacing::presentation_response_e::invalid:
               presentation_mode.deactivate();
-              return presentation_wait_e::unsupported;
+              return capture_e::error;
           }
 
           presentation_mode.deactivate();
-          return presentation_wait_e::unsupported;
+          return capture_e::error;
         }
       }
 
-      std::optional<capture_e> capture_presentation_events(
+      capture_e capture_presentation_events(
         const push_captured_image_cb_t &push_captured_image_cb,
         const pull_free_image_cb_t &pull_free_image_cb,
         bool *cursor
@@ -1901,12 +2059,12 @@ namespace platf {
              * so genuine oversupply is coalesced without imposing a competing
              * clock on same-rate compositor presentations.
              */
-            if (wait_for_presentation(0ms) == presentation_wait_e::unsupported) {
-              return std::nullopt;
+            if (const auto status = wait_for_presentation(0ms); status != capture_e::ok) {
+              return status;
             }
             if (presentation_latch.state_pending()) {
               if (presentation_latch.pending_timed_out(std::chrono::steady_clock::now(), pacing::PRESENT_PENDING_HANG_TIMEOUT)) {
-                return std::nullopt;
+                return pending_hang_status();
               }
             }
 
@@ -1916,11 +2074,31 @@ namespace platf {
             // coherent presentation.
             switch (dequeue_presentation_frame()) {
               case frame_export_e::ready:
+                // The first framebuffer after a gap ends this generation, so
+                // init() rebuilds the output state that the modeset can have
+                // changed.
+                if (const auto status = framebuffer_status(framebuffer_gap_t::frame_e::acquired); status != platf::capture_e::ok) {
+                  return status;
+                }
                 break;
               case frame_export_e::empty:
-                return platf::capture_e::reinit;
+                // A modeset can leave the CRTC without a completed framebuffer
+                // for a moment. Keep this capture generation and hold the last
+                // frame. The idle presentation wait below paces the next export.
+                // The generation ends when the gap lasts, or when a framebuffer
+                // returns.
+                if (framebuffer_status(framebuffer_gap_t::frame_e::missing) == platf::capture_e::reinit) {
+                  return platf::capture_e::reinit;
+                }
+                presentation_pending = false;
+                if (!push_captured_image_cb({}, false)) {
+                  return platf::capture_e::ok;
+                }
+                continue;
+              case frame_export_e::source_lost:
+                return capture_e::reinit;
               case frame_export_e::unsupported:
-                return std::nullopt;
+                return capture_e::error;
             }
 
             const auto captured_timestamp = presentation_timestamp;
@@ -1936,17 +2114,17 @@ namespace platf {
             }
 
             const auto post_capture_presentation = wait_for_presentation(0ms);
-            if (post_capture_presentation == presentation_wait_e::unsupported) {
+            if (post_capture_presentation != capture_e::ok) {
               img_out.reset();
               if (!push_captured_image_cb({}, false)) {
                 return platf::capture_e::ok;
               }
-              return std::nullopt;
+              return post_capture_presentation;
             }
 
             if (presentation_latch.state_pending()) {
               if (presentation_latch.pending_timed_out(std::chrono::steady_clock::now(), pacing::PRESENT_PENDING_HANG_TIMEOUT)) {
-                return std::nullopt;
+                return pending_hang_status();
               }
             }
 
@@ -1962,7 +2140,7 @@ namespace platf {
 
               if (!img_out->host_processing_timestamp) {
                 BOOST_LOG(error) << "KMS snapshot is missing its host capture timestamp."sv;
-                return std::nullopt;
+                return capture_e::error;
               }
 
               capture_delivery_timestamp = std::chrono::steady_clock::now();
@@ -1997,11 +2175,11 @@ namespace platf {
                 {
                   if (!captured_timestamp) {
                     BOOST_LOG(error) << "Vibepollo DRM presentation is missing its validated timestamp."sv;
-                    return std::nullopt;
+                    return capture_e::error;
                   }
                   if (!img_out || !img_out->host_processing_timestamp || !capture_delivery_timestamp) {
                     BOOST_LOG(error) << "KMS capture is missing its actual delivery timestamp."sv;
-                    return std::nullopt;
+                    return capture_e::error;
                   }
                   presentation_rate_limiter.mark_delivered(*capture_delivery_timestamp);
                   const auto limiter_after = presentation_rate_limiter.diagnostic_state(*capture_delivery_timestamp);
@@ -2054,25 +2232,21 @@ namespace platf {
             continue;
           }
 
-          switch (wait_for_presentation(PRESENT_WAIT_IDLE_TIMEOUT)) {
-            case presentation_wait_e::changed:
-            case presentation_wait_e::timeout:
-              if (presentation_latch.state_pending() &&
-                  presentation_latch.pending_timed_out(std::chrono::steady_clock::now(), pacing::PRESENT_PENDING_HANG_TIMEOUT)) {
-                return std::nullopt;
-              }
-              if (presentation_latch.capture_ready()) {
-                presentation_pending = true;
-              } else if (!presentation_pending && !push_captured_image_cb({}, false)) {
-                return platf::capture_e::ok;
-              }
-              break;
-            case presentation_wait_e::unsupported:
-              return std::nullopt;
+          if (const auto status = wait_for_presentation(PRESENT_WAIT_IDLE_TIMEOUT); status != capture_e::ok) {
+            return status;
+          }
+          if (presentation_latch.state_pending() &&
+              presentation_latch.pending_timed_out(std::chrono::steady_clock::now(), pacing::PRESENT_PENDING_HANG_TIMEOUT)) {
+            return pending_hang_status();
+          }
+          if (presentation_latch.capture_ready()) {
+            presentation_pending = true;
+          } else if (!presentation_pending && !push_captured_image_cb({}, false)) {
+            return platf::capture_e::ok;
           }
         }
 
-        return std::nullopt;
+        return capture_e::error;
       }
 
       capture_e capture_fixed_rate(
@@ -2139,9 +2313,13 @@ namespace platf {
       int img_offset_y;
 
       int plane_id;
+      framebuffer_gap_t framebuffer_gap;
+      std::chrono::steady_clock::time_point next_gap_topology_check {};
       int crtc_id;
       int crtc_index;
 
+      std::optional<managed_connector_t> managed_capture_source;
+      std::shared_ptr<platf::capture_qualification_t> encoded_frame_ticket;
       std::optional<uint32_t> connector_id;
       bool qualified_connector {false};
       std::optional<uint64_t> hdr_metadata_blob_id;
@@ -2292,18 +2470,15 @@ namespace platf {
         egl::owned_surface_t surface;
 
         std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
+        const bool completed_presentation = pending_exported_frame.has_value();
         auto status = refresh(surface, frame_timestamp);
         if (status != capture_e::ok) {
           return status;
         }
 
-        auto rgb_opt = egl::import_source(display.get(), surface.sd);
-
+        auto rgb_opt = rgb_import.prepare(display.get(), gbm.get(), surface.sd);
         if (!rgb_opt) {
-          rgb_opt = egl::upload_source(display.get(), surface.sd);
-          if (!rgb_opt) {
-            return capture_e::error;
-          }
+          return capture_e::error;
         }
 
         auto &rgb = *rgb_opt;
@@ -2325,6 +2500,7 @@ namespace platf {
 
         img_out->frame_timestamp = frame_timestamp;
         img_out->host_processing_timestamp = host_processing_timestamp;
+        img_out->capture_qualification = completed_presentation ? encoded_frame_ticket : nullptr;
 
         if (cursor && captured_cursor.visible) {
           blend_cursor(*img_out);
@@ -2345,12 +2521,14 @@ namespace platf {
       }
 
       int dummy_img(platf::img_t *img) override {
+        img->capture_qualification.reset();
         return 0;
       }
 
       gbm::gbm_t gbm;
       egl::display_t display;
       egl::ctx_t ctx;
+      egl::rgb_import_t rgb_import;
     };
 
     class display_vram_t: public display_t {
@@ -2410,6 +2588,7 @@ namespace platf {
       }
 
       int dummy_img(platf::img_t *img) override {
+        img->capture_qualification.reset();
         // Empty images are recognized as dummies by the zero sequence number
         return 0;
       }
@@ -2424,6 +2603,7 @@ namespace platf {
         auto img = (egl::img_descriptor_t *) img_out.get();
         img->reset();
 
+        const bool completed_presentation = pending_exported_frame.has_value();
         auto status = refresh(surface, img->frame_timestamp);
         if (status != capture_e::ok) {
           return status;
@@ -2435,6 +2615,7 @@ namespace platf {
         update_crtc_gamma_lut(*img);
         img->host_processing_timestamp = host_processing_timestamp;
         img->sequence = ++sequence;
+        img->capture_qualification = completed_presentation ? encoded_frame_ticket : nullptr;
 
         if (cursor && captured_cursor.visible) {
           // Copy new cursor pixel data if it's been updated
@@ -2803,6 +2984,49 @@ namespace platf {
   std::vector<std::string> kms_display_names(mem_type_e hwdevice_type) {
     std::lock_guard lock {kms::display_mutex};
     return kms_display_names_unlocked(hwdevice_type);
+  }
+
+  bool kms::has_completed_frame(const managed_connector_t &target, std::uint32_t width,
+                                std::uint32_t height, double refresh_hz, bool hdr_enabled) {
+    if (!width || !height || find_managed_connector(target.name) != target) return false;
+    card_t card;
+    const auto node = fs::path {"/dev/dri"} / target.sysfs_card.filename();
+    if (card.init(node.c_str(), &target) != 0) return false;
+    const auto connector = card.connector(target.connector_id);
+    if (!connector || connector->connection != DRM_MODE_CONNECTED || !connector->encoder_id ||
+        connector->connector_id != target.connector_id) return false;
+    const auto *type = drmModeGetConnectorTypeName(connector->connector_type);
+    if (!type || target.name != std::string {type} + '-' + std::to_string(connector->connector_type_id)) return false;
+    const auto encoder = card.encoder(connector->encoder_id);
+    if (!encoder || !encoder->crtc_id) return false;
+    const auto crtc = card.crtc(encoder->crtc_id);
+    if (!crtc || !crtc->mode_valid || crtc->mode.hdisplay != width || crtc->mode.vdisplay != height ||
+        !linux_private_display::mode_policy::refresh_matches(mode_refresh_hz(crtc->mode), refresh_hz)) return false;
+
+    const auto properties = card.connector_props(target.connector_id);
+    const auto blob_id = card.prop_value_by_name(properties, "HDR_OUTPUT_METADATA"sv);
+    if (hdr_enabled || blob_id) {
+      const auto color_state = hdr::read_blob(card.fd.el, blob_id);
+      if (!color_state || (hdr_enabled ? !color_state->is_hdr() : color_state->eotf != 0)) return false;
+    }
+    // Atomic state can already expose a new mode while the driver's worker
+    // still holds the previous presentation. Sample the completion floor for
+    // the observed state without waiting on a vblank or consuming an event.
+    vibeshine_drm_wait_present settled {};
+    settled.abi_version = VIBESHINE_DRM_PRESENT_ABI_VERSION;
+    settled.crtc_id = encoder->crtc_id;
+    if (card.capture_helper) {
+      if (card.capture_helper->wait(settled) != 0) return false;
+    } else {
+      linux_security::scoped_effective_capability admin {CAP_SYS_ADMIN};
+      if (!admin.active() || ::ioctl(card.fd.el, DRM_IOCTL_VIBESHINE_WAIT_PRESENT, &settled) < 0) return false;
+    }
+    if (settled.flags & VIBESHINE_DRM_PRESENT_PENDING) return false;
+    std::optional<kms::display_t::exported_frame_t> frame;
+    return kms::display_t::read_presentation_frame(card, encoder->crtc_id, std::nullopt, frame) == kms::display_t::frame_export_e::ready &&
+           frame_after_settled_configuration(settled, frame->descriptor) &&
+           frame->descriptor.width == width && frame->descriptor.height == height &&
+           (!hdr_enabled || high_precision_scanout(frame->descriptor.fourcc));
   }
 
 }  // namespace platf

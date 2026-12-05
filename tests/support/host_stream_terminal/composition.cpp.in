@@ -1,7 +1,11 @@
+#include "src/pyrowave_protocol.h"
+#include "src/video_capture_qualification.h"
+#include "src/video_policy.h"
 #include "src/host_stream_control.h"
 #include "src/display_target_lease.h"
 #include "src/app_audio_termination.h"
 #include "src/remote_display_topology.h"
+#include "src/rtsp_launch_registry.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -36,8 +40,15 @@ struct Pause {
  void resume() { {std::lock_guard lock(mutex); release=true;} cv.notify_all(); }
 } join_pause, expiry_pause, parser_pause, peer_pause;
 std::atomic_bool physical=false, late_ordinary=false, armed=false, terminal_entered=false;
-std::atomic_int running=0, finalizer_calls=0, config_applies=0;
+std::atomic_int running=0, finalizer_calls=0, config_applies=0, app_pauses=0;
 int failures=0;
+std::function<void()> on_pause;
+namespace proc {
+enum class rtsp_pause_e {unstreamed,ready,deferred,terminating};
+struct Process {rtsp_pause_e rtsp_pause=rtsp_pause_e::ready;void terminate(){rtsp_pause=rtsp_pause_e::terminating;}void pause(bool){++app_pauses;if(on_pause)on_pause();}} proc;
+}
+namespace webrtc_stream {bool has_active_or_pending_sessions();bool has_teardown_in_progress();}
+namespace rtsp_stream {int session_count_no_cleanup();bool has_pending_launch_or_startup();bool has_other_pending_launch_or_startup(std::uint32_t);}
 void check(bool ok,const char *name) { std::cout<<(ok?"PASS ":"FAIL ")<<name<<'\n'; if(!ok) ++failures; }
 auto &topology = remote_display_topology::instance();
 namespace nvhttp {
@@ -48,7 +59,7 @@ void mark_client_last_seen(const std::string &) {}
 }
 namespace util {
 long from_view(std::string_view s) { parser_pause.wait(); return std::stol(std::string(s)); }
-template<class F> struct guard {F fn; ~guard(){fn();}};
+template<class F> struct guard {F fn; bool active=true; ~guard(){if(active) fn();} void disable(){active=false;}};
 template<class F> guard<F> fail_guard(F f){return {f};}
 }
 namespace audio {
@@ -63,38 +74,55 @@ bool eac3_available(){return eac3_encoder;}
 @DOLBY_BITRATE@
 @DOLBY_NAME@
 }
+struct qualification_probe_t final: platf::capture_qualification_t {
+ unsigned cancellations = 0;
+ std::uint32_t submitted(platf::capture_route_e) noexcept override { return 1; }
+ void encoded(std::uint32_t) noexcept override {}
+ void cancel() noexcept override { ++cancellations; }
+};
 namespace stream {
 struct monitor_t {
+ std::shared_ptr<platf::capture_qualification_t> capture_qualification;
  int height=0,width=0,framerate=0,encodingFramerate=0,framerateX100=0,bitrate=0,client_requested_bitrate=0,slicesPerFrame=0,numRefFrames=0,encoderCscMode=0,videoFormat=0,dynamicRange=0,chromaSamplingType=0,enableIntraRefresh=0,packetsize=0,pyrowave_min_parity_shards=0;
- bool input_only=false,vrr_low_latency=false,force_sdr=false,prefer_sdr_10bit=false; std::uint64_t pyrowave_peer_link_bps=0,pyrowave_peer_pace_bps=0; int pyrowave_framing=0;
+ bool input_only=false,vrr_low_latency=false,force_sdr=false,prefer_sdr_10bit=false; std::uint64_t pyrowave_peer_link_bps=0,pyrowave_peer_pace_bps=0; int pyrowave_framing=0,pyrowave_link_bitrate_limit_kbps=0;
+ std::size_t pyrowave_frame_header_bytes=8;
 };
 struct config_t {
  audio::config_t audio{};
  monitor_t monitor;
+ bool capture_timing=false;
  int controlProtocolType=0,packetsize=0,minRequiredFecPackets=0,mlFeatureFlags=0,audioQosType=0,videoQosType=0,encryptionFlagsEnabled=0;
  int gen1_framegen_fix=0,gen2_framegen_fix=0,frame_generation_enabled=0,lossless_scaling_framegen=0,frame_generation_provider=0,lossless_scaling_target_fps=0,lossless_scaling_rtss_limit=0;
 };
-struct session_t {std::shared_ptr<void> audio_context_guard,display_power_guard;};
+namespace session {enum class state_e { RUNNING, STOPPING };}
+struct session_t {std::shared_ptr<void> audio_context_guard,display_power_guard;session::state_e state=session::state_e::STOPPING;std::uint32_t launch_session_id=0;};
 namespace session {
-enum class state_e { STOPPING };
-state_e state(session_t &) {return state_e::STOPPING;}
-void stop(session_t &) {}
+state_e state(session_t &s) {return s.state;}
+void stop(session_t &s) {s.state=state_e::STOPPING;}
+std::uint32_t launch_session_id(const session_t &s) {return s.launch_session_id;}
 void graceful_stop(session_t &) {}
 @PACING_RESULT@
-inline std::atomic_int running_sessions=0,teardown_sessions=0;
+inline auto &running_sessions=running;
+inline std::atomic_int teardown_sessions=0;
 void mark_client_disconnected(session_t &) {}
 bool uuid_match(session_t &,std::string_view){return false;}
 template<class Role> bool remote_role_match(session_t &,Role,std::optional<std::uint64_t>){return false;}
 struct cleanup_reservation_t {cleanup_reservation_t() {if(host_stream_control::local().terminal) terminal_entered=true;} ~cleanup_reservation_t() {}};
-bool has_shared_runtime_owner() {return running!=0 || topology.managed_client_identity_count()!=0;}
-struct shared_runtime_finalize_context_t {std::optional<std::array<std::uint8_t,16>> virtual_display_guid_bytes;};
+bool has_shared_runtime_owner() {return teardown_sessions!=0 || running!=0 || webrtc_stream::has_active_or_pending_sessions() || webrtc_stream::has_teardown_in_progress() || topology.managed_client_identity_count()!=0;}
+struct shared_runtime_finalize_context_t {bool apply_deferred_config=true,force_display_revert_when_idle=false;std::optional<std::array<std::uint8_t,16>> virtual_display_guid_bytes;};
 bool finalize_shared_runtime_if_idle(std::string_view, const shared_runtime_finalize_context_t & = {}) {++finalizer_calls; if(has_shared_runtime_owner()) return false; if(armed.exchange(false) && physical) late_ordinary=true; return true;}
-void join(session_t &s,bool=false) {join_pause.wait(); std::lock_guard lock(nvhttp::lifecycle);s.audio_context_guard.reset();s.display_power_guard.reset(); --running; finalize_shared_runtime_if_idle("natural_join");}
+@RETRY_PAUSE@
+// The last join's pause decision runs the production pending-launch query from stream.cpp.
+void join(session_t &session,bool held=false,bool defer_pause_until_unlock=false) {join_pause.wait(); std::unique_lock lock(nvhttp::lifecycle,std::defer_lock);if(!held)lock.lock();session.audio_context_guard.reset();session.display_power_guard.reset();
+ if(--running==0) {
+@PAUSE_QUERY@
+ }
+ finalize_shared_runtime_if_idle("natural_join");}
 audio::config_t allocated_audio{};
 int allocated_packetsize=0;
 std::shared_ptr<session_t> alloc(const config_t &config,auto &launch) {allocated_audio=config.audio;allocated_packetsize=config.packetsize;auto s=std::make_shared<session_t>();s->audio_context_guard=std::move(launch.audio_context_guard);s->display_power_guard=launch.display_power_guard;return s;}
 int start_result=0;bool start_exception=false;
-int start(session_t &,const std::string &) {if(start_exception)throw std::runtime_error("partial registration");if(start_result)return start_result;++running;armed=true;return 0;}
+int start(session_t &s,const std::string &) {if(start_exception)throw std::runtime_error("partial registration");if(start_result)return start_result;++running;armed=true;s.state=state_e::RUNNING;return 0;}
 }
 }
 namespace config { struct {int fec_percentage=0,packetsize=0;std::chrono::seconds ping_timeout{5};} stream; struct {bool limit_framerate=false;int max_bitrate=0;} video; @PACKET_CONSTANTS@ constexpr int ENCRYPTION_MODE_MANDATORY=1; void maybe_apply_deferred() {} std::shared_mutex apply_gate; std::shared_lock<std::shared_mutex> acquire_apply_read_gate(){return std::shared_lock(apply_gate);}}
@@ -103,20 +131,18 @@ namespace video {int active_hevc_mode=3,active_av1_mode=3,active_pyrowave_mode=2
 namespace net {int encryption_mode_for_address(int) {return 0;}}
 namespace platf {std::uint64_t routed_link_bps(int,int){return 0;}}
 namespace pyrowave {
-namespace protocol {constexpr int BITSTREAM_FORMAT=99;constexpr std::string_view ANNOUNCE_FEATURES="pw",ANNOUNCE_ADAPTIVE_FEC="fec";}
 namespace policy {struct framing_e {static constexpr int records=1;};int select_framing(bool,std::optional<std::uint32_t>){return 0;}}
 namespace bandwidth {std::uint64_t pacing_link_bps(std::uint64_t,std::uint64_t){return 0;}}
 }
 constexpr int ML_FF_SESSION_ID_V1=1;
-namespace remote_session {
-enum class role_e {game,input,monitor};
-}
 namespace nvhttp {
 bool end_remote_monitor_transport(std::string_view, std::uint64_t, std::string_view = {});
 bool can_start_remote_monitor(std::string_view, std::uint64_t, bool) { return true; }
 void notify_remote_monitor_started(std::string_view, std::uint64_t, bool) {}
 }
 namespace pending_policy {
+using rtsp_stream::pending_policy::announce_reply;
+using rtsp_stream::pending_policy::announce_reply_e;
 bool disconnect_scope_matches(remote_session::role_e actual,remote_session::role_e expected,bool same,bool all) {return actual==expected && (same||all);}
 struct pending_owner_t {remote_session::role_e role;std::string client_uuid;std::uint64_t generation;};
 auto expired_remote_input_owners(const std::vector<pending_owner_t> &v) {return v;}
@@ -124,6 +150,7 @@ struct rates {int capture_framerate=60,encoding_framerate=60;};std::optional<rat
 }
 struct launch_session_t {
  bool capture_display_recovery=false;
+ std::shared_ptr<platf::capture_qualification_t> capture_qualification;
  int guide_button=0;
  std::shared_ptr<launch_session_t> clone_for_startup() const;
  bool monitor_stream_published=false;
@@ -132,6 +159,7 @@ struct launch_session_t {
  std::optional<display_target::descriptor_t> exact_monitor_target;
  std::shared_ptr<void> exact_target_hold;
  std::array<std::uint8_t,16> virtual_display_guid_bytes{};
+ std::optional<int> rtsp_cipher;
  std::shared_ptr<void> audio_context_guard,display_power_guard;
  std::string remote_capture_output,rtsp_source_address,av_ping_payload,client_name,device_name,normal_vdd_owner_uuid,audio_codec_offered;
  int gcm_key=0,iv=0,control_connect_data=0,secondary_game_client=0,client_display_mode_override=0,client_display_refresh_millihz=0,prefer_sdr_10bit=0,virtual_display=0,normal_vdd_identity_token=0,framegen_refresh_rate=0,framegen_refresh_millihz=0,framegen_refresh_multiplier=0,framegen_fixed_refresh=0;
@@ -163,19 +191,32 @@ namespace boost::asio {struct steady_timer {
   template<class F> void async_wait(F &&) {}
 };template<class F> void post(Pool &pool,F f){pool.push(std::move(f));}}
 namespace asio = boost::asio;
-namespace proc {struct Process {void terminate(){}void pause(bool){}} proc;}
+
 struct SessionState {std::set<std::shared_ptr<stream::session_t>> sessions;std::map<stream::session_t*,std::string> client_uuids;std::set<stream::session_t*> vulkan_hdr_layer_sessions;bool vulkan_hdr_layer_pending_stream=false;};
 struct LockedState {std::mutex mutex;SessionState state;auto lock(){return std::unique_lock(mutex);}SessionState *operator->(){return &state;}};
 struct client_disconnect_result_t {bool disconnected=false;std::vector<remote_session::role_e> pending_roles;std::vector<std::uint64_t> pending_generations;};
 struct rtsp_server_t {
  LockedState _session_state;Pool startup_pool,io_context;host_stream_control::startup_dispatch_t startup_tasks;std::atomic_bool stopping=false;
- struct launch_session_entry_t {std::shared_ptr<launch_session_t> session;std::chrono::steady_clock::time_point expires_at;bool startup_claimed=false;};
- std::mutex _launch_sessions_mutex;std::vector<launch_session_entry_t> _launch_sessions;
- struct Timer {void cancel(){}} raised_timer;
- void arm_launch_timer_locked(){}
+ using pending_launches_t = rtsp_stream::launch_registry_t<launch_session_t>;
+ std::mutex _launch_sessions_mutex;pending_launches_t _launch_sessions;
+ std::string plaintext_route_warning;
+ struct Timer {
+   std::function<void(boost::system::error_code)> callback;
+   void cancel(){callback={};}
+   void expires_at(std::chrono::steady_clock::time_point){cancel();}
+   template<class F> void async_wait(F f){callback=std::move(f);}
+   void fire(){auto ready=std::move(callback);ready({});}
+ } raised_timer;
+@ARM_LOCKED@
+@WAIT_TIMER@
 @CLAIM_STARTUP@
 @RELEASE_CLAIM@
  int startup_count() const {return startup_tasks.count();}
+@NOTE_GUID@
+@FINISH_STARTUP@
+@HAS_OTHER@
+@HAS_PENDING@
+@SESSION_COUNT@
 @RELEASE_HOLDS@
 @RETAIN_HOLDS@
 @MONITOR_REPLAY@
@@ -188,29 +229,57 @@ struct rtsp_server_t {
  void set_pending_vulkan_hdr_layer_stream(bool value){_session_state->vulkan_hdr_layer_pending_stream=value;}
  bool pending_hdr_active(){return false;}
  void shutdown_socket(socket_t &){}
- void insert(std::shared_ptr<stream::session_t> session,const std::string &,bool){_session_state->sessions.insert(std::move(session));}
- void finish_startup(std::optional<std::array<std::uint8_t,16>>){std::lock_guard lock(nvhttp::lifecycle);stream::session::finalize_shared_runtime_if_idle("startup");}
+@INSERT_SESSION@
+@STARTUP_FINISHED@
 @POST@
 @RUN_STARTUP@
 @EXPIRE_LOCKED@
 @NOTIFY_EXPIRED@
 @EXPIRE@
 @CLEAR@
+@SESSION_RAISE@
 };
 rtsp_server_t server;
+@STILL_RUNNING@
 @ANNOUNCE@
-namespace rtsp_stream {void terminate_sessions(bool p){server.clear(true,p);}bool has_pending_launch_or_startup(){return !server._launch_sessions.empty()||server.startup_count()>0;}int session_count_no_cleanup(){return server._session_state->sessions.size();}}
+namespace rtsp_stream {void terminate_sessions(bool p){server.clear(true,p);}bool has_pending_launch_or_startup(){return server.has_pending_launch_or_startup();}bool has_other_pending_launch_or_startup(std::uint32_t id){return server.has_other_pending_launch_or_startup(id);}int session_count_no_cleanup(){return server._session_state->sessions.size();}}
+namespace rtsp_stream {
+auto get_sessions_snapshot() {
+  auto lock=server._session_state.lock();
+  const auto &sessions=server._session_state->sessions;
+  return std::vector<std::shared_ptr<stream::session_t>>{sessions.begin(),sessions.end()};
+}
+}
+namespace proc {
+@INITIAL_PAUSE@
+}
 // The non-WEBRTC branch of the unchanged real close body still executes map
 // removal, teardown publication, history and capture-finalizer ordering.
 namespace webrtc_stream {
 std::mutex session_mutex;std::atomic_int active_sessions=0,teardown_sessions=0;std::atomic_bool rtsp_sessions_active=false;
 bool has_active_or_pending_sessions(){return active_sessions!=0;}
+bool has_teardown_in_progress(){return teardown_sessions!=0;}
 std::condition_variable local_answer_cv;
 std::map<std::string,int> sessions;
 void reset_session_input(std::string_view){}
 namespace host_stats {void webrtc_session_ended(){}}
 namespace session_history {void end_session(std::string){peer_pause.wait();}}
-bool stop_webrtc_capture_if_idle_with_lifecycle_lock(std::unique_lock<std::mutex> &,bool *reserved) {if(*reserved){--teardown_sessions;--running;*reserved=false;}return stream::session::finalize_shared_runtime_if_idle("webrtc_close");}
+std::function<void()> during_capture_join;
+void release_webrtc_teardown_reservation(bool *reserved) {
+  if(reserved && std::exchange(*reserved,false)) --teardown_sessions;
+}
+bool stop_webrtc_capture_if_idle_with_lifecycle_lock(std::unique_lock<std::mutex> &lock,bool *teardown_reserved) {
+  bool capture_teardown_reserved=true;
+  ++teardown_sessions;
+  struct {std::optional<std::array<std::uint8_t,16>> virtual_display_guid_bytes;} teardown;
+  if(during_capture_join) {
+    lock.unlock();std::exchange(during_capture_join,{})();lock.lock();
+  }
+@WEBRTC_IDLE_FINALIZE@
+  check(!capture_teardown_reserved,"idle finalizer released capture teardown reservation");
+  if(finalized_shared_runtime) config::maybe_apply_deferred();
+  return finalized_shared_runtime;
+}
 @CLOSE_WEBRTC@
 void shutdown_all_sessions(){std::vector<std::string> ids;{std::lock_guard lock(session_mutex);for(auto &[id,s]:sessions){(void)s;ids.push_back(id);}}for(auto &id:ids)close_session(id);}
 }
@@ -225,7 +294,7 @@ void reset() {
  physical=false;terminal_entered=false;late_ordinary=false;armed=true;running=0;finalizer_calls=0;config_applies=0;
  audio::ac3_encoder=true;audio::eac3_encoder=true;config::audio={};stream::session::allocated_audio={};response_status=0;response_audio_codec.clear();
  join_pause.reset(false);expiry_pause.reset(false);parser_pause.reset(false);peer_pause.reset(false);
- server._session_state->sessions.clear();server._launch_sessions.clear();server.startup_pool.queue.clear();server.io_context.queue.clear();
+ server.raised_timer.cancel();server._session_state->sessions.clear();server._launch_sessions.clear();server.startup_pool.queue.clear();server.io_context.queue.clear();proc::proc.rtsp_pause=proc::rtsp_pause_e::ready;
  topology.shutdown(true);topology.set_runtime_callbacks({});
 }
 void terminal(){nvhttp::terminate_all_streams_from_host([]{return true;});}
@@ -243,14 +312,14 @@ int main() {
  check(copied->audio_codec_offered=="EAC3","actual startup clone preserves the codec offer");
  reset();running=1;join_pause.reset(true);server._session_state->sessions.insert(std::make_shared<stream::session_t>());
  blocked_cleanup(join_pause,"actual natural clear drains removed owner before recovery",[]{server.clear(false);});
- reset();expiry_pause.reset(true);auto session=std::make_shared<launch_session_t>();server._launch_sessions.emplace_back(rtsp_server_t::launch_session_entry_t{session,std::chrono::steady_clock::now()-1s});
+ reset();expiry_pause.reset(true);auto session=std::make_shared<launch_session_t>();server._launch_sessions.entries().push_back(rtsp_server_t::pending_launches_t::entry_t{session,std::chrono::steady_clock::now()-1s});
  blocked_cleanup(expiry_pause,"actual expiry extraction/notification finishes before recovery",[]{server.arm_launch_timer();});
  check(config_applies==1,"expiry notification executes once");
- reset();server._launch_sessions.emplace_back(rtsp_server_t::launch_session_entry_t{session,std::chrono::steady_clock::now()+1s});terminal();
+ reset();server._launch_sessions.entries().push_back(rtsp_server_t::pending_launches_t::entry_t{session,std::chrono::steady_clock::now()+1s});terminal();
  check(config_applies==1 && server._launch_sessions.empty(),"actual terminal cancel releases pending Remote Input owner");
- reset();running=1;peer_pause.reset(true);webrtc_stream::sessions.emplace("old",0);webrtc_stream::active_sessions=1;
+ reset();peer_pause.reset(true);webrtc_stream::sessions.emplace("old",0);webrtc_stream::active_sessions=1;
  blocked_cleanup(peer_pause,"actual WebRTC removed close drains history/capture tail",[]{webrtc_stream::close_session("old");});
- reset();parser_pause.reset(true);server._launch_sessions.emplace_back(rtsp_server_t::launch_session_entry_t{session,std::chrono::steady_clock::now()+1s});
+ reset();parser_pause.reset(true);server._launch_sessions.entries().push_back(rtsp_server_t::pending_launches_t::entry_t{session,std::chrono::steady_clock::now()+1s});
  std::string payload;
  for(auto key:{"x-nv-audio.surround.numChannels","x-nv-audio.surround.channelMask","x-nv-audio.surround.AudioQuality","x-nv-video[0].packetSize","x-nv-video[0].clientViewportHt","x-nv-video[0].clientViewportWd","x-nv-video[0].maxFPS","x-nv-vqos[0].bw.maximumBitrateKbps","x-nv-video[0].videoEncoderSlicesPerFrame","x-nv-video[0].maxNumReferenceFrames"}) payload+="a="+std::string(key)+":2\n";
  auto request=std::make_shared<Request>();request->payload=payload.data();request->payloadLength=payload.size();
@@ -259,7 +328,7 @@ int main() {
  parser_pause.reset(false);
  // Target ANNOUNCE also has an early identity/claim check. Keep a real pending
  // identity across a bounded failed terminal drain to isolate the ticket fence.
- reset();parser_pause.reset(true);session=std::make_shared<launch_session_t>();server._launch_sessions.emplace_back(rtsp_server_t::launch_session_entry_t{session,std::chrono::steady_clock::now()+1s});
+ reset();parser_pause.reset(true);session=std::make_shared<launch_session_t>();server._launch_sessions.entries().push_back(rtsp_server_t::pending_launches_t::entry_t{session,std::chrono::steady_clock::now()+1s});
  std::promise<void> entered,release;auto entered_future=entered.get_future();auto released=release.get_future();
  auto inflight=std::async(std::launch::async,[&]{host_stream_control::activity_guard_t activity;entered.set_value();released.wait();});entered_future.wait();
  request=std::make_shared<Request>();request->payload=payload.data();request->payloadLength=payload.size();
@@ -275,7 +344,7 @@ int main() {
  pending->audio_context_guard=std::shared_ptr<void>(new int(1),[&](void *p){late_resource=physical;delete static_cast<int*>(p);});
  std::weak_ptr<void> resource=pending->audio_context_guard;
  pending->display_power_guard=pending->audio_context_guard;
- server._launch_sessions.emplace_back(rtsp_server_t::launch_session_entry_t{pending,std::chrono::steady_clock::now()+1s});
+ server._launch_sessions.entries().push_back(rtsp_server_t::pending_launches_t::entry_t{pending,std::chrono::steady_clock::now()+1s});
  auto queued_request=std::make_shared<Request>();queued_request->payload=payload.data();queued_request->payloadLength=payload.size();
  check(cmd_announce(&server,std::make_shared<socket_t>(),pending,std::move(queued_request)),"actual ANNOUNCE queues metadata with pending resource owner");
  terminal();check(resource.expired(),"pending socket/queued aliases release runtime holds before recovery");
@@ -283,7 +352,7 @@ int main() {
  // Control: a legitimate worker transfers its holds to active capture; map
  // retirement must not release that active owner before the capture join.
  reset();pending=std::make_shared<launch_session_t>();pending->audio_context_guard=std::make_shared<int>(1);resource=pending->audio_context_guard;
- server._launch_sessions.emplace_back(rtsp_server_t::launch_session_entry_t{pending,std::chrono::steady_clock::now()+1s});
+ server._launch_sessions.entries().push_back(rtsp_server_t::pending_launches_t::entry_t{pending,std::chrono::steady_clock::now()+1s});
  auto valid_request=std::make_shared<Request>();valid_request->payload=payload.data();valid_request->payloadLength=payload.size();
  check(cmd_announce(&server,std::make_shared<socket_t>(),pending,std::move(valid_request)),"fresh ANNOUNCE is accepted");server.startup_pool.run();check(running==1 && !resource.expired(),"active capture retains admitted resource handoff");terminal();check(resource.expired(),"terminal joins active resource handoff before recovery");server.io_context.run();
  // The actual ANNOUNCE worker must publish on the registry object, so later
@@ -293,7 +362,7 @@ int main() {
  published_monitor->role=remote_session::role_e::monitor;
  published_monitor->client_uuid="workstation";
  published_monitor->role_generation=42;
- server._launch_sessions.emplace_back(rtsp_server_t::launch_session_entry_t{published_monitor,std::chrono::steady_clock::now()+1s});
+ server._launch_sessions.entries().push_back(rtsp_server_t::pending_launches_t::entry_t{published_monitor,std::chrono::steady_clock::now()+1s});
  {
    std::lock_guard lock(nvhttp::lifecycle);
    check(server.has_pending_monitor_launch("workstation",42),"reserved monitor can replay its pending launch");
@@ -316,12 +385,15 @@ int main() {
  // Exercise the real full startup worker and vector-registry retirement.
  for(int failure : {-1,stream::session::START_PACING_REJECTED,99}) {
    reset();auto failed=std::make_shared<launch_session_t>();failed->role=remote_session::role_e::monitor;
+   auto rejected_qualification=std::make_shared<qualification_probe_t>();
+   failed->capture_qualification=rejected_qualification;
    failed->audio_context_guard=std::make_shared<int>(1);std::weak_ptr<void> hold=failed->audio_context_guard;
-   server._launch_sessions.emplace_back(rtsp_server_t::launch_session_entry_t{failed,std::chrono::steady_clock::now()+1s});
+   server._launch_sessions.entries().push_back(rtsp_server_t::pending_launches_t::entry_t{failed,std::chrono::steady_clock::now()+1s});
    auto request=std::make_shared<Request>();request->payload=payload.data();request->payloadLength=payload.size();
    stream::session::start_result=failure;stream::session::start_exception=failure==99;
    check(cmd_announce(&server,std::make_shared<socket_t>(),failed,std::move(request)),"failed monitor ANNOUNCE queued");
    server.startup_pool.run();
+   check(!failed->capture_qualification && rejected_qualification->cancellations==1,"failed admitted startup claims and cancels its layout qualification once");
    if(failure==99)check(server._launch_sessions.size()==1 && monitor_lost==0,"unknown partial startup retains monitor identity");
    else check(server._launch_sessions.empty() && monitor_lost==1 && hold.expired(),"known pre-control failure retires exact pending monitor and holds");
    server.io_context.run();
@@ -333,8 +405,8 @@ int main() {
  for(bool peer : {false,true}) {
    reset();server._session_state->vulkan_hdr_layer_pending_stream=true;
    auto failed=std::make_shared<launch_session_t>();failed->role=remote_session::role_e::monitor;
-   server._launch_sessions.emplace_back(rtsp_server_t::launch_session_entry_t{failed,std::chrono::steady_clock::now()+1s});
-   if(peer){auto other=std::make_shared<launch_session_t>();other->id=2;server._launch_sessions.emplace_back(rtsp_server_t::launch_session_entry_t{other,std::chrono::steady_clock::now()+1s});}
+   server._launch_sessions.entries().push_back(rtsp_server_t::pending_launches_t::entry_t{failed,std::chrono::steady_clock::now()+1s});
+   if(peer){auto other=std::make_shared<launch_session_t>();other->id=2;server._launch_sessions.entries().push_back(rtsp_server_t::pending_launches_t::entry_t{other,std::chrono::steady_clock::now()+1s});}
    {std::lock_guard lock(nvhttp::lifecycle);server.retire_failed_monitor_start_locked(failed);}
    check(server._session_state->vulkan_hdr_layer_pending_stream==peer,"failed monitor clears final pending HDR flag while preserving peer pending state");
  }
@@ -347,15 +419,15 @@ int main() {
    if(mismatch==2)++stale->role_generation;
    if(mismatch==3)owner->monitor_stream_published=true;
    if(mismatch==4)owner->role=remote_session::role_e::input;
-   server._launch_sessions.emplace_back(rtsp_server_t::launch_session_entry_t{owner,std::chrono::steady_clock::now()+1s});
+   server._launch_sessions.entries().push_back(rtsp_server_t::pending_launches_t::entry_t{owner,std::chrono::steady_clock::now()+1s});
    {std::lock_guard lock(nvhttp::lifecycle);server.retire_failed_monitor_start_locked(stale);}
    check(server._launch_sessions.size()==1 && monitor_lost==0,"stale or published monitor retirement preserves current registry owner");
  }
  // The real parser may lower, but never raise, a client packet size. Invalid
  // overrides are ignored rather than changing an otherwise valid request.
- for(const auto [override_size,expected]:std::array<std::pair<int,int>,5>{{{0,1200},{800,800},{1600,1200},{100,1200},{65536,1200}}}) {
+ for(const auto &[override_size,expected]:std::array<std::pair<int,int>,5>{{{0,1200},{800,800},{1600,1200},{100,1200},{65536,1200}}}) {
    reset();config::stream.packetsize=override_size;pending=std::make_shared<launch_session_t>();
-   server._launch_sessions.emplace_back(rtsp_server_t::launch_session_entry_t{pending,std::chrono::steady_clock::now()+1s});
+   server._launch_sessions.entries().push_back(rtsp_server_t::pending_launches_t::entry_t{pending,std::chrono::steady_clock::now()+1s});
    auto packet_payload=payload;packet_payload.replace(packet_payload.find("packetSize:2"),12,"packetSize:1200");
    auto packet_request=std::make_shared<Request>();packet_request->payload=packet_payload.data();packet_request->payloadLength=packet_payload.size();
    check(cmd_announce(&server,std::make_shared<socket_t>(),pending,std::move(packet_request)),"packet override ANNOUNCE is accepted");
@@ -367,7 +439,7 @@ int main() {
  // socket aliases remain alive, so they cannot hide an owner from terminal.
  for(int removal=0;removal<3;++removal) {
    reset();pending=std::make_shared<launch_session_t>();pending->audio_context_guard=std::make_shared<int>(1);resource=pending->audio_context_guard;
-   server._launch_sessions.emplace_back(rtsp_server_t::launch_session_entry_t{pending,std::chrono::steady_clock::now()+1s});
+   server._launch_sessions.entries().push_back(rtsp_server_t::pending_launches_t::entry_t{pending,std::chrono::steady_clock::now()+1s});
    if(removal==0)server.session_clear(1);
    else if(removal==1)server.disconnect_client("one",false,{});
    else server.disconnect_remote_role("one",remote_session::role_e::input,1);
@@ -405,7 +477,7 @@ int main() {
    reset();audio::ac3_encoder=test.encoder;audio::eac3_encoder=test.encoder;config::audio.high_quality_audio=test.quality;
    pending=std::make_shared<launch_session_t>();pending->audio_codec_offered=test.offered;
    pending->audio_context_guard=std::make_shared<int>(1);resource=pending->audio_context_guard;
-   server._launch_sessions.emplace_back(rtsp_server_t::launch_session_entry_t{pending,std::chrono::steady_clock::now()+1s});
+   server._launch_sessions.entries().push_back(rtsp_server_t::pending_launches_t::entry_t{pending,std::chrono::steady_clock::now()+1s});
    auto audio_payload=payload;const auto channels=audio_payload.find("numChannels:2");audio_payload.replace(channels,13,"numChannels:"+std::to_string(test.channels));
    if(*test.accepted)audio_payload+="a=x-ss-audio-codec-accept:"+std::string(test.accepted)+"\n";
    auto audio_request=std::make_shared<Request>();audio_request->payload=audio_payload.data();audio_request->payloadLength=audio_payload.size();
@@ -423,6 +495,279 @@ int main() {
    } else check(running==0 && server.startup_pool.queue.empty(),"rejected negotiation never queues capture");
    terminal();check(resource.expired() && running==0 && !late_ordinary,"terminal drains negotiated or rejected session resources before recovery");
  }
+ // Two sessions stopped before their control streams attached keep their
+ // renewed launches until clear() has joined the whole batch. Whether the
+ // RTSP loop ends the broadcast or reaps stopped sessions, the last join must
+ // pause the app unless a launch for the next broadcast is pending, and that
+ // launch must survive the batch's launches being cleared.
+ for(const bool broadcast:{true,false}) for(const bool next_launch:{false,true}) {
+   reset();app_pauses=0;const auto now=std::chrono::steady_clock::now();
+   const auto queue=[&](std::uint32_t id){auto launch=std::make_shared<launch_session_t>();launch->id=id;launch->unique_id="launch-"+std::to_string(id);launch->rtsp_source_address="10.0.0."+std::to_string(id);
+     return server._launch_sessions.add(launch,now,10s,8)==rtsp_server_t::pending_launches_t::add_result_e::added;};
+   bool queued=true;
+   for(const std::uint32_t id:{11u,12u}) {queued=queue(id)&&queued;auto stopped=std::make_shared<stream::session_t>();stopped->launch_session_id=id;server._session_state->sessions.insert(stopped);++running;}
+   if(next_launch) queued=queue(13)&&queued;
+   const auto clear=rtsp_stream::pending_policy::rtsp_loop_clear(broadcast);
+   server.clear(clear.all_sessions,clear.preserve_pending_launches);
+   const int pauses=app_pauses;
+   server.io_context.run();
+   const bool launches_left=next_launch ? server._launch_sessions.size()==1 && server._launch_sessions.contains_live(13,"launch-13",now) : server._launch_sessions.empty();
+   const std::string name=std::string("actual ")+(broadcast?"broadcast shutdown":"stopped-session reap")+" of two sessions without control "+
+     (next_launch?"defers pause to the next launch and keeps it":"pauses the app once and clears both launches");
+   check(queued && running==0 && pauses==(next_launch?0:1) && launches_left,name.c_str());
+ }
+ // A stopped-session reap can join one session without control and post its
+ // launch's session_clear(), and a second clear() can join the last session
+ // before that callback runs: a broadcast shutdown, or a reap of a session that
+ // stopped later. The first launch still belongs to a departed session, so the
+ // last join must pause the app unless a launch for the next broadcast is
+ // pending, and that launch must survive both delayed clears.
+ for(const bool broadcast:{true,false}) for(const bool next_launch:{false,true}) {
+   reset();app_pauses=0;const auto now=std::chrono::steady_clock::now();
+   const auto queue=[&](std::uint32_t id){auto launch=std::make_shared<launch_session_t>();launch->id=id;launch->unique_id="launch-"+std::to_string(id);launch->rtsp_source_address="10.0.0."+std::to_string(id);
+     return server._launch_sessions.add(launch,now,10s,8)==rtsp_server_t::pending_launches_t::add_result_e::added;};
+   bool queued=queue(21)&&queue(22);
+   auto first=std::make_shared<stream::session_t>();first->launch_session_id=21;server._session_state->sessions.insert(first);++running;
+   auto second=std::make_shared<stream::session_t>();second->launch_session_id=22;second->state=stream::session::state_e::RUNNING;server._session_state->sessions.insert(second);++running;
+   if(next_launch) queued=queue(23)&&queued;
+   server.clear(false);
+   const bool first_cleanup_delayed=!server._launch_sessions.contains_live(21,"launch-21",now) && !server.io_context.queue.empty();
+   if(!broadcast) second->state=stream::session::state_e::STOPPING;
+   const auto clear=rtsp_stream::pending_policy::rtsp_loop_clear(broadcast);
+   server.clear(clear.all_sessions,clear.preserve_pending_launches);
+   const int pauses=app_pauses;
+   server.io_context.run();
+   const bool launches_left=next_launch ? server._launch_sessions.size()==1 && server._launch_sessions.contains_live(23,"launch-23",now) : server._launch_sessions.empty();
+   const std::string name=std::string("actual stopped-session reap then ")+(broadcast?"broadcast shutdown":"second reap")+" with delayed launch clears "+
+     (next_launch?"defers pause to the next launch and keeps it":"pauses the app once and clears both launches");
+   check(queued && first_cleanup_delayed && running==0 && pauses==(next_launch?0:1) && launches_left,name.c_str());
+ }
+ // A plaintext retry from the same source can win the lifecycle gate before
+ // a stopped-before-control session's posted session_clear() runs. Admission
+ // must not see that launch as a duplicate source, and an unrelated launch
+ // must survive.
+ for(const bool broadcast:{false,true}) {
+   reset();const auto now=std::chrono::steady_clock::now();
+   const auto launch=[&](std::uint32_t id,const std::string &source){auto l=std::make_shared<launch_session_t>();l->id=id;l->unique_id="launch-"+std::to_string(id);l->rtsp_source_address=source;return l;};
+   bool queued=server._launch_sessions.add(launch(31,"10.0.0.31"),now,10s,8)==rtsp_server_t::pending_launches_t::add_result_e::added;
+   queued=server._launch_sessions.add(launch(32,"10.0.0.32"),now,10s,8)==rtsp_server_t::pending_launches_t::add_result_e::added&&queued;
+   auto stopped=std::make_shared<stream::session_t>();stopped->launch_session_id=31;server._session_state->sessions.insert(stopped);++running;
+   const auto clear=rtsp_stream::pending_policy::rtsp_loop_clear(broadcast);
+   server.clear(clear.all_sessions,clear.preserve_pending_launches);
+   const bool cleanup_held=!server._launch_sessions.contains_live(31,"launch-31",now)&&!server.io_context.queue.empty();
+   const bool admitted=server.session_raise(launch(33,"10.0.0.31"));
+   const bool retired=!server._launch_sessions.contains_live(31,"launch-31",now)&&
+     server._launch_sessions.contains_live(33,"launch-33",now)&&server._launch_sessions.contains_live(32,"launch-32",now);
+   server.io_context.run();
+   const bool after=server._launch_sessions.size()==2&&server._launch_sessions.contains_live(33,"launch-33",now)&&
+     server._launch_sessions.contains_live(32,"launch-32",now);
+   check(queued&&cleanup_held&&admitted&&retired&&after,
+         broadcast?"actual broadcast shutdown: same-source retry is admitted while the stopped launch's cleanup is held":
+                   "actual stopped-session reap: same-source retry is admitted while the stopped launch's cleanup is held");
+ }
+ // A broadcast shutdown preserves a distinct pending launch, so the last join
+ // defers the pause to it. If that launch then expires without a stream, the
+ // pause must still run; if its stream starts, it must stay deferred.
+ for(const bool abandoned:{true,false}) {
+   reset();app_pauses=0;const auto now=std::chrono::steady_clock::now();
+   const auto launch=[&](std::uint32_t id){auto l=std::make_shared<launch_session_t>();l->id=id;l->unique_id="launch-"+std::to_string(id);l->rtsp_source_address="10.0.0."+std::to_string(id);return l;};
+   bool queued=server._launch_sessions.add(launch(41),now,10s,8)==rtsp_server_t::pending_launches_t::add_result_e::added;
+   queued=server._launch_sessions.add(launch(42),now,10s,8)==rtsp_server_t::pending_launches_t::add_result_e::added&&queued;
+   auto old_session=std::make_shared<stream::session_t>();old_session->launch_session_id=41;server._session_state->sessions.insert(old_session);++running;
+   const auto clear=rtsp_stream::pending_policy::rtsp_loop_clear(true);
+   server.clear(clear.all_sessions,clear.preserve_pending_launches);
+   server.io_context.run();
+   const bool deferred=app_pauses==0&&(proc::proc.rtsp_pause==proc::rtsp_pause_e::deferred)&&server._launch_sessions.size()==1&&
+     server._launch_sessions.contains_live(42,"launch-42",now);
+   if(abandoned) {
+     for(auto &entry:server._launch_sessions.entries()) entry.expires_at=now-1s;
+     server.arm_launch_timer();
+     check(queued&&deferred&&app_pauses==1&&!(proc::proc.rtsp_pause==proc::rtsp_pause_e::deferred)&&server._launch_sessions.empty(),
+           "actual broadcast shutdown then expiry of the preserved launch without a stream pauses the app once");
+   } else {
+     auto next=std::make_shared<stream::session_t>();next->launch_session_id=42;next->state=stream::session::state_e::RUNNING;
+     server._session_state->sessions.insert(next);++running;
+     server.session_clear(42);server.io_context.run();
+     check(queued&&deferred&&app_pauses==0&&server._launch_sessions.empty(),
+           "actual broadcast shutdown keeps the pause deferred once the preserved launch's stream starts");
+   }
+ }
+ // Suspend expiry during ANNOUNCE. Reject its rearm in a closed epoch,
+ // then let a timer callback expire the launch after authorization changes.
+ {
+   reset();
+   auto launch=std::make_shared<launch_session_t>();launch->id=71;launch->unique_id="slow";
+   const auto now=std::chrono::steady_clock::now();
+   server._launch_sessions.add(launch,now,10s,8);
+   check(server.claim_launch_startup(71,"slow"),"claim slow launch");
+   server.arm_launch_timer();
+   check(!server.raised_timer.callback,"running startup has no expiry timer");
+   server.finish_launch_startup(71,"slow",false);
+   bool first=true;
+   host_stream_control::terminate([&] {
+     if(std::exchange(first,false)) return true;
+     server.io_context.run();
+     return false;
+   },[]{});
+   check(bool(server.raised_timer.callback),"closed admission schedules launch expiry retry");
+   server._launch_sessions.entries().front().expires_at=now-1s;
+   server.raised_timer.fire();
+   check(server._launch_sessions.empty()&&!server.raised_timer.callback,"reopened admission expires launch without incoming traffic");
+ }
+ // The last join can leave the app running for a pending launch. Every path
+ // that drops that launch without a stream must run the deferred pause, once
+ // no startup worker is left, and a remaining launch must keep it deferred.
+ for(int path=0;path<5;++path) for(const bool peer:{false,true}) {
+   if(path==2&&peer) continue; // Canceling drops every pending launch.
+   reset();app_pauses=0;const auto now=std::chrono::steady_clock::now();
+   const auto launch=[&](std::uint32_t id,const std::string &client){auto l=std::make_shared<launch_session_t>();l->id=id;l->unique_id="launch-"+std::to_string(id);l->client_uuid=client;l->rtsp_source_address="10.0.0."+std::to_string(id);return l;};
+   auto kept=launch(51,"gone");if(path==3)kept->role=remote_session::role_e::monitor;
+   bool queued=server._launch_sessions.add(launch(50,"old"),now,10s,8)==rtsp_server_t::pending_launches_t::add_result_e::added;
+   queued=server._launch_sessions.add(kept,now,10s,8)==rtsp_server_t::pending_launches_t::add_result_e::added&&queued;
+   if(peer) queued=server._launch_sessions.add(launch(52,"peer"),now,10s,8)==rtsp_server_t::pending_launches_t::add_result_e::added&&queued;
+   auto old_session=std::make_shared<stream::session_t>();old_session->launch_session_id=50;server._session_state->sessions.insert(old_session);++running;
+   const auto clear=rtsp_stream::pending_policy::rtsp_loop_clear(true);
+   server.clear(clear.all_sessions,clear.preserve_pending_launches);
+   server.io_context.run();
+   const bool deferred=app_pauses==0&&(proc::proc.rtsp_pause==proc::rtsp_pause_e::deferred);
+   bool held_for_worker=true;
+   const auto announce_kept=[&]{auto r=std::make_shared<Request>();r->payload=payload.data();r->payloadLength=payload.size();return cmd_announce(&server,std::make_shared<socket_t>(),kept,std::move(r));};
+   if(path==0) server.disconnect_client("gone",false,{});
+   else if(path==1) server.disconnect_remote_role("gone",remote_session::role_e::input,1);
+   else if(path==2) terminal();
+   else if(path==3) {stream::session::start_result=-1;queued=announce_kept()&&queued;server.startup_pool.run();}
+   else {queued=announce_kept()&&queued;server.session_clear(51);held_for_worker=app_pauses==0&&(proc::proc.rtsp_pause==proc::rtsp_pause_e::deferred);server.startup_pool.run();}
+   server.io_context.run();
+   const std::array<const char *,5> names{"client disconnect","role disconnect","launch cancel","failed monitor start","launch cleared under a queued startup"};
+   const std::string name=path==2?"terminal consumes deferred pause without firing pause hooks":std::string("actual ")+names[path]+(peer?" keeps the pause deferred for the remaining launch":" runs the deferred pause once");
+   check(queued&&deferred&&held_for_worker&&app_pauses==((peer||path==2)?0:1)&&(proc::proc.rtsp_pause==proc::rtsp_pause_e::deferred)==peer,name.c_str());
+ }
+ // A stream that starts takes the app over, so a teardown that has removed it
+ // from the session set but not joined it yet must not run the old pause too.
+ {
+   reset();app_pauses=0;const auto now=std::chrono::steady_clock::now();
+   auto next=std::make_shared<launch_session_t>();next->id=61;next->unique_id="launch-61";next->rtsp_source_address="10.0.0.61";
+   const bool queued=server._launch_sessions.add(next,now,10s,8)==rtsp_server_t::pending_launches_t::add_result_e::added;
+   proc::proc.rtsp_pause=proc::rtsp_pause_e::deferred;
+   auto r=std::make_shared<Request>();r->payload=payload.data();r->payloadLength=payload.size();
+   const bool announced=cmd_announce(&server,std::make_shared<socket_t>(),next,std::move(r));
+   server.startup_pool.run();server.io_context.run();
+   const bool handed_off=running==1&&!(proc::proc.rtsp_pause==proc::rtsp_pause_e::deferred);
+   server.session_clear(61);
+   auto departing=std::move(server._session_state->sessions);server._session_state->sessions.clear();
+   {std::lock_guard lock(nvhttp::lifecycle);stream::session::retry_deferred_last_session_pause();}
+   check(queued&&announced&&handed_off&&app_pauses==0,"actual started stream takes over the deferred pause");
+   running=0;server.io_context.run();
+ }
+ for (const bool replace : {false, true}) {
+   reset();app_pauses=0;
+   auto input=std::make_shared<launch_session_t>();
+   input->id=901;input->unique_id="old";input->client_uuid="owner";input->role=remote_session::role_e::input;input->role_generation=3;
+   check(server.session_raise(input),"old input admitted");
+   auto old=std::make_shared<stream::session_t>();old->launch_session_id=900;server._session_state->sessions.insert(old);++running;
+   server.clear(true,true);
+   {
+     std::lock_guard lock(nvhttp::lifecycle);
+     check(server.disconnect_remote_role("owner",remote_session::role_e::input,3,true),"old input removed during replacement");
+     check(app_pauses==0,"pending input removal waits for replacement decision");
+     if(replace) {
+       auto next=std::make_shared<launch_session_t>();next->role=remote_session::role_e::input;next->client_uuid="owner";next->id=902;next->unique_id="new";next->role_generation=4;
+       check(server.session_raise(next),"replacement input admitted");
+     }
+   }
+   server.io_context.run();
+   check(app_pauses==(replace?0:1),"deferred pause follows input replacement outcome");
+ }
+ {
+   reset();app_pauses=0;
+   auto next=std::make_shared<launch_session_t>();next->id=99;next->unique_id="launch-99";server.session_raise(next);
+   proc::proc.rtsp_pause=proc::rtsp_pause_e::deferred;
+   auto r=std::make_shared<Request>();r->payload=payload.data();r->payloadLength=payload.size();
+   check(cmd_announce(&server,std::make_shared<socket_t>(),next,std::move(r)),"worker queued before launch removal");
+   server.session_clear(99);
+   bool first=true;
+   host_stream_control::terminate([&]{return std::exchange(first,false);},[]{});
+   server.startup_pool.run();server.io_context.run();
+   check(app_pauses==1&&proc::proc.rtsp_pause==proc::rtsp_pause_e::ready&&!server.raised_timer.callback,
+         "aborted end-stream recovers deferred pause with an empty registry");
+ }
+ {
+   reset();app_pauses=0;
+   auto next=std::make_shared<launch_session_t>();next->id=109;next->unique_id="launch-109";server.session_raise(next);
+   auto old=std::make_shared<stream::session_t>();old->launch_session_id=108;server._session_state->sessions.insert(old);++running;
+   auto r=std::make_shared<Request>();r->payload=payload.data();r->payloadLength=payload.size();
+   check(cmd_announce(&server,std::make_shared<socket_t>(),next,std::move(r)),"worker queued alongside live session");
+   rtsp_stream::terminate_sessions(false);
+   server.startup_pool.run();server.io_context.run();
+   check(app_pauses==0&&proc::proc.rtsp_pause==proc::rtsp_pause_e::terminating,"quit suppresses pause across joins and worker retirement");
+ }
+ {
+   reset();app_pauses=0;
+   auto old=std::make_shared<stream::session_t>();
+   old->launch_session_id=121;old->state=stream::session::state_e::RUNNING;
+   server._session_state->sessions.insert(old);++running;
+   check(proc::initial_rtsp_pause_state()==proc::rtsp_pause_e::ready,"replacement app inherits a still-running transport");
+   auto pending=std::make_shared<launch_session_t>();pending->id=122;pending->unique_id="old-resume";server.session_raise(pending);
+   old->state=stream::session::state_e::STOPPING;
+   join_pause.reset(true);
+   auto reap=std::async(std::launch::async,[]{server.clear(false);});
+   join_pause.reached();
+   {
+     std::lock_guard lifecycle(nvhttp::lifecycle);
+     proc::proc.rtsp_pause=proc::initial_rtsp_pause_state();
+   }
+   join_pause.resume();reap.get();
+   server.session_clear(122);server.io_context.run();
+   check(app_pauses==0&&proc::proc.rtsp_pause==proc::rtsp_pause_e::unstreamed,
+         "a previous session finishing its join cannot pause a newly launched app");
+ }
+ enum class expiry_order {before_close,during_join,after_close};
+ for(const auto order:{expiry_order::before_close,expiry_order::during_join,expiry_order::after_close}) {
+   reset();app_pauses=0;
+   auto old=std::make_shared<stream::session_t>();old->launch_session_id=131;
+   server._session_state->sessions.insert(old);++running;
+   webrtc_stream::sessions.emplace("viewer",0);++webrtc_stream::active_sessions;
+   auto next=std::make_shared<launch_session_t>();next->id=132;next->unique_id="mixed-resume";server.session_raise(next);
+   server.clear(true,true);
+   const auto expire=[&] {
+     server._launch_sessions.entries().front().expires_at=std::chrono::steady_clock::now()-1s;
+     server.arm_launch_timer();
+   };
+   if(order==expiry_order::before_close) {
+     expire();
+     check(app_pauses==0,"remaining WebRTC viewer keeps the app running");
+   } else if(order==expiry_order::during_join) {
+     webrtc_stream::during_capture_join=[&]{
+       expire();
+       check(app_pauses==0,"WebRTC teardown keeps the app running until its join completes");
+     };
+   }
+   webrtc_stream::close_session("viewer");
+   if(order==expiry_order::after_close) {
+     check(app_pauses==0,"remaining RTSP launch keeps the app running");
+     expire();
+   }
+   server.io_context.run();
+   check(app_pauses==1&&proc::proc.rtsp_pause==proc::rtsp_pause_e::ready,"last mixed streaming owner consumes pause once");
+ }
+ reset();app_pauses=0;
+ topology.set_runtime_callbacks({.apply_composed_topology=[](const auto &){return true;},.remove_owned_display=[](const auto&){return true;},.terminate_owned_display=[](const auto &){return true;}});
+ const auto owner=topology.reserve_normal_game_identity("game-client","Game",{});
+ check(topology.managed_client_identity_count()==1,"app owns normal display before mixed teardown");
+ on_pause=[&]{
+   proc::proc.terminate();
+   topology.release_normal_game_identity("game-client",owner.token);
+   check(stream::session::has_shared_runtime_owner(),"deferred termination leaves display removal to the stream finalizer");
+ };
+ auto old=std::make_shared<stream::session_t>();old->launch_session_id=151;server._session_state->sessions.insert(old);++running;
+ webrtc_stream::sessions.emplace("viewer",0);++webrtc_stream::active_sessions;
+ auto next=std::make_shared<launch_session_t>();next->id=152;next->unique_id="mixed";server.session_raise(next);server.io_context.run();
+ server.clear(true,true);
+ webrtc_stream::during_capture_join=[&]{server._launch_sessions.entries().front().expires_at=std::chrono::steady_clock::now()-1s;server.arm_launch_timer();};
+ webrtc_stream::close_session("viewer");server.io_context.run();
+ check(app_pauses==1 && topology.managed_client_identity_count()==0 && !rtsp_stream::has_pending_launch_or_startup(),"termination releases the final normal display owner");
+ check(!armed,"final platform cleanup after mixed termination");
+ on_pause={};
  auto fresh=host_stream_control::start_guard_t(host_stream_control::request_ticket());check(bool(fresh),"fresh starts remain eligible after terminal reopen");
  return failures?1:0;
 }
