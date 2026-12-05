@@ -55,8 +55,8 @@ interface StreamLaunchForm {
 interface PressedMouseButton {
   button: number;
   modifiers: Record<string, boolean>;
-  x: number;
-  y: number;
+  x?: number;
+  y?: number;
 }
 
 interface PressedKey {
@@ -1030,6 +1030,7 @@ async function confirmTerminate(): Promise<void> {
 }
 
 async function disconnect(restartStatusPolling = true): Promise<void> {
+  releaseMouseLock();
   cancelAutoFullscreen();
   releaseForwardedInput();
   stopGamepadCapture();
@@ -1086,6 +1087,39 @@ function modifiers(event: KeyboardEvent | MouseEvent | WheelEvent): Record<strin
   };
 }
 
+const mouseLocked = ref(false);
+
+function releaseMouseLock(): void {
+  if (document.pointerLockElement === streamSurface.value) document.exitPointerLock();
+}
+
+function onMouseLockChange(): void {
+  releaseForwardedInput();
+  mouseLocked.value = document.pointerLockElement === streamSurface.value;
+  if (mouseLocked.value) streamSurface.value?.focus();
+}
+
+function onMouseLockError(): void {
+  mouseLockError.value = t('ui.browser_stream.mouse_lock_denied');
+}
+
+const mouseLockError = ref('');
+
+async function lockMouse(): Promise<void> {
+  const surface = streamSurface.value;
+  if (!inputReady.value || !surface) return;
+  mouseLockError.value = '';
+  if (!surface.requestPointerLock) {
+    mouseLockError.value = t('ui.browser_stream.mouse_lock_unsupported');
+    return;
+  }
+  try {
+    await surface.requestPointerLock();
+  } catch {
+    onMouseLockError();
+  }
+}
+
 function pointerPosition(
   event: PointerEvent | WheelEvent,
   clampOutside = false,
@@ -1116,8 +1150,26 @@ function pointerPosition(
   };
 }
 
+function sendLockedMouseMove(event: MouseEvent): void {
+  if (!inputReady.value || document.pointerLockElement !== streamSurface.value) return;
+  browserSession.sendInput({
+    type: 'mouse_move_relative',
+    dx: event.movementX,
+    dy: event.movementY,
+  });
+}
+
+function preventStreamMouseNavigation(event: MouseEvent): void {
+  if (
+    inputReady.value &&
+    (event.type === 'contextmenu' || event.button === 3 || event.button === 4)
+  ) {
+    event.preventDefault();
+  }
+}
+
 function sendPointerMove(event: PointerEvent): void {
-  if (!inputReady.value) return;
+  if (!inputReady.value || mouseLocked.value) return;
   if (event.pointerType === 'touch' && !touchPointerGestures.has(event.pointerId)) {
     event.preventDefault();
     return;
@@ -1166,6 +1218,17 @@ function sendPointerMove(event: PointerEvent): void {
 
 function sendPointerButton(event: PointerEvent, type: 'mouse_down' | 'mouse_up'): void {
   if (!inputReady.value) return;
+  if (mouseLocked.value) {
+    event.preventDefault();
+    const pressed = { button: event.button, modifiers: modifiers(event) };
+    if (type === 'mouse_down') {
+      pressedMouseButtons.set(event.button, pressed);
+    } else {
+      pressedMouseButtons.delete(event.button);
+    }
+    browserSession.sendInput({ ...pressed, type });
+    return;
+  }
   const surface = streamSurface.value;
   const touchLike = event.pointerType === 'touch' || event.pointerType === 'pen';
   if (touchLike) event.preventDefault();
@@ -1259,7 +1322,7 @@ function sendPointerButton(event: PointerEvent, type: 'mouse_down' | 'mouse_up')
 
 function sendWheel(event: WheelEvent): void {
   if (!inputReady.value) return;
-  const position = pointerPosition(event);
+  const position = mouseLocked.value ? {} : pointerPosition(event);
   if (!position) return;
   event.preventDefault();
   browserSession.sendInput({
@@ -1303,7 +1366,22 @@ function handleFullscreenExitHold(event: KeyboardEvent, type: 'key_down' | 'key_
   return true;
 }
 
+function onMouseLockShortcut(event: KeyboardEvent): void {
+  if (event.code !== 'KeyZ' || !event.ctrlKey || !event.altKey || !event.shiftKey) return;
+  if (!inputReady.value) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+  if (event.type !== 'keydown' || event.repeat) return;
+  releaseForwardedInput();
+  if (mouseLocked.value) releaseMouseLock();
+  else void lockMouse();
+}
+
 function sendKey(event: KeyboardEvent, type: 'key_down' | 'key_up'): void {
+  if (mouseLocked.value && event.code === 'Escape') {
+    releaseMouseLock();
+    return;
+  }
   if (handleFullscreenExitHold(event, type)) return;
   if (!inputReady.value) return;
   event.preventDefault();
@@ -1400,6 +1478,7 @@ function syncGamepadCapture(): void {
 }
 
 function onWindowBlur(): void {
+  releaseMouseLock();
   windowFocused.value = false;
   cancelFullscreenExitHold();
   finishFullscreenExitSwipe();
@@ -1671,7 +1750,16 @@ watch(inputForwarding, (enabled, wasEnabled) => {
   syncGamepadCapture();
 });
 
-watch(inputReady, syncGamepadCapture);
+watch(inputReady, (ready) => {
+  if (!ready) releaseMouseLock();
+  syncGamepadCapture();
+});
+watch(fullscreenActive, (active) => {
+  if (!active) releaseMouseLock();
+});
+watch(streamCollapsed, (collapsed) => {
+  if (collapsed) releaseMouseLock();
+});
 watch(
   () => form.fps,
   () => {
@@ -1685,6 +1773,11 @@ watch(
 watch([form, autoFullscreen], persistForm, { deep: true });
 
 onMounted(() => {
+  document.addEventListener('mousemove', sendLockedMouseMove);
+  window.addEventListener('keydown', onMouseLockShortcut, true);
+  window.addEventListener('keyup', onMouseLockShortcut, true);
+  document.addEventListener('pointerlockchange', onMouseLockChange);
+  document.addEventListener('pointerlockerror', onMouseLockError);
   loadSavedForm();
   standaloneWebApp.value = runningAsStandaloneWebApp();
   void refresh();
@@ -1698,6 +1791,12 @@ onMounted(() => {
   videoEl.value?.addEventListener('webkitendfullscreen', onNativeVideoFullscreenEnd);
 });
 onBeforeUnmount(() => {
+  document.removeEventListener('mousemove', sendLockedMouseMove);
+  window.removeEventListener('keydown', onMouseLockShortcut, true);
+  window.removeEventListener('keyup', onMouseLockShortcut, true);
+  releaseMouseLock();
+  document.removeEventListener('pointerlockchange', onMouseLockChange);
+  document.removeEventListener('pointerlockerror', onMouseLockError);
   stopSessionStatusPolling();
   cancelFullscreenExitHold();
   finishFullscreenExitSwipe();
@@ -1920,6 +2019,10 @@ onBeforeUnmount(() => {
         :aria-label="t('ui.browser_stream.stream_surface')"
         @keydown="sendKey($event, 'key_down')"
         @keyup="sendKey($event, 'key_up')"
+        @mousedown="preventStreamMouseNavigation"
+        @mouseup="preventStreamMouseNavigation"
+        @auxclick="preventStreamMouseNavigation"
+        @contextmenu="preventStreamMouseNavigation"
         @pointerdown="sendPointerButton($event, 'mouse_down')"
         @pointermove="sendPointerMove"
         @pointerup="sendPointerButton($event, 'mouse_up')"
@@ -1941,7 +2044,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div
-          v-if="showFullscreenSwipeExit"
+          v-if="showFullscreenSwipeExit && !mouseLocked"
           class="stream-surface__exit-swipe"
           aria-hidden="true"
           @click.stop
@@ -1957,7 +2060,7 @@ onBeforeUnmount(() => {
           {{ t('ui.browser_stream.exit_fullscreen_swipe_hint') }}
         </div>
         <div
-          v-if="fullscreenActive"
+          v-if="fullscreenActive && !mouseLocked"
           class="stream-surface__exit-fullscreen"
           @click.stop
           @keydown.stop
@@ -1971,6 +2074,13 @@ onBeforeUnmount(() => {
             <input v-model="showPerformanceOverlay" type="checkbox" />
             <span>{{ t('webrtc.show_performance_overlay') }}</span>
           </label>
+          <AppButton
+            :label="t('ui.browser_stream.lock_mouse')"
+            variant="secondary"
+            :disabled="!inputReady"
+            @click="lockMouse"
+          />
+          <span v-if="mouseLockError" role="alert">{{ mouseLockError }}</span>
           <AppButton
             icon="x"
             :label="fullscreenExitControlLabel"
@@ -1993,6 +2103,16 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="stream-stage__actions">
+        <AppButton
+          v-if="isConnected"
+          :label="
+            t(mouseLocked ? 'ui.browser_stream.unlock_mouse' : 'ui.browser_stream.lock_mouse')
+          "
+          variant="secondary"
+          :disabled="!inputReady"
+          @click="mouseLocked ? releaseMouseLock() : lockMouse()"
+        />
+        <span v-if="mouseLockError" role="alert">{{ mouseLockError }}</span>
         <AppButton
           v-if="connectionPending"
           icon="stop"
