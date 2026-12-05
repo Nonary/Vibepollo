@@ -46,7 +46,7 @@ fragments={
 'HAS_OTHER':body(rtsp,'    bool has_other_pending_launch_or_startup(','    '),
 'HAS_PENDING':body(rtsp,'    bool has_pending_launch_or_startup(','    '),
 'SESSION_COUNT':body(rtsp,'    int session_count() {','    '),
-'RETRY_PAUSE':body(rtsp,'    bool retry_deferred_last_session_pause(','    '),
+'RETRY_PAUSE':body(stream,'    bool retry_deferred_last_session_pause(','    '),
 'SESSION_RAISE':body(rtsp,'    bool session_raise(','    '),
 'STILL_RUNNING':body(rtsp,'  static bool session_still_running(','  '),
 'PAUSE_QUERY':stream[stream.index('        const bool rtsp_pending = rtsp_stream::'):stream.index('\n#ifdef _WIN32',stream.index('        const bool rtsp_pending = rtsp_stream::'))],
@@ -67,6 +67,7 @@ fragments={
 'POST':body(rtsp,'    template<class Function>\n    void post(','    '),
 'ANNOUNCE':body(rtsp,'  bool cmd_announce(','  '),
 'SNAPSHOT':body(rtsp,'  std::shared_ptr<launch_session_t> launch_session_t::clone_for_startup() const','  '),
+'WEBRTC_IDLE_TAIL':web[web.index('      // Release the protocol counter before checking'):web.index('      return finalized_shared_runtime;', web.index('      // Release the protocol counter before checking'))],
 'CLOSE_WEBRTC':body(web,'  bool close_session(std::string_view id)','  '),
 'TERMINAL':body(nv,'  void terminate_all_streams_from_host(','  '),
 }

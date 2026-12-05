@@ -3857,14 +3857,12 @@ namespace webrtc_stream {
       }
       webrtc_capture.teardown_cv.notify_all();
 
+      // Release the protocol counter before checking for a deferred pause or
+      // config reload. Keep the cleanup visible through both operations.
+      stream::session::cleanup_reservation_t cleanup_reservation;
+      release_webrtc_teardown_reservation(teardown_reserved);
+      stream::session::retry_deferred_last_session_pause();
       if (finalized_shared_runtime) {
-        // Bridge observability across the protocol-counter release without
-        // making config's activity predicate block this proven-idle apply.
-        stream::session::cleanup_reservation_t cleanup_reservation;
-        // Cleanup is complete. Release the current protocol teardown before
-        // consulting config's comprehensive activity predicate, otherwise the
-        // final owner would indefinitely defer its own pending reload.
-        release_webrtc_teardown_reservation(teardown_reserved);
         config::maybe_apply_deferred();
       }
       return finalized_shared_runtime;
@@ -6022,7 +6020,10 @@ namespace webrtc_stream {
         stream::session::teardown_sessions.load(std::memory_order_acquire) != 0;
       if (last_session &&
           !has_active_or_pending_sessions() &&
-          !rtsp_owns_runtime) {
+          !rtsp_owns_runtime && proc::proc.rtsp_pause != proc::rtsp_pause_e::terminating) {
+        if (proc::proc.rtsp_pause == proc::rtsp_pause_e::deferred) {
+          proc::proc.rtsp_pause = proc::rtsp_pause_e::ready;
+        }
         proc::proc.pause(true);
       }
       // Earlier concurrent closes see the other teardown owner and release

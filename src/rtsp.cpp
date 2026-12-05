@@ -903,7 +903,7 @@ namespace rtsp_stream {
       std::unique_lock<std::mutex> lifecycle_lock(nvhttp::stream_lifecycle_mutex());
       // This worker no longer counts as a pending startup, and it may have been
       // the last thing a deferred pause was waiting on.
-      retry_deferred_last_session_pause();
+      stream::session::retry_deferred_last_session_pause();
       const stream::session::shared_runtime_finalize_context_t finalize_context {
         .virtual_display_guid_bytes = virtual_display_guid_bytes,
       };
@@ -1132,7 +1132,7 @@ namespace rtsp_stream {
         BOOST_LOG(debug) << "Attempted to clear unknown RTSP launch session: "sv << launch_session_id;
       } else if (!pending_launches_remain) {
         set_pending_vulkan_hdr_layer_stream(false);
-        retry_deferred_last_session_pause();
+        stream::session::retry_deferred_last_session_pause();
       }
       if (removed) {
         const stream::session::shared_runtime_finalize_context_t finalize_context {
@@ -1147,27 +1147,6 @@ namespace rtsp_stream {
       asio::post(io_context, [this]() {
         arm_launch_timer();
       });
-    }
-
-    /**
-     * @brief Pause the app if the last session left it running for launches that are gone.
-     *
-     * The last RTSP session's join leaves the app running while another launch
-     * is pending, since that launch's stream takes it over. If every such
-     * launch then expires, fails to start or is cleared without a stream, no
-     * join follows to pause it, so the server does it here. Every path that
-     * removes a pending launch or finishes a startup worker must call this.
-     *
-     * @pre The lifecycle gate is held, which orders this against admission and joins.
-     */
-    bool retry_deferred_last_session_pause() {
-      if (proc::proc.rtsp_pause != proc::rtsp_pause_e::deferred ||
-          session_count() != 0 || has_pending_launch_or_startup()) {
-        return false;
-      }
-      proc::proc.rtsp_pause = proc::rtsp_pause_e::ready;
-      stream::session::pause_after_abandoned_launch();
-      return true;
     }
 
     /**
@@ -1490,7 +1469,7 @@ namespace rtsp_stream {
         stream::session::cleanup_reservation_t cleanup_reservation;
         // After the joins, so a last join here makes the pause decision itself.
         lifecycle_lock.lock();
-        retry_deferred_last_session_pause();
+        stream::session::retry_deferred_last_session_pause();
         std::optional<std::array<std::uint8_t, 16>> guid;
         for (const auto &pending : removed_pending_sessions) {
           note_virtual_display_guid(pending->virtual_display_guid_bytes, guid);
@@ -1590,7 +1569,7 @@ namespace rtsp_stream {
         // A caller retaining lifecycle may replace this role before releasing
         // the gate. The posted timer checks again after that decision.
         if (removed_pending && !lifecycle_lock_held) {
-          retry_deferred_last_session_pause();
+          stream::session::retry_deferred_last_session_pause();
         }
         const stream::session::shared_runtime_finalize_context_t finalize_context {
           .virtual_display_guid_bytes = virtual_display_guid_bytes,
@@ -1696,7 +1675,7 @@ namespace rtsp_stream {
         reconcile_abandoned_monitor(pending);
       }
       if (!expired_sessions.empty() && !pending_launches_remain) {
-        retry_deferred_last_session_pause();
+        stream::session::retry_deferred_last_session_pause();
       }
       for (const auto &owner : pending_policy::expired_remote_input_owners(expired_owners)) {
         nvhttp::notify_remote_input_transport_lost(owner.client_uuid, owner.generation);
@@ -1912,7 +1891,7 @@ namespace rtsp_stream {
       finalize_expired_launch_sessions(expired_guids, pending_launches_remain, expired_owners, expired_sessions);
       // The last queued worker can lose its admission ticket after its entry
       // was removed. Reconcile even when this tick had no launches to expire.
-      if (retry_deferred_last_session_pause()) {
+      if (stream::session::retry_deferred_last_session_pause()) {
         (void) stream::session::finalize_shared_runtime_if_idle("rtsp_abandoned_launch");
       }
     }

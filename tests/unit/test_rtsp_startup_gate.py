@@ -123,6 +123,7 @@ namespace stream {
    if(a)apply.unlock(); if(b)lifecycle.unlock();
  }};
  namespace session {
+ bool retry_deferred_last_session_pause() {return false;}
  @PACING@
  struct cleanup_reservation_t {~cleanup_reservation_t() {}};
  struct shared_runtime_finalize_context_t {
@@ -156,7 +157,6 @@ struct Server {
  bool finished_ok=false, finished_before_insert=false;
  void insert(const auto&,const auto&,bool) {++inserted;}
  void arm_launch_timer() {}
- bool retry_deferred_last_session_pause() {return false;}
  void set_pending_vulkan_hdr_layer_stream(bool active) {pending_hdr=active;}
  // These cases never expire a session. Expiry is covered by the reconnect fixture.
  std::vector<std::array<std::uint8_t,16>> expire_launch_sessions_locked(auto, auto *, auto *) {return {};}

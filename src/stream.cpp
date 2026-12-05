@@ -4182,17 +4182,22 @@ namespace stream {
     }
 #endif
 
-    void pause_after_abandoned_launch() {
-      if (webrtc_stream::has_active_or_pending_sessions() || webrtc_stream::has_teardown_in_progress()) {
-        return;
+    bool retry_deferred_last_session_pause() {
+      if (proc::proc.rtsp_pause != proc::rtsp_pause_e::deferred ||
+          rtsp_stream::has_pending_launch_or_startup() || rtsp_stream::session_count_no_cleanup() != 0 ||
+          running_sessions.load(std::memory_order_acquire) != 0 || teardown_sessions.load(std::memory_order_acquire) != 0 ||
+          webrtc_stream::has_active_or_pending_sessions() || webrtc_stream::has_teardown_in_progress()) {
+        return false;
       }
-      BOOST_LOG(info) << "The launch the app was kept running for ended without starting a stream; pausing the app."sv;
+      proc::proc.rtsp_pause = proc::rtsp_pause_e::ready;
+      BOOST_LOG(info) << "The last pending stream or teardown ended; pausing the app."sv;
       proc::proc.pause(true);
 #if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
       if (proc::proc.current_app_id() > 0) {
         system_tray::update_tray_pausing(proc::proc.get_last_run_app_name());
       }
 #endif
+      return true;
     }
 
     std::uint32_t launch_session_id(const session_t &session) {
@@ -4368,9 +4373,7 @@ namespace stream {
           webrtc_stream::has_active_or_pending_sessions() ||
           webrtc_stream::has_teardown_in_progress();
         if (proc::proc.rtsp_pause == proc::rtsp_pause_e::ready || proc::proc.rtsp_pause == proc::rtsp_pause_e::deferred) {
-          if (webrtc_active) {
-            proc::proc.rtsp_pause = proc::rtsp_pause_e::ready;
-          } else if (rtsp_pending || defer_pause_until_unlock) {
+          if (rtsp_pending || webrtc_active || defer_pause_until_unlock) {
             proc::proc.rtsp_pause = proc::rtsp_pause_e::deferred;
           } else {
             proc::proc.rtsp_pause = proc::rtsp_pause_e::ready;

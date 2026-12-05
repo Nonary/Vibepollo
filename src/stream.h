@@ -145,10 +145,10 @@ namespace stream {
     /**
      * @brief Pause the app once the launch the last session left it running for is gone.
      *
-     * Runs the pause the last session's join deferred to that launch, unless
-     * WebRTC now owns the app. Requires the lifecycle gate.
+     * Requires the lifecycle gate. Returns true when the last RTSP and WebRTC
+     * owners have drained and the deferred pause has been consumed.
      */
-    void pause_after_abandoned_launch();
+    bool retry_deferred_last_session_pause();
     state_e state(session_t &session);
     bool has_running_video(const session_t &session);
     inline bool send(session_t &session, const std::string_view &payload);
