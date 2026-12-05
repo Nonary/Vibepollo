@@ -4367,7 +4367,7 @@ namespace stream {
         const bool webrtc_active =
           webrtc_stream::has_active_or_pending_sessions() ||
           webrtc_stream::has_teardown_in_progress();
-        if (proc::proc.rtsp_pause != proc::rtsp_pause_e::terminating) {
+        if (proc::proc.rtsp_pause == proc::rtsp_pause_e::ready || proc::proc.rtsp_pause == proc::rtsp_pause_e::deferred) {
           if (webrtc_active) {
             proc::proc.rtsp_pause = proc::rtsp_pause_e::ready;
           } else if (rtsp_pending || defer_pause_until_unlock) {
@@ -4375,13 +4375,12 @@ namespace stream {
           } else {
             proc::proc.rtsp_pause = proc::rtsp_pause_e::ready;
             proc::proc.pause(true);
-          }
-        }
-        const bool is_paused = proc::proc.current_app_id() > 0;
-        if (is_paused) {
 #if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
-          system_tray::update_tray_pausing(proc::proc.get_last_run_app_name());
+            if (proc::proc.current_app_id() > 0) {
+              system_tray::update_tray_pausing(proc::proc.get_last_run_app_name());
+            }
 #endif
+          }
         }
 
 #ifdef _WIN32

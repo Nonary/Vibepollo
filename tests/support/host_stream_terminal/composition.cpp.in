@@ -43,7 +43,7 @@ std::atomic_bool physical=false, late_ordinary=false, armed=false, terminal_ente
 std::atomic_int running=0, finalizer_calls=0, config_applies=0, app_pauses=0;
 int failures=0;
 namespace proc {
-enum class rtsp_pause_e {ready,deferred,terminating};
+enum class rtsp_pause_e {unstreamed,ready,deferred,terminating};
 struct Process {rtsp_pause_e rtsp_pause=rtsp_pause_e::ready;void terminate(){rtsp_pause=rtsp_pause_e::terminating;}void pause(bool){++app_pauses;}} proc;
 }
 namespace webrtc_stream {bool has_active_or_pending_sessions();bool has_teardown_in_progress();}
@@ -243,6 +243,16 @@ rtsp_server_t server;
 @STILL_RUNNING@
 @ANNOUNCE@
 namespace rtsp_stream {void terminate_sessions(bool p){server.clear(true,p);}bool has_pending_launch_or_startup(){return server.has_pending_launch_or_startup();}bool has_other_pending_launch_or_startup(std::uint32_t id){return server.has_other_pending_launch_or_startup(id);}int session_count_no_cleanup(){return server._session_state->sessions.size();}}
+namespace rtsp_stream {
+auto get_sessions_snapshot() {
+  auto lock=server._session_state.lock();
+  const auto &sessions=server._session_state->sessions;
+  return std::vector<std::shared_ptr<stream::session_t>>{sessions.begin(),sessions.end()};
+}
+}
+namespace proc {
+@INITIAL_PAUSE@
+}
 // The non-WEBRTC branch of the unchanged real close body still executes map
 // removal, teardown publication, history and capture-finalizer ordering.
 namespace webrtc_stream {
@@ -675,6 +685,26 @@ int main() {
    rtsp_stream::terminate_sessions(false);
    server.startup_pool.run();server.io_context.run();
    check(app_pauses==0&&proc::proc.rtsp_pause==proc::rtsp_pause_e::terminating,"quit suppresses pause across joins and worker retirement");
+ }
+ {
+   reset();app_pauses=0;
+   auto old=std::make_shared<stream::session_t>();
+   old->launch_session_id=121;old->state=stream::session::state_e::RUNNING;
+   server._session_state->sessions.insert(old);++running;
+   check(proc::initial_rtsp_pause_state()==proc::rtsp_pause_e::ready,"replacement app inherits a still-running transport");
+   auto pending=std::make_shared<launch_session_t>();pending->id=122;pending->unique_id="old-resume";server.session_raise(pending);
+   old->state=stream::session::state_e::STOPPING;
+   join_pause.reset(true);
+   auto reap=std::async(std::launch::async,[]{server.clear(false);});
+   join_pause.reached();
+   {
+     std::lock_guard lifecycle(nvhttp::lifecycle);
+     proc::proc.rtsp_pause=proc::initial_rtsp_pause_state();
+   }
+   join_pause.resume();reap.get();
+   server.session_clear(122);server.io_context.run();
+   check(app_pauses==0&&proc::proc.rtsp_pause==proc::rtsp_pause_e::unstreamed,
+         "a previous session finishing its join cannot pause a newly launched app");
  }
  auto fresh=host_stream_control::start_guard_t(host_stream_control::request_ticket());check(bool(fresh),"fresh starts remain eligible after terminal reopen");
  return failures?1:0;

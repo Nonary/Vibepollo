@@ -88,7 +88,7 @@ namespace proc {
   };
 #endif
 
-  enum class rtsp_pause_e { ready, deferred, terminating };
+  enum class rtsp_pause_e { unstreamed, ready, deferred, terminating };
 
   class proc_t {
   public:
@@ -97,7 +97,7 @@ namespace proc {
     proc_t &operator=(proc_t &&other) noexcept;
 
     // Per-application pause obligation, serialized by the stream lifecycle mutex.
-    rtsp_pause_e rtsp_pause = rtsp_pause_e::ready;
+    rtsp_pause_e rtsp_pause = rtsp_pause_e::unstreamed;
     std::string display_name;
     std::string initial_display;
     bool virtual_display = false;

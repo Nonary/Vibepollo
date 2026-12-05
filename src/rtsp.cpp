@@ -1378,7 +1378,7 @@ namespace rtsp_stream {
       const bool has_uuid = !client_uuid.empty();
       [[maybe_unused]] bool vulkan_hdr_layer_active = false;
       // This stream takes the app over, and its own last join decides the pause.
-      if (proc::proc.rtsp_pause == proc::rtsp_pause_e::deferred) {
+      if (proc::proc.rtsp_pause != proc::rtsp_pause_e::terminating) {
         proc::proc.rtsp_pause = proc::rtsp_pause_e::ready;
       }
       {

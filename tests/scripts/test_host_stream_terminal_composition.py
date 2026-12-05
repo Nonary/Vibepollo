@@ -29,6 +29,7 @@ def constants(header, names):
     source=(root/header).read_text()
     return '\n'.join(re.search(r'constexpr int '+name+r'\s*=\s*-?\d+;', source).group() for name in names)
 fragments={
+'INITIAL_PAUSE':body((root/'src/process.cpp').read_text(),'  static rtsp_pause_e initial_rtsp_pause_state()','  '),
 'PACKET_CONSTANTS':constants('src/config.h',('PACKETSIZE_MIN','PACKETSIZE_MAX','PACKETSIZE_SMALL','PACKETSIZE_LARGE')),
 'PACING_RESULT':constants('src/stream.h',('START_PACING_REJECTED',)),
 'CLAIM_STARTUP':body(rtsp,'    bool claim_launch_startup(','    '),
@@ -48,7 +49,7 @@ fragments={
 'RETRY_PAUSE':body(rtsp,'    bool retry_deferred_last_session_pause(','    '),
 'SESSION_RAISE':body(rtsp,'    bool session_raise(','    '),
 'STILL_RUNNING':body(rtsp,'  static bool session_still_running(','  '),
-'PAUSE_QUERY':stream[stream.index('        const bool rtsp_pending = rtsp_stream::'):stream.index('        const bool is_paused',stream.index('        const bool rtsp_pending = rtsp_stream::'))],
+'PAUSE_QUERY':stream[stream.index('        const bool rtsp_pending = rtsp_stream::'):stream.index('\n#ifdef _WIN32',stream.index('        const bool rtsp_pending = rtsp_stream::'))],
 'CANCEL_PENDING':body(rtsp,'    void cancel_pending_launches(','    '),
 'MONITOR_RECONCILIATION':'\n'.join(body(rtsp,signature,'    ') for signature in ('    void reconcile_abandoned_monitor_locked(', '    void retire_failed_monitor_start_locked(', '    void retry_abandoned_monitor(', '    void reconcile_abandoned_monitor(')),
 'ARM_LOCKED':body(rtsp,'    void arm_launch_timer_locked()','    '),
