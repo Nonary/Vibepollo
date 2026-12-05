@@ -285,7 +285,7 @@ namespace video {
   template<class... T> void refresh_displays(int, std::vector<std::string> &names, int &index, T&&...) { names=probe::scenario.starts_with("private-") ? platf::display_names(0) : std::vector<std::string>{"Virtual-1"}; index=0; }
   bool ensure_virtual_display_ready(auto&,int,bool) { return true; }
   void wait_before_display_retry(size_t&) { test_queue->stop(); }
-  auto make_black_display(const config_t&) { return std::shared_ptr<platf::display_t>{}; }
+  auto make_black_display(const config_t&, const std::optional<platf::adapter_id_t>& = {}) { return std::shared_ptr<platf::display_t>{}; }
 }
 namespace platf {
   std::vector<std::string> kms_capture_targets(int, const capture_deadline_t &limits = {}) {
@@ -486,7 +486,7 @@ int main(int argc,char **argv) {
       ++probe::restarts;
     }
   } else {
-    video::captureThread(video::test_queue,display,reinit,video::encoder_t{});
+    video::captureThread(video::test_queue,display,reinit,video::encoder_t{}@@PROBE_ADAPTER_ARG@@);
   }
   video::old_encoder_display.reset();
   std::cout << (probe::sync_mode ? "sync " : "async ") << probe::scenario << ": generations=" << probe::generations << " frames=" << probe::frames
@@ -618,6 +618,7 @@ def main():
         '@@MAKE_ENCODE_DEVICE@@': function(video, '  std::unique_ptr<platf::encode_device_t> make_encode_device(', last=True),
         '@@RESET_DISPLAY@@': function(video, '  void reset_display('),
         '@@PRIVATE_CAPTURE@@': function(video, '  struct private_capture_t {') + ';' if '  struct private_capture_t {' in video else '',
+        '@@PROBE_ADAPTER_ARG@@': ', std::nullopt' if 'make_black_display(capture_config, probe_adapter)' in video else '',
         '@@CAPTURE_THREAD@@': function(video, '  void captureThread('),
         '@@SYNC_RECOVERY@@': sync_recovery,
     }

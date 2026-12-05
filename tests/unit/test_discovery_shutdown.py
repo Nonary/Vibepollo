@@ -49,6 +49,7 @@ namespace mail {
 using LUID = int;
 namespace platf {
   using adapter_id_t = int;
+  struct display_t { int adapter, client_frame_rate; };
   struct adapter_resolution {
     int status = 0;
     std::string description, pnp_id;
@@ -111,7 +112,6 @@ namespace video {
   } first, second, amdvce_experimental, amdvce_ffmpeg;
   constexpr int REF_FRAMES_INVALIDATION = 1;
   const std::vector<encoder_t *> encoders {&first, &second};
-  encoder_t *chosen_encoder = nullptr;
   int active_hevc_mode = 0, active_av1_mode = 0;
   std::atomic_int active_pyrowave_mode {0};
   std::atomic_bool native_amf_probe_retry_allowed {false};
@@ -208,6 +208,10 @@ int main(int argc, char **argv) {
     require(advertised_encoder_capabilities_for_http().probe_complete && validations == 2,
             "a completed cache hit must avoid another probe");
     require(VDISPLAY::requests == VDISPLAY::releases, "temporary display lease must be returned");
+  } else if (scenario == "remote-input") {
+    require(advertised_encoder_capabilities_for_http().probe_complete, "seed a successful probe");
+    const auto source = open_remote_input();
+    require(source && source->adapter == 7, "black source must open on the adapter validated by the probe");
   } else if (scenario.starts_with("route-")) {
     const auto discover = scenario == "route-windows-serverinfo" ? windows_serverinfo :
                           scenario == "route-windows-applist" ? windows_applist :
@@ -253,7 +257,7 @@ int main(int argc, char **argv) {
             "shutdown during the lifecycle-gate cache lookup must prevent new probe work");
   } else if (scenario == "in-flight") {
     require(advertised_encoder_capabilities_for_http().probe_complete, "seed a positive cache");
-    const auto completed = chosen_encoder;
+    const auto completed = current_encoder_selection();
     const auto completed_caps = last_encoder_probe_supported_yuv444_for_codec;
     first.h264.capabilities.reset();
     native_amf_probe_retry_allowed.store(false);
@@ -270,7 +274,8 @@ int main(int argc, char **argv) {
             "an interrupted probe must not publish or reuse an unrelated adapter's capabilities");
     require(validations == before + 1 && pyrowave_probes == 1, "shutdown must stop before the next candidate");
     require(!flags_visible_during_validation, "tentative codec and AMF flags must remain private");
-    require(chosen_encoder == completed && active_hevc_mode == 3 && active_av1_mode == 3 &&
+    const auto retained = current_encoder_selection();
+    require(retained.encoder == completed.encoder && retained.adapter == completed.adapter && active_hevc_mode == 3 && active_av1_mode == 3 &&
             last_encoder_probe_supported_yuv444_for_codec == completed_caps &&
             first.h264.capabilities.none() && !native_amf_probe_retry_allowed.load(),
             "cancelled validation must preserve completed encoder state");
@@ -309,6 +314,25 @@ def main():
     cache_start = video.index("    struct probe_cache_key_t")
     cache_end = video.index("#ifdef _WIN32\n    platf::adapter_id_t adapter_id_from_luid", cache_start)
     cache = video[cache_start:cache_end]
+    has_selection = "current_encoder_selection()" in cache
+    if not has_selection:
+        # Compatibility for --revision controls that predate the handoff.
+        cache += """
+  encoder_t *chosen_encoder = nullptr;
+  struct legacy_selection_t { encoder_t *encoder; std::optional<int> adapter; };
+  auto current_encoder_selection() { return legacy_selection_t {chosen_encoder, std::nullopt}; }
+"""
+    # Model a hybrid host whose first DXGI adapter (1) differs from the probed GPU (7).
+    black_source = """
+struct config_t { int framerate = 60; };
+struct synthetic_vram_display_t : platf::display_t {
+  synthetic_vram_display_t(const config_t &, std::optional<int> required) { adapter = required.value_or(1); }
+  bool valid() const { return true; }
+};
+int adapter_id_from_luid(int luid) { return luid; }
+""" + definition(video, "  std::shared_ptr<platf::display_t> make_black_display(")
+    black_args = "{}, current_encoder_selection().adapter" if has_selection else "{}"
+    black_source += f"\nauto open_remote_input() {{ return make_black_display({black_args}); }}\n"
     policy_start = video.index("    bool probe_cache_matches(")
     policy_end = video.index("    void log_probe_cache_miss(", policy_start)
     cache_policy = video[policy_start:policy_end]
@@ -352,7 +376,7 @@ def main():
             "  std::mutex encoder_probe_mutex;",
             status, signature,
             "  advertised_encoder_capabilities_t advertised_encoder_capabilities(bool, bool *, std::string *);",
-            advertised, staged, probe, HTTP_STUBS,
+            advertised, staged, probe, black_source, HTTP_STUBS,
             definition(http, "    http_encoder_capabilities_t advertised_encoder_capabilities_for_http() {"),
             *routes, CHECKS,
         )))
@@ -363,7 +387,7 @@ def main():
         )
         failures = []
         for scenario in (
-            "normal", "queued", "after-gate", "in-flight",
+            "normal", "queued", "after-gate", "in-flight", "remote-input",
             "route-windows-serverinfo", "route-windows-applist",
             "route-other-serverinfo", "route-other-applist",
         ):
