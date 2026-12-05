@@ -3011,9 +3011,11 @@ namespace confighttp {
   }
 
   /**
-   * @brief Unpair a client.
+   * @brief Update a paired client.
    * @param response The HTTP response object.
    * @param request The HTTP request object.
+   *
+   * Only `uuid` is required. A field that is left out keeps its stored value.
    *
    * The body for the POST request should be JSON serialized in the following format:
    * @code{.json}
@@ -3089,15 +3091,29 @@ namespace confighttp {
         return;
       }
 
-      std::string name = input_tree.value("name", "");
-      std::string display_mode = input_tree.value("display_mode", "");
-      std::string output_name_override = input_tree.value("output_name_override", "");
-      bool enable_legacy_ordering = input_tree.value("enable_legacy_ordering", true);
-      bool allow_client_commands = input_tree.value("allow_client_commands", true);
-      bool always_use_virtual_display = input_tree.value("always_use_virtual_display", false);
+      // A field the caller leaves out keeps its stored value. Without this, a
+      // request that carries only config_overrides would reset the name,
+      // permissions and commands of the client.
+      nlohmann::json stored = nlohmann::json::object();
+      for (const auto &client : nvhttp::get_all_clients()) {
+        if (client.value("uuid", "") == uuid) {
+          stored = client;
+          break;
+        }
+      }
+      const auto source = [&](const char *key) -> const nlohmann::json & {
+        return input_tree.contains(key) ? input_tree : stored;
+      };
+
+      std::string name = source("name").value("name", "");
+      std::string display_mode = source("display_mode").value("display_mode", "");
+      std::string output_name_override = source("output_name_override").value("output_name_override", "");
+      bool enable_legacy_ordering = source("enable_legacy_ordering").value("enable_legacy_ordering", true);
+      bool allow_client_commands = source("allow_client_commands").value("allow_client_commands", true);
+      bool always_use_virtual_display = source("always_use_virtual_display").value("always_use_virtual_display", false);
       bool prefer_10bit_sdr = false;
-      if (input_tree.contains("prefer_10bit_sdr") && !input_tree["prefer_10bit_sdr"].is_null()) {
-        prefer_10bit_sdr = util::get_non_string_json_value<bool>(input_tree, "prefer_10bit_sdr", false);
+      if (const auto &tree = source("prefer_10bit_sdr"); tree.contains("prefer_10bit_sdr") && !tree["prefer_10bit_sdr"].is_null()) {
+        prefer_10bit_sdr = util::get_non_string_json_value<bool>(tree, "prefer_10bit_sdr", false);
       }
       std::optional<std::unordered_map<std::string, std::string>> config_overrides;
       if (input_tree.contains("config_overrides")) {
@@ -3125,11 +3141,11 @@ namespace confighttp {
           config_overrides = std::move(overrides);
         }
       }
-      std::string virtual_display_mode = input_tree.value("virtual_display_mode", "");
-      std::string virtual_display_layout = input_tree.value("virtual_display_layout", "");
-      auto do_cmds = nvhttp::extract_command_entries(input_tree, "do");
-      auto undo_cmds = nvhttp::extract_command_entries(input_tree, "undo");
-      auto perm = static_cast<crypto::PERM>(input_tree.value("perm", static_cast<uint32_t>(crypto::PERM::_no)) & static_cast<uint32_t>(crypto::PERM::_all));
+      std::string virtual_display_mode = source("virtual_display_mode").value("virtual_display_mode", "");
+      std::string virtual_display_layout = source("virtual_display_layout").value("virtual_display_layout", "");
+      auto do_cmds = nvhttp::extract_command_entries(source("do"), "do");
+      auto undo_cmds = nvhttp::extract_command_entries(source("undo"), "undo");
+      auto perm = static_cast<crypto::PERM>(source("perm").value("perm", static_cast<uint32_t>(crypto::PERM::_no)) & static_cast<uint32_t>(crypto::PERM::_all));
       bool updated = nvhttp::update_device_info(
         uuid,
         name,
