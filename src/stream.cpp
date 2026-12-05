@@ -4189,6 +4189,12 @@ namespace stream {
           webrtc_stream::has_active_or_pending_sessions() || webrtc_stream::has_teardown_in_progress()) {
         return false;
       }
+      // Like the last session's join, retain teardown ownership during pause.
+      // Terminate-on-pause must leave display removal to the caller's finalizer.
+      teardown_sessions.fetch_add(1, std::memory_order_acq_rel);
+      auto release_teardown = util::fail_guard([] {
+        teardown_sessions.fetch_sub(1, std::memory_order_acq_rel);
+      });
       proc::proc.rtsp_pause = proc::rtsp_pause_e::ready;
       BOOST_LOG(info) << "The last pending stream or teardown ended; pausing the app."sv;
       proc::proc.pause(true);

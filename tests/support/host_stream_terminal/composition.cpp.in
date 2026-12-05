@@ -108,7 +108,7 @@ void mark_client_disconnected(session_t &) {}
 bool uuid_match(session_t &,std::string_view){return false;}
 template<class Role> bool remote_role_match(session_t &,Role,std::optional<std::uint64_t>){return false;}
 struct cleanup_reservation_t {cleanup_reservation_t() {if(host_stream_control::local().terminal) terminal_entered=true;} ~cleanup_reservation_t() {}};
-bool has_shared_runtime_owner() {return running!=0 || webrtc_stream::has_active_or_pending_sessions() || webrtc_stream::has_teardown_in_progress() || topology.managed_client_identity_count()!=0;}
+bool has_shared_runtime_owner() {return teardown_sessions!=0 || running!=0 || webrtc_stream::has_active_or_pending_sessions() || webrtc_stream::has_teardown_in_progress() || topology.managed_client_identity_count()!=0;}
 struct shared_runtime_finalize_context_t {bool apply_deferred_config=true,force_display_revert_when_idle=false;std::optional<std::array<std::uint8_t,16>> virtual_display_guid_bytes;};
 bool finalize_shared_runtime_if_idle(std::string_view, const shared_runtime_finalize_context_t & = {}) {++finalizer_calls; if(has_shared_runtime_owner()) return false; if(armed.exchange(false) && physical) late_ordinary=true; return true;}
 @RETRY_PAUSE@
@@ -754,7 +754,11 @@ int main() {
  topology.set_runtime_callbacks({.apply_composed_topology=[](const auto &){return true;},.remove_owned_display=[](const auto&){return true;},.terminate_owned_display=[](const auto &){return true;}});
  const auto owner=topology.reserve_normal_game_identity("game-client","Game",{});
  check(topology.managed_client_identity_count()==1,"app owns normal display before mixed teardown");
- on_pause=[&]{proc::proc.terminate();topology.release_normal_game_identity("game-client",owner.token);};
+ on_pause=[&]{
+   proc::proc.terminate();
+   topology.release_normal_game_identity("game-client",owner.token);
+   check(stream::session::has_shared_runtime_owner(),"deferred termination leaves display removal to the stream finalizer");
+ };
  auto old=std::make_shared<stream::session_t>();old->launch_session_id=151;server._session_state->sessions.insert(old);++running;
  webrtc_stream::sessions.emplace("viewer",0);++webrtc_stream::active_sessions;
  auto next=std::make_shared<launch_session_t>();next->id=152;next->unique_id="mixed";server.session_raise(next);server.io_context.run();
