@@ -58,7 +58,12 @@ def program(root, revision=None):
         steam = read("src/steam_controller_protocol.h")
         packet_types = "".join(f"#define {name} {value}\n" for name, value in
                                re.findall(r"#define (STEAM_\w+_PACKET_TYPE) (0x[0-9A-Fa-f]+)", steam)) + packet_types
+    process_header = read("src/process.h")
+    pause_gate = ("if (proc::proc.rtsp_pause == proc::rtsp_pause_e::ready" if "enum class rtsp_pause_e" in process_header
+                  else "if (!rtsp_pending && !webrtc_active)")
     snippets = {
+        "PAUSE_STATE": block(process_header, "enum class rtsp_pause_e") + ";" if "enum class rtsp_pause_e" in process_header else "",
+        "PAUSE_FIELD": "rtsp_pause_e rtsp_pause = rtsp_pause_e::ready;" if "enum class rtsp_pause_e" in process_header else "",
         "STATE": block(header, "enum class state_e : int") + ";",
         "REASON": block(stream, "enum class stop_reason_e") + ";" if "enum class stop_reason_e" in stream else "",
         "REASON_FIELD": "std::atomic<stop_reason_e> stop_reason {stop_reason_e::none};" if "enum class stop_reason_e" in stream else "",
@@ -83,7 +88,7 @@ def program(root, revision=None):
         ).group(),
         "RTSP_WITH_RESULT": block(rtsp, "client_disconnect_result_t disconnect_client_sessions_with_result("),
         "RTSP_WITHOUT_RESULT": block(rtsp, "bool disconnect_client_sessions("),
-        "PAUSE_GATE": block(stream, "if (!rtsp_pending && !webrtc_active)"),
+        "PAUSE_GATE": block(stream, pause_gate),
         "PAUSE_ADMISSION": pause,
     }
     template = pathlib.Path(__file__).with_suffix(".cpp.in").read_text()
