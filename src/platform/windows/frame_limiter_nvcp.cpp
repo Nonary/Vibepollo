@@ -7,6 +7,7 @@
 
   #include "frame_limiter_nvcp.h"
 
+  #include "frame_limiter_nvcp_recovery_policy.h"
   #include "nvapi_driver_settings.h"
   #include "src/logging.h"
 
@@ -251,19 +252,28 @@ namespace platf::frame_limiter_nvcp {
       return fn(session, profile, setting_id);
     }
 
-    bool is_process_running(std::uint32_t pid) {
+    // Creation time (FILETIME) of a running process, or empty when no process
+    // with this PID is running.
+    std::optional<std::uint64_t> running_process_start_time(std::uint32_t pid) {
       if (pid == 0) {
-        return false;
+        return std::nullopt;
       }
 
-      HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid);
+      HANDLE process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
       if (!process) {
-        return false;
+        return std::nullopt;
       }
 
-      const DWORD wait_result = WaitForSingleObject(process, 0);
+      std::optional<std::uint64_t> start_time;
+      FILETIME created {};
+      FILETIME exited {};
+      FILETIME kernel {};
+      FILETIME user {};
+      if (WaitForSingleObject(process, 0) == WAIT_TIMEOUT && GetProcessTimes(process, &created, &exited, &kernel, &user)) {
+        start_time = (static_cast<std::uint64_t>(created.dwHighDateTime) << 32) | created.dwLowDateTime;
+      }
       CloseHandle(process);
-      return wait_result == WAIT_TIMEOUT;
+      return start_time;
     }
 
     void cleanup() {
@@ -503,6 +513,7 @@ namespace platf::frame_limiter_nvcp {
       bool smooth_motion_mask_override = false;
       std::optional<bool> profile_is_global;
       std::optional<std::uint32_t> owner_pid;
+      std::optional<std::uint64_t> owner_start_time;
     };
 
     bool restore_with_fresh_session(const restore_info_t &restore_data);
@@ -589,6 +600,9 @@ namespace platf::frame_limiter_nvcp {
       }
       if (info.owner_pid.has_value()) {
         j["owner_pid"] = *info.owner_pid;
+      }
+      if (info.owner_start_time.has_value()) {
+        j["owner_start_time"] = *info.owner_start_time;
       }
 
       std::ofstream out(file_path, std::ios::binary | std::ios::trunc);
@@ -700,6 +714,9 @@ namespace platf::frame_limiter_nvcp {
       if (j.contains("owner_pid") && j["owner_pid"].is_number_unsigned()) {
         info.owner_pid = j["owner_pid"].get<std::uint32_t>();
       }
+      if (j.contains("owner_start_time") && j["owner_start_time"].is_number_unsigned()) {
+        info.owner_start_time = j["owner_start_time"].get<std::uint64_t>();
+      }
 
       if (!info.frame_limit_applied && !info.vsync_applied && !info.llm_applied && !info.ull_cpl_applied && !info.ull_enabled_applied && !info.smooth_motion_applied && !info.smooth_motion_mask_applied) {
         return std::nullopt;
@@ -720,27 +737,32 @@ namespace platf::frame_limiter_nvcp {
       }
     }
 
-    void maybe_restore_from_overrides_file() {
+    // Returns true when a recovery file from an earlier stream is still pending
+    // (its owner is alive or the restore failed). Its saved values must not be
+    // replaced by a new snapshot.
+    bool maybe_restore_from_overrides_file() {
       if (g_recovery_file_owned) {
-        return;
+        return false;
       }
       auto info_opt = read_overrides_file();
       if (!info_opt) {
-        return;
+        return false;
       }
       if (info_opt->owner_pid.has_value()) {
         const auto owner_pid = *info_opt->owner_pid;
         const auto current_pid = static_cast<std::uint32_t>(GetCurrentProcessId());
-        if (owner_pid != current_pid && is_process_running(owner_pid)) {
-          BOOST_LOG(debug) << "NVIDIA Control Panel overrides: recovery file owned by active process " << owner_pid << "; skipping restore";
-          return;
+        if (owner_pid != current_pid && frame_limiter_nvcp_recovery_policy::owner_is_alive(info_opt->owner_start_time, running_process_start_time(owner_pid))) {
+          BOOST_LOG(warning) << "NVIDIA Control Panel overrides: recovery file owned by active process " << owner_pid << "; skipping restore";
+          return true;
         }
       }
 
       BOOST_LOG(info) << "NVIDIA Control Panel overrides: pending recovery file detected; attempting restore";
       if (restore_with_fresh_session(*info_opt)) {
         delete_overrides_file();
+        return false;
       }
+      return true;
     }
 
     bool restore_with_fresh_session(const restore_info_t &restore_data) {
@@ -940,6 +962,11 @@ namespace platf::frame_limiter_nvcp {
             result = NVAPI_ERROR;
             break;
           }
+          if (restore_data.frame_limit_value) {
+            BOOST_LOG(info) << "NVIDIA Control Panel frame limiter restored to " << *restore_data.frame_limit_value;
+          } else {
+            BOOST_LOG(info) << "NVIDIA Control Panel frame limiter restored to profile default";
+          }
         }
 
         if (restore_data.vsync_applied) {
@@ -1066,7 +1093,7 @@ namespace platf::frame_limiter_nvcp {
 
   start_result streaming_start(int fps, bool apply_frame_limit, bool force_frame_limit_off, bool force_vsync_off, bool force_low_latency_off, bool apply_smooth_motion) {
     std::scoped_lock lock(g_mutex);
-    maybe_restore_from_overrides_file();
+    const bool earlier_recovery_pending = maybe_restore_from_overrides_file();
 
     g_state.frame_limit_applied = false;
     g_state.vsync_applied = false;
@@ -1102,6 +1129,14 @@ namespace platf::frame_limiter_nvcp {
     if (apply_frame_limit && fps <= 0) {
       BOOST_LOG(warning) << "NVIDIA Control Panel limiter requested with non-positive FPS";
       apply_frame_limit = false;
+    }
+
+    if (earlier_recovery_pending) {
+      // The pending file holds the user's values from before an earlier stream.
+      // A snapshot now would read that stream's overrides as the originals and
+      // overwrite the file, so leave the driver profile alone for this stream.
+      BOOST_LOG(warning) << "NVIDIA Control Panel overrides: an earlier recovery file is still pending; not applying overrides for this stream";
+      return {};
     }
 
     if (!ensure_initialized()) {
@@ -1386,6 +1421,7 @@ namespace platf::frame_limiter_nvcp {
           g_state.original_smooth_motion_mask_override,
           g_state.profile_is_global,
           static_cast<std::uint32_t>(GetCurrentProcessId()),
+          running_process_start_time(static_cast<std::uint32_t>(GetCurrentProcessId())),
         };
         if (write_overrides_file(info)) {
           g_recovery_file_owned = true;
@@ -1431,6 +1467,7 @@ namespace platf::frame_limiter_nvcp {
       g_state.original_smooth_motion_mask_override,
       g_state.profile_is_global,
       static_cast<std::uint32_t>(GetCurrentProcessId()),
+      running_process_start_time(static_cast<std::uint32_t>(GetCurrentProcessId())),
     };
 
     cleanup();
