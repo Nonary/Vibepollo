@@ -52,7 +52,10 @@ namespace mail {
 using LUID = int;
 namespace platf {
   using adapter_id_t = int;
-  struct display_t { int adapter, client_frame_rate; };
+  struct display_t {
+    int adapter, client_frame_rate, width = 1920, height = 1080;
+    bool is_codec_supported(const std::string &, const auto &) const { return true; }
+  };
   struct adapter_resolution {
     int status = 0;
     std::string description, pnp_id;
@@ -111,7 +114,9 @@ namespace video {
       std::string name;
       test_storage_t capabilities;
       bool operator[](flag_e flag) const { return capabilities[flag]; }
+      codec_flags_t capability_flags() const { return capabilities; }
     } h264 {"h264"}, hevc {"hevc"}, av1 {"av1"};
+    const codec_t &codec_from_config(const auto &) const { return h264; }
     std::string_view name = "test-encoder";
     int flags = 1;
     static std::string_view from_flag(flag_e) { return {}; }
@@ -302,6 +307,48 @@ int main(int argc, char **argv) {
 """
 
 
+def remote_encoder_open(video):
+    """Run capture_async's backend choice and encode_run's codec opening through FFmpeg admission."""
+    capture = definition(video, "  void capture_async(")
+    choose = capture[capture.index("      // Remote Input's private source"):capture.index("      const auto initialization_deadline")]
+    dispatch = capture[capture.index("      auto &session_encoder = *enc_ptr;"):].split("const auto encode_result = ", 1)[1]
+    dispatch = dispatch[:dispatch.index(");") + 1]
+    run = definition(video, "  encode_run_result_e encode_run(")
+    opening = run[run.index("    bool initialization_was_cancelled"):run.index("#if defined(__linux__)")]
+    avcodec = definition(video, "  std::unique_ptr<avcodec_encode_session_t> make_avcodec_encode_session(")
+    admission = avcodec[avcodec.index("    const auto &video_format"):avcodec.index("    auto codec = avcodec_find_encoder")]
+
+    # Keep the selection, call arguments, flag propagation and capability checks verbatim.
+    # Stop at FFmpeg's codec lookup, recording the accepted backend instead of opening a GPU.
+    return r"""
+const encoder_t *accepted_encoder;
+void open_session(capture_thread_async_ctx_t &source_ctx, config_t config) {
+  accepted_encoder = nullptr;
+  auto make_encode_session = [](auto *disp, const encoder_t &encoder, const config_t &config,
+                                int, int, int, int, int, bool *, bool *, void * = nullptr,
+                                std::optional<encoder_t::codec_flags_t> probe_flags = {}) -> const encoder_t * {
+""" + admission + """
+    return &encoder;
+  };
+  auto encode_run = [&](int, int, int, config_t &config, auto disp, int encode_device,
+                        const encoder_t *prepared_session, auto &, const encoder_t &encoder,
+                        const auto &codec_flags, int, int, int initialization_deadline,
+                        int initialization_cancelled, int &, int &) {
+""" + opening + """
+    return session;
+  };
+  // Timing, packet delivery, HDR and shutdown plumbing are inert in this H.264 case.
+  int frame_nr{}, mail{}, images{}, encode_device{}, pending_hdr_info{}, channel_data{};
+  int initialization_deadline{}, initialization_cancelled{}, last_hdr_info{}, rtx_hdr_metadata_refresh{};
+  const encoder_t *prepared_session = nullptr;
+  auto display = opened_source;
+""" + choose + """
+  auto &session_encoder = *enc_ptr;
+  accepted_encoder = """ + dispatch + """;
+}
+"""
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("repository", type=Path)
@@ -331,7 +378,10 @@ def main():
 """
     # Model a hybrid host whose first DXGI adapter (1) differs from the probed GPU (7).
     black_source = """
-struct config_t { int framerate = 60; };
+struct config_t {
+  int framerate = 60, videoFormat = 0, dynamicRange = 0, chromaSamplingType = 0;
+  capture_source_e capture_source = capture_source_e::synthetic_black;
+};
 struct synthetic_vram_display_t : platf::display_t {
   synthetic_vram_display_t(const config_t &, std::optional<int> required) { adapter = required.value_or(1); }
   bool valid() const { return true; }
@@ -351,6 +401,7 @@ void captureThread(std::shared_ptr<safe::queue_t<capture_ctx_t>>,
   opened_source = make_black_display({}, adapter);
 }
 """ + definition(video, "  int start_capture_async(capture_thread_async_ctx_t &capture_thread_ctx) {")
+        black_source += remote_encoder_open(video)
         check_remote = """
     capture_thread_async_ctx_t ctx;
     require(start_capture_async(ctx) == 0, "start private source");
@@ -363,10 +414,9 @@ void captureThread(std::shared_ptr<safe::queue_t<capture_ctx_t>>,
     require(probe_encoders() == 0, "complete a second probe");
     require(!second.h264[encoder_t::PASSED], "second probe must invalidate the old encoder on GPU 8");
     const auto latest = ctx.session_selection(capture_source_e::active_output);
-    const auto pinned = ctx.session_selection(capture_source_e::synthetic_black);
     require(latest.encoder == &first && latest.adapter == 8, "normal selection follows the new probe");
-    require(pinned.encoder == &second && pinned.adapter == 7 && pinned.flags.h264[encoder_t::PASSED],
-            "Remote Input must retain its validated encoder, adapter and H.264 flags");
+    open_session(ctx, config_t {});
+    require(accepted_encoder == &second, "Remote Input must open H.264 on the original encoder after reprobe");
 """
     else:
         black_args = "{}, current_encoder_selection().adapter" if has_selection else "{}"
