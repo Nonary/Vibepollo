@@ -135,11 +135,20 @@ namespace stream {
     bool uuid_match(const session_t &session, const std::string_view &uuid);
     bool update_device_info(session_t &session, const std::string &name, const crypto::PERM &newPerm);
     bool remote_role_match(const session_t &session, remote_session::role_e role, std::optional<std::uint64_t> generation = std::nullopt);
+    std::uint32_t launch_session_id(const session_t &session);
     void mark_client_disconnected(session_t &session);
     int start(session_t &session, const std::string &addr_string);
     void stop(session_t &session);
     void graceful_stop(session_t &session);
-    void join(session_t &session, bool lifecycle_lock_held = false);
+    void join(session_t &session, bool lifecycle_lock_held = false, bool defer_pause_until_unlock = false);
+
+    /**
+     * @brief Pause the app once the launch the last session left it running for is gone.
+     *
+     * Requires the lifecycle gate. Returns true when the last RTSP and WebRTC
+     * owners have drained and the deferred pause has been consumed.
+     */
+    bool retry_deferred_last_session_pause();
     state_e state(session_t &session);
     bool has_running_video(const session_t &session);
     inline bool send(session_t &session, const std::string_view &payload);
