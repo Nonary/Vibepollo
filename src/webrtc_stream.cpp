@@ -3598,6 +3598,7 @@ namespace webrtc_stream {
       // reflect the verified adapter rather than the pre-probe configuration.
       video_config = build_video_config(options, prefer_10bit_sdr);
       apply_rtsp_video_overrides(video_config, rtsp_config);
+      video_config.capture_qualification = launch_session->capture_qualification;
       apply_rtx_hdr_stream_policy(video_config);
 #ifdef __linux__
       if (launch_session->virtual_display_hdr_enabled == false && !rtsp_stream::rtx_hdr_conversion_requested(*launch_session, config::video)) {

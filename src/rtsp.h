@@ -33,6 +33,10 @@
 #endif
 
 // Resolve circular dependencies
+namespace platf {
+  class capture_qualification_t;
+}
+
 namespace stream {
   struct session_t;
 }
@@ -45,6 +49,9 @@ namespace rtsp_stream {
     // until the active capture has acquired its own reference. Deliberately
     // omitted from retained app/display-recovery snapshots.
     std::shared_ptr<void> display_power_guard;
+    // Only this launch's negotiated encoder can confirm its pending exclusive layout.
+    // Retained app snapshots intentionally leave this transaction empty.
+    std::shared_ptr<platf::capture_qualification_t> capture_qualification;
     // Pre-display role snapshot, shared by pending launch and active capture.
     // Native app metadata can retain the original until app termination;
     // display-request/recovery snapshots deliberately omit this owner.

@@ -120,6 +120,19 @@ namespace {
     assert(descriptor_count() == before);
   }
 
+  void disconnected_helper() {
+    int pair[2];
+    assert(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair));
+    auto client = client_test_access::connect(pair[0]);
+    std::thread peer {[&] {
+      receive_frame_request(pair[1]);
+      close(pair[1]);
+    }};
+    auto frame = frame_request();
+    assert(client->frame(frame) == -1 && errno == ECONNRESET);
+    peer.join();
+  }
+
   void valid_and_recoverable_error() {
     const int before = descriptor_count();
     int pair[2]; assert(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair));
@@ -167,6 +180,7 @@ int main() {
   malformed([](auto &r) { r.error = EIO; });
   malformed([](auto &) {}, 2, -1);
   malformed([](auto &) {}, 2, 1);
+  disconnected_helper();
   valid_and_recoverable_error();
   std::cout << "Capture client rejected malformed replies, closed all received fds, and preserved valid HDR descriptors.\n";
 }

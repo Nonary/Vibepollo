@@ -27,8 +27,6 @@ export COMMIT
 # boost could be included here but cmake will build the right version we need
 required_formulas=(
   "cmake"
-  "doxygen"
-  "graphviz"
   "pkgconf"
   "icu4c@78"
   "miniupnpc"
@@ -79,8 +77,12 @@ EOF
 
 function run_step_deps() {
   echo "Running step: Install dependencies"
+  local -a formulas=("${required_formulas[@]}")
+  if [[ "$build_docs" == "ON" ]]; then
+    formulas+=(doxygen graphviz)
+  fi
   brew update
-  brew install "${required_formulas[@]}"
+  brew install "${formulas[@]}"
   return 0
 }
 

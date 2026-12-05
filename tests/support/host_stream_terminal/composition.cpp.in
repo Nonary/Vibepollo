@@ -1,3 +1,6 @@
+#include "src/pyrowave_protocol.h"
+#include "src/video_capture_qualification.h"
+#include "src/video_policy.h"
 #include "src/host_stream_control.h"
 #include "src/display_target_lease.h"
 #include "src/app_audio_termination.h"
@@ -65,14 +68,23 @@ bool eac3_available(){return eac3_encoder;}
 @DOLBY_BITRATE@
 @DOLBY_NAME@
 }
+struct qualification_probe_t final: platf::capture_qualification_t {
+ unsigned cancellations = 0;
+ std::uint32_t submitted(platf::capture_route_e) noexcept override { return 1; }
+ void encoded(std::uint32_t) noexcept override {}
+ void cancel() noexcept override { ++cancellations; }
+};
 namespace stream {
 struct monitor_t {
+ std::shared_ptr<platf::capture_qualification_t> capture_qualification;
  int height=0,width=0,framerate=0,encodingFramerate=0,framerateX100=0,bitrate=0,client_requested_bitrate=0,slicesPerFrame=0,numRefFrames=0,encoderCscMode=0,videoFormat=0,dynamicRange=0,chromaSamplingType=0,enableIntraRefresh=0,packetsize=0,pyrowave_min_parity_shards=0;
- bool input_only=false,vrr_low_latency=false,force_sdr=false,prefer_sdr_10bit=false; std::uint64_t pyrowave_peer_link_bps=0,pyrowave_peer_pace_bps=0; int pyrowave_framing=0;
+ bool input_only=false,vrr_low_latency=false,force_sdr=false,prefer_sdr_10bit=false; std::uint64_t pyrowave_peer_link_bps=0,pyrowave_peer_pace_bps=0; int pyrowave_framing=0,pyrowave_link_bitrate_limit_kbps=0;
+ std::size_t pyrowave_frame_header_bytes=8;
 };
 struct config_t {
  audio::config_t audio{};
  monitor_t monitor;
+ bool capture_timing=false;
  int controlProtocolType=0,packetsize=0,minRequiredFecPackets=0,mlFeatureFlags=0,audioQosType=0,videoQosType=0,encryptionFlagsEnabled=0;
  int gen1_framegen_fix=0,gen2_framegen_fix=0,frame_generation_enabled=0,lossless_scaling_framegen=0,frame_generation_provider=0,lossless_scaling_target_fps=0,lossless_scaling_rtss_limit=0;
 };
@@ -116,7 +128,6 @@ namespace video {int active_hevc_mode=3,active_av1_mode=3,active_pyrowave_mode=2
 namespace net {int encryption_mode_for_address(int) {return 0;}}
 namespace platf {std::uint64_t routed_link_bps(int,int){return 0;}}
 namespace pyrowave {
-namespace protocol {constexpr int BITSTREAM_FORMAT=99;constexpr std::string_view ANNOUNCE_FEATURES="pw",ANNOUNCE_ADAPTIVE_FEC="fec";}
 namespace policy {struct framing_e {static constexpr int records=1;};int select_framing(bool,std::optional<std::uint32_t>){return 0;}}
 namespace bandwidth {std::uint64_t pacing_link_bps(std::uint64_t,std::uint64_t){return 0;}}
 }
@@ -137,6 +148,7 @@ struct rates {int capture_framerate=60,encoding_framerate=60;};std::optional<rat
 }
 struct launch_session_t {
  bool capture_display_recovery=false;
+ std::shared_ptr<platf::capture_qualification_t> capture_qualification;
  int guide_button=0;
  std::shared_ptr<launch_session_t> clone_for_startup() const;
  bool monitor_stream_published=false;
@@ -342,12 +354,15 @@ int main() {
  // Exercise the real full startup worker and vector-registry retirement.
  for(int failure : {-1,stream::session::START_PACING_REJECTED,99}) {
    reset();auto failed=std::make_shared<launch_session_t>();failed->role=remote_session::role_e::monitor;
+   auto rejected_qualification=std::make_shared<qualification_probe_t>();
+   failed->capture_qualification=rejected_qualification;
    failed->audio_context_guard=std::make_shared<int>(1);std::weak_ptr<void> hold=failed->audio_context_guard;
    server._launch_sessions.entries().push_back(rtsp_server_t::pending_launches_t::entry_t{failed,std::chrono::steady_clock::now()+1s});
    auto request=std::make_shared<Request>();request->payload=payload.data();request->payloadLength=payload.size();
    stream::session::start_result=failure;stream::session::start_exception=failure==99;
    check(cmd_announce(&server,std::make_shared<socket_t>(),failed,std::move(request)),"failed monitor ANNOUNCE queued");
    server.startup_pool.run();
+   check(!failed->capture_qualification && rejected_qualification->cancellations==1,"failed admitted startup claims and cancels its layout qualification once");
    if(failure==99)check(server._launch_sessions.size()==1 && monitor_lost==0,"unknown partial startup retains monitor identity");
    else check(server._launch_sessions.empty() && monitor_lost==1 && hold.expired(),"known pre-control failure retires exact pending monitor and holds");
    server.io_context.run();

@@ -43,6 +43,8 @@ for result in ('-1', 'START_PACING_REJECTED'):
     assert body.index(f'return {result};') < body.index('session.videoThread =')
 pacing = re.search(r'constexpr int START_PACING_REJECTED\s*=\s*-?\d+;', (root/'src/stream.h').read_text()).group()
 program = r'''
+#include "src/video_capture_qualification.h"
+
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -67,7 +69,15 @@ struct TestLog {
  TestLog &operator<<(const auto &) {return *this;}
 } log_sink;
 #define BOOST_LOG(level) log_sink
+struct qualification_probe_t final : platf::capture_qualification_t {
+ unsigned cancellations = 0;
+ std::uint32_t submitted(platf::capture_route_e) noexcept override {return 1;}
+ void encoded(std::uint32_t) noexcept override {}
+ void cancel() noexcept override {++cancellations;}
+};
+struct monitor_t {std::shared_ptr<platf::capture_qualification_t> capture_qualification;};
 struct Launch {
+ std::shared_ptr<platf::capture_qualification_t> capture_qualification;
  remote_session::role_e role=remote_session::role_e::monitor;
  unsigned id=1;
  std::string client_uuid="client", unique_id="pending", rtsp_source_address="same-address";
@@ -123,7 +133,12 @@ namespace stream {
    finalized_guid=context.virtual_display_guid_bytes;
    return true;
  }
- template<class C> auto alloc(const C&,const Launch&) {return std::make_shared<session_t>();}
+ std::weak_ptr<platf::capture_qualification_t> allocated_ticket;
+ template<class C> auto alloc(const C &config,const Launch &snapshot) {
+   assert(!snapshot.capture_qualification);
+   allocated_ticket=config.monitor.capture_qualification;
+   return std::make_shared<session_t>();
+ }
  int start(session_t&,const std::string&) {
    if(throws) {partial_registration=true;throw std::runtime_error("late registration failure");}
    return result;
@@ -155,21 +170,28 @@ struct Server {
  }
  @RETIREMENT@
 };
-bool activates_vulkan_hdr_layer_for_stream(int) {return false;}
+bool activates_vulkan_hdr_layer_for_stream(const monitor_t&) {return false;}
 void run(int code,bool late,bool can_start=true,bool new_display=false) {
  compatible=can_start;released=started=reconciled=0;
  result=code;throws=late;partial_registration=false;unlocked_on_destroy=false;
  Server value;auto *server=&value;
- auto launch_session=std::make_shared<Launch>();auto session=launch_session;
- launch_session->new_monitor_display=new_display;
+ auto session=std::make_shared<Launch>();
+ session->new_monitor_display=new_display;
+ session->virtual_display_guid_bytes[0]=42;
+ // Production's startup clone carries identity. The pending launch owns the
+ // ticket, and the admitted worker separately retains the runtime holds.
+ auto launch_session=std::make_shared<Launch>(*session);
+ const auto qualification=std::make_shared<qualification_probe_t>();
+ session->capture_qualification=qualification;
+ stream::session::allocated_ticket.reset();
  const auto hold=std::make_shared<int>(1);
- launch_session->audio_context_guard=hold;
- launch_session->display_power_guard=hold;
- launch_session->exact_target_hold=hold;
- launch_session->virtual_display_guid_bytes[0]=42;
- assert(value.session_raise(launch_session));
+ session->audio_context_guard=hold;
+ session->display_power_guard=hold;
+ session->exact_target_hold=hold;
+ assert(value.session_raise(session));
+ assert(value.retain_pending_runtime_holds(launch_session));
  const std::string remote_address="fake",client_uuid="client";
- struct {int monitor=0,mlFeatureFlags=ML_FF_SESSION_ID_V1;} config;
+ struct {monitor_t monitor; int mlFeatureFlags=ML_FF_SESSION_ID_V1;} config;
  // Stands in for the scope guard that finishes the claim if startup unwinds early.
  struct {bool armed=true; void disable() {armed=false;}} startup_claim_guard;
  {
@@ -179,7 +201,11 @@ void run(int code,bool late,bool can_start=true,bool new_display=false) {
  assert(startup_failed==(!compatible||late||code!=0));
  assert(startup_status==(code==stream::session::START_PACING_REJECTED&&!late?400:500));
  assert(startup_error.empty()==(compatible&&!late&&code!=stream::session::START_PACING_REJECTED));
+   assert(stream::session::allocated_ticket.lock()==(compatible?qualification:nullptr));
+   assert(session->capture_qualification==(compatible?nullptr:qualification));
+   assert(qualification->cancellations==(compatible&&startup_failed?1u:0u));
  }
+ value.release_pending_runtime_holds(launch_session);
  assert(unlocked_on_destroy==compatible);
  const bool retired=!compatible||(!late&&(code==-1||code==stream::session::START_PACING_REJECTED));
  const bool published=compatible&&!late&&code==0;
@@ -202,7 +228,7 @@ void run(int code,bool late,bool can_start=true,bool new_display=false) {
  value.finish_startup(launch_session->virtual_display_guid_bytes);
  assert(stream::session::finalized_guid==launch_session->virtual_display_guid_bytes);
  assert(value.inserted==published && started==published);
- assert(launch_session->monitor_stream_published==published);
+ assert(session->monitor_stream_published==published);
  assert(released==(!compatible&&new_display));
  assert(partial_registration==late);
  assert(!startup_claim_guard.armed);
@@ -216,6 +242,6 @@ int main(){
 with tempfile.TemporaryDirectory(prefix='rtsp-startup-gate-') as directory:
     cpp=Path(directory)/'gate.cpp'; cpp.write_text(program); binary=cpp.with_suffix('')
     sanitizer_flags = ['-fsanitize=address,undefined'] if os.name != 'nt' else []
-    subprocess.run([args.compiler,'-std=c++23','-Wall','-Wextra','-Werror','-Wno-misleading-indentation',*sanitizer_flags,f'-I{root}',str(cpp),str(root/'src/rtsp_pending_policy.cpp'),'-o',str(binary)],check=True)
+    subprocess.run([args.compiler,'-std=c++23','-Wall','-Wextra','-Werror','-Wno-misleading-indentation',*sanitizer_flags,'-I',str(root),str(cpp),str(root/'src/rtsp_pending_policy.cpp'),'-o',str(binary)],check=True)
     subprocess.run([str(binary)],check=True)
-print('PASS: startup rejection retires pending monitor holds, retains its display GUID, allows a new generation, and releases the startup claim')
+print('PASS: admitted RTSP startup transfers the original capture ticket, cancels failed starts once, and preserves monitor retirement and retry behavior')

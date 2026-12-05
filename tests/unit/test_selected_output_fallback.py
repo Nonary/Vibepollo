@@ -96,6 +96,11 @@ program = r'''
 #include <string>
 #include <vector>
 ''' + '#include "' + str(args.source_dir.resolve() / "platform/windows/display_helper_request_policy.h") + '"\n' + r'''
+// Select the Windows branches of the extracted code only after the standard
+// headers, which take their own Windows paths from _WIN32 (Apple libc++ does).
+#ifndef _WIN32
+#define _WIN32
+#endif
 #define BOOST_LOG(level) std::ostringstream()
 namespace boost {
   namespace algorithm { std::string trim_copy(const std::string &s) { return s; } }
@@ -369,7 +374,7 @@ with tempfile.TemporaryDirectory(prefix="selected-output-fallback-") as temporar
     source.write_text(program)
     binary = directory / "test"
     subprocess.run([args.compiler, "-std=c++20", "-Wall", "-Wextra", "-Werror",
-                    "-Wno-missing-field-initializers", "-D_WIN32",
+                    "-Wno-missing-field-initializers",
                     "-I", str(args.source_dir.resolve().parent), str(source),
                     str(args.source_dir / "platform/windows/display_helper_request_policy.cpp"),
                     "-o", str(binary)], check=True)

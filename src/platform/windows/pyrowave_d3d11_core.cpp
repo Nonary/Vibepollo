@@ -98,7 +98,7 @@ namespace pyrowave::d3d11 {
 
     pyrowave_result create_device_for(const LUID *luid, pyrowave_device *device) {
       if (luid) {
-        return pyrowave_create_device_by_compat(0, 0, nullptr, nullptr, reinterpret_cast<const pyrowave_luid *>(luid), device);
+        return pyrowave_create_device_by_compat(0, 0, nullptr, nullptr, reinterpret_cast<const pyrowave_luid *>(luid), VK_QUEUE_GLOBAL_PRIORITY_MEDIUM, device);
       }
       return pyrowave_create_default_device(device);
     }
@@ -825,7 +825,7 @@ namespace pyrowave::d3d11 {
       return result_e::skipped;
     }
 
-    auto result = pyrowave_encoder_encode_gpu_synchronous(state.pw_encoder, &acquire, &release, &state.pw_buffers, &rate);
+    auto result = pyrowave_encoder_encode_gpu(state.pw_encoder, &acquire, &release, &state.pw_buffers, &rate);
     if (result != PYROWAVE_SUCCESS) {
       state.error(std::string("encode failed: ") + pyrowave_result_string(result));
       return result_e::failed;
@@ -883,7 +883,8 @@ namespace pyrowave::d3d11 {
         return result_e::failed;
       }
       const auto &frame = packet_span[0];
-      auto written = pyrowave::policy::write_record_frame(std::span<const std::uint8_t>(state.scratch.data() + frame.offset, frame.size), framing.shard_payload, out, framing.max_frame_bytes);
+      auto written = pyrowave::policy::write_record_frame(std::span<const std::uint8_t>(state.scratch.data() + frame.offset, frame.size),
+        framing.shard_payload, out, framing.max_frame_bytes, framing.frame_header_bytes);
       if (!written) {
         state.error("the encoder produced a malformed bitstream");
         return result_e::failed;

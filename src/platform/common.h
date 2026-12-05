@@ -37,6 +37,7 @@
 #include "src/thread_safe.h"
 #include "src/utility.h"
 #include "src/video_colorspace.h"
+#include "src/video_capture_qualification.h"
 
 extern "C" {
 #include <moonlight-common-c/src/Limelight.h>
@@ -592,6 +593,9 @@ namespace platf {
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
     std::optional<std::chrono::steady_clock::time_point> host_processing_timestamp;
     std::optional<std::chrono::steady_clock::time_point> capture_pacing_timestamp;
+    // Set only by a backend that obtained a real frame from the reserved connector.
+    std::shared_ptr<capture_qualification_t> capture_qualification;
+    capture_route_e capture_route = capture_route_e::direct;
 
     virtual ~img_t() = default;
   };
@@ -756,7 +760,15 @@ namespace platf {
     // Capture backends that can preserve frames while absolute-input geometry
     // changes publish their latest immutable mapping here. Other backends keep
     // using the ordinary display fields and their existing reinit behavior.
+#ifdef __linux__
+    // Keep the geometry owner while capture continues after an exclusive
+    // transaction. Joining encoders read the same mapping as the owner.
+    std::atomic<std::shared_ptr<capture_qualification_t>> input_geometry_owner;
+#endif
     virtual std::optional<input_geometry_snapshot_t> input_geometry_snapshot() const {
+#ifdef __linux__
+      if (const auto owner = input_geometry_owner.load()) return owner->input_geometry();
+#endif
       return std::nullopt;
     }
 
