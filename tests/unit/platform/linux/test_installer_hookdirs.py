@@ -51,8 +51,20 @@ with tempfile.TemporaryDirectory(prefix=f'{brand}-hookdir-regression-') as tempo
     candidate = fixture / f'{brand}-3.0.0-1.pkg.tar.zst'
     subprocess.run(['bsdtar', '-cf', str(candidate), '-C', str(archive), '.INSTALL'], check=True)
     custom = [str(fixture / 'hooks-one'), str(fixture / 'hooks-$literal;two')]
-    default = '/etc/pacman.d/hooks/'
-    configurations = {'default': ([], [default]), 'custom': (custom, custom)}
+    for directory in custom:
+        pathlib.Path(directory).mkdir()
+    # Stand-ins for the default directory keep these cases independent of the host's /etc.
+    default_present = str(fixture / 'etc-hooks') + '/'
+    pathlib.Path(default_present).mkdir()
+    default_absent = str(fixture / 'etc-hooks-absent') + '/'
+    missing = [str(fixture / 'missing-one'), str(fixture / 'missing-two')]
+    # case: (configured HookDir, pacman-conf output, model default, expected admin --hookdir)
+    configurations = {
+        'default-present': ([], [default_present], default_present, [default_present]),
+        'default-absent': ([], [default_absent], default_absent, []),
+        'custom': (custom, custom, default_present, custom),
+        'custom-all-missing': (missing, missing, default_present, []),
+    }
     relative_value = str(fixture / 'relative-admin').lstrip('/')
 
     # pacman-conf does not call setup_libalpm (hence no database lock or
@@ -63,8 +75,6 @@ with tempfile.TemporaryDirectory(prefix=f'{brand}-hookdir-regression-') as tempo
         plain.write_text('[options]\n')
         actual = subprocess.run([query, '--config', str(plain), 'HookDir'], check=True, capture_output=True, text=True).stdout.splitlines()
         assert actual, 'native default query must not be empty'
-        default = actual[0]
-        configurations['default'] = ([], actual)
         include = fixture / 'included.conf'
         include.write_text(f'HookDir = {custom[1]}\n')
         configured = fixture / 'custom.conf'
@@ -78,7 +88,7 @@ with tempfile.TemporaryDirectory(prefix=f'{brand}-hookdir-regression-') as tempo
         assert actual == [relative_value], actual
         print(f'{brand}: native pacman-conf preserves relative HookDir; installer must refuse it')
 
-    for case, (configured, effective) in configurations.items():
+    for case, (configured, effective, model_default, present) in configurations.items():
         for operation in ('-S', '-U', '-R'):
             current = fixture / (case + operation)
             current.mkdir()
@@ -116,27 +126,27 @@ run_package_transaction() {{
             assert argv[:2] == ['pacman', operation], argv
             cli = [argv[index + 1] for index, value in enumerate(argv) if value == '--hookdir']
             private = private_path.read_text().strip()
-            assert cli == [*effective, private], (case, operation, cli)
-            merged = official_merge(cli, configured, default)
+            assert cli == [*present, private], (case, operation, cli)
+            merged = official_merge(cli, configured, model_default)
             incoming_name = f'00-{brand}-incoming-quiesce.hook'
             entries = {
                 '/usr/share/libalpm/hooks': {'10-system.hook': 'system', '90-administrator.hook': 'system-shadow'},
                 private: {incoming_name: 'incoming'},
             }
-            for index, directory in enumerate(effective):
+            for index, directory in enumerate(present):
                 entries[directory.rstrip('/')] = {'90-administrator.hook': f'admin-{index}', f'80-admin-{index}.hook': 'sentinel'}
-            if configured:
+            if configured and present:
                 # Demonstrate native same-name collision precedence. Actual
                 # collisions below must refuse before a transaction edge.
                 entries[configured[-1]][incoming_name] = 'admin-override'
             selected = selected_hooks(merged, entries)
             assert selected['10-system.hook'] == 'system'
-            assert selected['90-administrator.hook'] == f'admin-{len(effective) - 1}'
-            assert all(selected[f'80-admin-{index}.hook'] == 'sentinel' for index in range(len(effective)))
-            assert selected[incoming_name] == ('admin-override' if configured else 'incoming')
+            assert selected['90-administrator.hook'] == (f'admin-{len(present) - 1}' if present else 'system-shadow')
+            assert all(selected[f'80-admin-{index}.hook'] == 'sentinel' for index in range(len(present)))
+            assert selected[incoming_name] == ('admin-override' if configured and present else 'incoming')
             # Reproduce the old sole-private-flag defect with the same model.
-            if not configured:
-                broken = selected_hooks(official_merge([private], [], default), entries)
+            if not configured and present:
+                broken = selected_hooks(official_merge([private], [], model_default), entries)
                 assert broken['90-administrator.hook'] == 'system-shadow'
                 assert '80-admin-0.hook' not in broken
             assert preparation.exists() == (operation != '-R')
@@ -178,6 +188,8 @@ run_package_transaction() {{ printf 'unexpected transaction\\n' > {shlex.quote(s
     # shell evaluation, whitespace splitting, or wildcard expansion.
     quoted = fixture / 'quoted-values'
     dangerous = [str(fixture / 'hooks with spaces'), str(fixture / 'hooks-$(touch UNEXPECTED)-*')]
+    for directory in dangerous:
+        pathlib.Path(directory).mkdir()
     quoted.write_text('\n'.join(dangerous) + '\n')
     argv_path = fixture / 'quoted-argv'
     private_hooks = fixture / 'private hooks/hooks'
@@ -195,6 +207,35 @@ printf '%s\\0' "${{package_hook_args[@]}}" > {shlex.quote(str(argv_path))}
     argv = argv_path.read_bytes().rstrip(b'\0').decode().split('\0')
     assert argv == ['--hookdir', dangerous[0], '--hookdir', dangerous[1], '--hookdir', str(fixture / 'private hooks/hooks')], argv
     assert not (fixture / 'UNEXPECTED').exists()
+    count += 1
+
+    # Pacman refuses a --hookdir that doesn't exist, e.g. an unconfigured
+    # default /etc/pacman.d/hooks/; it holds no hooks, so it is left out.
+    sparse = fixture / 'sparse-values'
+    absent = str(fixture / 'absent hooks')
+    dangling = fixture / 'dangling hooks'
+    dangling.symlink_to(fixture / 'nowhere')
+    regular = fixture / 'regular hooks'
+    regular.write_text('not a directory\n')
+    linked = fixture / 'linked hooks'
+    linked.symlink_to(dangerous[0])
+    sparse.write_text('\n'.join([absent, str(dangling), str(regular), dangerous[0], str(linked)]) + '\n')
+    argv_path = fixture / 'sparse-argv'
+    sparse_hooks = fixture / 'sparse private/hooks'
+    sparse_hooks.mkdir(parents=True)
+    (sparse_hooks / f'00-{brand}-incoming-quiesce.hook').write_text('fixture guard\n')
+    body = f'''
+source {shlex.quote(str(script))}
+workdir={shlex.quote(str(sparse_hooks.parent))}
+pacman-conf() {{ cat {shlex.quote(str(sparse))}; }}
+prepare_package_hook_dirs
+printf '%s\\0' "${{package_hook_args[@]}}" > {shlex.quote(str(argv_path))}
+'''
+    completed = subprocess.run(['bash', '-c', body], cwd=fixture, capture_output=True, text=True)
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    argv = argv_path.read_bytes().rstrip(b'\0').decode().split('\0')
+    assert argv == ['--hookdir', dangerous[0], '--hookdir', str(linked), '--hookdir', str(sparse_hooks)], argv
+    assert not os.path.exists(absent)
     count += 1
 
     # Actual same-name administrator files and disabling/broken symlinks must
