@@ -3935,6 +3935,13 @@ namespace stream {
         shared_runtime_force_display_revert_when_idle ||
         context.force_display_revert_when_idle;
 
+      // A replacement request can hold lifecycle after its last transport
+      // leaves. Keep the cleanup armed until that request hands off the app
+      // or its deferred pause decides whether the app will terminate.
+      if (proc::proc.rtsp_pause == proc::rtsp_pause_e::deferred) {
+        return false;
+      }
+
       const bool capture_runtime_owned = has_capture_runtime_owner(context);
 #ifdef _WIN32
       // A paused app intentionally keeps its normal identity for Resume, but
