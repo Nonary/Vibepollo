@@ -34,6 +34,7 @@ PREFIX = r"""
 #include <thread>
 #include <vector>
 #include "src/thread_safe.h"
+#include "src/sync.h"
 #undef __linux__
 #define _WIN32
 std::ostringstream log_output;
@@ -90,6 +91,9 @@ int validations = 0, pyrowave_probes = 0, probe_targets = 0, key_lookups = 0;
 std::function<void()> inside_validation;
 int shutdown_on_lookup = 0;
 namespace video {
+  enum class capture_source_e { synthetic_black, active_output };
+  struct capture_ctx_t {};
+  int active_adapter = 7;
   struct advertised_encoder_capabilities_t {
     int hevc_mode = 0, av1_mode = 0, pyrowave_mode = 0;
     std::array<bool, 3> yuv444_for_codec {};
@@ -145,7 +149,7 @@ namespace video {
 CACHE_LOOKUP = r"""
   probe_target_t resolve_probe_target(bool = true, safe::signal_t * = nullptr) {
     ++probe_targets;
-    return {.required_adapter = 7};
+    return {.required_adapter = active_adapter};
   }
   std::string current_adapter = "7";
   probe_cache_key_t build_probe_cache_key(const probe_target_t *target = nullptr, safe::signal_t * = nullptr) {
@@ -166,13 +170,15 @@ STAGED_VALIDATION = r"""
                         std::optional<int> *observed, const std::string &, int, int, safe::signal_t *,
                         encoder_probe_flags_t &flags, bool &amf_retry) {
     ++validations;
-    flags.h264.set();
-    flags.hevc.set();
-    flags.av1.set();
+    const bool usable = active_adapter == 7 ? &encoder == &second : &encoder == &first;
+    flags.h264.set(encoder_t::PASSED, usable);
+    flags.hevc.set(encoder_t::PASSED, usable);
+    flags.av1.set(encoder_t::PASSED, usable);
+    if (usable) { flags.h264.set(); flags.hevc.set(); flags.av1.set(); }
     amf_retry = true;
     if (inside_validation) inside_validation();
-    *observed = 7;
-    return &encoder == &second;
+    *observed = active_adapter;
+    return usable;
   }
 """
 
@@ -210,8 +216,7 @@ int main(int argc, char **argv) {
     require(VDISPLAY::requests == VDISPLAY::releases, "temporary display lease must be returned");
   } else if (scenario == "remote-input") {
     require(advertised_encoder_capabilities_for_http().probe_complete, "seed a successful probe");
-    const auto source = open_remote_input();
-    require(source && source->adapter == 7, "black source must open on the adapter validated by the probe");
+    @@CHECK_REMOTE_INPUT@@
   } else if (scenario.starts_with("route-")) {
     const auto discover = scenario == "route-windows-serverinfo" ? windows_serverinfo :
                           scenario == "route-windows-applist" ? windows_applist :
@@ -331,8 +336,39 @@ struct synthetic_vram_display_t : platf::display_t {
 };
 int adapter_id_from_luid(int luid) { return luid; }
 """ + definition(video, "  std::shared_ptr<platf::display_t> make_black_display(")
-    black_args = "{}, current_encoder_selection().adapter" if has_selection else "{}"
-    black_source += f"\nauto open_remote_input() {{ return make_black_display({black_args}); }}\n"
+    check_remote = 'require(open_remote_input()->adapter == 7, "wrong black source adapter");'
+    if "encoder_selection_t session_selection(" in video:
+        black_source += "\n" + definition(video, "  struct capture_thread_async_ctx_t") + ";\n"
+        black_source += """
+const encoder_t *opened_encoder;
+std::shared_ptr<platf::display_t> opened_source;
+void captureThread(std::shared_ptr<safe::queue_t<capture_ctx_t>>,
+                   sync_util::sync_t<std::weak_ptr<platf::display_t>> &, safe::signal_t &,
+                   const encoder_t &encoder, const std::optional<int> &adapter) {
+  opened_encoder = &encoder;
+  opened_source = make_black_display({}, adapter);
+}
+""" + definition(video, "  int start_capture_async(capture_thread_async_ctx_t &capture_thread_ctx) {")
+        check_remote = """
+    capture_thread_async_ctx_t ctx;
+    require(start_capture_async(ctx) == 0, "start private source");
+    ctx.capture_thread.join();
+    require(opened_encoder == &second && opened_source && opened_source->adapter == 7, "open the validated adapter");
+    second.name = "first-probed-encoder";
+    config::video.encoder = std::string(second.name);
+    active_adapter = 8;
+    current_adapter = "8";
+    require(probe_encoders() == 0, "complete a second probe");
+    require(!second.h264[encoder_t::PASSED], "second probe must invalidate the old encoder on GPU 8");
+    const auto latest = ctx.session_selection(capture_source_e::active_output);
+    const auto pinned = ctx.session_selection(capture_source_e::synthetic_black);
+    require(latest.encoder == &first && latest.adapter == 8, "normal selection follows the new probe");
+    require(pinned.encoder == &second && pinned.adapter == 7 && pinned.flags.h264[encoder_t::PASSED],
+            "Remote Input must retain its validated encoder, adapter and H.264 flags");
+"""
+    else:
+        black_args = "{}, current_encoder_selection().adapter" if has_selection else "{}"
+        black_source += f"\nauto open_remote_input() {{ return make_black_display({black_args}); }}\n"
     policy_start = video.index("    bool probe_cache_matches(")
     policy_end = video.index("    void log_probe_cache_miss(", policy_start)
     cache_policy = video[policy_start:policy_end]
@@ -350,7 +386,8 @@ int adapter_id_from_luid(int luid) { return luid; }
 
     staged = ""
     if "struct encoder_probe_flags_t" in video:
-        staged = definition(video, "  struct encoder_probe_flags_t") + ";\n" + STAGED_VALIDATION
+        cache = definition(video, "  struct encoder_probe_flags_t") + ";\n" + cache
+        staged = STAGED_VALIDATION
 
     routes = []
     for route in ("serverinfo", "applist"):
@@ -378,7 +415,7 @@ int adapter_id_from_luid(int luid) { return luid; }
             "  advertised_encoder_capabilities_t advertised_encoder_capabilities(bool, bool *, std::string *);",
             advertised, staged, probe, black_source, HTTP_STUBS,
             definition(http, "    http_encoder_capabilities_t advertised_encoder_capabilities_for_http() {"),
-            *routes, CHECKS,
+            *routes, CHECKS.replace("@@CHECK_REMOTE_INPUT@@", check_remote),
         )))
         includes = ["-I" + path for path in args.include_dirs.split(";") if path]
         subprocess.run(

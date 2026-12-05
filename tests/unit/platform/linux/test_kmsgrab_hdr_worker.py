@@ -123,7 +123,7 @@ namespace platf {
   enum class thread_priority_e { critical };
   void set_thread_name(const char *) {} void adjust_thread_priority(thread_priority_e) {}
   enum class pix_fmt_e { any };
-  using mem_type_e = int; struct adapter_id_t {};
+  using mem_type_e = int; using adapter_id_t = int;
   std::vector<std::string> display_names(int);
   using push_captured_image_cb_t = std::function<bool(std::shared_ptr<img_t>&&, bool)>;
   using pull_free_image_cb_t = std::function<bool(std::shared_ptr<img_t>&)>;
@@ -285,7 +285,8 @@ namespace video {
   template<class... T> void refresh_displays(int, std::vector<std::string> &names, int &index, T&&...) { names=probe::scenario.starts_with("private-") ? platf::display_names(0) : std::vector<std::string>{"Virtual-1"}; index=0; }
   bool ensure_virtual_display_ready(auto&,int,bool) { return true; }
   void wait_before_display_retry(size_t&) { test_queue->stop(); }
-  auto make_black_display(const config_t&, const std::optional<platf::adapter_id_t>& = {}) { return std::shared_ptr<platf::display_t>{}; }
+  std::shared_ptr<platf::display_t> make_black_display(const config_t&, const std::optional<platf::adapter_id_t>& = {});
+
 }
 namespace platf {
   std::vector<std::string> kms_capture_targets(int, const capture_deadline_t &limits = {}) {
@@ -369,6 +370,10 @@ namespace mail {
 namespace proc { struct proc_t { std::string display_name; }; inline proc_t proc; }
 namespace video {
 @@PRIVATE_CAPTURE@@
+  std::shared_ptr<platf::display_t> make_black_display(const config_t&, const std::optional<platf::adapter_id_t>& adapter) {
+    assert(adapter == 7);
+    return platf::make_test_display("synthetic");
+  }
 @@CAPTURE_THREAD@@
   using encode_e = platf::capture_e;
 @@SYNC_OPEN_FIXTURE@@
@@ -431,6 +436,11 @@ int main(int argc,char **argv) {
     probe::eotf=std::stoul(probe::scenario.substr(12)); expected_hdr=0; expected_sdr=1;
   } else if (probe::scenario == "nonpq-hdr-transitions") {
     probe::eotf=0; expected_hdr=expected_sdr=2;
+  }
+  if (probe::scenario == "synthetic-reinit") {
+    video::test_config.capture_source = video::capture_source_e::synthetic_black;
+    probe::forced_restarts = 1;
+    expected_generations = expected_hdr = 2;
   }
   video::test_queue=std::make_shared<safe::queue_t<video::capture_ctx_t>>();
   auto images=std::make_shared<safe::queue_t<std::shared_ptr<platf::img_t>>>();
@@ -519,6 +529,7 @@ int main(int argc,char **argv) {
     if (probe::scenario == "private-healthy" && probe::enumerations != 1) return 8;
     if ((probe::scenario == "private-reconnect" || probe::scenario == "private-other-card") && probe::enumerations != 2) return 9;
   }
+  if (probe::scenario == "synthetic-reinit" && probe::opened_outputs != std::vector<std::string>{"synthetic", "synthetic"}) return 13;
   if(probe::scenario.starts_with("hyprland-second-")) {
     return probe::frames!=0 || probe::deliveries!=0 || probe::generations!=(probe::sync_mode?2u:3u) || probe::selected_hdr!=0 || probe::selected_sdr!=1 || probe::metadata_commits!=0;
   }
@@ -618,7 +629,7 @@ def main():
         '@@MAKE_ENCODE_DEVICE@@': function(video, '  std::unique_ptr<platf::encode_device_t> make_encode_device(', last=True),
         '@@RESET_DISPLAY@@': function(video, '  void reset_display('),
         '@@PRIVATE_CAPTURE@@': function(video, '  struct private_capture_t {') + ';' if '  struct private_capture_t {' in video else '',
-        '@@PROBE_ADAPTER_ARG@@': ', std::nullopt' if 'make_black_display(capture_config, probe_adapter)' in video else '',
+        '@@PROBE_ADAPTER_ARG@@': ', std::optional<int>{7}' if 'probe_adapter' in function(video, '  void captureThread(').split(') {', 1)[0] else '',
         '@@CAPTURE_THREAD@@': function(video, '  void captureThread('),
         '@@SYNC_RECOVERY@@': sync_recovery,
     }
@@ -648,8 +659,10 @@ def main():
                           'private-reinit', 'private-manual', 'private-shortcut', 'private-cancel', 'private-backend', 'private-other-card',
                           'private-public-reserved', 'private-public-physical', 'private-public-open-failed',
                           'private-public-wrong', 'private-public-indexed', 'private-slow-discovery']
+        if not args.nonpq_controls and not args.persistent_selected_faults:
+            scenarios.append('synthetic-reinit')
         for scenario in scenarios:
-            for mode in [[], ["sync"]]:
+            for mode in ([[]] if scenario == 'synthetic-reinit' else [[], ["sync"]]):
                 result = subprocess.run([str(binary), scenario, *mode], capture_output=True, text=True, timeout=10, env=os.environ.copy())
                 results.append(result.stdout + result.stderr)
                 failed |= result.returncode != 0

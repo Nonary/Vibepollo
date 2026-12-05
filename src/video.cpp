@@ -118,6 +118,29 @@ namespace video {
     return true;
   }
 
+  // Codec validation needs tentative flags in the encoder-opening code,
+  // including the legacy AMF worker. Keep them private until validation ends.
+  struct encoder_probe_flags_t {
+    encoder_t::codec_flags_t h264, hevc, av1;
+
+    const encoder_t::codec_flags_t &for_codec(const int format) const {
+      switch (format) {
+        case 1:
+          return hevc;
+        case 2:
+          return av1;
+        default:
+          return h264;
+      }
+    }
+
+    void publish(encoder_t &encoder) const {
+      encoder.h264.capabilities.store(h264.to_ulong(), std::memory_order_relaxed);
+      encoder.hevc.capabilities.store(hevc.to_ulong(), std::memory_order_relaxed);
+      encoder.av1.capabilities.store(av1.to_ulong(), std::memory_order_relaxed);
+    }
+  };
+
   namespace {
 #ifdef _WIN32
     void observe_recovery_capture_frame(const std::string &output, std::uint64_t instance) {
@@ -433,6 +456,11 @@ namespace video {
     struct encoder_selection_t {
       encoder_t *encoder = nullptr;
       std::optional<platf::adapter_id_t> adapter;
+      encoder_probe_flags_t flags;
+#ifdef _WIN32
+      encoder_probe_flags_t legacy_amf_flags;
+      bool retry_native_amf = false;
+#endif
     };
 
     struct EncoderProbeCacheState {
@@ -1925,6 +1953,11 @@ namespace video {
 
     safe::signal_t reinit_event;
     encoder_selection_t selection;
+
+    encoder_selection_t session_selection(capture_source_e source) const {
+      return source == capture_source_e::synthetic_black ? selection : current_encoder_selection();
+    }
+
     sync_util::sync_t<std::weak_ptr<platf::display_t>> display_wp;
   };
 
@@ -5298,6 +5331,7 @@ namespace video {
     std::unique_ptr<encode_session_t> prepared_session,
     safe::signal_t &reinit_event,
     const encoder_t &encoder,
+    const encoder_t::codec_flags_t &codec_flags,
     hdr_info_t pending_hdr_info,
     void *channel_data,
     std::chrono::steady_clock::time_point initialization_deadline,
@@ -5317,7 +5351,7 @@ namespace video {
                      make_encode_session(
                        disp.get(), encoder, config, disp->width, disp->height,
                        std::move(encode_device), initialization_deadline, initialization_cancelled,
-                       &initialization_was_cancelled, &initialization_gate_contended);
+                       &initialization_was_cancelled, &initialization_gate_contended, nullptr, codec_flags);
 #if defined(__linux__)
     BOOST_LOG(info) << "Linux encoder dimensions: encoder=" << encoder.name
                     << " capture=" << disp->width << 'x' << disp->height
@@ -6901,15 +6935,14 @@ namespace video {
       }
 
       // Remote Input's private source and its encoder must use the same probe result.
-      auto *enc_ptr = config.capture_source == capture_source_e::synthetic_black ?
-                        source_ctx.selection.encoder : current_encoder_selection().encoder;
+      const auto selection = source_ctx.session_selection(config.capture_source);
+      auto *enc_ptr = selection.encoder;
       if (!enc_ptr) {
         BOOST_LOG(error) << "No encoder available for async capture"sv;
         return;
       }
 #ifdef _WIN32
-      if (config::video.encoder.empty() && enc_ptr == &amdvce_ffmpeg &&
-          native_amf_probe_retry_allowed.load(std::memory_order_acquire)) {
+      if (config::video.encoder.empty() && enc_ptr == &amdvce_ffmpeg && selection.retry_native_amf) {
         enc_ptr = &amdvce_experimental;
       }
 #endif
@@ -6935,10 +6968,11 @@ namespace video {
                                     amd.amd_input_queue_size != 0 || amd.amd_smart_access_video ||
                                     amd.amd_lowlatency_mode || amd.amd_high_motion_quality_boost ||
                                     amd.amd_av1_screen_content || amd.amd_av1_latency_mode;
+        const auto &legacy_flags = selection.legacy_amf_flags.for_codec(config.videoFormat);
         const bool compatible = amf::lifecycle::legacy_stream_format_compatible(
           config.videoFormat, config.chromaSamplingType, config.dynamicRange != 0,
           config.enableIntraRefresh == 1, native_options, config.numRefFrames,
-          amdvce_ffmpeg.codec_from_config(config)[encoder_t::REF_FRAMES_RESTRICT]);
+          legacy_flags[encoder_t::REF_FRAMES_RESTRICT]);
         std::optional<sunshine_colorspace_t> native_colorspace;
         std::optional<SS_HDR_METADATA> native_hdr_metadata;
         const auto native = [&]() -> result_t {
@@ -6970,7 +7004,7 @@ namespace video {
             display, config, display->width, display->height,
             std::chrono::steady_clock::now() + 5s, initialization_cancelled,
             initialization_was_cancelled, initialization_gate_contended,
-            native_colorspace, native_hdr_metadata ? &*native_hdr_metadata : nullptr);
+            native_colorspace, native_hdr_metadata ? &*native_hdr_metadata : nullptr, legacy_flags);
           if (bundle && bundle->session) return {std::move(*bundle), failure_e::none};
           return {std::nullopt, initialization_was_cancelled ? failure_e::cancelled :
                                 initialization_gate_contended ? failure_e::busy : failure_e::encoder_init};
@@ -7039,6 +7073,7 @@ namespace video {
         std::move(prepared_session),
         source_ctx.reinit_event,
         session_encoder,
+        selection.flags.for_codec(config.videoFormat),
         std::move(pending_hdr_info),
         channel_data,
         initialization_deadline,
@@ -7404,29 +7439,6 @@ namespace video {
              capture_probe_result_e::capture_failed;
   }
 #endif
-
-  // Codec validation needs tentative flags in the encoder-opening code,
-  // including the legacy AMF worker. Keep them private until validation ends.
-  struct encoder_probe_flags_t {
-    encoder_t::codec_flags_t h264, hevc, av1;
-
-    const encoder_t::codec_flags_t &for_codec(const int format) const {
-      switch (format) {
-        case 1:
-          return hevc;
-        case 2:
-          return av1;
-        default:
-          return h264;
-      }
-    }
-
-    void publish(encoder_t &encoder) const {
-      encoder.h264.capabilities.store(h264.to_ulong(), std::memory_order_relaxed);
-      encoder.hevc.capabilities.store(hevc.to_ulong(), std::memory_order_relaxed);
-      encoder.av1.capabilities.store(av1.to_ulong(), std::memory_order_relaxed);
-    }
-  };
 
   bool validate_encoder(
     const encoder_t &encoder,
@@ -8222,9 +8234,16 @@ namespace video {
     active_pyrowave_mode = pyrowave_mode;
     last_encoder_probe_supported_ref_frames_invalidation = (encoder.flags & REF_FRAMES_INVALIDATION);
     last_encoder_probe_supported_yuv444_for_codec = yuv444_for_codec;
+    encoder_selection_t selection {.encoder = new_encoder, .adapter = successful_probe_adapter, .flags = flags};
+#ifdef _WIN32
+    selection.retry_native_amf = amf_retry;
+    if (const auto legacy = probe_flags.find(&amdvce_ffmpeg); legacy != probe_flags.end()) {
+      selection.legacy_amf_flags = legacy->second;
+    }
+#endif
     update_probe_cache(
       successful_cache_key,
-      {new_encoder, successful_probe_adapter},
+      selection,
       cache_hdr_supported,
       hevc_passed,
       hevc_hdr_supported,
