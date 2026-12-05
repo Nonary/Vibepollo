@@ -67,7 +67,7 @@ fragments={
 'POST':body(rtsp,'    template<class Function>\n    void post(','    '),
 'ANNOUNCE':body(rtsp,'  bool cmd_announce(','  '),
 'SNAPSHOT':body(rtsp,'  std::shared_ptr<launch_session_t> launch_session_t::clone_for_startup() const','  '),
-'WEBRTC_IDLE_TAIL':web[web.index('      // Release the protocol counter before checking'):web.index('      return finalized_shared_runtime;', web.index('      // Release the protocol counter before checking'))],
+'WEBRTC_IDLE_FINALIZE':web[web.index('      // A deferred pause can terminate'):web.index('      {\n        std::lock_guard capture_lock', web.index('      // A deferred pause can terminate'))],
 'CLOSE_WEBRTC':body(web,'  bool close_session(std::string_view id)','  '),
 'TERMINAL':body(nv,'  void terminate_all_streams_from_host(','  '),
 }
