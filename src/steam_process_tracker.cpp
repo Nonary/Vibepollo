@@ -111,6 +111,27 @@ namespace {
            command_line_contains_install(process, install_dir);
   }
 
+  // The OS can give a launched process the PID of one that was in the
+  // baseline and has since exited. Different known start times prove that.
+  bool reused_baseline_pid(const process_info &before, const process_info &after) {
+    return before.start_time_ticks != 0 && after.start_time_ticks != 0 &&
+           before.start_time_ticks != after.start_time_ticks;
+  }
+
+  // Up to a few processes, as "pid=N exe=PATH", for a failed association's detail.
+  std::string describe_processes(const std::vector<const process_info *> &processes) {
+    constexpr std::size_t listed_limit = 5;
+    std::ostringstream text;
+    for (std::size_t index = 0; index < processes.size() && index < listed_limit; ++index) {
+      text << (index == 0 ? "" : ", ") << "pid=" << processes[index]->pid
+           << " exe=" << processes[index]->executable.string();
+    }
+    if (processes.size() > listed_limit) {
+      text << " and " << processes.size() - listed_limit << " more";
+    }
+    return text.str();
+  }
+
   class procfs_provider final : public process_snapshot_provider {
   public:
     std::optional<process_snapshot> snapshot() override { return snapshot_processes(); }
@@ -389,16 +410,35 @@ association_result associate(const process_snapshot &baseline,
   }
 
   std::map<process_id_t, process_info> fresh;
+  // Install-directory processes kept out as baseline processes. They explain
+  // an association that never succeeds, such as a game that was already open.
+  std::vector<const process_info *> preexisting_install_processes;
+  // Baseline PIDs that now belong to a new process, logged when they join a tree.
+  std::set<process_id_t> reused_pids;
   for (const auto &[pid, process] : after.processes) {
-    // PID reuse is intentionally conservative: a PID present in the baseline
-    // is never attributed to this launch.
-    if (!baseline.processes.contains(pid)) {
+    // PID reuse is conservative: a PID present in the baseline is attributed
+    // to this launch only when known start times show it is a new process.
+    const auto before = baseline.processes.find(pid);
+    if (before == baseline.processes.end()) {
       fresh.emplace(pid, process);
+    } else if (reused_baseline_pid(before->second, process)) {
+      fresh.emplace(pid, process);
+      reused_pids.insert(pid);
+    } else if (!is_protected_steam_process(process, options) &&
+               direct_install_evidence(process, result.tree.install_dir)) {
+      preexisting_install_processes.push_back(&process);
     }
   }
+  const auto add_preexisting_detail = [&] {
+    if (!preexisting_install_processes.empty()) {
+      result.detail = "install-directory processes from before the launch: " +
+                      describe_processes(preexisting_install_processes);
+    }
+  };
   if (fresh.empty()) {
     result.outcome = association_outcome::baseline_only;
     result.reason = "no process appeared after the launch baseline";
+    add_preexisting_detail();
     return result;
   }
 
@@ -434,6 +474,22 @@ association_result associate(const process_snapshot &baseline,
   if (selected.empty()) {
     result.reason = "new processes had no install-directory or compatibility-runtime evidence";
     result.outcome = association_outcome::untrackable;
+    add_preexisting_detail();
+    // A process whose full path could not be read keeps only its file name,
+    // so it can never show install-directory evidence.
+    std::vector<const process_info *> unreadable;
+    for (const auto &[pid, process] : fresh) {
+      if (!process.executable.empty() && !process.executable.has_parent_path() &&
+          !is_protected_steam_process(process, options)) {
+        unreadable.push_back(&process);
+      }
+    }
+    if (!unreadable.empty()) {
+      result.detail += (result.detail.empty() ? "" : "; ") +
+                       std::string("new processes without a readable path: ") +
+                       describe_processes(unreadable);
+    }
+    result.detail += std::string(result.detail.empty() ? "" : "; ") + "new processes in all: " + std::to_string(fresh.size());
     return result;
   }
 
@@ -450,7 +506,22 @@ association_result associate(const process_snapshot &baseline,
     }
   }
   result.reason = "associated new game process tree";
+  std::ostringstream reused_detail;
+  for (const auto pid : selected) {
+    if (reused_pids.contains(pid)) {
+      reused_detail << (reused_detail.tellp() == 0 ? "reused baseline PIDs: " : ", ") << pid;
+    }
+  }
+  result.detail = reused_detail.str();
   return result;
+}
+
+std::string describe_tree(const tracked_tree &tree) {
+  std::vector<const process_info *> processes;
+  for (const auto &[pid, process] : tree.processes) {
+    processes.push_back(&process.info);
+  }
+  return "root pid=" + std::to_string(tree.root_pid) + "; " + describe_processes(processes);
 }
 
 std::optional<process_snapshot> snapshot_processes() {
@@ -548,6 +619,7 @@ association_result tracker::finish() {
   if (!after) {
     association_result result;
     result.reason = "post-launch process snapshot is unavailable";
+    remember_reason(result);
     return result;
   }
   return finish(*after);
@@ -608,7 +680,14 @@ association_result tracker::finish(const process_snapshot &after) {
       tree_ = {};
     }
   }
+  remember_reason(result);
   return result;
+}
+
+void tracker::remember_reason(const association_result &result) {
+  auto reason = result.detail.empty() ? result.reason : result.reason + "; " + result.detail;
+  last_reason_changed_ = reason != last_reason_;
+  last_reason_ = std::move(reason);
 }
 
 bool tracker::has_live_processes(const process_snapshot &current) const {
@@ -633,6 +712,8 @@ void tracker::clear() {
   install_dir_.clear();
   options_ = {};
   tree_ = {};
+  last_reason_.clear();
+  last_reason_changed_ = false;
   begun_ = false;
 }
 

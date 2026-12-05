@@ -66,6 +66,9 @@ namespace platf::steam::lifecycle {
     association_outcome outcome = association_outcome::untrackable;
     tracked_tree tree;
     std::string reason;
+    // For a failed association, the processes that explain it. Kept apart
+    // from reason, which callers match, because it contains process paths.
+    std::string detail;
 
     bool associated() const { return outcome == association_outcome::associated; }
   };
@@ -83,6 +86,9 @@ namespace platf::steam::lifecycle {
                                const process_snapshot &after,
                                const std::filesystem::path &install_dir,
                                const association_options &options = {});
+
+  // The tree's root and up to five of its processes, as "pid=N exe=PATH", for logs.
+  std::string describe_tree(const tracked_tree &tree);
 
   bool path_is_within(const std::filesystem::path &path,
                       const std::filesystem::path &directory);
@@ -112,6 +118,13 @@ namespace platf::steam::lifecycle {
     // snapshots conservatively retain the prior running state.
     bool has_live_processes(const process_snapshot &current) const;
     const tracked_tree &tree() const { return tree_; }
+    // The last finish() result's reason and detail, for logging why a launch
+    // was never associated.
+    const std::string &last_reason() const { return last_reason_; }
+    // Whether the last finish() changed last_reason(), so a caller polling
+    // during the launch window logs each new state once.
+    bool last_reason_changed() const { return last_reason_changed_; }
+    std::size_t baseline_size() const { return baseline_.processes.size(); }
     void clear();
 
   private:
@@ -120,7 +133,11 @@ namespace platf::steam::lifecycle {
     std::filesystem::path install_dir_;
     association_options options_;
     tracked_tree tree_;
+    std::string last_reason_;
+    bool last_reason_changed_ = false;
     bool begun_ = false;
+
+    void remember_reason(const association_result &result);
   };
 
   enum class signal_kind { terminate, kill };
