@@ -41,6 +41,7 @@ const previewNodes = computed<Node[]>(() => {
   const place = (id: string) => {
     if (placed.has(id)) return;
     const node = byId.get(id); const placement = draft.value[id];
+    if (node && placement?.automatic_fallback) { node.primary = placement.primary; placed.add(id); return; }
     if (!node || !placement || placement.preserve || visiting.has(id)) { if (node) placed.add(id); return; }
     visiting.add(id);
     if (placement.anchor_kind === 'client') place(placement.anchor_id);
@@ -60,8 +61,11 @@ const previewNodes = computed<Node[]>(() => {
   [...knownClients.value].sort((left, right) => left.uuid.localeCompare(right.uuid)).forEach((client) => place(client.uuid));
   return nodes;
 });
-const clientNodes = computed(() => previewNodes.value.filter((node) => node.kind === 'client'));
-const anchors = computed(() => previewNodes.value.filter((node) => node.id !== selected.value));
+const pairedIds = computed(() => new Set(knownClients.value.map((client) => client.uuid)));
+function canArrange(node: Node) { return node.kind === 'client' && pairedIds.value.has(node.id); }
+const clientNodes = computed(() => previewNodes.value.filter(canArrange));
+const anchorNodes = computed(() => previewNodes.value.filter((node) => node.kind === 'physical' || canArrange(node)));
+const anchors = computed(() => anchorNodes.value.filter((node) => node.id !== selected.value));
 const previewOrigin = computed(() => ({
   x: Math.min(0, ...previewNodes.value.map((node) => node.desired_position.x)),
   y: Math.min(0, ...previewNodes.value.map((node) => node.desired_position.y)),
@@ -72,16 +76,17 @@ function defaultPlacement(client: string): Placement {
   const fallback = physical ?? clientNodes.value.find((node) => node.id !== client);
   return { anchor_kind: fallback?.kind ?? 'physical', anchor_id: fallback?.id ?? '', edge: 'right', alignment: 'center', gap_px: 0, primary: false };
 }
-function choose(client: string) { selected.value = client; }
+function choose(client: string) { if (pairedIds.value.has(client)) selected.value = client; }
 const selectedArrangement = computed<Edge | 'preserve' | 'automatic'>({
-  get: () => !selectedPlacement.value ? 'automatic' : selectedPlacement.value.preserve ? 'preserve' : selectedPlacement.value.edge,
+  get: () => !selectedPlacement.value || selectedPlacement.value.automatic_fallback ? 'automatic' : selectedPlacement.value.preserve ? 'preserve' : selectedPlacement.value.edge,
   set: (edge) => setDisplayArrangement(draft.value, selected.value, edge, defaultPlacement(selected.value)),
 });
 function validation(): string {
   const all = Object.entries(draft.value);
-  if (all.filter(([, placement]) => placement.primary && !placement.preserve).length > 1) return 'Only one client display may be primary.';
+  if (all.filter(([, placement]) => placement.primary && (!placement.preserve || placement.automatic_fallback)).length > 1) return 'Only one client display may be primary.';
   for (const [client, placement] of all) {
     if (placement.preserve) continue;
+    if (placement.automatic_fallback) continue;
     if (!placement.anchor_id || placement.anchor_id === client) return 'Choose a different known anchor for every placement.';
     if (!Number.isInteger(placement.gap_px) || placement.gap_px < 0 || placement.gap_px > 100000) return 'Gap must be a nonnegative whole number.';
     const seen = new Set<string>(); let current = client;
@@ -107,7 +112,7 @@ function clearDrag() {
   if (gesture?.element.hasPointerCapture(gesture.pointerId)) gesture.element.releasePointerCapture(gesture.pointerId);
 }
 function startDrag(event: PointerEvent, client: Node) {
-  if (client.kind !== 'client' || !event.isPrimary || event.button !== 0 || dragGesture) return;
+  if (!canArrange(client) || !event.isPrimary || event.button !== 0 || dragGesture) return;
   choose(client.id);
   const element = event.currentTarget as HTMLElement;
   dragGesture = { pointerId: event.pointerId, clientId: client.id, startX: event.clientX, startY: event.clientY, moved: false, element };
@@ -127,17 +132,17 @@ function cancelDrag(event: PointerEvent, client: Node) {
   if (ownsDrag(event, client)) clearDrag();
 }
 function keyboardPlace(edge: Edge, client: Node) {
-  if (client.kind !== 'client') return;
+  if (!canArrange(client)) return;
   choose(client.id);
   selectedArrangement.value = edge;
 }
 function dragPlace(event: PointerEvent, client: Node) {
   const canvas = (event.currentTarget as HTMLElement).closest('.topology-canvas');
-  if (!canvas || client.kind !== 'client') return;
+  if (!canvas || !canArrange(client)) return;
   choose(client.id);
   const rect = canvas.getBoundingClientRect();
   const point = { x: event.clientX - rect.left + canvas.scrollLeft, y: event.clientY - rect.top + canvas.scrollTop };
-  const candidates = previewNodes.value.filter((node) => node.id !== client.id);
+  const candidates = anchorNodes.value.filter((node) => node.id !== client.id);
   const canvasPoint = (node: Node) => ({ x: 18 + (node.desired_position.x - previewOrigin.value.x) / 18, y: 18 + (node.desired_position.y - previewOrigin.value.y) / 18 });
   const anchor = candidates.sort((left, right) => { const l = canvasPoint(left); const r = canvasPoint(right); return Math.hypot(point.x - l.x, point.y - l.y) - Math.hypot(point.x - r.x, point.y - r.y); })[0];
   if (!anchor) return;
@@ -157,19 +162,22 @@ onMounted(load);
   <section class="topology-editor vs-surface" :class="{ 'topology-editor--compact': compact }" :aria-labelledby="headingId">
     <div class="topology-editor__heading">
       <div><h3 :id="headingId">Client display arrangement</h3><p>Saved directions apply to extended application streams and Remote Monitor on their next activation. Verify only preserves the current Windows arrangement; choose an automatic display preparation option to apply a saved direction.</p></div>
-      <StatusBadge v-if="data?.capacity" :label="`${data.capacity.used} of ${data.capacity.max} client identities`" tone="neutral" compact />
+      <StatusBadge v-if="data?.capacity" :label="`${data.capacity.used} of ${data.capacity.max} virtual screens`" tone="neutral" compact />
     </div>
     <InlineAlert v-if="error || validationError" tone="danger">{{ error || validationError }}</InlineAlert>
     <InlineAlert v-for="warning in data?.warnings ?? []" :key="warning" tone="warning">{{ warning }}</InlineAlert>
     <label v-if="focusClients.length" class="topology-client-picker">Client display<select v-model="selected" @change="choose(selected)"><option disabled value="">Choose a paired client</option><option v-for="client in focusClients" :key="client.uuid" :value="client.uuid">{{ client.name || client.uuid }}</option></select></label>
     <div class="topology-canvas" role="group" aria-label="Display topology. Select a display rectangle to edit its placement.">
-      <button v-for="node in previewNodes" :key="node.id" type="button" class="topology-node" :class="[`topology-node--${node.kind}`, { 'is-selected': selected === node.id, 'is-inactive': !node.active }]" :style="scaled(node)" :aria-pressed="selected === node.id" @click="node.kind === 'client' && choose(node.id)" @pointerdown="startDrag($event, node)" @pointermove="moveDrag($event, node)" @pointerup="finishDrag($event, node)" @pointercancel="cancelDrag($event, node)" @lostpointercapture="cancelDrag($event, node)" @keydown.left.prevent="keyboardPlace('left', node)" @keydown.right.prevent="keyboardPlace('right', node)" @keydown.up.prevent="keyboardPlace('above', node)" @keydown.down.prevent="keyboardPlace('below', node)">
-        <strong>{{ node.kind === 'physical' ? 'Physical' : 'Client' }} · {{ node.label || node.id }}</strong><span>{{ node.mode.width }} × {{ node.mode.height }} @ {{ node.mode.refresh_hz }} Hz</span><span v-if="node.primary">Primary</span><span v-else-if="node.kind === 'client' && !node.active">Inactive preview</span>
+      <button v-for="node in previewNodes" :key="node.id" type="button" class="topology-node" :class="[`topology-node--${node.kind}`, { 'is-selected': selected === node.id, 'is-inactive': !node.active }]" :style="scaled(node)" :aria-pressed="selected === node.id" :disabled="node.kind === 'client' && !canArrange(node)" @click="canArrange(node) && choose(node.id)" @pointerdown="startDrag($event, node)" @pointermove="moveDrag($event, node)" @pointerup="finishDrag($event, node)" @pointercancel="cancelDrag($event, node)" @lostpointercapture="cancelDrag($event, node)" @keydown.left.prevent="keyboardPlace('left', node)" @keydown.right.prevent="keyboardPlace('right', node)" @keydown.up.prevent="keyboardPlace('above', node)" @keydown.down.prevent="keyboardPlace('below', node)">
+        <strong>{{ node.kind === 'physical' ? 'Physical' : canArrange(node) ? 'Client' : 'Remote Monitor' }} · {{ node.label || node.id }}</strong><span>{{ node.mode.width }} × {{ node.mode.height }} @ {{ node.mode.refresh_hz }} Hz</span><span v-if="node.primary">Primary</span><span v-else-if="node.kind === 'client' && !node.active">Inactive preview</span>
       </button>
     </div>
     <label v-if="selected" class="topology-client-picker">Arrangement<select v-model="selectedArrangement"><option value="automatic">Use application layout / automatic</option><option value="preserve">Preserve / manual (Windows layout)</option><option value="left">Left of</option><option value="right">Right of</option><option value="above">Above</option><option value="below">Below</option></select></label>
     <p v-if="selected && (selectedArrangement === 'preserve' || selectedArrangement === 'automatic')">Application streams keep their Windows positions unless their layout requests isolation. Explicit Preserve / manual also overrides isolation. Remote Monitor uses automatic placement when no direction is saved.</p>
-    <div v-if="selectedPlacement && !selectedPlacement.preserve" class="topology-controls">
+    <div v-if="selectedPlacement?.automatic_fallback" class="topology-controls">
+      <label class="topology-primary"><input v-model="selectedPlacement.primary" type="checkbox" /> Use as primary while active</label>
+    </div>
+    <div v-else-if="selectedPlacement && !selectedPlacement.preserve" class="topology-controls">
       <label>Display<select v-model="selected"><option v-for="client in focusClients" :key="client.uuid" :value="client.uuid">{{ client.name || client.uuid }}</option></select></label>
       <label>Anchor<select v-model="selectedPlacement.anchor_id" @change="selectedPlacement.anchor_kind = (anchors.find((anchor) => anchor.id === selectedPlacement?.anchor_id)?.kind ?? 'physical')"><option v-for="anchor in anchors" :key="anchor.id" :value="anchor.id">{{ anchor.kind === 'physical' ? 'Physical: ' : 'Client: ' }}{{ anchor.label || anchor.id }}</option></select></label>
       <label>Align<select v-model="selectedPlacement.alignment"><option value="start">Start</option><option value="center">Center</option><option value="end">End</option></select></label>

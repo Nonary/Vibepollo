@@ -163,6 +163,7 @@ namespace config {
 
     virtual_display_mode_e virtual_display_mode;
     virtual_display_layout_e virtual_display_layout;
+    bool virtual_display_keep_while_paused;  ///< macOS: keep the virtual display, so the other displays stay off, while a game is paused.
 
     int virtual_display_max_clients;  ///< Shared normal-game/Remote Monitor client identity limit (1..8).
 
@@ -234,7 +235,7 @@ namespace config {
       bool config_revert_on_disconnect;  ///< Specify whether to revert display configuration on client disconnect.
       int paused_virtual_display_timeout_secs;  ///< Optional delay before virtual display cleanup while stream is paused (0 keeps alive).
       enum class helper_engine_e : int {
-        automatic,  ///< v2 engine on pre-release builds, legacy engine on stable releases.
+        automatic,  ///< Use the default v2 state-machine engine.
         v2,  ///< Always use the v2 state-machine engine.
         legacy  ///< Always use the legacy engine.
       };
@@ -259,7 +260,7 @@ namespace config {
     } dd;
 
     int max_bitrate;  // Maximum bitrate, sets ceiling in kbps for bitrate requested from client
-    double minimum_fps_target;  ///< Lowest framerate that will be used when streaming. Range 0-1000, 0 = half of client's requested framerate.
+    double minimum_fps_target;  ///< Idle-frame timing target in FPS. Default 20, range 0-1000; 0 uses the capture/encoder path fallback (see configuration docs).
     bool wgc_pacing_smoothing;  ///< Smooth WGC delivered frame cadence under low-latency (Reflex) source caps by snapping the pacing-group re-anchor back onto the prior grid instead of the jittery arrival phase. Disable for byte-for-byte legacy pacing.
     std::string fallback_mode;
     bool ignore_encoder_probe_failure;
@@ -274,6 +275,8 @@ namespace config {
     bool keep_default;
     bool auto_capture;
     bool sink_capture_only;  ///< Capture the selected Windows audio sink without changing default outputs.
+    std::string format {"opus"};  ///< Encoded stream format: Opus, AC-3, or E-AC-3.
+    bool high_quality_audio {false};  ///< Higher bitrate for negotiated Dolby streams; ignored for Opus.
   };
 
   constexpr int ENCRYPTION_MODE_NEVER = 0;  // Never use video encryption, even if the client supports it
@@ -285,9 +288,11 @@ namespace config {
 
     std::string file_apps;
 
-    int fec_percentage;
+    int fec_percentage;  ///< Standard FEC percentage (0-255); 0 disables FEC.
     int video_max_batch_size_kb;
     bool pacing_batch_demand_limit;  ///< Experimental per-call demand-based video batch sizing (default off).
+    bool pacing_group_demand_limit;  ///< Experimental per-frame demand pacing and batch bound (default off).
+    bool host_adaptive_pacing;  ///< Experimental loss-responsive packet spacing for ordinary video, never changing encoder bitrate or FPS (default off).
     int pyrowave_critical_fec_percentage;  ///< Parity on the PyroWave shards holding the coarsest wavelet level (at least 2 shards); 0 = none.
 
     // Video encryption settings for LAN and WAN streams
@@ -343,6 +348,7 @@ namespace config {
 
     bool keyboard;
     bool mouse;
+    std::string keyboard_mouse_backend;
     bool controller;
 
     bool always_send_scancodes;
@@ -527,6 +533,7 @@ namespace config {
     int hardware_metrics_interval {1000};  ///< Minimum client sample interval, in milliseconds
     bool realtime_stats_enabled {true};  ///< Sample live host stats (CPU/GPU/RAM/VRAM) for the web UI
     int realtime_stats_poll_interval_ms {2000};  ///< Host stats sampler interval in milliseconds
+    bool lid_close_ends_streams {true};  ///< macOS: end streams when a MacBook's lid closes, even if the Mac stays awake.
   };
 
   extern video_t video;
@@ -546,6 +553,9 @@ namespace config {
 
   int parse(int argc, char *argv[]);
   std::unordered_map<std::string, std::string> parse_config(const std::string_view &file_content);
+#ifdef _WIN32
+  bool vulkan_hdr_layer_preference(std::string_view file_content);
+#endif
 
   /**
    * Merge one raw configuration layer into another while treating the Windows
@@ -596,13 +606,17 @@ namespace config {
 
   void set_runtime_output_name_override(std::optional<std::string> output_name);
   std::optional<std::string> runtime_output_name_override();
+  /** Connector claimed by the exclusive Linux game that owns the current output override. */
+  std::optional<std::string> exclusive_private_capture_output();
   std::string get_active_output_name();
 
   // A recovery worker can publish a temporary virtual-output override.  The
   // lease makes rollback conditional so an older recovery cannot erase an
   // override installed by a newer session.
   using runtime_output_override_lease_t = std::uint64_t;
-  runtime_output_override_lease_t set_runtime_output_name_override_with_lease(std::string output_name);
+  runtime_output_override_lease_t set_runtime_output_name_override_with_lease(std::string output_name, std::optional<std::string> exclusive_private_capture = std::nullopt);
+  // Only a retained private selection can be replaced on physical resume.
+  runtime_output_override_lease_t replace_retained_private_capture(std::optional<std::string> physical_output);
   bool clear_runtime_output_name_override_if_lease(runtime_output_override_lease_t lease);
 
 #ifdef _WIN32

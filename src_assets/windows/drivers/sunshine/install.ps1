@@ -2,7 +2,7 @@ param(
     [switch]$Uninstall,
     [switch]$ValidateOnly,
     [switch]$AllowUnsignedCatalogForValidation,
-    [switch]$RegisterVulkanLayerOnly,
+    [switch]$ValidateVulkanLayerOnly,
     [switch]$UnregisterVulkanLayerOnly,
     [ValidateSet(0, 1)]
     [int]$DailyUnsignedPolicy = 0,
@@ -112,7 +112,7 @@ function ConvertFrom-DriverInstallSafetyInventoryResult {
     if ($markerLines.Count -ne 1) { throw 'Driver safety inventory returned a missing or ambiguous result. Driver unchanged.' }
 
     $encodedJson = $markerLines[0].Substring($markerPrefix.Length)
-    if ($encodedJson -notmatch '^[A-Za-z0-9+/]+={0,2}$') { throw 'Driver safety inventory returned malformed data. Driver unchanged.' }
+    if ($encodedJson -cnotmatch '^[A-Za-z0-9+/]+={0,2}$') { throw 'Driver safety inventory returned malformed data. Driver unchanged.' }
 
     try {
         $json = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($encodedJson))
@@ -140,6 +140,9 @@ function Get-DriverInstallSafetyInventory {
         [int]$TimeoutSeconds = 15
     )
 
+    if (Get-Command Get-SharedDriverInventory -ErrorAction SilentlyContinue) {
+        return Get-SharedDriverInventory -InfName $InfName -HardwareId $HardwareId
+    }
     $requestJson = ConvertTo-Json -InputObject ([pscustomobject]@{ InfName = $InfName; HardwareId = $HardwareId }) -Compress
     $requestBase64 = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($requestJson))
     $queryScript = @'
@@ -181,7 +184,15 @@ try {
 '@
     $queryScript = $queryScript.Replace('__REQUEST__', $requestBase64)
 
-    $output = Invoke-DriverInstallSafetyQuery -ScriptText $queryScript -TimeoutSeconds $TimeoutSeconds
+    try {
+        $output = Invoke-DriverInstallSafetyQuery -ScriptText $queryScript -TimeoutSeconds $TimeoutSeconds
+    } catch [TimeoutException] {
+        # A slow or temporarily busy inventory is not evidence of a missing driver.
+        # Retry the complete read-only snapshot once, with more time, before any
+        # version/trust decision. Never consume partial results from the first child.
+        Write-Host "Driver safety inventory exceeded its initial deadline; retrying once with a 60-second recovery budget. $($_.Exception.Message)"
+        $output = Invoke-DriverInstallSafetyQuery -ScriptText $queryScript -TimeoutSeconds 60
+    }
     return ConvertFrom-DriverInstallSafetyInventoryResult -OutputText $output
 }
 
@@ -533,7 +544,9 @@ function Invoke-DriverProcess {
         [int]$TimeoutSeconds = 300
     )
 
+    if ('VibeshineDriverInventory' -as [type]) { [VibeshineDriverInventory]::Invalidate() }
     $process = Start-Process -FilePath $FilePath -ArgumentList (ConvertTo-ProcessArgumentString -ArgumentList $ArgumentList) -WorkingDirectory $scriptDir -PassThru -WindowStyle Hidden
+    try {
     if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
         try {
             $process.Kill()
@@ -547,6 +560,10 @@ function Invoke-DriverProcess {
     }
     if ($process.ExitCode -eq 3010) {
         $script:rebootRequired = $true
+    }
+    } finally {
+        if ('VibeshineDriverInventory' -as [type]) { [VibeshineDriverInventory]::Invalidate() }
+        $process.Dispose()
     }
 }
 
@@ -577,9 +594,12 @@ function Invoke-DriverProcessCapture {
         if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
             try {
                 $process.Kill()
-                $process.WaitForExit(5000) | Out-Null
+                [void]$process.WaitForExit(5000)
             } catch {
                 $null = $_
+            }
+            if (-not $process.HasExited) {
+                throw 'Inventory child termination could not be confirmed; refusing recovery. Driver unchanged.'
             }
             # Preserve only bounded, non-identifying inventory stage records.
             # Never include arbitrary partial provider output in the timeout error.
@@ -633,10 +653,10 @@ function Invoke-DriverInstallSafetyCommand {
         return (@($output) -join [Environment]::NewLine)
     } catch {
         $detail = [string]$_.Exception.Message
-        if ($detail.Contains("timed out after $TimeoutSeconds seconds")) {
+        if ($_.Exception -is [TimeoutException]) {
             $stages = [string]$_.Exception.Data['InventoryStages']
             if (-not $stages) { $stages = 'No inventory stage reported.' }
-            throw "Driver safety inventory timed out after $TimeoutSeconds seconds; driver unchanged. $stages"
+            throw [TimeoutException]::new("Driver safety inventory timed out after $TimeoutSeconds seconds; driver unchanged. $stages")
         }
         if ($detail -match 'failed with exit code (\d+)') {
             throw "Driver safety inventory failed with exit code $($Matches[1]); driver unchanged. $detail"
@@ -652,6 +672,7 @@ function Invoke-DriverHealthProcess {
         [int]$TimeoutSeconds = 120
     )
 
+    if ('VibeshineDriverInventory' -as [type]) { [VibeshineDriverInventory]::Invalidate() }
     $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
     $startInfo.FileName = $FilePath
     $startInfo.Arguments = ConvertTo-ProcessArgumentString -ArgumentList $ArgumentList
@@ -691,6 +712,7 @@ function Invoke-DriverHealthProcess {
             Output = (($output | ForEach-Object { [string]$_ }) -join "`n")
         }
     } finally {
+        if ('VibeshineDriverInventory' -as [type]) { [VibeshineDriverInventory]::Invalidate() }
         $process.Dispose()
     }
 }
@@ -778,44 +800,14 @@ function Open-LocalMachineRegistryKey {
         [Microsoft.Win32.RegistryView]$View,
 
         [Parameter(Mandatory = $true)]
-        [string]$SubKey,
-
-        [bool]$Writable = $false,
-        [bool]$Create = $false
+        [string]$SubKey
     )
 
     $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $View)
     try {
-        if ($Create) {
-            return $baseKey.CreateSubKey($SubKey, $Writable)
-        }
-
-        return $baseKey.OpenSubKey($SubKey, $Writable)
+        return $baseKey.OpenSubKey($SubKey, $true)
     } finally {
         $baseKey.Dispose()
-    }
-}
-
-function Register-VulkanLayer {
-    # Check both DLL/manifest pairs before removing any working registration.
-    Assert-VulkanLayerPackage
-    Unregister-VulkanLayer
-    foreach ($layer in $vulkanLayers) {
-        $jsonFullPath = (Resolve-Path -LiteralPath $layer.Manifest).Path
-        $key = Open-LocalMachineRegistryKey `
-            -View $layer.View `
-            -SubKey $vulkanImplicitLayersSubKey `
-            -Writable $true `
-            -Create $true
-        if (-not $key) {
-            throw "[SunshineVirtualDisplay] Unable to open HKLM:\$vulkanImplicitLayersSubKey in $($layer.View)."
-        }
-        try {
-            $key.SetValue($jsonFullPath, 0, [Microsoft.Win32.RegistryValueKind]::DWord)
-            Write-Host "[SunshineVirtualDisplay] Vulkan HDR implicit layer registered in $($layer.View): $jsonFullPath"
-        } finally {
-            $key.Dispose()
-        }
     }
 }
 
@@ -823,8 +815,7 @@ function Unregister-VulkanLayer {
     foreach ($view in @([Microsoft.Win32.RegistryView]::Registry64, [Microsoft.Win32.RegistryView]::Registry32)) {
         $key = Open-LocalMachineRegistryKey `
             -View $view `
-            -SubKey $vulkanImplicitLayersSubKey `
-            -Writable $true
+            -SubKey $vulkanImplicitLayersSubKey
         if (-not $key) {
             continue
         }
@@ -1144,6 +1135,10 @@ function Get-RetainedSunshineInventory {
         [ValidateSet('Health', 'Packages')][string]$Kind,
         [int]$TimeoutSeconds = 15
     )
+    if (Get-Command Get-SharedDriverInventory -ErrorAction SilentlyContinue) {
+        $inventory = Get-SharedDriverInventory -InfName 'SunshineVirtualDisplayDriver.inf' -HardwareId $hardwareId
+        return [pscustomobject]@{ Nodes=@($inventory.Devices); SignedDrivers=@($inventory.Devices); Packages=@($inventory.Packages) }
+    }
     # Retained-device checks run after the initial safety gate, including after
     # repair. Keep every CIM/DISM inventory behind the same bounded child edge.
     $request = [pscustomobject]@{ Kind = $Kind; HardwareId = $hardwareId }
@@ -1193,7 +1188,7 @@ try {
     if ($markers.Count -ne 1) { throw 'Missing or ambiguous retained display inventory; automatic repair deferred.' }
     try {
         $encoded = $markers[0].Substring($prefix.Length)
-        if ($encoded -notmatch '^[A-Za-z0-9+/]+={0,2}$') { throw 'Malformed inventory encoding.' }
+        if ($encoded -cnotmatch '^[A-Za-z0-9+/]+={0,2}$') { throw 'Malformed inventory encoding.' }
         $inventory = ConvertFrom-Json -InputObject ([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($encoded))) -ErrorAction Stop
         foreach ($name in @('Nodes', 'SignedDrivers', 'Packages')) {
             $property = $inventory.PSObject.Properties[$name]
@@ -1818,20 +1813,11 @@ function Install-SunshineVirtualDisplayDriver {
     Invoke-InstallerHealthCheck
 }
 
-if ($RegisterVulkanLayerOnly -and $UnregisterVulkanLayerOnly) {
-    throw '[SunshineVirtualDisplay] RegisterVulkanLayerOnly and UnregisterVulkanLayerOnly cannot be used together.'
-}
-
-if ($RegisterVulkanLayerOnly) {
+$sharedInventoryPath = Join-Path $PSScriptRoot '../driver-inventory.ps1'
+if (Test-Path -LiteralPath $sharedInventoryPath) { . $sharedInventoryPath }
+if ($ValidateVulkanLayerOnly) {
     Assert-VulkanLayerPackage
-    if ($ValidateOnly) {
-        Write-Host '[SunshineVirtualDisplay] Vulkan HDR layer package validated.'
-        exit 0
-    }
-
-    Assert-Administrator
-    Register-VulkanLayer
-    Write-Host '[SunshineVirtualDisplay] Vulkan HDR layer registration complete.'
+    Write-Host '[SunshineVirtualDisplay] Vulkan HDR layer package validated.'
     exit 0
 }
 
@@ -1901,7 +1887,6 @@ try {
     Undo-DisplayTrustProvisioning
     throw
 }
-Register-VulkanLayer
 
 Install-SunshineVirtualDisplayDriver
 Start-VirtualDisplayBrokerIfNeeded

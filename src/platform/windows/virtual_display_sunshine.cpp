@@ -166,7 +166,7 @@ namespace VDISPLAY_SUNSHINE {
   std::shared_ptr<sunshine_driver::WindowsControlTransport> control_transport_snapshot();
   bool has_retained_ensure_display();
   void cleanup_retained_ensure_display();
-  ensure_display_result ensure_display(const std::optional<LUID> &required_adapter_luid);
+  ensure_display_result ensure_display(const std::optional<LUID> &required_adapter_luid, bool startup_probe);
   void cleanup_ensure_display(const ensure_display_result &result);
 
   enum class RestartCooldownBehavior {
@@ -8122,29 +8122,40 @@ namespace VDISPLAY_SUNSHINE {
     return !driver_lease_tracker().all().empty();
   }
 
-  // Catalog checks precede creation, which normally opens the transport.
-  // Startup probing may never open it when a physical display is available.
-  // Open for inspection without restarting the adapter or departing a target.
+  // Never recover the shared transport or apply driver configuration merely
+  // to inspect a catalog. Owned leases must use their bound producer.
+  std::shared_ptr<sunshine_driver::WindowsControlTransport> catalog_inspection_transport() {
+    if (!driver_lease_tracker().all().empty()) {
+      const auto transport = control_transport_snapshot();
+      return transport && transport->valid() ? transport : nullptr;
+    }
+    // Without owned leases, inspect a unique producer independently, even if
+    // the cached handle is stale; normal initialization will recover it later.
+    std::uint32_t error = 0;
+    const auto devices = sunshine_driver::enumerate_control_devices(&error);
+    if (error != 0 || devices.size() != 1 || !devices.front().openable) return {};
+    auto opened = sunshine_driver::open_first_control_device();
+    if (!opened.ok() || opened.device_path != devices.front().device_path) return {};
+    return std::move(opened.transport);
+  }
+
   bool allowsSharedCatalogCapture() {
-    if (!ensure_control_transport_responsive("Shared virtual display catalog preflight", {}, OpenRecoveryBehavior::transport_only)) return false;
-    const auto transport = control_transport_snapshot();
-    if (!transport || !transport->valid()) return false;
+    const auto transport = catalog_inspection_transport();
+    if (!transport) return false;
     sunshine_driver::ControlClient client {*transport};
     return VDISPLAY::catalog_policy::allows_shared_capture(client);
   }
 
   bool supportsRequestedResolutionCatalog() {
-    if (!ensure_control_transport_responsive("Virtual display catalog capability preflight", {}, OpenRecoveryBehavior::transport_only)) return false;
-    const auto transport = control_transport_snapshot();
-    if (!transport || !transport->valid()) return false;
+    const auto transport = catalog_inspection_transport();
+    if (!transport) return false;
     sunshine_driver::ControlClient client {*transport};
     return VDISPLAY::catalog_policy::supported(client);
   }
 
   std::optional<bool> virtualDisplayCatalogMatches(const GUID &guid, uint32_t width, uint32_t height, bool requested_only) {
-    if (!ensure_control_transport_responsive("Retained virtual display catalog preflight", {}, OpenRecoveryBehavior::transport_only)) return std::nullopt;
-    const auto transport = control_transport_snapshot();
-    if (!transport || !transport->valid()) return std::nullopt;
+    const auto transport = catalog_inspection_transport();
+    if (!transport) return std::nullopt;
     sunshine_driver::ControlClient client {*transport};
     const auto state = VDISPLAY::catalog_policy::inspect(client, client_uuid_to_virtual_display_id(guid), width, height, requested_only);
     if (state == VDISPLAY::catalog_policy::inspection::unknown) return std::nullopt;
@@ -8926,13 +8937,14 @@ namespace {
 }  // namespace
 
 VDISPLAY_SUNSHINE::ensure_display_result VDISPLAY_SUNSHINE::ensure_display(
-  const std::optional<LUID> &required_adapter_luid
+  const std::optional<LUID> &required_adapter_luid,
+  const bool startup_probe
 ) {
   std::lock_guard<std::mutex> acquire_lock(g_ensure_display_acquire_mutex);
   ensure_display_result result;
 
   const auto physical = active_physical_displays();
-  if (!physical.enumeration_available || !physical.display_names.empty()) {
+  if (!physical.display_names.empty() || (!physical.enumeration_available && !startup_probe)) {
     if (!physical.enumeration_available || !required_adapter_luid ||
         platf::adapter_drives_any_output(*required_adapter_luid, physical.display_names) != platf::adapter_output_match_e::no_match) {
       result.readiness = ensure_display_readiness_e::existing_display;
@@ -8942,7 +8954,7 @@ VDISPLAY_SUNSHINE::ensure_display_result VDISPLAY_SUNSHINE::ensure_display(
     }
     return result;
   }
-  if (!VDISPLAY::policy::should_create_host_probe_display()) {
+  if (!VDISPLAY::policy::should_create_host_probe_display(startup_probe)) {
     BOOST_LOG(info) << "Encoder probe deferred until a requesting client owns a usable display.";
     return result;
   }
@@ -8962,7 +8974,7 @@ VDISPLAY_SUNSHINE::ensure_display_result VDISPLAY_SUNSHINE::ensure_display(
       BOOST_LOG(warning) << "Virtual display driver not available for owned encoder probing.";
       return result;
     }
-  } else if (!should_auto_enable_virtual_display()) {
+  } else if (physical.enumeration_available && !should_auto_enable_virtual_display()) {
     BOOST_LOG(debug) << "No active physical displays and virtual display auto-enable is disabled.";
     return result;
   }

@@ -249,6 +249,11 @@ namespace va {
         av_dict_set_int(options, "low_power", 1, 0);
       } else {
         BOOST_LOG(info) << "Using normal encoding mode"sv;
+        // The common encoder options request low_power=1. Drivers that only expose
+        // VAEntrypointEncSlice (e.g. radeonsi) have no LP entrypoint, so FFmpeg fails the
+        // first open with "No usable encoding entrypoint found". Request the entrypoint
+        // we actually selected so the first attempt succeeds instead of the fallback retry.
+        av_dict_set_int(options, "low_power", 0, 0);
       }
 
       VAConfigAttrib rc_attr = {VAConfigAttribRateControl};
@@ -416,29 +421,26 @@ namespace va {
   public:
     int convert(platf::img_t &img) override {
       auto &descriptor = (egl::img_descriptor_t &) img;
+      auto finish_source_read = util::fail_guard([&] {
+        if (descriptor.borrowed_dmabuf) gl::ctx.Finish();
+      });
 
       if (descriptor.sequence == 0) {
         // For dummy images, use a blank RGB texture instead of importing a DMA-BUF
         rgb = egl::create_blank(img);
       } else if (descriptor.sequence > sequence) {
-        sequence = descriptor.sequence;
-
-        rgb = egl::rgb_t {};
-
-        auto rgb_opt = egl::import_source_with_cpu_fallback(
-          descriptor.sd,
-          [this](const auto &surface) { return egl::import_source(display.get(), surface); },
-          [this](const auto &surface) { return egl::upload_source(display.get(), surface); }
-        );
+        auto rgb_opt = rgb_import.prepare(display.get(), gbm.get(), descriptor.sd);
 
         if (!rgb_opt) {
           return -1;
         }
 
         rgb = std::move(*rgb_opt);
+        sequence = descriptor.sequence;
       }
 
       sws.load_vram(descriptor, offset_x, offset_y, rgb->tex[0]);
+      sws.apply_output_lut(descriptor.crtc_gamma_lut, descriptor.crtc_gamma_lut_serial);
 
       sws.convert(nv12->buf);
       return 0;
@@ -458,6 +460,7 @@ namespace va {
     }
 
     std::uint64_t sequence;
+    egl::rgb_import_t rgb_import;
     egl::rgb_t rgb;
 
     int offset_x;
@@ -612,11 +615,12 @@ namespace va {
       return false;
     }
 
-    if (video::active_hevc_mode > 1 && !query(display.get(), VAProfileHEVCMain)) {
+    const int hevc_mode = video::hevc_mode_for_capture();
+    if (hevc_mode > 1 && !query(display.get(), VAProfileHEVCMain)) {
       return false;
     }
 
-    if (video::active_hevc_mode > 2 && !query(display.get(), VAProfileHEVCMain10)) {
+    if (hevc_mode > 2 && !query(display.get(), VAProfileHEVCMain10)) {
       return false;
     }
 

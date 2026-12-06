@@ -16,7 +16,6 @@ readonly controller_service=vibepollo-session-controller.service
 readonly broker_socket_service=vibepollo-session-exec.socket
 readonly broker_socket_path=$runtime_root/session-broker.sock
 readonly service_user=vibepollo
-readonly greeter_user=plasmalogin
 readonly seat_name=seat0
 readonly reconcile_delay=1
 readonly command_timeout=5
@@ -35,6 +34,7 @@ candidate_runtime=''
 candidate_display=''
 candidate_xdisplay=''
 candidate_xauthority=''
+candidate_published_xdisplay=''
 candidate_groups=''
 candidate_role=''
 candidate_generation=''
@@ -73,14 +73,21 @@ classify_session_role() {
   rejected_session=''
   valid_uid "$observed_user" && valid_user "$observed_name" || return 1
   [[ "$observed_seat" == "$seat_name" && "$observed_remote" == no &&
-     "$observed_type" == wayland && "$observed_active" == yes &&
+     "$observed_active" == yes &&
      "$observed_state" == active ]] || return 1
+  if [[ "$observed_name:$observed_class:$observed_service" == sddm:greeter:sddm-greeter &&
+        "$observed_type" == x11 ]]; then
+    rejected_session='SDDM uses an X11 greeter; pre-login streaming requires [General] DisplayServer=wayland and [Wayland] CompositorCommand=kwin_wayland (launch KWin directly, without a wrapper); see docs/linux/sddm.md'
+    return 5
+  fi
+  [[ "$observed_type" == wayland ]] || return 1
 
   if [[ "$observed_name" == "$desktop_user" && "$observed_user" == "$desktop_uid" &&
         "$observed_class" == user ]] && desktop_service_supported "$observed_service"; then
     candidate_role=desktop
-  elif [[ "$observed_name" == "$greeter_user" && "$observed_class" == greeter &&
-          "$observed_service" == plasmalogin-greeter ]]; then
+  elif [[ "$observed_class" == greeter &&
+          ( "$observed_name:$observed_service" == plasmalogin:plasmalogin-greeter ||
+            "$observed_name:$observed_service" == sddm:sddm-greeter ) ]]; then
     candidate_role=greeter
   else
     rejected_session="user=$observed_name class=$observed_class service=$observed_service"
@@ -118,6 +125,7 @@ clear_candidate() {
   candidate_display=''
   candidate_xdisplay=''
   candidate_xauthority=''
+  candidate_published_xdisplay=''
   candidate_groups=''
   candidate_role=''
   candidate_generation=''
@@ -242,6 +250,11 @@ observe_active_session() {
       return $?
     fi
     ((status == 0)) || return "$status"
+    hyprland_bind_xdisplay
+  elif sddm_greeter; then
+    # Identify the actual socket peer before comparing generations. A new
+    # KWin process can reuse a Wayland socket within the same SDDM session.
+    observe_sddm_environment || return $?
   fi
 }
 
@@ -315,12 +328,8 @@ user_unit_running() {
 # UWSM is the supported Hyprland lifecycle and environment publisher. Pin one
 # documented desktop entry instead of discovering arbitrary compositor units.
 # Unit invocation and socket peer identity fence restarts with a reused socket.
-hyprland_socket_peer_identity() {
-  local expected_cgroup=$1
-  # UWSM's manager environment is only a publication channel. Bind its socket
-  # to this exact unit's cgroup, allowing the packaged start-hyprland watchdog
-  # without guessing child process names. Include process start time because
-  # the watchdog can replace Hyprland without restarting its systemd unit.
+socket_peer_identity() {
+  # Prints the listening peer's PID-starttime; 3 rejects, 1 is retryable.
   session_command_bounded "$command_timeout" "$candidate_uid" "$candidate_gid" \
     /usr/bin/env -i PATH=/usr/bin /usr/bin/python3 -I -c '
 import os, socket, struct, sys
@@ -331,13 +340,14 @@ try:
         pid, uid, gid = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
     if pid <= 0 or uid != os.getuid():
         sys.exit(3)
-    with open(f"/proc/{pid}/cgroup", encoding="ascii") as stream:
-        groups = stream.read(4097)
-    if len(groups) > 4096:
-        sys.exit(1)
-    groups = [line[3:] for line in groups.splitlines() if line.startswith("0::")]
-    if len(groups) != 1 or not (groups[0] == sys.argv[2] or groups[0].startswith(sys.argv[2] + "/")):
-        sys.exit(3)
+    if len(sys.argv) > 2:
+        with open(f"/proc/{pid}/cgroup", encoding="ascii") as stream:
+            groups = stream.read(4097)
+        if len(groups) > 4096:
+            sys.exit(1)
+        groups = [line[3:] for line in groups.splitlines() if line.startswith("0::")]
+        if len(groups) != 1 or not (groups[0] == sys.argv[2] or groups[0].startswith(sys.argv[2] + "/")):
+            sys.exit(3)
     with open(f"/proc/{pid}/stat", encoding="ascii") as stream:
         process = stream.read(4097)
     start = process.rsplit(") ", 1)[1].split()[19]
@@ -346,7 +356,33 @@ try:
     print(f"{pid}-{start}")
 except (OSError, ValueError, IndexError):
     sys.exit(1)
-' "$candidate_runtime/$candidate_display" "$expected_cgroup"
+' "$@"
+}
+
+hyprland_socket_peer_identity() {
+  # UWSM's manager environment is only a publication channel. Bind its socket
+  # to this exact unit's cgroup, allowing the packaged start-hyprland watchdog
+  # without guessing child process names. Include process start time because
+  # the watchdog can replace Hyprland without restarting its systemd unit.
+  socket_peer_identity "$candidate_runtime/$candidate_display" "$1"
+}
+
+hyprland_bind_xdisplay() {
+  # UWSM's DISPLAY is unproven and our private /tmp hides the X socket, so
+  # reach it through the compositor's root and require that exact peer. A
+  # retryable failure keeps this compositor's display instead of restarting.
+  local published=$candidate_published_xdisplay compositor_peer=${candidate_compositor#*-} peer status=0
+  local -A bound=()
+  candidate_xdisplay=''
+  [[ "$published" =~ ^:[0-9]{1,5}$ && "$compositor_peer" =~ ^[1-9][0-9]*-[1-9][0-9]*$ ]] || return 0
+  peer=$(socket_peer_identity "/proc/${compositor_peer%-*}/root/tmp/.X11-unix/X${published#:}") || status=$?
+  if ((status == 0)); then
+    [[ "$peer" != "$compositor_peer" ]] || candidate_xdisplay=$published
+  elif ((status == 1)) && read_session_record bound &&
+       [[ "${bound[compositor]:-}" == "$candidate_compositor" && "${bound[xdisplay]:-}" == "$published" ]]; then
+    candidate_xdisplay=$published
+  fi
+  return 0
 }
 
 hyprland_invocation() {
@@ -401,11 +437,64 @@ hyprland_invocation() {
   /usr/bin/printf '%s\n' "$invocation"
 }
 
+sddm_greeter() { [[ "$candidate_role" == greeter && "$candidate_user" == sddm ]]; }
+
+observe_sddm_environment() {
+  local status
+  if read_sddm_environment; then return 0; else status=$?; fi
+  case "$status" in
+    3) return 3 ;;
+    5)
+      rejected_session='SDDM Wayland greeter compositor is unsupported; pre-login streaming requires [Wayland] CompositorCommand=kwin_wayland (launch KWin directly, without Weston or a wrapper); see docs/linux/sddm.md'
+      return 5 ;;
+  esac
+  # A timeout or temporarily unavailable socket cannot admit a new binding.
+  # Preserve an old one only for this exact logind identity, and independently
+  # check its saved PID/start time so a stopped/replaced KWin is still revoked.
+  local -A bound=()
+  if read_session_record bound; then
+    local field
+    for field in session user uid gid home runtime groups role backend; do
+      local candidate_field=candidate_$field
+      [[ "${bound[$field]:-}" == "${!candidate_field}" ]] || return 3
+    done
+    if session_command_bounded "$command_timeout" "$candidate_uid" "$candidate_gid" \
+      /usr/bin/env -i "XDG_RUNTIME_DIR=$candidate_runtime" \
+      /usr/libexec/vibeshine/vibepollo-kwin-session-environment \
+        --sddm-check "$candidate_session" "${bound[compositor]:-}" >/dev/null; then
+      status=0
+    else
+      status=$?
+    fi
+    ((status != 3 && status != 5)) || return 3
+  fi
+  return 1
+}
+
+read_sddm_environment() {
+  local observation display compositor extra status
+  observation=$(session_command_bounded "$command_timeout" "$candidate_uid" "$candidate_gid" \
+    /usr/bin/env -i "XDG_RUNTIME_DIR=$candidate_runtime" \
+      /usr/libexec/vibeshine/vibepollo-kwin-session-environment --sddm-session "$candidate_session") || {
+        status=$?
+        case "$status" in 3|5) return "$status" ;; *) return 1 ;; esac
+      }
+  IFS=' ' read -r display compositor extra <<<"$observation"
+  [[ "$observation" != *$'\n'* && -z "$extra" && "$compositor" =~ ^sddm-[1-9][0-9]*-[1-9][0-9]*$ ]] || return 1
+  valid_wayland_display "$display" || return 1
+  candidate_display=$display
+  candidate_compositor=$compositor
+  candidate_xdisplay=''
+  candidate_xauthority=''
+}
+
 read_user_environment() {
+  if sddm_greeter; then read_sddm_environment; return $?; fi
   local environment line key value wayland='' socket_attributes
   candidate_display=''
   candidate_xdisplay=''
   candidate_xauthority=''
+  candidate_published_xdisplay=''
   environment=$(user_systemctl "$candidate_user" "$candidate_uid" "$candidate_gid" "$candidate_runtime" \
     show-environment 2>/dev/null | /usr/bin/head -c 65537) || return 1
   ((${#environment} <= 65536)) || return 1
@@ -433,6 +522,8 @@ read_user_environment() {
     valid_xdisplay "$candidate_xdisplay" || return 1
     xauthority_is_private "$candidate_xauthority" || return 1
   else
+    [[ "$candidate_role" != desktop || "$candidate_backend" != hyprland-kms ]] ||
+      candidate_published_xdisplay=$candidate_xdisplay
     candidate_xdisplay=''
     candidate_xauthority=''
   fi
@@ -479,7 +570,11 @@ session_is_ready() {
     /usr/bin/test -S "$candidate_runtime/bus" || return 1
   /usr/bin/setpriv --reuid "$candidate_uid" --regid "$candidate_gid" --init-groups --no-new-privs -- \
     /usr/bin/test ! -L "$candidate_runtime/bus" || return 1
-  if [[ "$candidate_role" == greeter ]]; then
+  if sddm_greeter; then
+    # SDDM owns KWin in its logind session scope. Socket-peer validation
+    # replaces Plasma Login Manager's units and manager environment here.
+    :
+  elif [[ "$candidate_role" == greeter ]]; then
     user_unit_running plasma-login-wayland.target || return 1
     user_unit_running plasma-login-kwin_wayland.service || return 1
     user_unit_running plasma-login.service || return 1
@@ -495,6 +590,7 @@ session_is_ready() {
   read_user_environment || return 1
   if [[ "$candidate_backend" == hyprland-kms ]]; then
     [[ $(hyprland_invocation probe) == "$candidate_compositor" ]] || return 1
+    hyprland_bind_xdisplay
   fi
   probe_wayland && probe_x11
 }
@@ -610,7 +706,9 @@ read_session_record() {
     record[compositor]=''
   fi
   ((${#record[@]} == 14)) || return 1
-  [[ "${record[backend]}" == kwin && -z "${record[compositor]}" ||
+  [[ "${record[backend]}" == kwin && ( -z "${record[compositor]}" ||
+       "${record[role]}" == greeter && "${record[user]}" == sddm &&
+       "${record[compositor]}" =~ ^sddm-[1-9][0-9]*-[1-9][0-9]*$ ) ||
      "${record[backend]}" == hyprland-kms && "${record[role]}" == desktop &&
      "${record[compositor]}" =~ ^[0-9a-f]{32}-[1-9][0-9]*-[1-9][0-9]*$ &&
      "${record[compositor]}" != 00000000000000000000000000000000-* ]] || return 1
@@ -1063,6 +1161,7 @@ candidate_still_active() {
   read_user_environment || return 1
   if [[ "$candidate_backend" == hyprland-kms ]]; then
     [[ $(hyprland_invocation probe) == "$expected_compositor" ]] || return 1
+    hyprland_bind_xdisplay
   fi
   [[ "$candidate_session" == "$expected_session" && "$candidate_user" == "$expected_user" &&
      "$candidate_uid" == "$expected_uid" && "$candidate_gid" == "$expected_gid" &&
@@ -1116,7 +1215,9 @@ reconcile_once() {
       return 0
     fi
     if ((observed_status == 3)); then
-      announce compositor-changed 'Hyprland compositor stopped or its trusted identity changed; revoked the old host generation'
+      announce compositor-changed 'session compositor stopped or its trusted identity changed; revoked the old host generation'
+    elif ((observed_status == 5)); then
+      announce unsupported-greeter "$rejected_session"
     elif ((observed_status == 2)); then
       announce unsupported-session "active graphical session is not the configured desktop or greeter ($rejected_session; expected desktop user $desktop_user using $desktop_backend on a Wayland session started by Plasma Login Manager or SDDM); host is off"
     else

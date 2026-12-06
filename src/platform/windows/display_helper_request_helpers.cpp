@@ -10,6 +10,7 @@
   #include "src/platform/windows/display_helper_request_policy.h"
 
   #include "src/display_device.h"
+  #include "src/display_helper_saved_placement.h"
   #include "src/globals.h"
   #include "src/logging.h"
   #include "src/platform/common.h"
@@ -108,6 +109,7 @@ namespace display_helper_integration::helpers {
       snapshot.client_display_refresh_millihz = session.client_display_refresh_millihz;
       snapshot.client_virtual_display_override = session.client_virtual_display_override;
       snapshot.virtual_display = session.virtual_display;
+      snapshot.capture_display_recovery = session.capture_display_recovery;
       snapshot.resolution_override = session.resolution_override;
       snapshot.virtual_display_failed = session.virtual_display_failed;
       snapshot.virtual_display_mode_override = session.virtual_display_mode_override;
@@ -305,20 +307,13 @@ namespace display_helper_integration::helpers {
       session_ {session},
       include_request_detail_log_fields_ {include_request_detail_log_fields} {
     effective_video_config_.dd.configuration_option = proc::display_policy::effective_preparation(
-      video_config.dd.configuration_option, session, virtual_display_intended
+      video_config.dd.configuration_option, session, virtual_display_intended, true
     );
     if (session.virtual_display_mode_override) {
       effective_video_config_.virtual_display_mode = *session.virtual_display_mode_override;
     }
     if (auto runtime_output_override = config::runtime_output_name_override()) {
       effective_video_config_.output_name = *runtime_output_override;
-    }
-    const auto effective_layout =
-      session_.virtual_display_layout_override.value_or(effective_video_config_.virtual_display_layout);
-    if ((session_.virtual_display || virtual_display_intended) &&
-        effective_video_config_.dd.configuration_option == config::video_t::dd_t::config_option_e::disabled &&
-        effective_layout == config::video_t::virtual_display_layout_e::exclusive) {
-      effective_video_config_.dd.configuration_option = config::video_t::dd_t::config_option_e::ensure_only_display;
     }
   }
 
@@ -479,11 +474,7 @@ namespace display_helper_integration::helpers {
     if (auto resolved = resolve_virtual_device_id(effective_video_config_, session_)) {
       target_device_id = *resolved;
     }
-    const auto target_policy = request_policy::evaluate({
-      .virtual_display = true,
-      .target_device_id = target_device_id,
-    });
-    if (!target_policy.dispatch) {
+    if (target_device_id.empty()) {
       BOOST_LOG(warning) << "Display helper: virtual display target identity is not ready; skipping display configuration changes to avoid targeting a physical display.";
       builder.set_action(DisplayApplyAction::Skip);
       return false;
@@ -650,20 +641,13 @@ namespace display_helper_integration::helpers {
       session_ {session},
       include_request_detail_log_fields_ {include_request_detail_log_fields} {
     effective_video_config_.dd.configuration_option = proc::display_policy::effective_preparation(
-      video_config.dd.configuration_option, session
+      video_config.dd.configuration_option, session, false, true
     );
     if (session.virtual_display_mode_override) {
       effective_video_config_.virtual_display_mode = *session.virtual_display_mode_override;
     }
     if (auto runtime_output_override = config::runtime_output_name_override()) {
       effective_video_config_.output_name = *runtime_output_override;
-    }
-    const auto effective_layout =
-      session_.virtual_display_layout_override.value_or(effective_video_config_.virtual_display_layout);
-    if (session_.virtual_display &&
-        effective_video_config_.dd.configuration_option == config::video_t::dd_t::config_option_e::disabled &&
-        effective_layout == config::video_t::virtual_display_layout_e::exclusive) {
-      effective_video_config_.dd.configuration_option = config::video_t::dd_t::config_option_e::ensure_only_display;
     }
   }
 
@@ -790,18 +774,11 @@ namespace display_helper_integration::helpers {
         live_nodes.push_back(std::move(node));
       }
     }
-    const auto placement = target && effective_video_config_.virtual_display_mode != config::video_t::virtual_display_mode_e::shared ?
-                             remote_display_topology::instance().saved_stream_placement(*target, live_nodes) :
-                             std::nullopt;
-    if (placement) {
-      topology.monitor_positions[target->device_id] = {placement->x, placement->y};
-      if (placement->primary) {
-        if (auto request = builder.build(); request.configuration) {
-          request.configuration->m_device_prep = display_device::SingleDisplayConfiguration::DevicePreparation::EnsurePrimary;
-          builder.set_configuration(*request.configuration);
-        }
-      }
-    }
+    const auto saved = target && effective_video_config_.virtual_display_mode != config::video_t::virtual_display_mode_e::shared ?
+                         remote_display_topology::instance().saved_stream_placement(*target, live_nodes) :
+                         remote_display_topology::saved_stream_layout_t {};
+    if (target) apply_saved_stream_layout(builder, saved, target->device_id, layout_flags.isolated);
+    const auto &placement = saved.position;
     const auto request = builder.build();
     if (target && request.configuration && request.configuration->m_device_prep == display_device::SingleDisplayConfiguration::DevicePreparation::EnsurePrimary && (!layout_flags.isolated || placement)) {
       const auto origin = topology.monitor_positions.at(target->device_id);
@@ -927,7 +904,7 @@ namespace display_helper_integration::helpers {
     const bool include_request_detail_log_fields
   ) {
     const auto effective_config_option =
-      proc::display_policy::effective_preparation(video_config.dd.configuration_option, session);
+      proc::display_policy::effective_preparation(video_config.dd.configuration_option, session, false, true);
     const auto policy = request_policy::evaluate({
       .configuration_option = effective_config_option == config::video_t::dd_t::config_option_e::disabled ?
                                 request_policy::ConfigurationOption::Disabled :
@@ -944,7 +921,7 @@ namespace display_helper_integration::helpers {
       if (session.virtual_display && session.virtual_display_device_id.empty()) {
         BOOST_LOG(warning) << "Display helper: virtual display target identity is not ready; deferring display configuration changes.";
       } else {
-        BOOST_LOG(info) << "Display helper: physical output override with display configuration disabled; using capture target only.";
+        BOOST_LOG(info) << "Display helper: display automation is disabled; using capture target only.";
       }
       return std::nullopt;
     }

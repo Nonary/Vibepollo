@@ -98,6 +98,9 @@ namespace pyrowave::host {
           source.cursor_dst_height = img->height;
           source.lut = img->crtc_gamma_lut.get();
           capture_device = img->capture_render_device;
+          source.gpu_snapshot = [this](const auto &frame, const auto &import) {
+            return snapshot_device.copy(snapshot, snapshot_render_device, frame, import);
+          };
         } else {
           if (!image.data) {
             return 1;
@@ -117,6 +120,7 @@ namespace pyrowave::host {
           if (!capture_device.empty()) {
             config.render_device = capture_device;
           }
+          snapshot_render_device = config.render_device;
           core = linux_gpu::core_t::create(config, detail);
           if (!core) {
             BOOST_LOG(error) << "PyroWave: " << detail;
@@ -135,7 +139,8 @@ namespace pyrowave::host {
             return -1;
           }
           auto &p = packets.front();
-          auto stats = policy::write_record_frame(std::span<const std::uint8_t>(scratch.data() + p.offset, p.size), policy::shard_payload_bytes(params.packetsize), out, budget.bytes_per_frame());
+          auto stats = policy::write_record_frame(std::span<const std::uint8_t>(scratch.data() + p.offset, p.size),
+            policy::shard_payload_bytes(params.packetsize, params.frame_header_bytes), out, budget.bytes_per_frame(), params.frame_header_bytes);
           if (!stats) {
             return -1;
           }
@@ -147,7 +152,7 @@ namespace pyrowave::host {
           }
           policy::write_length_prefixed_frame(layout, scratch.data(), out);
         }
-        if (out.size() > policy::max_frame_bytes(params.packetsize, params.critical_fec)) {
+        if (out.size() > policy::max_frame_bytes(params.packetsize, params.critical_fec, params.frame_header_bytes)) {
           out.clear();
           critical_bytes = 0;
           return 1;
@@ -159,6 +164,9 @@ namespace pyrowave::host {
       session_params_t params;
       std::shared_ptr<platf::display_t> display;
       policy::budget_t budget;
+      std::string snapshot_render_device;
+      egl::snapshot_device_t snapshot_device;
+      egl::gpu_snapshot_t snapshot;
       std::unique_ptr<linux_gpu::core_t> core;
 #ifdef SUNSHINE_ENABLE_NV_TRUEHDR
       std::unique_ptr<platf::rtx_hdr::foreground_t> foreground;

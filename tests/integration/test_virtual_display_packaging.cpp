@@ -82,8 +82,9 @@ TEST(SunshineVirtualDisplayPackaging, WixUsesSystem64PowerShellAndSemanticAction
   EXPECT_EQ(contract::installer_powershell_architecture, "system64");
   EXPECT_LT(position(contract::install_sequence, "install_files"), position(contract::install_sequence, "reset_acls"));
   EXPECT_LT(position(contract::install_sequence, "install_sudovda"), position(contract::install_sequence, "install_sunshine_driver"));
-  EXPECT_LT(position(contract::install_sequence, "install_sunshine_driver"), position(contract::install_sequence, "register_vulkan_layer"));
-  EXPECT_LT(position(contract::install_sequence, "register_vulkan_layer"), position(contract::install_sequence, "migrate_config"));
+  EXPECT_LT(position(contract::install_sequence, "reset_acls"), position(contract::install_sequence, "clear_vulkan_layer_before_host_start"));
+  EXPECT_LT(position(contract::install_sequence, "clear_vulkan_layer_before_host_start"), position(contract::install_sequence, "install_sunshine_driver"));
+  EXPECT_LT(position(contract::install_sequence, "install_sunshine_driver"), position(contract::install_sequence, "migrate_config"));
 }
 
 TEST(SunshineVirtualDisplayPackaging, UninstallUnregistersLayersAndDriversBeforeFileRemoval) {
@@ -149,7 +150,7 @@ TEST(SunshineVirtualDisplayPackaging, RenderAdapterSelectionUsesConfiguredThenDe
 
 TEST(SunshineVirtualDisplayPackaging, DriverRefreshConsumesPinnedLibvirtualdisplayRelease) {
   EXPECT_EQ(contract::libvirtualdisplay_repository, "Nonary/libvirtualdisplay");
-  EXPECT_EQ(contract::libvirtualdisplay_release_tag, "v1.6.4");
+  EXPECT_EQ(contract::libvirtualdisplay_release_tag, "v1.6.5");
 }
 
 TEST(SunshineVirtualDisplayPackaging, DriverRefreshUsesThePinnedReleasePayload) {

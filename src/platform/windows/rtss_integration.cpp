@@ -6,11 +6,13 @@
 #ifdef _WIN32
 
   // standard includes
+  #include <algorithm>
   #include <array>
   #include <atomic>
   #include <chrono>
   #include <cstdio>
   #include <cwchar>
+  #include <cwctype>
   #include <filesystem>
   #include <fstream>
   #include <future>
@@ -30,7 +32,12 @@
 // clang-format off
   #include <winsock2.h>
   #include <Windows.h>
+  #include <Aclapi.h>
+  #include <Softpub.h>
   #include <tlhelp32.h>
+  #include <userenv.h>
+  #include <wintrust.h>
+  #include <wtsapi32.h>
 // clang-format on
 
   // local includes
@@ -120,6 +127,662 @@ namespace platf {
     const std::array<const wchar_t *, 2> k_rtss_process_names = {L"RTSS.exe", L"RTSS64.exe"};
     const std::array<const wchar_t *, 2> k_rtss_executable_names = {L"RTSS.exe", L"RTSS64.exe"};
 
+    using signer_fingerprint_t = std::array<BYTE, 32>;
+
+    struct verified_code_file_t {
+      HANDLE handle = INVALID_HANDLE_VALUE;
+      fs::path path;
+      signer_fingerprint_t signer {};
+
+      verified_code_file_t() = default;
+      verified_code_file_t(const verified_code_file_t &) = delete;
+      verified_code_file_t &operator=(const verified_code_file_t &) = delete;
+
+      verified_code_file_t(verified_code_file_t &&other) noexcept:
+          handle(std::exchange(other.handle, INVALID_HANDLE_VALUE)),
+          path(std::move(other.path)),
+          signer(other.signer) {
+      }
+
+      verified_code_file_t &operator=(verified_code_file_t &&other) noexcept {
+        if (this != &other) {
+          if (handle != INVALID_HANDLE_VALUE) {
+            CloseHandle(handle);
+          }
+          handle = std::exchange(other.handle, INVALID_HANDLE_VALUE);
+          path = std::move(other.path);
+          signer = other.signer;
+        }
+        return *this;
+      }
+
+      ~verified_code_file_t() {
+        if (handle != INVALID_HANDLE_VALUE) {
+          CloseHandle(handle);
+        }
+      }
+    };
+
+    enum class rtss_host_identity {
+      unavailable,
+      local_system,
+      interactive
+    };
+
+    using owned_handle = std::unique_ptr<void, decltype(&CloseHandle)>;
+
+    struct console_access_context {
+      rtss_host_identity host;
+      DWORD session;
+      owned_handle primary_token;
+      owned_handle access_token;
+
+      bool session_is_current() const {
+        return WTSGetActiveConsoleSessionId() == session;
+      }
+    };
+
+    struct pinned_directory_t {
+      HANDLE handle = INVALID_HANDLE_VALUE;
+      fs::path path;
+      std::optional<console_access_context> console;
+
+      pinned_directory_t() = default;
+      pinned_directory_t(const pinned_directory_t &) = delete;
+      pinned_directory_t &operator=(const pinned_directory_t &) = delete;
+
+      pinned_directory_t(pinned_directory_t &&other) noexcept:
+          handle(std::exchange(other.handle, INVALID_HANDLE_VALUE)),
+          path(std::move(other.path)),
+          console(std::move(other.console)) {
+      }
+
+      ~pinned_directory_t() {
+        if (handle != INVALID_HANDLE_VALUE) {
+          CloseHandle(handle);
+        }
+      }
+    };
+
+    std::optional<fs::path> environment_path(const wchar_t *name) {
+      const DWORD required = GetEnvironmentVariableW(name, nullptr, 0);
+      if (required <= 1) {
+        return std::nullopt;
+      }
+      std::wstring value(required, L'\0');
+      const DWORD written = GetEnvironmentVariableW(name, value.data(), required);
+      if (written == 0 || written >= required) {
+        return std::nullopt;
+      }
+      value.resize(written);
+      return fs::path(value);
+    }
+
+    std::wstring normalized_path_key(const fs::path &path) {
+      std::wstring value = path.lexically_normal().generic_wstring();
+      std::transform(value.begin(), value.end(), value.begin(), [](wchar_t ch) {
+        return std::towlower(ch);
+      });
+      while (value.size() > 1 && value.back() == L'/') {
+        value.pop_back();
+      }
+      return value;
+    }
+
+    bool is_strict_path_descendant(const fs::path &candidate, const fs::path &root) {
+      const auto candidate_key = normalized_path_key(candidate);
+      auto root_key = normalized_path_key(root);
+      root_key.push_back(L'/');
+      return candidate_key.size() > root_key.size() && candidate_key.starts_with(root_key);
+    }
+
+    bool existing_path_has_reparse_component(const fs::path &path) {
+      fs::path current = path.root_path();
+      for (const auto &component : path.relative_path()) {
+        current /= component;
+        const DWORD attributes = GetFileAttributesW(current.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES) {
+          const DWORD error = GetLastError();
+          if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
+            return false;
+          }
+          BOOST_LOG(warning) << "RTSS trust check could not inspect: "sv << current.string();
+          return true;
+        }
+        if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+          BOOST_LOG(warning) << "RTSS trust check rejected a reparse point: "sv << current.string();
+          return true;
+        }
+      }
+      return false;
+    }
+
+    std::vector<fs::path> trusted_program_files_roots() {
+      std::vector<fs::path> roots;
+      for (const auto *name : {L"PROGRAMFILES", L"PROGRAMFILES(X86)", L"PROGRAMW6432"}) {
+        const auto configured = environment_path(name);
+        if (!configured) {
+          continue;
+        }
+        std::error_code ec;
+        const auto canonical = fs::weakly_canonical(*configured, ec);
+        if (ec || canonical.empty() || existing_path_has_reparse_component(configured->lexically_normal())) {
+          continue;
+        }
+        const auto key = normalized_path_key(canonical);
+        if (std::ranges::none_of(roots, [&](const fs::path &existing) {
+              return normalized_path_key(existing) == key;
+            })) {
+          roots.push_back(canonical);
+        }
+      }
+      return roots;
+    }
+
+    std::optional<fs::path> canonical_trusted_rtss_root(const fs::path &path) {
+      if (path.empty() || !path.is_absolute()) {
+        return std::nullopt;
+      }
+      const auto native = path.native();
+      if (native.size() >= 2 && native[0] == L'\\' && native[1] == L'\\') {
+        return std::nullopt;
+      }
+
+      std::error_code ec;
+      const auto absolute = fs::absolute(path, ec).lexically_normal();
+      if (ec || absolute.empty() || existing_path_has_reparse_component(absolute)) {
+        return std::nullopt;
+      }
+      const auto canonical = fs::weakly_canonical(absolute, ec);
+      if (ec || canonical.empty() || existing_path_has_reparse_component(canonical)) {
+        return std::nullopt;
+      }
+
+      for (const auto &program_files : trusted_program_files_roots()) {
+        // Require both the configured spelling and resolved target to remain
+        // below the same trusted root. The first condition rejects an
+        // outside-root path that happens to traverse a junction into Program
+        // Files; the second rejects a Program Files junction that escapes it.
+        if (is_strict_path_descendant(absolute, program_files) &&
+            is_strict_path_descendant(canonical, program_files)) {
+          return canonical;
+        }
+      }
+      return std::nullopt;
+    }
+
+    std::optional<fs::path> final_dos_path(HANDLE handle) {
+      const DWORD required = GetFinalPathNameByHandleW(
+        handle,
+        nullptr,
+        0,
+        FILE_NAME_NORMALIZED | VOLUME_NAME_DOS
+      );
+      if (required == 0) {
+        return std::nullopt;
+      }
+      std::wstring value(required, L'\0');
+      const DWORD written = GetFinalPathNameByHandleW(
+        handle,
+        value.data(),
+        required,
+        FILE_NAME_NORMALIZED | VOLUME_NAME_DOS
+      );
+      if (written == 0 || written >= required) {
+        return std::nullopt;
+      }
+      value.resize(written);
+      constexpr std::wstring_view extended_prefix = L"\\\\?\\";
+      if (value.starts_with(extended_prefix)) {
+        value.erase(0, extended_prefix.size());
+      }
+      return fs::path(value);
+    }
+
+    bool token_matches_interactive_logon(HANDLE token) {
+      // WinSta0 is assigned to the interactive logon. Match its logon SID
+      // rather than an account SID, which can also belong to a Run As token.
+      const HWINSTA station = GetProcessWindowStation();
+      USEROBJECTFLAGS flags {};
+      alignas(SID) std::array<BYTE, SECURITY_MAX_SID_SIZE> station_sid {};
+      DWORD returned = 0;
+      if (!station ||
+          !GetUserObjectInformationW(station, UOI_FLAGS, &flags, sizeof(flags), &returned) ||
+          (flags.dwFlags & WSF_VISIBLE) == 0 ||
+          !GetUserObjectInformationW(station, UOI_USER_SID, station_sid.data(), static_cast<DWORD>(station_sid.size()), &returned) ||
+          returned == 0 || !IsValidSid(station_sid.data())) {
+        return false;
+      }
+
+      alignas(TOKEN_GROUPS) std::array<BYTE, sizeof(TOKEN_GROUPS) + SECURITY_MAX_SID_SIZE> logon {};
+      if (!GetTokenInformation(token, TokenLogonSid, logon.data(), static_cast<DWORD>(logon.size()), &returned)) {
+        return false;
+      }
+      const auto *groups = reinterpret_cast<const TOKEN_GROUPS *>(logon.data());
+      return groups->GroupCount == 1 &&
+             IsValidSid(groups->Groups[0].Sid) &&
+             EqualSid(groups->Groups[0].Sid, station_sid.data());
+    }
+
+    bool token_matches_console_session(HANDLE token, DWORD console_session) {
+      DWORD session = 0;
+      DWORD returned = 0;
+      return GetTokenInformation(token, TokenSessionId, &session, sizeof(session), &returned) &&
+             session == console_session;
+    }
+
+    bool is_unelevated_console_token(HANDLE token, DWORD console_session) {
+      TOKEN_ELEVATION elevation {};
+      TOKEN_GROUPS restricted_sids {};
+      DWORD app_container = 0;
+      DWORD returned = 0;
+      return token_matches_console_session(token, console_session) &&
+             GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &returned) &&
+             !elevation.TokenIsElevated &&
+             GetTokenInformation(token, TokenRestrictedSids, &restricted_sids, sizeof(restricted_sids), &returned) &&
+             restricted_sids.GroupCount == 0 &&
+             GetTokenInformation(token, TokenIsAppContainer, &app_container, sizeof(app_container), &returned) &&
+             !app_container;
+    }
+
+    bool token_has_console_integrity(HANDLE token) {
+      alignas(TOKEN_MANDATORY_LABEL) std::array<BYTE, sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE> label {};
+      DWORD returned = 0;
+      if (!GetTokenInformation(token, TokenIntegrityLevel, label.data(), static_cast<DWORD>(label.size()), &returned)) {
+        return false;
+      }
+      const PSID sid = reinterpret_cast<const TOKEN_MANDATORY_LABEL *>(label.data())->Label.Sid;
+      if (!IsValidSid(sid) || *GetSidSubAuthorityCount(sid) != 1) {
+        return false;
+      }
+      return *GetSidSubAuthority(sid, 0) == SECURITY_MANDATORY_MEDIUM_RID;
+    }
+
+    bool token_preserves_console_groups(HANDLE token) {
+      DWORD filtered = 0;
+      TOKEN_ELEVATION_TYPE elevation_type {};
+      DWORD size = 0;
+      if (!GetTokenInformation(token, TokenHasRestrictions, &filtered, sizeof(filtered), &size) ||
+          !GetTokenInformation(token, TokenElevationType, &elevation_type, sizeof(elevation_type), &size) ||
+          (filtered && elevation_type != TokenElevationTypeLimited)) {
+        return false;
+      }
+
+      // A normal UAC-limited desktop token is itself filtered. Windows can
+      // make the Administrators and local-account administrator SIDs deny-only.
+      // Other attenuated grants could hide write access available to the user.
+      size = 0;
+      GetTokenInformation(token, TokenGroups, nullptr, 0, &size);
+      if (size < sizeof(TOKEN_GROUPS)) {
+        return false;
+      }
+      std::vector<BYTE> storage(size);
+      if (!GetTokenInformation(token, TokenGroups, storage.data(), size, &size)) {
+        return false;
+      }
+      const auto *groups = reinterpret_cast<const TOKEN_GROUPS *>(storage.data());
+      for (DWORD index = 0; index < groups->GroupCount; ++index) {
+        const auto &group = groups->Groups[index];
+        if (group.Attributes & SE_GROUP_USE_FOR_DENY_ONLY) {
+          const bool uac_admin_group =
+            IsWellKnownSid(group.Sid, WinBuiltinAdministratorsSid) ||
+            IsWellKnownSid(group.Sid, WinLocalAccountAndAdministratorSid);
+          if (elevation_type != TokenElevationTypeLimited || !uac_admin_group) {
+            return false;
+          }
+        } else if ((group.Attributes & SE_GROUP_ENABLED_BY_DEFAULT) && !(group.Attributes & SE_GROUP_ENABLED)) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    rtss_host_identity identify_rtss_host(HANDLE process_token, DWORD console_session) {
+      alignas(TOKEN_USER) std::array<BYTE, sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE> user {};
+      DWORD returned = 0;
+      if (!GetTokenInformation(process_token, TokenUser, user.data(), static_cast<DWORD>(user.size()), &returned)) {
+        return rtss_host_identity::unavailable;
+      }
+      const auto &account = reinterpret_cast<const TOKEN_USER *>(user.data())->User;
+      if (!IsValidSid(account.Sid) || (account.Attributes & SE_GROUP_USE_FOR_DENY_ONLY)) {
+        return rtss_host_identity::unavailable;
+      }
+      // The service moves its own LocalSystem token into the console session.
+      // Session ID alone cannot tell a service host from a console user.
+      if (IsWellKnownSid(account.Sid, WinLocalSystemSid)) {
+        return rtss_host_identity::local_system;
+      }
+      if (!is_unelevated_console_token(process_token, console_session) || !token_has_console_integrity(process_token) ||
+          !token_matches_interactive_logon(process_token) || !token_preserves_console_groups(process_token)) {
+        return rtss_host_identity::unavailable;
+      }
+      return rtss_host_identity::interactive;
+    }
+
+    enum class console_access {
+      protected_object,
+      writable,
+      unverifiable
+    };
+
+    std::optional<console_access_context> get_console_access_context() {
+      const DWORD session = WTSGetActiveConsoleSessionId();
+      HANDLE token = nullptr;
+      if (session == 0xFFFFFFFF || !OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &token)) {
+        return std::nullopt;
+      }
+      owned_handle primary {token, CloseHandle};
+      const auto host = identify_rtss_host(primary.get(), session);
+      if (host == rtss_host_identity::unavailable) {
+        return std::nullopt;
+      }
+
+      // The WTS token is authoritative for a LocalSystem service. Keep that
+      // exact token for the whole verification and launch transaction.
+      if (host == rtss_host_identity::local_system) {
+        HANDLE console_token = nullptr;
+        if (!WTSQueryUserToken(session, &console_token)) {
+          return std::nullopt;
+        }
+        primary.reset(console_token);
+        if (!primary || !is_unelevated_console_token(primary.get(), session) || !token_has_console_integrity(primary.get())) {
+          return std::nullopt;
+        }
+      }
+
+      HANDLE duplicate = nullptr;
+      if (!DuplicateToken(primary.get(), SecurityIdentification, &duplicate)) {
+        return std::nullopt;
+      }
+      return console_access_context {host, session, std::move(primary), owned_handle {duplicate, CloseHandle}};
+    }
+
+    console_access active_console_user_access(const console_access_context &console, HANDLE object, DWORD mutation_mask) {
+      PSECURITY_DESCRIPTOR raw_descriptor = nullptr;
+      const DWORD security_result = GetSecurityInfo(
+        object,
+        SE_FILE_OBJECT,
+        OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
+        &raw_descriptor
+      );
+      const std::unique_ptr<void, decltype(&LocalFree)> descriptor {raw_descriptor, LocalFree};
+      if (security_result != ERROR_SUCCESS || !descriptor) {
+        return console_access::unverifiable;
+      }
+
+      GENERIC_MAPPING mapping {
+        .GenericRead = FILE_GENERIC_READ,
+        .GenericWrite = FILE_GENERIC_WRITE,
+        .GenericExecute = FILE_GENERIC_EXECUTE,
+        .GenericAll = FILE_ALL_ACCESS,
+      };
+      alignas(PRIVILEGE_SET) std::array<BYTE, 1024> privilege_storage {};
+      auto *privileges = reinterpret_cast<PRIVILEGE_SET *>(privilege_storage.data());
+      DWORD privilege_size = static_cast<DWORD>(privilege_storage.size());
+      DWORD granted_access = 0;
+      BOOL access_status = FALSE;
+      if (!AccessCheck(descriptor.get(), console.access_token.get(), MAXIMUM_ALLOWED, &mapping, privileges, &privilege_size, &granted_access, &access_status) ||
+          !access_status || !console.session_is_current()) {
+        return console_access::unverifiable;
+      }
+      return (granted_access & mutation_mask) != 0 ? console_access::writable : console_access::protected_object;
+    }
+
+    void log_console_access_rejection(console_access result, std::string_view object, const fs::path &path, bool *verification_unavailable) {
+      if (verification_unavailable && result == console_access::unverifiable) {
+        *verification_unavailable = true;
+      }
+      BOOST_LOG(warning) << "RTSS trust check rejected "sv << object
+                         << (result == console_access::writable ?
+                               " writable by the active console user: "sv :
+                               " because active console user write access could not be verified: "sv)
+                         << path.string();
+    }
+
+    std::optional<pinned_directory_t> pin_trusted_rtss_root(const fs::path &root, bool *verification_unavailable = nullptr) {
+      const auto canonical = canonical_trusted_rtss_root(root);
+      if (!canonical) {
+        return std::nullopt;
+      }
+      HANDLE handle = CreateFileW(
+        canonical->c_str(),
+        FILE_READ_ATTRIBUTES | READ_CONTROL,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        nullptr
+      );
+      if (handle == INVALID_HANDLE_VALUE) {
+        return std::nullopt;
+      }
+      FILE_ATTRIBUTE_TAG_INFO tag_info {};
+      if (!GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &tag_info, sizeof(tag_info)) ||
+          (tag_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+          (tag_info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        CloseHandle(handle);
+        return std::nullopt;
+      }
+      const auto opened_path = final_dos_path(handle);
+      const auto opened_trusted = opened_path ? canonical_trusted_rtss_root(*opened_path) : std::nullopt;
+      if (!opened_trusted || normalized_path_key(*opened_trusted) != normalized_path_key(*canonical)) {
+        BOOST_LOG(warning) << "RTSS trust check detected a changed installation directory while pinning it."sv;
+        CloseHandle(handle);
+        return std::nullopt;
+      }
+      constexpr DWORD root_mutation_rights =
+        FILE_ADD_FILE |
+        FILE_ADD_SUBDIRECTORY |
+        FILE_WRITE_EA |
+        FILE_WRITE_ATTRIBUTES |
+        FILE_DELETE_CHILD |
+        DELETE |
+        WRITE_DAC |
+        WRITE_OWNER;
+      auto console = get_console_access_context();
+      const auto access = console ? active_console_user_access(*console, handle, root_mutation_rights) : console_access::unverifiable;
+      if (access != console_access::protected_object) {
+        log_console_access_rejection(access, "the installation directory", *canonical, verification_unavailable);
+        CloseHandle(handle);
+        return std::nullopt;
+      }
+      pinned_directory_t result;
+      result.handle = handle;
+      result.path = *canonical;
+      result.console.emplace(std::move(*console));
+      return result;
+    }
+
+    std::optional<signer_fingerprint_t> verify_authenticode_signature(
+      const fs::path &path,
+      HANDLE file
+    ) {
+      WINTRUST_FILE_INFO file_info {};
+      file_info.cbStruct = sizeof(file_info);
+      file_info.pcwszFilePath = path.c_str();
+      file_info.hFile = file;
+
+      WINTRUST_DATA trust_data {};
+      trust_data.cbStruct = sizeof(trust_data);
+      trust_data.dwUIChoice = WTD_UI_NONE;
+      trust_data.fdwRevocationChecks = WTD_REVOKE_NONE;
+      trust_data.dwUnionChoice = WTD_CHOICE_FILE;
+      trust_data.pFile = &file_info;
+      trust_data.dwStateAction = WTD_STATEACTION_VERIFY;
+      trust_data.dwProvFlags = WTD_REVOCATION_CHECK_NONE | WTD_DISABLE_MD2_MD4;
+
+      GUID action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+      // WinVerifyTrust uses this sentinel to indicate there is no interactive user.
+      const HWND no_interactive_user = reinterpret_cast<HWND>(INVALID_HANDLE_VALUE);
+      const LONG trust_result = WinVerifyTrust(no_interactive_user, &action, &trust_data);
+      std::optional<signer_fingerprint_t> fingerprint;
+      if (trust_result == ERROR_SUCCESS) {
+        CRYPT_PROVIDER_DATA *provider = WTHelperProvDataFromStateData(trust_data.hWVTStateData);
+        CRYPT_PROVIDER_SGNR *signer = provider ? WTHelperGetProvSignerFromChain(provider, 0, FALSE, 0) : nullptr;
+        if (signer && signer->csCertChain > 0 && signer->pasCertChain[0].pCert) {
+          signer_fingerprint_t value {};
+          DWORD value_size = static_cast<DWORD>(value.size());
+          if (CertGetCertificateContextProperty(
+                signer->pasCertChain[0].pCert,
+                CERT_SHA256_HASH_PROP_ID,
+                value.data(),
+                &value_size
+              ) &&
+              value_size == value.size()) {
+            fingerprint = value;
+          }
+        }
+      }
+
+      trust_data.dwStateAction = WTD_STATEACTION_CLOSE;
+      WinVerifyTrust(no_interactive_user, &action, &trust_data);
+      return fingerprint;
+    }
+
+    std::optional<verified_code_file_t> open_verified_code_file(
+      const fs::path &path,
+      const console_access_context &console,
+      const std::optional<signer_fingerprint_t> &required_signer = std::nullopt,
+      bool *verification_unavailable = nullptr
+    ) {
+      const auto trusted_parent = canonical_trusted_rtss_root(path.parent_path());
+      if (!trusted_parent) {
+        return std::nullopt;
+      }
+
+      std::error_code canonical_ec;
+      const auto canonical_path = fs::weakly_canonical(path, canonical_ec);
+      if (canonical_ec ||
+          normalized_path_key(canonical_path.parent_path()) != normalized_path_key(*trusted_parent) ||
+          existing_path_has_reparse_component(canonical_path)) {
+        return std::nullopt;
+      }
+
+      HANDLE file = CreateFileW(
+        canonical_path.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+        nullptr
+      );
+      if (file == INVALID_HANDLE_VALUE) {
+        return std::nullopt;
+      }
+
+      FILE_ATTRIBUTE_TAG_INFO tag_info {};
+      if (!GetFileInformationByHandleEx(file, FileAttributeTagInfo, &tag_info, sizeof(tag_info)) ||
+          (tag_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+          (tag_info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        CloseHandle(file);
+        return std::nullopt;
+      }
+      constexpr DWORD file_mutation_rights =
+        FILE_WRITE_DATA |
+        FILE_APPEND_DATA |
+        FILE_WRITE_EA |
+        FILE_WRITE_ATTRIBUTES |
+        DELETE |
+        WRITE_DAC |
+        WRITE_OWNER;
+      const auto access = active_console_user_access(console, file, file_mutation_rights);
+      if (access != console_access::protected_object) {
+        log_console_access_rejection(access, "a code file", canonical_path, verification_unavailable);
+        CloseHandle(file);
+        return std::nullopt;
+      }
+
+      auto signer = verify_authenticode_signature(canonical_path, file);
+      if (!signer || (required_signer && *signer != *required_signer)) {
+        BOOST_LOG(warning) << "RTSS trust check rejected an unsigned, untrusted, or mismatched file: "sv << canonical_path.string();
+        CloseHandle(file);
+        return std::nullopt;
+      }
+
+      verified_code_file_t result;
+      result.handle = file;
+      result.path = canonical_path;
+      result.signer = *signer;
+      return result;
+    }
+
+    bool same_file_identity(HANDLE left, HANDLE right) {
+      BY_HANDLE_FILE_INFORMATION left_info {};
+      BY_HANDLE_FILE_INFORMATION right_info {};
+      return GetFileInformationByHandle(left, &left_info) &&
+             GetFileInformationByHandle(right, &right_info) &&
+             left_info.dwVolumeSerialNumber == right_info.dwVolumeSerialNumber &&
+             left_info.nFileIndexHigh == right_info.nFileIndexHigh &&
+             left_info.nFileIndexLow == right_info.nFileIndexLow;
+    }
+
+    bool loaded_module_matches_verified_file(HMODULE module, const verified_code_file_t &verified) {
+      std::wstring module_path(32768, L'\0');
+      const DWORD length = GetModuleFileNameW(
+        module,
+        module_path.data(),
+        static_cast<DWORD>(module_path.size())
+      );
+      if (length == 0 || length >= module_path.size()) {
+        return false;
+      }
+      module_path.resize(length);
+
+      HANDLE loaded_file = CreateFileW(
+        module_path.c_str(),
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+        nullptr
+      );
+      if (loaded_file == INVALID_HANDLE_VALUE) {
+        return false;
+      }
+      const bool matches = same_file_identity(verified.handle, loaded_file);
+      CloseHandle(loaded_file);
+      return matches;
+    }
+
+    std::optional<verified_code_file_t> find_verified_rtss_executable(const pinned_directory_t &root, bool *verification_unavailable = nullptr) {
+      const auto canonical_root = canonical_trusted_rtss_root(root.path);
+      if (!canonical_root) {
+        return std::nullopt;
+      }
+      for (const auto *name : k_rtss_executable_names) {
+        if (auto verified = open_verified_code_file(*canonical_root / name, *root.console, std::nullopt, verification_unavailable)) {
+          return verified;
+        }
+      }
+      BOOST_LOG(warning) << "No trusted RTSS executable was found in: "sv << canonical_root->string();
+      return std::nullopt;
+    }
+
+    bool rtss_installation_is_trusted(const fs::path &root, bool &verification_unavailable) {
+      const auto pinned_root = pin_trusted_rtss_root(root, &verification_unavailable);
+      if (!pinned_root) {
+        return false;
+      }
+      auto executable = find_verified_rtss_executable(*pinned_root, &verification_unavailable);
+      if (!executable) {
+        return false;
+      }
+      for (const auto *name : {L"RTSSHooks64.dll", L"RTSSHooks.dll"}) {
+        const fs::path hook = pinned_root->path / name;
+        std::error_code ec;
+        if (fs::exists(hook, ec) && !ec && open_verified_code_file(hook, *pinned_root->console, executable->signer, &verification_unavailable)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
     rtss_apply_result mark_safe_to_fallback() {
       g_limit_active = false;
       g_last_apply_result = rtss_apply_result::safe_to_fallback;
@@ -160,6 +823,7 @@ namespace platf {
       const std::optional<int> *sync_limiter
     );
     bool ensure_rtss_running(const fs::path &root);
+    bool rtss_process_confirmed_absent();
     bool reload_profiles_from_disk(
       bool mark_hooks_failed = true,
       bool *call_scheduled = nullptr
@@ -533,10 +1197,7 @@ namespace platf {
     enum class recovery_result_t {
       /// Nothing was left over, or the persisted mutation was undone.
       resolved,
-      /// RTSS is provably not limiting anything: its install root is gone, or it
-      /// is not running and could not be started. A persisted snapshot cannot be
-      /// in force, so callers must release the provider slot instead of retaining
-      /// exclusivity they cannot honour.
+      /// No running RTSS process was found, so the snapshot cannot be in force.
       rtss_absent,
       /// The persisted state could not be resolved and live RTSS state is
       /// uncertain, so exclusivity must be retained.
@@ -545,15 +1206,11 @@ namespace platf {
 
     recovery_result_t restore_from_snapshot(const recovery_snapshot_t &snapshot) {
       fs::path root = resolve_rtss_root();
-      if (!fs::exists(root)) {
-        BOOST_LOG(warning) << "RTSS overrides: install path not found for recovery: "sv << root.string();
-        return recovery_result_t::rtss_absent;
-      }
       if (!ensure_rtss_running(root)) {
-        // Same predicate rtss_streaming_start already falls back on: RTSS was not
-        // running and could not be started, so it is enforcing nothing.
-        BOOST_LOG(warning) << "RTSS overrides: unable to start RTSS for recovery";
-        return recovery_result_t::rtss_absent;
+        BOOST_LOG(warning) << "RTSS overrides: unable to establish a trusted RTSS process for recovery";
+        // Trust is checked before the launch path looks for a running process.
+        // A rejected or moved installation can still have a cap in effect.
+        return rtss_process_confirmed_absent() ? recovery_result_t::rtss_absent : recovery_result_t::unresolved;
       }
 
       bool hooks_loaded = false;
@@ -1086,22 +1743,17 @@ namespace platf {
       return {.known = enumeration_known, .pid = pid};
     }
 
+    bool rtss_process_confirmed_absent() {
+      const auto process = probe_rtss_process_id();
+      return process.known && !process.pid;
+    }
+
     std::optional<DWORD> find_rtss_process_id() {
       return probe_rtss_process_id().pid;
     }
 
     bool is_rtss_process_running() {
       return find_rtss_process_id().has_value();
-    }
-
-    std::optional<fs::path> find_rtss_executable(const fs::path &root) {
-      for (auto name : k_rtss_executable_names) {
-        fs::path candidate = root / name;
-        if (fs::exists(candidate)) {
-          return candidate;
-        }
-      }
-      return std::nullopt;
     }
 
     void reset_rtss_process_state() {
@@ -1168,7 +1820,79 @@ namespace platf {
       }
     }
 
+    bool launch_service_rtss(
+      const console_access_context &console,
+      const std::wstring &exe_path,
+      const std::wstring &working_dir,
+      DWORD creation_flags,
+      STARTUPINFOW &startup,
+      PROCESS_INFORMATION &process,
+      std::error_code &error
+    ) {
+      auto token = console.primary_token.get();
+      owned_handle linked_token {nullptr, CloseHandle};
+      TOKEN_ELEVATION_TYPE elevation_type {};
+      DWORD returned = 0;
+      if (!GetTokenInformation(token, TokenElevationType, &elevation_type, sizeof(elevation_type), &returned)) {
+        error = std::error_code(GetLastError(), std::system_category());
+        return false;
+      }
+      if (elevation_type == TokenElevationTypeLimited) {
+        // Preserve service launch for RTSS releases that require an admin.
+        // This linked token is from the checked user's logon, without a
+        // second lookup of whichever console user happens to be active.
+        TOKEN_LINKED_TOKEN elevated {};
+        if (!GetTokenInformation(token, TokenLinkedToken, &elevated, sizeof(elevated), &returned)) {
+          error = std::error_code(GetLastError(), std::system_category());
+          return false;
+        }
+        linked_token.reset(elevated.LinkedToken);
+        token = linked_token.get();
+      }
+      if (!token || !token_matches_console_session(token, console.session)) {
+        error = std::make_error_code(std::errc::permission_denied);
+        return false;
+      }
+
+      LPVOID environment = nullptr;
+      if (!CreateEnvironmentBlock(&environment, token, FALSE)) {
+        error = std::error_code(GetLastError(), std::system_category());
+        return false;
+      }
+      bool launched = false;
+      const auto impersonation_error = impersonate_current_user(token, [&]() {
+        if (!console.session_is_current()) {
+          error = std::make_error_code(std::errc::permission_denied);
+          return;
+        }
+        launched = CreateProcessAsUserW(
+          token, exe_path.c_str(), nullptr, nullptr, nullptr, FALSE, creation_flags,
+          environment, working_dir.c_str(), &startup, &process
+        ) != FALSE;
+        if (!launched) {
+          error = std::error_code(GetLastError(), std::system_category());
+        }
+      });
+      DestroyEnvironmentBlock(environment);
+      if (impersonation_error) {
+        error = impersonation_error;
+      }
+      return launched;
+    }
+
     bool ensure_rtss_running(const fs::path &root) {
+      // Pin the trusted root without delete sharing, then pin a
+      // signed executable before consulting or starting the process so a Web UI
+      // path cannot swap the directory or select user-controlled code.
+      auto pinned_root = pin_trusted_rtss_root(root);
+      if (!pinned_root) {
+        return false;
+      }
+      auto trusted_executable = find_verified_rtss_executable(*pinned_root);
+      if (!trusted_executable) {
+        return false;
+      }
+
       // If we previously launched RTSS, check if the process is still alive.
       if (g_rtss_process_info.hProcess) {
         DWORD exit_code = 0;
@@ -1184,15 +1908,10 @@ namespace platf {
         return true;
       }
 
-      auto exe = find_rtss_executable(root);
-      if (!exe) {
-        BOOST_LOG(warning) << "RTSS executable not found in: "sv << root.string();
-        return false;
-      }
-
-      std::wstring exe_path = exe->wstring();
-      std::wstring working_dir = root.wstring();
-      std::string cmd_utf8 = "\"" + to_utf8(exe_path) + "\"";
+      // Keep the verified file handle open until CreateProcess has opened the
+      // image. FILE_SHARE_READ prevents a post-verification replacement.
+      std::wstring exe_path = trusted_executable->path.wstring();
+      std::wstring working_dir = pinned_root->path.wstring();
 
       std::error_code startup_ec;
       STARTUPINFOEXW startup_info = create_startup_info(nullptr, nullptr, startup_ec);
@@ -1207,15 +1926,22 @@ namespace platf {
 
       PROCESS_INFORMATION process_info {};
       std::error_code launch_ec;
-      bool launched = launch_process_with_impersonation(
-        true,
-        cmd_utf8,
-        working_dir,
-        creation_flags,
-        startup_info,
-        process_info,
-        launch_ec
-      );
+      bool launched = false;
+      const auto &console = *pinned_root->console;
+      if (console.host == rtss_host_identity::local_system) {
+        launched = launch_service_rtss(
+          console, exe_path, working_dir, creation_flags, startup_info.StartupInfo, process_info, launch_ec
+        );
+      } else if (console.session_is_current()) {
+        // CreateProcessW inherits the primary token verified above.
+        launched = CreateProcessW(
+          exe_path.c_str(), nullptr, nullptr, nullptr, FALSE, creation_flags,
+          nullptr, working_dir.c_str(), &startup_info.StartupInfo, &process_info
+        ) != FALSE;
+        if (!launched) {
+          launch_ec = std::error_code(GetLastError(), std::system_category());
+        }
+      }
 
       if (startup_info.lpAttributeList) {
         free_proc_thread_attr_list(startup_info.lpAttributeList);
@@ -1223,15 +1949,16 @@ namespace platf {
 
       if (!launched) {
         if (launch_ec) {
-          BOOST_LOG(warning) << "Failed to launch RTSS via impersonation: "sv << launch_ec.message();
+          BOOST_LOG(warning) << "Failed to launch the verified RTSS executable: "sv << launch_ec.message();
         } else {
-          BOOST_LOG(warning) << "Failed to launch RTSS via impersonation"sv;
+          BOOST_LOG(warning) << "Failed to launch the verified RTSS executable"sv;
         }
         reset_rtss_process_state();
         return false;
       }
 
       CloseHandle(process_info.hThread);
+      process_info.hThread = nullptr;
 
       g_rtss_process_info = process_info;
       g_rtss_started_by_sunshine = true;
@@ -1323,10 +2050,42 @@ namespace platf {
         return false;
       }
 
+      // There is no LoadLibrary-by-handle API. Hold the verified installation
+      // directory without delete sharing for the full verify/load transaction,
+      // and hold each verified file without write/delete sharing while the
+      // loader opens it by pathname.
+      const auto pinned_root = pin_trusted_rtss_root(root);
+      if (!pinned_root) {
+        return false;
+      }
+      const auto trusted_executable = find_verified_rtss_executable(*pinned_root);
+      if (!trusted_executable) {
+        return false;
+      }
+
       auto try_load = [&](const wchar_t *dll_name) -> bool {
-        fs::path p = root / dll_name;
-        HMODULE m = LoadLibraryW(p.c_str());
+        fs::path p = pinned_root->path / dll_name;
+        // RTSS' executable and hook DLL must chain to the same trusted signing
+        // certificate. Keep the verified DLL handle open without write/delete
+        // sharing across LoadLibraryExW to close the pathname replacement race.
+        auto trusted_dll = open_verified_code_file(p, *pinned_root->console, trusted_executable->signer);
+        if (!trusted_dll || !pinned_root->console->session_is_current()) {
+          return false;
+        }
+        HMODULE m = LoadLibraryExW(
+          p.c_str(),
+          nullptr,
+          // The top-level hook uses its absolute, verified path. Resolve all
+          // transitive imports only from System32 so a separately writable
+          // auxiliary DLL in the RTSS directory cannot enter the SYSTEM host.
+          LOAD_LIBRARY_SEARCH_SYSTEM32
+        );
         if (!m) {
+          return false;
+        }
+        if (!loaded_module_matches_verified_file(m, *trusted_dll)) {
+          BOOST_LOG(error) << "RTSS trust check rejected a loaded module identity mismatch: "sv << p.string();
+          FreeLibrary(m);
           return false;
         }
         g_hooks.module = m;
@@ -1356,42 +2115,56 @@ namespace platf {
       return true;
     }
 
-    // Resolve RTSS root path from config (absolute path or relative to Program Files)
+    // Resolve RTSS only below a canonical, non-reparse Program Files root. A
+    // configured portable/custom location is no longer safe for code loaded by
+    // the LocalSystem host, so reject it and retain the conventional default.
     fs::path resolve_rtss_root() {
-      // Default subfolder if not configured
-      std::string sub = config::rtss.install_path;
-      if (sub.empty()) {
-        sub = "RivaTuner Statistics Server";
-      }
-
-      auto is_abs = sub.size() > 1 && (sub[1] == ':' || (sub[0] == '\\' && sub[1] == '\\'));
-      if (is_abs) {
-        return fs::path(sub);
-      }
-
-      // Prefer Program Files (x86) on 64-bit Windows if present
-      {
-        wchar_t buf[MAX_PATH] = {};
-        DWORD len = GetEnvironmentVariableW(L"PROGRAMFILES(X86)", buf, ARRAYSIZE(buf));
-        if (len > 0 && len < ARRAYSIZE(buf)) {
-          fs::path base = buf;
-          fs::path candidate = base / fs::path(std::wstring(sub.begin(), sub.end()));
-          if (fs::exists(candidate)) {
-            return candidate;
+      const std::array<const wchar_t *, 3> preferred_roots = {
+        L"PROGRAMFILES(X86)",
+        L"PROGRAMFILES",
+        L"PROGRAMW6432",
+      };
+      const auto below_preferred_root = [&](const fs::path &relative, bool require_existing) -> std::optional<fs::path> {
+        std::optional<fs::path> first_trusted;
+        for (const auto *name : preferred_roots) {
+          const auto base = environment_path(name);
+          if (!base) {
+            continue;
+          }
+          const auto trusted = canonical_trusted_rtss_root(*base / relative);
+          if (!trusted) {
+            continue;
+          }
+          if (!first_trusted) {
+            first_trusted = trusted;
+          }
+          std::error_code exists_ec;
+          if (fs::exists(*trusted, exists_ec) && !exists_ec) {
+            return trusted;
           }
         }
+        return require_existing ? std::nullopt : first_trusted;
+      };
+
+      if (!config::rtss.install_path.empty()) {
+        const fs::path configured = fs::path(config::rtss.install_path);
+        std::optional<fs::path> trusted;
+        if (configured.is_absolute()) {
+          trusted = canonical_trusted_rtss_root(configured);
+        } else {
+          trusted = below_preferred_root(configured, false);
+        }
+        if (trusted) {
+          return *trusted;
+        }
+        BOOST_LOG(warning) << "Configured RTSS install path is outside a trusted, non-reparse Program Files directory; using the default installation path instead."sv;
       }
 
-      // Resolve %PROGRAMFILES%\<sub>
-      wchar_t buf[MAX_PATH] = {};
-      DWORD len = GetEnvironmentVariableW(L"PROGRAMFILES", buf, ARRAYSIZE(buf));
-      fs::path base;
-      if (len == 0 || len >= ARRAYSIZE(buf)) {
-        base = L"C:\\Program Files";
-      } else {
-        base = buf;
+      if (const auto fallback = below_preferred_root(L"RivaTuner Statistics Server", false)) {
+        return *fallback;
       }
-      return base / fs::path(std::wstring(sub.begin(), sub.end()));
+      BOOST_LOG(warning) << "No trusted Program Files root is available for RTSS."sv;
+      return {};
     }
   }  // namespace
 
@@ -1580,12 +2353,12 @@ namespace platf {
     }
 
     g_rtss_root = resolve_rtss_root();
-    if (!fs::exists(g_rtss_root)) {
-      BOOST_LOG(warning) << "RTSS install path not found: "sv << g_rtss_root.string();
-      return mark_safe_to_fallback();
-    }
     if (!ensure_rtss_running(g_rtss_root)) {
-      BOOST_LOG(warning) << "RTSS is not running; refusing to report a file-only frame limit as active."sv;
+      if (!rtss_process_confirmed_absent()) {
+        return retain_rtss_exclusive(
+          "A trusted RTSS process could not be established and a running limiter could not be ruled out.");
+      }
+      BOOST_LOG(warning) << "RTSS is unavailable and no RTSS limit was applied."sv;
       return mark_safe_to_fallback();
     }
 
@@ -1601,22 +2374,13 @@ namespace platf {
     g_original_limit = original_limit.value;
     g_original_denominator = original_denominator.value;
     g_original_sync_limiter = original_sync_limiter.value;
-    if (!load_hooks(g_rtss_root)) {
-      BOOST_LOG(warning) << "RTSSHooks could not be loaded; limiter state cannot be verified."sv;
-      if (g_original_limit && *g_original_limit > 0) {
-        return retain_rtss_exclusive(
-          "The running RTSS profile contains a positive frame limit whose enabled state is unknown.");
+    if (!load_hooks(g_rtss_root) || !(g_original_flags = get_hook_flags())) {
+      // A zero or missing disk profile does not establish the state of a
+      // running RTSS process when its live limiter cannot be queried.
+      if (!rtss_process_confirmed_absent()) {
+        return retain_rtss_exclusive("RTSS is running or could not be ruled out and its limiter state could not be verified.");
       }
-      return mark_safe_to_fallback();
-    }
-
-    g_original_flags = get_hook_flags();
-    if (!g_original_flags) {
-      BOOST_LOG(warning) << "RTSS limiter flags could not be read; refusing to apply an unverified profile-only limit."sv;
-      if (g_original_limit && *g_original_limit > 0) {
-        return retain_rtss_exclusive(
-          "The running RTSS profile contains a positive frame limit whose enabled state could not be read.");
-      }
+      BOOST_LOG(warning) << "RTSS stopped before the frame limit could be verified.";
       return mark_safe_to_fallback();
     }
 
@@ -1657,8 +2421,9 @@ namespace platf {
       g_recovery_file_owned = write_overrides_file(snapshot);
       if (!g_recovery_file_owned) {
         BOOST_LOG(error) << "RTSS overrides: refusing to apply changes without a durable recovery snapshot.";
-        const bool existing_limit_may_be_active =
-          !g_flags_modified && g_original_limit && *g_original_limit > 0;
+        // Enabled live flags leave open a cached cap even when the on-disk
+        // profile is zero or missing. No RTSS settings have changed here.
+        const bool existing_limit_may_be_active = !g_flags_modified;
         g_settings_dirty = false;
         g_flags_modified = false;
         g_denominator_modified = false;
@@ -1666,7 +2431,7 @@ namespace platf {
         g_sync_limiter_modified = false;
         if (existing_limit_may_be_active) {
           return retain_rtss_exclusive(
-            "RTSS was already limiting, but its original settings could not be persisted for recovery.");
+            "RTSS may already be limiting and its original settings could not be persisted for recovery.");
         }
         return mark_safe_to_fallback();
       }
@@ -1697,9 +2462,7 @@ namespace platf {
     if (g_flags_modified) {
       constexpr DWORD limiter_mask = k_rtss_flag_limiter_disabled;
       bool flag_call_scheduled = false;
-      const bool reload_with_flag_update = limit_to_write || denominator_to_write || sync_to_write;
-      const auto updated_flags =
-        set_hook_flags(~limiter_mask, 0, &flag_call_scheduled, reload_with_flag_update);
+      const auto updated_flags = set_hook_flags(~limiter_mask, 0, &flag_call_scheduled, true);
       if (!updated_flags) {
         if (!flag_call_scheduled) {
           BOOST_LOG(warning) << "RTSS limiter enable was not scheduled; allowing another provider.";
@@ -1714,7 +2477,8 @@ namespace platf {
       }
     }
 
-    if ((limit_to_write || denominator_to_write || sync_to_write) && !g_flags_modified) {
+    // A matching Global file still needs acknowledgement from the running RTSS.
+    if (!g_flags_modified) {
       bool reload_scheduled = false;
       if (!reload_profiles_from_disk(false, &reload_scheduled)) {
         return retain_rtss_exclusive(
@@ -1785,10 +2549,6 @@ namespace platf {
     const bool write_denominator = current_denominator != requested_denominator;
     constexpr DWORD limiter_mask = k_rtss_flag_limiter_disabled;
     const bool limiter_disabled = (*current_flags & limiter_mask) != 0;
-    if (!write_limit && !write_denominator && !limiter_disabled) {
-      return mark_applied();
-    }
-
     // If another program changed a profile key that this stream did not own
     // yet, refresh is about to take ownership of it. Capture that *current*
     // value and persist the expanded recovery snapshot before overwriting the
@@ -1808,7 +2568,7 @@ namespace platf {
       acquiring_limit ||
       acquiring_denominator ||
       acquiring_flags;
-    if (needs_snapshot) {
+    if ((write_limit || write_denominator || limiter_disabled) && needs_snapshot) {
       recovery_snapshot_t snapshot;
       snapshot.flags_modified = next_flags_modified;
       snapshot.original_flags = next_original_flags;
@@ -1858,9 +2618,7 @@ namespace platf {
 
     if (limiter_disabled) {
       bool flag_call_scheduled = false;
-      const bool reload_with_flag_update = write_limit || write_denominator;
-      const auto updated_flags =
-        set_hook_flags(~limiter_mask, 0, &flag_call_scheduled, reload_with_flag_update);
+      const auto updated_flags = set_hook_flags(~limiter_mask, 0, &flag_call_scheduled, true);
       if (!updated_flags) {
         if (!flag_call_scheduled) {
           return mark_safe_to_fallback();
@@ -1871,7 +2629,7 @@ namespace platf {
       if (*updated_flags & limiter_mask) {
         return mark_safe_to_fallback();
       }
-    } else if (write_limit || write_denominator) {
+    } else {
       bool reload_scheduled = false;
       if (!reload_profiles_from_disk(false, &reload_scheduled)) {
         return retain_rtss_exclusive(
@@ -1983,7 +2741,7 @@ namespace platf {
 
   bool rtss_is_configured() {
     auto st = rtss_get_status();
-    return st.path_exists && st.hooks_found;
+    return st.path_exists && st.hooks_found && st.trust_valid;
   }
 
   rtss_status_t rtss_get_status() {
@@ -1997,12 +2755,16 @@ namespace platf {
     fs::path root = resolve_rtss_root();
     st.resolved_path = root.string();
     st.path_exists = fs::exists(root);
-    st.can_bootstrap_profile = st.path_exists;
     if (st.path_exists) {
       // Check for hooks DLL presence
       bool hooks64 = fs::exists(root / "RTSSHooks64.dll");
       bool hooks = fs::exists(root / "RTSSHooks.dll");
       st.hooks_found = hooks64 || hooks;
+      st.trust_valid = st.hooks_found && rtss_installation_is_trusted(root, st.trust_verification_unavailable);
+      if (st.trust_valid) {
+        st.trust_verification_unavailable = false;
+      }
+      st.can_bootstrap_profile = st.trust_valid;
       st.profile_found = fs::exists(root / "Profiles" / "Global");
     }
     st.process_running = is_rtss_process_running();

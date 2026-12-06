@@ -3,6 +3,7 @@
 #include "virtual_display_capacity.h"
 #include "display_target_lease.h"
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -34,6 +35,12 @@ namespace remote_session {
   enum class role_e : std::uint8_t { none, input, monitor, game };
   enum class control_e : std::uint8_t { none, resume, disconnect_monitor, disconnect_input, terminate, monitor, input, running_game };
   enum class permission_e : std::uint8_t { view, launch, terminate };
+  enum class monitor_slot_state_e : std::uint8_t { empty, retained, starting, streaming, stopping };
+  using monitor_slots_t = std::array<monitor_slot_state_e, max_client_vdds>;
+
+  // Resume a retained output before adding another. A launch or teardown in
+  // flight must settle before it can make a second display necessary.
+  [[nodiscard]] std::optional<std::size_t> select_monitor_slot(const monitor_slots_t &slots, bool allow_create);
 
   struct app_t {
     std::int32_t id {};
@@ -60,6 +67,7 @@ namespace remote_session {
     bool ready {};
     bool retryable {};
     std::optional<std::string> output;
+    bool builtin_monitor {};
   };
 
   struct caller_t {
@@ -74,6 +82,34 @@ namespace remote_session {
     bool free {true};
     std::int32_t current_game {};
     std::vector<app_t> catalogue;
+  };
+
+  enum class cached_game_status_e : std::uint8_t { unknown, resolved, unavailable };
+
+  struct cached_game_resolution_t {
+    cached_game_status_e status {cached_game_status_e::unknown};
+    std::optional<app_t> app;
+  };
+
+  // A client may launch an advertised running-game tile after a catalogue
+  // refresh has removed it. Retain its original target for that client.
+  class cached_game_tiles_t {
+  public:
+    void remember(std::string_view client_uuid, std::int32_t tile_id, const app_t &game);
+    [[nodiscard]] cached_game_resolution_t resolve(
+      std::string_view client_uuid,
+      std::int32_t tile_id,
+      std::string_view tile_uuid,
+      const std::vector<app_t> &configured
+    ) const;
+
+  private:
+    struct entry_t {
+      std::int32_t tile_id;
+      app_t game;
+    };
+    mutable std::mutex mutex_;
+    std::unordered_map<std::string, std::vector<entry_t>> clients_;
   };
 
   struct dispatch_t {
