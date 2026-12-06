@@ -4645,7 +4645,12 @@ namespace proc {
         tree = nlohmann::json::parse(content);
       } catch (const std::exception &e) {
         BOOST_LOG(warning) << "Couldn't read apps.json properly! Apps will not be loaded."sv;
-        break;
+        return std::nullopt;
+      }
+
+      if (!catalog::has_apps_array(tree)) {
+        BOOST_LOG(warning) << "The apps.json document has no valid apps array."sv;
+        return std::nullopt;
       }
 
       try {
