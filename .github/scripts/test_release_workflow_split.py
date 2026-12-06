@@ -825,9 +825,9 @@ esac
         self.assertEqual(follow_up["jobs"]["follow-up"]["permissions"], {"issues": "write"})
 
         signed_steps = load_workflow("sign-release.yml")["jobs"]["release"]["steps"]
-        dispatch = signed_steps[-1]
+        publish_index = next(i for i, step in enumerate(signed_steps) if step.get("id") == "create-release")
+        dispatch = signed_steps[publish_index + 1]
         self.assertEqual(dispatch["if"], "inputs.release_draft == false")
-        self.assertEqual(signed_steps[-2]["id"], "create-release")
         self.assertIn('event_type:"signed-release-published"', dispatch["run"])
 
         daily = load_workflow("daily-prerelease.yml")
