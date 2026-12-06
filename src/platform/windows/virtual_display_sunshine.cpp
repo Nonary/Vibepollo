@@ -7190,10 +7190,12 @@ namespace VDISPLAY_SUNSHINE {
                 allow_driver_recovery = false;
                 return std::nullopt;
               }
-              if (requested_resolution_only) {
-                allow_driver_recovery = false;
-                retry_owned_replacement = true;
-              }
+              // The removal succeeded, so the next attempt must create the
+              // replacement. Without this a full-session recreate (e.g. a new
+              // client resolution) stopped here and streamed the physical
+              // display instead of the virtual one.
+              allow_driver_recovery = false;
+              retry_owned_replacement = true;
               // Removal may reopen the transport. Return to the outer bounded
               // retry so adapter selection is applied again immediately before
               // the replacement create on the final transport.
@@ -7930,7 +7932,18 @@ namespace VDISPLAY_SUNSHINE {
         BOOST_LOG(warning) << "Virtual display creation attempt " << attempt << '/' << kMaxInitializationAttempts
                            << " failed.";
 
-        if (retry_owned_replacement && attempt < kMaxInitializationAttempts) continue;
+        if (retry_owned_replacement && attempt < kMaxInitializationAttempts) {
+          // Let the departed monitor finish leaving PnP before the same
+          // connector arrives again; an immediate depart/arrive is the
+          // enumeration wedge described in #397.
+          for (int slice = 0; slice < 15 && !stop_token.stop_requested(); ++slice) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+          }
+          if (stop_token.stop_requested()) {
+            return std::nullopt;
+          }
+          continue;
+        }
         if (!allow_driver_recovery) {
           BOOST_LOG(warning) << "Virtual display creation failed closed without restarting the adapter.";
           return std::nullopt;
