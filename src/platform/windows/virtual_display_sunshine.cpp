@@ -6826,6 +6826,24 @@ namespace VDISPLAY_SUNSHINE {
       if (requested_refresh_millihz == 0) {
         return false;
       }
+      // Windows' refresh list for the target says nothing about resolution.
+      // The driver only exposes modes derived from the descriptor it was
+      // created with, so reusing it for a different client resolution makes
+      // the session APPLY fail with ERROR_GEN_FAILURE (black stream). Treat a
+      // descriptor with a different size as unsupported so it is recreated.
+      const auto state = client.query_display_state();
+      if (state.ok()) {
+        for (std::uint32_t index = 0;
+             index < state.value.entry_count && index < sunshine_driver::kMaxDisplayStateEntries;
+             ++index) {
+          const auto &entry = state.value.entries[index];
+          if (entry.kind == sunshine_driver::kDisplayStateKindTemporary &&
+              entry.display_id == display_id &&
+              (entry.width != width || entry.height != height)) {
+            return false;
+          }
+        }
+      }
       const auto devices = platf::display_helper::Coordinator::instance().enumerate_devices(
         display_device::DeviceEnumerationDetail::Full
       );
@@ -6863,7 +6881,6 @@ namespace VDISPLAY_SUNSHINE {
       // its rates. After secure reclaim, the driver's live descriptor is an
       // independent positive source for its exact preferred mode. Do not infer
       // multiplier modes or override a nonempty Windows list that rejected it.
-      const auto state = client.query_display_state();
       if (!state.ok()) {
         log_control_failure("Sunshine virtual display mode descriptor query", state.status, state.native_error);
         return false;
