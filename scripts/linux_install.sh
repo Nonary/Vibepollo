@@ -482,11 +482,63 @@ install_kernel_headers() {
   fi
 }
 
+configured_desktop_backend() {
+  local config=${1:-/etc/vibepollo/machine.conf} line user='' backend='' uuid entry name uid gid home
+  if [[ ! -e "$config" && ! -L "$config" ]]; then
+    printf 'kwin\n'
+    return
+  fi
+  [[ -f "$config" && ! -L "$config" && -r "$config" ]] || return 1
+  [[ $(stat -c '%u:%g:%a' -- "$config") == 0:0:600 ]] || return 1
+  # Match configure-auto's policy grammar, including the legacy pairing key
+  # that the package removes when it rewrites the configuration.
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    case "$line" in
+      ''|'#'*) ;;
+      desktop_user=*)
+        [[ -z "$user" ]] || return 1
+        user=${line#*=}
+        [[ "$user" =~ ^[a-z_][a-z0-9_-]*$ ]] || return 1
+        ;;
+      desktop_backend=kwin|desktop_backend=hyprland-kms)
+        [[ -z "$backend" ]] || return 1
+        backend=${line#*=}
+        ;;
+      allowed_client_uuid=*)
+        uuid=${line#*=}
+        [[ "$uuid" =~ ^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$ ]] || return 1
+        ;;
+      *) return 1 ;;
+    esac
+  done < "$config"
+  [[ -n "$user" ]] && entry=$(getent passwd "$user") || return 1
+  IFS=: read -r name _ uid gid _ home _ <<< "$entry"
+  [[ "$name" == "$user" && "$uid" =~ ^[0-9]+$ && "$uid" -ge 1000 &&
+     "$gid" =~ ^[0-9]+$ && "$home" == /* && -d "$home" && ! -L "$home" ]] || return 1
+  printf '%s\n' "${backend:-kwin}"
+}
+
 check_desktop() {
+  local backend
+  if ! backend=$(configured_desktop_backend "$@"); then
+    fail "Invalid machine policy at ${1:-/etc/vibepollo/machine.conf}. Check ownership (root:root), mode (0600), desktop_user and desktop_backend before upgrading."
+    return
+  fi
+  if [[ "$backend" == hyprland-kms ]]; then
+    if pacman -Qq hyprland >/dev/null 2>&1 && pacman -Qq uwsm >/dev/null 2>&1; then
+      ok "Hyprland and UWSM are installed for the selected hyprland-kms desktop backend."
+    else
+      fail "desktop_backend=hyprland-kms requires Hyprland and UWSM (install hyprland and uwsm)."
+    fi
+    if ! pacman -Qq sddm >/dev/null 2>&1; then
+      warn "sddm is not installed. The Hyprland KMS backend attaches to the 'Hyprland (uwsm-managed)' session started by SDDM."
+    fi
+    return
+  fi
   if pacman -Qq plasma-workspace >/dev/null 2>&1 || pacman -Qq plasma-desktop >/dev/null 2>&1; then
     ok "KDE Plasma is installed."
   else
-    fail "KDE Plasma is not installed. Vibepollo streams only a KDE Plasma 6 Wayland desktop (install plasma-meta or plasma-desktop)."
+    fail "KDE Plasma is not installed. The default KWin backend requires a KDE Plasma 6 Wayland desktop (install plasma-meta or plasma-desktop)."
   fi
   if pacman -Qq sddm >/dev/null 2>&1 || pacman -Qq plasma-login-manager >/dev/null 2>&1; then
     ok "A supported login manager (SDDM or Plasma Login Manager) is installed."
@@ -1085,14 +1137,22 @@ check_services() {
 print_summary() {
   printf '\n'
   log 'Vibepollo is installed. Next steps:'
-  local step=1
+  local step=1 backend
+  backend=$(configured_desktop_backend "$@") || die 'could not read the configured desktop backend'
   if ((reboot_required)); then
     printf '    %d. Reboot now. The display/session integration, virtual-display driver, Secure Boot key, or service state requires it.\n' "$step"
     step=$((step + 1))
   fi
+  if [[ "$backend" == hyprland-kms ]]; then
+    printf "    %d. In SDDM, select 'Hyprland (uwsm-managed)' and log in to the configured desktop account.\n" "$step"
+  else
+    printf '    %d. Log in to the configured KDE Plasma (Wayland) desktop.\n' "$step"
+  fi
+  step=$((step + 1))
   printf '    %d. Open https://localhost:47990 on this machine, create the Web UI login, then pair Moonlight with the PIN.\n' "$step"; step=$((step + 1))
-  printf '       Pairing works at the login screen; enter the PIN in the Web UI from another device.\n'
-  printf '    %d. Log in to your KDE Plasma (Wayland) desktop to stream the desktop.\n' "$step"; step=$((step + 1))
+  if [[ "$backend" == kwin ]]; then
+    printf '       On supported NVIDIA hosts, a KWin Wayland greeter also allows pre-login pairing from another device.\n'
+  fi
   printf '    %d. Log out and back in once (or restart PipeWire) so the audio quantum drop-in takes effect.\n' "$step"; step=$((step + 1))
   printf '\n    Status:  sudo systemctl status vibepollo-session-controller.service vibepollo.service\n'
   printf '    Logs:    sudo journalctl -u vibepollo-session-controller.service -u vibepollo.service -b\n'

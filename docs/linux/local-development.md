@@ -39,8 +39,8 @@ build dependencies.
   controller/socket architecture, and managed virtual-display setup **only for
   the file updater on non-Arch systems**. On Arch/CachyOS the native package
   lifecycle creates these prerequisites.
-- Runtime operation targets the native controller's KDE/Wayland seat0 desktop
-  or greeter sessions. On Arch, confirmed installation disables the invoking
+- Runtime operation targets the native controller's seat0 KWin desktop and greeter sessions
+  and the opt-in [UWSM-managed Hyprland desktop](hyprland.md). On Arch, confirmed installation disables the invoking
   user's obsolete Sunshine/Vibeshine/Vibepollo service and imports the selected
   desktop profile into service-owned state. Original profiles remain intact. If
   automatic setup finds multiple desktop accounts, select one with
@@ -150,12 +150,13 @@ Each shutdown/install phase prints progress. Old hashed web
 assets and old versioned executables are backed up and removed from the new
 installation.
 
-Readiness checks use the current host invocation, its Web UI listener, H.264
-discovery, a generation-bound broker
-display-power probe, and active Vibepollo virtual kernel scanout (a working
-physical monitor cannot hide a broken virtual output). They do not prove
-client video delivery or suspend/resume; test those
-with Moonlight afterwards. Capture log messages are not a startup gate: synthetic
+On both deployment paths, readiness checks the current host's session generation,
+Web UI listener and H.264 encoder. For KWin desktops and greeters it also holds a generation-bound
+display-power probe and verifies the managed display pool, which may be dormant
+until a client connects. For a bound Hyprland desktop it verifies that the broker accepts a read-only
+display request for that generation. The compositor may return no display power
+observations. Test physical KMS capture, client video delivery and suspend/resume with
+Moonlight afterwards. Capture log messages are not a startup gate: synthetic
 encoder probes can succeed before a client starts actual KMS capture.
 With no active Wayland seat0 session, an active controller
 can report “waiting for session” instead of pretending a stream was tested.
