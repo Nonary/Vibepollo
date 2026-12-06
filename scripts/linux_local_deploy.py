@@ -366,7 +366,7 @@ def retain_failed_install(directory, manifest, phase, detail):
 
 def unit_properties(unit):
     result = run('systemctl', 'show', unit, '-p', 'ActiveState', '-p', 'ControlGroup',
-                 '-p', 'InvocationID', '-p', 'LoadState', '-p', 'UnitFileState')
+                 '-p', 'InvocationID', '-p', 'StatusText', '-p', 'LoadState', '-p', 'UnitFileState')
     return dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
 
 
@@ -404,7 +404,7 @@ def managed_pool_state(drm=Path('/sys/class/drm'), control=Path('/run/vibeshine/
         return None
 
 
-def health():
+def health(binding=None):
     try:
         units = {name: unit_properties(name) for name in (HOST, CONTROLLER, SOCKET)}
         if any(value.get('ActiveState') != 'active' for value in units.values()):
@@ -416,19 +416,32 @@ def health():
         listeners = run('ss', '-H', '-lntp', 'sport = :47990').stdout
         if not set(pids).intersection(re.findall(r'pid=([0-9]+)', listeners)):
             return 'unhealthy', 'Web UI listener is not owned by the current host cgroup'
-        logs = capture_logs(units[HOST].get('InvocationID', ''))
+        invocation = units[HOST].get('InvocationID', '')
+        logs = capture_logs(invocation)
         if 'Found H.264 encoder:' not in logs:
             return 'unknown', 'No H.264 readiness evidence for the current invocation'
-        pool = managed_pool_state()
-        if pool is None:
-            return 'unhealthy', 'Managed virtual display pool or trusted control endpoint is unavailable'
-        # Encoder probing can be synthetic when startup precedes DPMS wake.
-        # Startup intentionally disconnects the idle pool when physical scanout
-        # exists. Only a client launch connects/enables its private output;
-        # neither virtual scanout nor capture is an idle startup requirement.
-        display = 'active managed scanout' if pool == 'active' else 'dormant managed pool (idle)'
-        return 'healthy', f'Startup ready: current host listener, H.264 and {display}; client capture untested'
-    except (OSError, DeployError, subprocess.SubprocessError) as error:
+        if binding is None:
+            binding = session_binding(pwd.getpwnam('vibepollo').pw_gid)
+        generation, backend = binding
+        if backend == 'hyprland-kms':
+            detail = 'Startup ready: current Hyprland host listener and H.264; physical KMS capture untested'
+        else:
+            pool = managed_pool_state()
+            if pool is None:
+                return 'unhealthy', 'Managed virtual display pool or trusted control endpoint is unavailable'
+            # Startup can disconnect the idle pool when physical scanout exists.
+            # A client launch connects its private output and verifies capture.
+            display = 'active managed scanout' if pool == 'active' else 'dormant managed pool (idle)'
+            detail = f'Startup ready: current host listener, H.264 and {display}; client capture untested'
+        # systemd reuses the cgroup path when the host restarts. Keep the
+        # listener, encoder log, and broker probe tied to the same invocation.
+        current = unit_properties(HOST)
+        if current.get('ActiveState') != 'active' or current.get('InvocationID') != invocation:
+            return 'unknown', 'Host restarted or stopped during the readiness check'
+        if not current.get('StatusText', '').startswith(f'Vibepollo generation {generation} is listening with '):
+            return 'unknown', 'Host has not reported readiness for the bound session generation'
+        return 'healthy', detail
+    except (OSError, KeyError, DeployError, subprocess.SubprocessError) as error:
         return 'unknown', str(error)
 
 
@@ -484,22 +497,43 @@ def start_controller(active=True):
         run('systemctl', 'start', CONTROLLER, timeout=120)
 
 
-def power_probe():
-    record = Path('/run/vibepollo/session.env')
-    account = pwd.getpwnam('vibepollo')
-    info = record.lstat()
-    if not stat.S_ISREG(info.st_mode) or (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) != (0, account.pw_gid, 0o640):
-        raise DeployError('Untrusted controller session record')
-    lines = [line.split('=', 1) for line in record.read_text().splitlines()]
-    generations = [value for key, value in lines if key == 'generation']
-    if len(generations) != 1 or not re.fullmatch('[1-9][0-9]*', generations[0]):
+def session_binding(service_gid, record_path='/run/vibepollo/session.env'):
+    fd = os.open(record_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, encoding='ascii', errors='surrogateescape') as record:
+        info = os.fstat(record.fileno())
+        if not stat.S_ISREG(info.st_mode) or (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) != (0, service_gid, 0o640):
+            raise DeployError('Untrusted controller session record')
+        fields = {}
+        for line in record:
+            key, separator, value = line.rstrip('\n').partition('=')
+            if not separator or key in fields:
+                raise DeployError('Invalid controller session record')
+            fields[key] = value
+    generation = fields.get('generation', '')
+    if not re.fullmatch('[1-9][0-9]*', generation):
         raise DeployError('Invalid session generation')
-    process = subprocess.Popen([
+    backend = fields.get('backend', 'kwin')
+    if backend not in ('kwin', 'hyprland-kms'):
+        raise DeployError('Invalid session backend')
+    return generation, backend
+
+
+def session_probe():
+    account = pwd.getpwnam('vibepollo')
+    binding = session_binding(account.pw_gid)
+    generation, backend = binding
+    client = [
         'setpriv', '--reuid', str(account.pw_uid), '--regid', str(account.pw_gid),
         '--init-groups', '--no-new-privs', '--', 'env',
-        f'VIBEPOLLO_SESSION_GENERATION={generations[0]}',
-        '/usr/libexec/vibeshine/vibepollo-session-exec', 'display-power',
-    ], stdout=subprocess.PIPE)
+        f'VIBEPOLLO_SESSION_GENERATION={generation}',
+        '/usr/libexec/vibeshine/vibepollo-session-exec',
+    ]
+    if backend == 'hyprland-kms':
+        # The broker validates the binding even when the compositor exposes no
+        # DPMS observations. Physical capture is first exercised by a stream.
+        run(*client, 'display-observe', timeout=9)
+        return health(binding)
+    process = subprocess.Popen([*client, 'display-power'], stdout=subprocess.PIPE)
     try:
         with selectors.DefaultSelector() as selector:
             selector.register(process.stdout, selectors.EVENT_READ)
@@ -507,7 +541,7 @@ def power_probe():
                 raise DeployError('Generation-bound display power helper did not become ready')
         deadline = time.monotonic() + 3
         while True:
-            result = health()
+            result = health(binding)
             if result[0] == 'healthy' or time.monotonic() >= deadline:
                 return result
             time.sleep(0.2)
@@ -523,10 +557,10 @@ def readiness(timeout):
     while time.monotonic() < deadline:
         if all(unit_properties(name).get('ActiveState') == 'active' for name in (HOST, CONTROLLER, SOCKET)):
             try:
-                result, detail = power_probe()
+                result, detail = session_probe()
                 if result == 'healthy':
                     return result, detail
-            except (OSError, DeployError, subprocess.SubprocessError) as error:
+            except (OSError, KeyError, DeployError, subprocess.SubprocessError) as error:
                 detail = str(error)
         time.sleep(1)
     active_session = run('loginctl', 'show-seat', 'seat0', '-p', 'ActiveSession', '--value', check=False)
