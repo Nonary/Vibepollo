@@ -1583,6 +1583,10 @@ namespace nvhttp {
           return;
         }
         attempted = true;
+        // A fast auto-reconnect can arrive while the teardown REVERT is still
+        // running. Let it finish first so the retained virtual display is
+        // inactive and gets reused in place instead of departed and recreated.
+        (void) display_helper_integration::wait_for_recent_restore_to_settle(cancelled, deadline);
         (void) display_helper_integration::disarm_pending_restore(cancelled, deadline, true);
       };
     }
