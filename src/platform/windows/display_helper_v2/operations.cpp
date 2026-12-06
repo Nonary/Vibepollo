@@ -151,12 +151,36 @@ namespace display_helper::v2 {
     return std::nullopt;
   }
 
+  bool TopologyTransition::stack_recovery_allowed() {
+    if (!last_stack_recovery_) {
+      return true;
+    }
+    const int doublings = std::min(unproductive_stack_recoveries_ - 1, 4);
+    const auto cooldown = std::min<std::chrono::seconds>(
+      kStackRecoveryBaseCooldown * (1 << std::max(doublings, 0)),
+      kStackRecoveryMaxCooldown
+    );
+    const auto elapsed = clock_.now() - *last_stack_recovery_;
+    if (elapsed >= cooldown) {
+      return true;
+    }
+    BOOST_LOG(warning) << "Display helper v2: skipping display-stack recovery; the previous "
+                       << unproductive_stack_recoveries_ << " recovery attempt(s) did not restore the topology"
+                       << " (cooldown " << cooldown.count() << " s, "
+                       << std::chrono::duration_cast<std::chrono::seconds>(elapsed).count() << " s elapsed).";
+    return false;
+  }
+
   bool TopologyTransition::recover_and_settle(const CancellationToken &token) {
     if (token.is_cancelled()) {
       return false;
     }
-    if (!display_.recover_display_stack()) {
-      BOOST_LOG(warning) << "Display helper v2: display-stack recovery failed during topology transition.";
+    if (stack_recovery_allowed()) {
+      last_stack_recovery_ = clock_.now();
+      ++unproductive_stack_recoveries_;
+      if (!display_.recover_display_stack()) {
+        BOOST_LOG(warning) << "Display helper v2: display-stack recovery failed during topology transition.";
+      }
     }
     return wait_with_cancel(kRecoverySettleDelay, token);
   }
@@ -224,6 +248,8 @@ namespace display_helper::v2 {
       // restored path to become enumerable before settings are replayed.
       if (auto applied_topology = wait_until_ready(topology, token)) {
         BOOST_LOG(info) << "Display helper v2: restored topology is active and all devices are enumerable.";
+        unproductive_stack_recoveries_ = 0;
+        last_stack_recovery_.reset();
         outcome.status = ApplyStatus::Ok;
         outcome.applied_topology = std::move(applied_topology);
         return outcome;

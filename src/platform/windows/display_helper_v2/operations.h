@@ -9,6 +9,7 @@
 #include <chrono>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -55,10 +56,23 @@ namespace display_helper::v2 {
     IDisplaySettings &display_;
     IClock &clock_;
 
+    bool stack_recovery_allowed();
+
+    // Full display-stack recovery (database restore, topology jog, CDS_RESET)
+    // is disruptive. When a restore keeps failing for a reason it cannot fix
+    // (e.g. ERROR_GEN_FAILURE from a wedged virtual display target), repeating
+    // it every retry cycle hammers Windows until DXGI duplication is stuck in
+    // MODE_CHANGE_IN_PROGRESS. Each recovery that is not followed by a
+    // successful transition doubles the cooldown before the next one.
+    std::optional<std::chrono::steady_clock::time_point> last_stack_recovery_;
+    int unproductive_stack_recoveries_ {0};
+
     static constexpr int kMaxTopologyAttempts = 2;
     static constexpr std::chrono::milliseconds kActivationTimeout {5000};
     static constexpr std::chrono::milliseconds kActivationPollInterval {100};
     static constexpr std::chrono::milliseconds kRecoverySettleDelay {500};
+    static constexpr std::chrono::seconds kStackRecoveryBaseCooldown {60};
+    static constexpr std::chrono::seconds kStackRecoveryMaxCooldown {900};
   };
 
   struct ApplyOutcome {
