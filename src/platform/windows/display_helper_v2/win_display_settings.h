@@ -3,6 +3,7 @@
 #include "src/platform/windows/display_helper_v2/interfaces.h"
 
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -76,6 +77,8 @@ namespace display_helper::v2 {
     };
 
     bool ensure_initialized() const;
+    bool wait_for_display_api_access() const;
+    static constexpr std::chrono::milliseconds kDisplayApiAccessWait {3000};
     ApplyStatus validate_topology_with_os(const ActiveTopology &topology) const;
 
     std::optional<std::string> find_primary_in_set(const std::set<std::string> &ids) const;

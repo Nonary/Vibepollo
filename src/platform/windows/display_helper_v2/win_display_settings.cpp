@@ -29,6 +29,33 @@
 
 namespace display_helper::v2 {
   namespace {
+    bool screensaver_running() {
+      BOOL running = FALSE;
+      return SystemParametersInfoW(SPI_GETSCREENSAVERRUNNING, 0, &running, 0) && running;
+    }
+
+    BOOL CALLBACK close_screensaver_window(HWND window, LPARAM) {
+      if (IsWindowVisible(window)) {
+        PostMessageW(window, WM_CLOSE, 0, 0);
+      }
+      return TRUE;
+    }
+
+    // Asks a running (non-secure) screen saver to exit. Windows runs it on its
+    // own "Screen-saver" desktop; everything there belongs to the screen saver.
+    // The class-name fallback covers savers built on scrnsave.lib that run on
+    // the default desktop. A secure saver hands off to the lock screen, which
+    // this cannot and must not bypass.
+    void dismiss_screensaver() {
+      if (HDESK desktop = OpenDesktopW(L"Screen-saver", 0, FALSE, DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS)) {
+        EnumDesktopWindows(desktop, close_screensaver_window, 0);
+        CloseDesktop(desktop);
+      }
+      if (HWND window = FindWindowW(L"WindowsScreenSaverClass", nullptr)) {
+        PostMessageW(window, WM_CLOSE, 0, 0);
+      }
+    }
+
     std::optional<std::u16string> monitor_path_to_utf16(const std::string &monitor_path) {
       if (monitor_path.empty() || monitor_path.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
         return std::nullopt;
@@ -106,6 +133,32 @@ namespace display_helper::v2 {
       return oss.str();
     }
   }  // namespace
+  bool WinDisplaySettings::wait_for_display_api_access() const {
+    // SetDisplayConfig returns ERROR_ACCESS_DENIED while another desktop (a
+    // running screen saver, the lock screen, a UAC prompt) owns input. APPLY
+    // then fails as "temporarily unavailable" and the stream captures an
+    // inactive display. Dismiss a screen saver and give the desktop a moment.
+    if (display_device_->isApiAccessAvailable()) {
+      return true;
+    }
+    const bool saver = screensaver_running();
+    BOOST_LOG(warning) << "Display helper v2: display configuration API is not accessible"
+                       << (saver ? " (screen saver is running; dismissing it)." : "; waiting for the input desktop.");
+    const auto deadline = std::chrono::steady_clock::now() + kDisplayApiAccessWait;
+    while (std::chrono::steady_clock::now() < deadline) {
+      if (screensaver_running()) {
+        dismiss_screensaver();
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      if (display_device_->isApiAccessAvailable()) {
+        BOOST_LOG(info) << "Display helper v2: display configuration API is accessible again.";
+        return true;
+      }
+    }
+    BOOST_LOG(warning) << "Display helper v2: display configuration API is still not accessible.";
+    return false;
+  }
+
   ApplyStatus WinDisplaySettings::apply(const SingleDisplayConfiguration &config) {
     auto borrow_mutation = display_helper::borrow::native_mutation_scope_t::enter(
       display_helper::borrow::helper_process().load(std::memory_order_acquire));
@@ -114,6 +167,7 @@ namespace display_helper::v2 {
       return ApplyStatus::HelperUnavailable;
     }
 
+    wait_for_display_api_access();
     std::lock_guard lock(settings_mutex_);
     display_device::DisplayRecoveryBehaviorGuard recovery_guard(display_device::DisplayRecoveryBehavior::Skip);
     try {
@@ -458,6 +512,7 @@ namespace display_helper::v2 {
       return ApplyStatus::HelperUnavailable;
     }
 
+    wait_for_display_api_access();
     display_device::DisplayRecoveryBehaviorGuard recovery_guard(display_device::DisplayRecoveryBehavior::Skip);
     try {
       if (display_device_->setTopology(topology)) {
@@ -731,6 +786,7 @@ namespace display_helper::v2 {
       BOOST_LOG(error) << "apply_snapshot_settings: display device not initialized";
       return false;
     }
+    wait_for_display_api_access();
 
     display_device::DisplayRecoveryBehaviorGuard recovery_guard(display_device::DisplayRecoveryBehavior::Skip);
     try {
