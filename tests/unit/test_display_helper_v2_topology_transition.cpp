@@ -150,6 +150,58 @@ TEST(DisplayHelperV2TopologyTransition, RestoreDoesNotAcceptOsAdjustedPartialSna
   EXPECT_EQ(display.enumerate_calls, 0);
 }
 
+TEST(DisplayHelperV2TopologyTransition, RepeatedFailedRestoresBackOffDisplayStackRecovery) {
+  FakeClock clock;
+  FakeDisplaySettings display;
+  display.current_topology = {{"PHYSICAL"}};
+  display.topology_after_apply = {{"PHYSICAL"}};  // Restore never lands.
+
+  TopologyTransition transition(display, clock);
+  CancellationSource cancellation;
+  const ActiveTopology requested {{"RESTORED"}};
+
+  // Restore retry cycles a few seconds apart, as the recovery loop does.
+  for (int cycle = 0; cycle < 3; ++cycle) {
+    EXPECT_EQ(transition.run(requested, cancellation.token()).status, ApplyStatus::Retryable);
+  }
+  EXPECT_EQ(display.recover_calls, 1);
+
+  // After the base cooldown one more recovery is allowed...
+  clock.sleep_for(std::chrono::seconds(61));
+  EXPECT_EQ(transition.run(requested, cancellation.token()).status, ApplyStatus::Retryable);
+  EXPECT_EQ(display.recover_calls, 2);
+
+  // ...but the cooldown has doubled, so the base interval is no longer enough.
+  clock.sleep_for(std::chrono::seconds(61));
+  EXPECT_EQ(transition.run(requested, cancellation.token()).status, ApplyStatus::Retryable);
+  EXPECT_EQ(display.recover_calls, 2);
+  clock.sleep_for(std::chrono::seconds(61));
+  EXPECT_EQ(transition.run(requested, cancellation.token()).status, ApplyStatus::Retryable);
+  EXPECT_EQ(display.recover_calls, 3);
+}
+
+TEST(DisplayHelperV2TopologyTransition, SuccessfulTransitionResetsDisplayStackRecoveryBackoff) {
+  FakeClock clock;
+  FakeDisplaySettings display;
+  display.current_topology = {{"PHYSICAL"}};
+  display.topology_after_apply = {{"PHYSICAL"}};
+
+  TopologyTransition transition(display, clock);
+  CancellationSource cancellation;
+  EXPECT_EQ(transition.run({{"RESTORED"}}, cancellation.token()).status, ApplyStatus::Retryable);
+  EXPECT_EQ(display.recover_calls, 1);
+
+  display.topology_after_apply = {{"RESTORED"}};
+  display.devices = {make_active_device("RESTORED")};
+  EXPECT_EQ(transition.run({{"RESTORED"}}, cancellation.token()).status, ApplyStatus::Ok);
+
+  // A later, unrelated failure gets a fresh recovery immediately.
+  display.topology_after_apply = {{"RESTORED"}};
+  display.devices.clear();
+  EXPECT_EQ(transition.run({{"OTHER"}}, cancellation.token()).status, ApplyStatus::Retryable);
+  EXPECT_EQ(display.recover_calls, 2);
+}
+
 TEST(DisplayHelperV2TopologyTransition, CancellationAtMutationBoundaryStopsBeforeApply) {
   FakeClock clock;
   FakeDisplaySettings display;
