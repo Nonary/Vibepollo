@@ -26,6 +26,10 @@
   #include <string>
   #include <vector>
 
+  // Windows
+  #include <sddl.h>
+  #include <windows.h>
+
 namespace platf {
 
   namespace {
@@ -197,6 +201,52 @@ namespace platf {
         return "nvidia reflex";
       }
       return "front edge sync";
+    }
+
+    // External frame-limiter signal: while Sunshine's limit is applied, a named kernel object tells in-game frame
+    // pacers (ReLimiter's external_pacing) to stand aside, so two limiters do not fight over the game's frames.
+    // The object lives exactly as long as this handle: it goes when the last stream releases the limiter, and also
+    // when this process exits or crashes, so a pacer can never be left standing aside after Sunshine is gone.
+    // Guarded by g_lifecycle_mutex.
+    constexpr const wchar_t *kExternalLimiterSignalName = L"ReLimiter_ExternalFrameLimiter";
+    HANDLE g_external_limiter_signal = nullptr;
+
+    void set_external_limiter_signal(bool active) {
+      if (active == (g_external_limiter_signal != nullptr)) {
+        return;
+      }
+      if (!active) {
+        CloseHandle(g_external_limiter_signal);
+        g_external_limiter_signal = nullptr;
+        BOOST_LOG(info) << "External frame-limiter signal cleared";
+        return;
+      }
+      // SYSTEM and administrators: full access; interactive users (the game): SYNCHRONIZE, enough to see it.
+      PSECURITY_DESCRIPTOR descriptor = nullptr;
+      SECURITY_ATTRIBUTES attributes {sizeof(attributes), nullptr, FALSE};
+      if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100000;;;AU)",
+            SDDL_REVISION_1,
+            &descriptor,
+            nullptr
+          )) {
+        attributes.lpSecurityDescriptor = descriptor;
+      }
+      // Global\ needs SeCreateGlobalPrivilege (the service); a portable, non-elevated run falls back to its session.
+      for (const wchar_t *prefix : {L"Global\\", L"Local\\"}) {
+        const std::wstring name = std::wstring(prefix) + kExternalLimiterSignalName;
+        g_external_limiter_signal = CreateEventW(&attributes, TRUE, TRUE, name.c_str());
+        if (g_external_limiter_signal) {
+          BOOST_LOG(info) << "External frame-limiter signal raised (" << (prefix[0] == L'G' ? "Global" : "Local") << ")";
+          break;
+        }
+      }
+      if (!g_external_limiter_signal) {
+        BOOST_LOG(warning) << "External frame-limiter signal could not be raised: " << GetLastError();
+      }
+      if (descriptor) {
+        LocalFree(descriptor);
+      }
     }
 
   }  // namespace
@@ -470,6 +520,8 @@ namespace platf {
       }
     }
     g_nvcp_started = nvcp_already_invoked;
+
+    set_external_limiter_signal(g_active_provider != frame_limiter_provider::none);
   }
 
   bool frame_limiter_prepare_launch(const framegen::stream_start_policy_t &policy) {
@@ -588,6 +640,7 @@ namespace platf {
       frame_limiter_nvcp::streaming_stop();
     }
 
+    set_external_limiter_signal(false);
     g_active_provider = frame_limiter_provider::none;
     g_nvcp_started = false;
     g_rtss_cleanup_needed = false;
