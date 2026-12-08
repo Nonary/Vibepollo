@@ -2,6 +2,7 @@
 #include "src/app_audio_termination.h"
 #include "src/audio_context.h"
 #include "src/audio_display_transition.h"
+#include "src/audio_endpoint_preference.h"
 #include "src/audio_role_control.h"
 #include "src/config_display_transition.h"
 #include "src/jthread.h"
@@ -38,6 +39,9 @@ namespace {
     std::mutex mutex;
     ids_t defaults {original};
     std::set<std::wstring> available {L"dp", L"headset", L"fallback", L"stream", L"next", L"user"};
+    // Present but unplugged (a monitor in standby). Windows accepts them as the
+    // default and keeps playing through the current endpoint until they return.
+    std::set<std::wstring> unplugged;
     std::map<role_e, int> failures;
     std::map<std::wstring, std::wstring> aliases;
     std::vector<std::string> events;
@@ -57,6 +61,10 @@ namespace {
         before_write(role, id);
       }
       std::scoped_lock lock(mutex);
+      if (unplugged.contains(id) && failures[role] <= 0) {
+        events.push_back("prefer:" + std::string(id.begin(), id.end()));
+        return 0;
+      }
       if (!available.contains(id) || failures[role]-- > 0) {
         return -1;
       }
@@ -89,6 +97,21 @@ namespace {
 
     void display_returns() {
       std::scoped_lock lock(mutex);
+      available.insert(L"dp");
+    }
+
+    // The monitor was already in standby before the stream: Windows plays
+    // through the fallback, and DP keeps its higher preference rank.
+    void monitor_standby() {
+      std::scoped_lock lock(mutex);
+      available.erase(L"dp");
+      unplugged.insert(L"dp");
+      defaults = {L"fallback", L"fallback", L"headset"};
+    }
+
+    void monitor_wakes() {
+      std::scoped_lock lock(mutex);
+      unplugged.erase(L"dp");
       available.insert(L"dp");
     }
   };
@@ -145,6 +168,7 @@ namespace {
     std::vector<util::jthread> retired;
     bool app_active {}, scheduler_failure {};
     std::string virtual_sink {"stream"};
+    ids_t preferred {};  ///< What the platform reports as unavailable preferred endpoints at capture.
     std::function<void()> observe_factory;
     audio::context_manager_t manager;
 
@@ -256,7 +280,7 @@ namespace {
       return std::nullopt;
     }
     const auto ids = fixture_.os.read();
-    roles_.capture(ids);
+    roles_.capture(ids, fixture_.preferred);
     fixture_.os.events.push_back("capture");
     ++fixture_.os.captures;
     return platf::sink_t {std::string(ids[0].begin(), ids[0].end()), platf::sink_t::null_t {fixture_.virtual_sink, fixture_.virtual_sink, fixture_.virtual_sink}};
@@ -388,6 +412,79 @@ namespace {
             }),
             "arrival did not restore queued roles");
     require(f.os.read() == original, "delayed DP restoration lost mixed defaults");
+  }
+
+  void standby_preference() {
+    fixture_t f;
+    f.os.monitor_standby();
+    f.preferred = {L"dp", L"dp", L""};
+    device_control_t control(f);
+    control.sink_info();
+    require(control.set_sink("stream") == 0, "assignment failed");
+    f.os.events.clear();
+    require(control.restore_sink("") == 0, "restore reported a failure");
+    require(f.os.read() == ids_t {L"fallback", L"fallback", L"headset"}, "the fallback stopped playing while DP is in standby");
+    const std::vector<std::string> expected {"write:fallback", "prefer:dp", "write:fallback", "prefer:dp", "write:headset"};
+    require(f.os.events == expected, "DP was not ranked above the restored fallback");
+  }
+
+  void standby_preference_woke() {
+    fixture_t f;
+    f.os.monitor_standby();
+    f.preferred = {L"dp", L"dp", L""};
+    device_control_t control(f);
+    control.sink_info();
+    require(control.set_sink("stream") == 0, "assignment failed");
+    f.os.monitor_wakes();
+    f.os.events.clear();
+    require(control.restore_sink("") == 0, "restore reported a failure");
+    require(f.os.read() == original, "a monitor that woke during the stream was not restored directly");
+    require(std::none_of(f.os.events.begin(), f.os.events.end(), [](const auto &event) {
+              return event == "write:fallback";
+            }),
+            "the fallback was written although DP was available");
+  }
+
+  void standby_preference_user_choice() {
+    fixture_t f;
+    f.os.monitor_standby();
+    f.preferred = {L"dp", L"dp", L""};
+    device_control_t control(f);
+    control.sink_info();
+    control.set_sink("stream");
+    f.os.user(role_e::console);
+    f.os.events.clear();
+    control.restore_sink("");
+    require(f.os.read()[0] == L"user", "restore overwrote a later user choice");
+    require(f.os.events.front() == "write:fallback", "the untouched multimedia role was not restored first");
+    require(std::count(f.os.events.begin(), f.os.events.end(), std::string {"prefer:dp"}) == 1, "DP was re-ranked for a role the user changed");
+  }
+
+  void endpoint_preference() {
+    using audio::endpoint_preference::endpoint_t;
+    using audio::endpoint_preference::unavailable_preferred_endpoint;
+    const std::vector<endpoint_t> standby {
+      {L"dp", false, false, 1473},
+      {L"fallback", true, false, 1469},
+      {L"stream", true, false, 1467},
+      {L"old", false, true, 2000},
+    };
+    require(unavailable_preferred_endpoint(standby, L"fallback") == std::wstring {L"dp"}, "standby endpoint not detected");
+    require(!unavailable_preferred_endpoint(standby, L"missing"), "a default without a rank entry produced a result");
+
+    auto awake = standby;
+    awake[0].active = true;
+    require(!unavailable_preferred_endpoint(awake, L"dp"), "the preferred default was reported as a fallback");
+    require(!unavailable_preferred_endpoint(awake, L"fallback"), "an available higher-ranked endpoint was reported");
+
+    auto unknown = standby;
+    unknown[1].rank.reset();
+    require(!unavailable_preferred_endpoint(unknown, L"fallback"), "an unreadable default rank was guessed");
+
+    auto tied = standby;
+    tied[0].rank = 1469;
+    require(!unavailable_preferred_endpoint(tied, L"fallback"), "a tie was treated as a higher preference");
+    require(!unavailable_preferred_endpoint(standby, L""), "an empty default produced a result");
   }
 
   void retry_user_choice() {
@@ -1344,6 +1441,10 @@ int main(int argc, char **argv) {
     {"roles.newer_choices", newer_choices},
     {"roles.read_write_gap", role_read_write_gap},
     {"roles.delayed_arrival", delayed_arrival},
+    {"roles.standby_preference", standby_preference},
+    {"roles.standby_preference_woke", standby_preference_woke},
+    {"roles.standby_preference_user_choice", standby_preference_user_choice},
+    {"roles.endpoint_preference", endpoint_preference},
     {"roles.retry_user_choice", retry_user_choice},
     {"roles.inherited_recovery", inherited_recovery},
     {"roles.late_worker_successor", late_worker_cannot_overwrite_successor},

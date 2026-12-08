@@ -124,8 +124,14 @@ namespace audio {
         registry_ {registry},
         devices_ {std::move(devices)} {}
 
-    void capture(ids_t defaults) {
+    /**
+     * @param defaults The default endpoint of each role.
+     * @param preferred Per role, an unavailable endpoint that Windows ranks above
+     *        that default (see audio_endpoint_preference.h), or empty.
+     */
+    void capture(ids_t defaults, ids_t preferred = {}) {
       captured_ = std::move(defaults);
+      preferred_ = std::move(preferred);
       captured_valid_ = true;
     }
 
@@ -179,6 +185,7 @@ namespace audio {
         }
         for (const auto &role : inherited) {
           captured_[index(role.role)] = role.preferred_id;
+          preferred_[index(role.role)].clear();
         }
         assigned_ = endpoint;
       }
@@ -235,13 +242,22 @@ namespace audio {
           }
           continue;
         }
-        auto result = write(epoch, role, captured_[n]);
+        // If the endpoint the captured default stood in for is back, restore it.
+        std::optional<std::wstring> preferred;
+        if (!preferred_[n].empty() && preferred_[n] != captured_[n]) {
+          preferred = devices_.resolve(preferred_[n]);
+        }
+        auto result = write(epoch, role, preferred ? *preferred : captured_[n]);
         if (!result) {
           break;
         }
         if (*result < 0) {
           report(role, *result);
           ++failures;
+          continue;
+        }
+        if (!preferred && !preferred_[n].empty() && preferred_[n] != captured_[n]) {
+          rerank_preferred(epoch, role, preferred_[n]);
         }
       }
       return failures;
@@ -387,6 +403,21 @@ namespace audio {
       }
     }
 
+    // The restored default only stood in for an endpoint that is unavailable
+    // right now. Making that endpoint the default again while it is unavailable
+    // does not change what plays: Windows keeps the restored fallback until the
+    // preferred endpoint returns, then switches to it, as before the stream.
+    // Without this, the fallback written last outranks it for good.
+    void rerank_preferred(std::uint64_t epoch, Role role, const std::wstring &id) {
+      if (!registry_.current(epoch, role, captured_[index(role)])) {
+        return;
+      }
+      const auto status = devices_.write(role, id);
+      if (status < 0) {
+        report(role, status);
+      }
+    }
+
     std::optional<long> write(std::uint64_t epoch, Role role, const std::wstring &id) {
       if (!registry_.publish(epoch, role, id)) {
         return std::nullopt;
@@ -410,6 +441,7 @@ namespace audio {
     registry_t &registry_;
     device_api_t devices_;
     ids_t captured_;
+    ids_t preferred_;
     bool captured_valid_ {false};
     std::wstring assigned_;
     handoff_t restore_handoff_;
