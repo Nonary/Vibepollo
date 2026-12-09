@@ -1263,6 +1263,9 @@ namespace platf::steam {
     }
     // The installed catalog reads app metadata and play history below.
     auto installed = include_uninstalled ? discover(roots) : discover_impl(roots, /*enrich_metadata=*/false);
+    if (!include_uninstalled && installed.empty()) {
+      return {};
+    }
     std::map<std::uint32_t, game_t> found;
     for (auto &game : installed) {
       found.emplace(game.app_id, std::move(game));
@@ -1295,7 +1298,7 @@ namespace platf::steam {
     std::vector<game_t> result;
     for (auto &[id, game] : found) {
       (void) id;
-      if (game.name.empty()) {
+      if (include_uninstalled && game.name.empty()) {
         continue;
       }
       if (!game.installed) {

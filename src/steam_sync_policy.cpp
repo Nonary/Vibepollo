@@ -283,7 +283,11 @@ namespace platf::steam::sync::policy {
     counts.game_count = installed.size();
     counts.tool_game_count = installed.size() - importable;
     counts.excluded_game_count = importable - included;
-    counts.selected_game_count = select_games(catalog, sync_all_installed, recent_games, recent_max_age_days, exclusions, include_tools, now).size();
+    // The sync catalog drops entries without a name.
+    std::erase_if(installed, [](const auto &game) {
+      return game.name.empty();
+    });
+    counts.selected_game_count = select_games(installed, sync_all_installed, recent_games, recent_max_age_days, exclusions, include_tools, now).size();
     return counts;
   }
 
