@@ -340,6 +340,12 @@ TEST(SteamSync, StatusCountsMatchRecentSelectionAndIgnoreUninstalledHistory) {
   second.app_id = 4; second.installed = true; second.last_played = 200;
   unplayed.app_id = 5; unplayed.installed = true;
   uninstalled.app_id = 6; uninstalled.installed = false; uninstalled.last_played = 600;
+  excluded.name = "Excluded";
+  tool.name = "Tool";
+  first.name = "First";
+  second.name = "Second";
+  unplayed.name = "Unplayed";
+  uninstalled.name = "Uninstalled";
   const std::vector<platf::steam::game_t> catalog {excluded, tool, first, second, unplayed, uninstalled};
   const std::vector<config::id_name_t> exclusions {{"1", ""}};
 
@@ -363,6 +369,7 @@ TEST(SteamSync, StatusCountsSeeLocalPlayHistoryForInstalledGames) {
   std::error_code ec;
   fs::create_directories(base / "steamapps/common/Recent", ec);
   fs::create_directories(base / "steamapps/common/Unplayed", ec);
+  fs::create_directories(base / "steamapps/common/Nameless", ec);
   fs::create_directories(base / "userdata/123/config", ec);
   {
     std::ofstream out(base / "steamapps/appmanifest_42.acf");
@@ -372,17 +379,27 @@ TEST(SteamSync, StatusCountsSeeLocalPlayHistoryForInstalledGames) {
     std::ofstream out(base / "steamapps/appmanifest_43.acf");
     out << R"VDF("AppState" { "appid" "43" "name" "Unplayed" "installdir" "Unplayed" "StateFlags" "4" })VDF";
   }
+  {
+    std::ofstream out(base / "steamapps/appmanifest_44.acf");
+    out << R"VDF("AppState" { "appid" "44" "installdir" "Nameless" "StateFlags" "4" })VDF";
+  }
   const auto now = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
   {
     std::ofstream out(base / "userdata/123/config/localconfig.vdf");
     out << R"VDF("UserLocalConfigStore" { "Software" { "Valve" { "Steam" { "apps" {
       "42" { "LastPlayed" ")VDF"
         << (now - 3600) << R"VDF(" "Playtime" "15" }
+      "44" { "LastPlayed" ")VDF"
+        << (now - 1800) << R"VDF(" "Playtime" "15" }
     } } } } })VDF";
   }
 
-  const auto counts = platf::steam::sync::policy::status_counts(platf::steam::discover_installed_catalog({base}), false, 10, 30, {}, false, now);
-  EXPECT_EQ(counts.game_count, 2U);
-  EXPECT_EQ(counts.selected_game_count, 1U);
+  const auto installed = platf::steam::discover_installed_catalog({base});
+  const auto recent = platf::steam::sync::policy::status_counts(installed, false, 10, 30, {}, false, now);
+  EXPECT_EQ(recent.game_count, 3U);
+  EXPECT_EQ(recent.selected_game_count, 1U);
+  const auto all = platf::steam::sync::policy::status_counts(installed, true, 0, 0, {}, false, now);
+  EXPECT_EQ(all.game_count, 3U);
+  EXPECT_EQ(all.selected_game_count, 2U);
   fs::remove_all(base, ec);
 }
