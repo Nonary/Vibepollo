@@ -44,6 +44,13 @@ namespace {
     return result;
   }
 
+  class empty_snapshot_provider final : public lifecycle::process_snapshot_provider {
+  public:
+    std::optional<lifecycle::process_snapshot> snapshot() override {
+      return lifecycle::process_snapshot {};
+    }
+  };
+
   class fake_controller final : public lifecycle::process_controller {
   public:
     std::map<lifecycle::process_id_t, bool> living;
@@ -341,13 +348,6 @@ TEST(SteamProcessTracker, LaunchPollEndsTheAppWhenTheTrackedGameExits) {
 
 TEST(SteamProcessTracker, LaunchPollEndsAfterTrackedGameExitsWithUnrelatedProcesses) {
   using lifecycle::launch_poll_action;
-  class empty_snapshot_provider final : public lifecycle::process_snapshot_provider {
-  public:
-    std::optional<lifecycle::process_snapshot> snapshot() override {
-      return lifecycle::process_snapshot {};
-    }
-  };
-
   lifecycle::tracker tracker(std::make_shared<empty_snapshot_provider>());
   ASSERT_TRUE(tracker.begin("/games/Example"));
   EXPECT_FALSE(tracker.has_ever_associated());
@@ -380,4 +380,43 @@ TEST(SteamProcessTracker, LaunchPollEndsAfterTrackedGameExitsWithUnrelatedProces
 
   ASSERT_TRUE(tracker.begin("/games/Example"));
   EXPECT_FALSE(tracker.has_ever_associated());
+}
+
+TEST(SteamProcessTracker, LaunchPollSurvivesGapAfterWorkingDirectoryOnlyLauncher) {
+  using lifecycle::launch_poll_action;
+  lifecycle::tracker tracker(std::make_shared<empty_snapshot_provider>());
+  ASSERT_TRUE(tracker.begin("/games/Example"));
+
+  const auto poll = [&](const lifecycle::process_snapshot &after, bool auto_detach_window_open, bool launch_window_open) {
+    const bool previously_associated = !tracker.tree().empty();
+    const bool allow_launcher_handoff = auto_detach_window_open && tracker.has_only_working_directory_evidence();
+    return lifecycle::decide_launch_poll(previously_associated, tracker.finish(after), launch_window_open, allow_launcher_handoff);
+  };
+
+  const auto launcher = process(40, 1, "/usr/bin/launcher", "/games/Example");
+  const auto game = process(41, 1, "/games/Example/game");
+  const auto empty = snapshot({});
+
+  ASSERT_EQ(poll(snapshot({launcher}), true, true), launch_poll_action::game_running);
+  auto incomplete = empty;
+  incomplete.complete = false;
+  EXPECT_EQ(poll(incomplete, true, true), launch_poll_action::game_running);
+  EXPECT_EQ(poll(empty, true, true), launch_poll_action::keep_waiting);
+  EXPECT_EQ(poll(empty, false, true), launch_poll_action::keep_waiting);
+  EXPECT_EQ(poll(snapshot({game}), false, true), launch_poll_action::game_running);
+  EXPECT_EQ(poll(empty, false, true), launch_poll_action::game_exited);
+
+  ASSERT_TRUE(tracker.begin("/games/Example"));
+  ASSERT_EQ(poll(snapshot({launcher}), true, true), launch_poll_action::game_running);
+  EXPECT_EQ(poll(empty, true, true), launch_poll_action::keep_waiting);
+  EXPECT_EQ(poll(empty, false, false), launch_poll_action::detach);
+
+  ASSERT_TRUE(tracker.begin("/games/Example"));
+  ASSERT_EQ(poll(snapshot({launcher}), false, true), launch_poll_action::game_running);
+  EXPECT_EQ(poll(empty, false, true), launch_poll_action::game_exited);
+
+  ASSERT_TRUE(tracker.begin("/games/Example"));
+  const auto wine_game = process(42, 1, "/usr/bin/wine", "/tmp", {"wine", "/games/Example/Game.exe"});
+  ASSERT_EQ(poll(snapshot({wine_game}), true, true), launch_poll_action::game_running);
+  EXPECT_EQ(poll(empty, true, true), launch_poll_action::game_exited);
 }

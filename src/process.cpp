@@ -3000,9 +3000,12 @@ namespace proc {
     }
 #endif
 
+    constexpr auto auto_detach_window = 5s;
     if (_steam_tracking_active) {
-      const bool previously_associated = _steam_tracker.has_ever_associated();
       const auto now = std::chrono::steady_clock::now();
+      const bool previously_associated = !_steam_tracker.tree().empty();
+      const bool allow_launcher_handoff = _app.auto_detach && now - _app_launch_time < auto_detach_window &&
+                                          _steam_tracker.has_only_working_directory_evidence();
       constexpr auto tracking_poll_interval = 100ms;
       std::optional<platf::steam::lifecycle::association_result> polled;
       if (_steam_last_tracking_poll.time_since_epoch().count() == 0 || now - _steam_last_tracking_poll >= tracking_poll_interval) {
@@ -3012,7 +3015,9 @@ namespace proc {
       const auto provider_name = !_app.steam_id.empty() ? "Steam" : "Lutris";
       const auto provider_id = !_app.steam_id.empty() ? _app.steam_id : _app.lutris_id;
       using platf::steam::lifecycle::launch_poll_action;
-      switch (platf::steam::lifecycle::decide_launch_poll(previously_associated, polled, now < _steam_tracking_deadline)) {
+      switch (platf::steam::lifecycle::decide_launch_poll(
+        previously_associated, polled, now < _steam_tracking_deadline, allow_launcher_handoff
+      )) {
         case launch_poll_action::game_running:
           if (!previously_associated && polled) {
             BOOST_LOG(info) << provider_name << " app " << provider_id
@@ -3049,7 +3054,7 @@ namespace proc {
       // A launcher may exit before the game processes in its group.
       return _app_id;
     } else if (_app.auto_detach && !_steam_tracker.has_ever_associated() &&
-               std::chrono::steady_clock::now() - _app_launch_time < 5s) {
+               std::chrono::steady_clock::now() - _app_launch_time < auto_detach_window) {
       BOOST_LOG(info) << "App exited with code ["sv << _process.native_exit_code() << "] within 5 seconds of launch. Treating the app as a detached command."sv;
       BOOST_LOG(info) << "Adjust this behavior in the Applications tab or apps.json if this is not what you want."sv;
       BOOST_LOG(info) << "Playnite launch path complete; treating app as placebo (status-driven).";
@@ -3290,7 +3295,7 @@ namespace proc {
     return _app_id > 0 && !placebo && (_process || _process_group);
 #else
     return _app_id > 0 && !placebo &&
-           ((_steam_tracking_active && _steam_tracker.has_ever_associated()) || static_cast<bool>(_process));
+           ((_steam_tracking_active && !_steam_tracker.tree().empty()) || static_cast<bool>(_process));
 #endif
   }
 

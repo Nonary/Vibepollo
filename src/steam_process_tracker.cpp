@@ -549,17 +549,18 @@ bool tracker::begin(const std::filesystem::path &install_dir,
 
 launch_poll_action decide_launch_poll(bool previously_associated,
                                       const std::optional<association_result> &polled,
-                                      bool launch_window_open) {
-  if (polled) {
-    if (polled->associated()) {
-      return launch_poll_action::game_running;
-    }
-    if (previously_associated && polled->reason.find("unavailable") == std::string::npos) {
-      return launch_poll_action::game_exited;
-    }
+                                      bool launch_window_open,
+                                      bool allow_launcher_handoff) {
+  if (polled && polled->associated()) {
+    return launch_poll_action::game_running;
   }
   if (previously_associated) {
-    return launch_poll_action::game_running;
+    if (!polled || polled->reason.find("unavailable") != std::string::npos) {
+      return launch_poll_action::game_running;
+    }
+    if (!allow_launcher_handoff) {
+      return launch_poll_action::game_exited;
+    }
   }
   return launch_window_open ? launch_poll_action::keep_waiting : launch_poll_action::detach;
 }
@@ -588,6 +589,13 @@ association_result tracker::finish(const process_snapshot &after) {
   auto result = associate(baseline_, after, install_dir_, options_);
   if (result.associated()) {
     has_ever_associated_ = true;
+    if (!has_install_path_evidence_) {
+      has_install_path_evidence_ = std::any_of(result.tree.processes.begin(), result.tree.processes.end(), [&](const auto &entry) {
+        const auto &process = entry.second.info;
+        return path_is_within(process.executable, result.tree.install_dir) ||
+               command_line_contains_install(process, result.tree.install_dir);
+      });
+    }
     if (!tree_.empty()) {
       // Preserve already-associated processes and add descendants discovered
       // on later polls. This matters when the original game binary is a
@@ -652,6 +660,7 @@ void tracker::clear() {
   tree_ = {};
   begun_ = false;
   has_ever_associated_ = false;
+  has_install_path_evidence_ = false;
 }
 
 stop_result stop_tree(const tracked_tree &tree,
