@@ -3289,6 +3289,11 @@ namespace config {
   }
 
 #ifdef _WIN32
+  bool is_virtual_output_override_deferred(const std::string &output_name) {
+    std::shared_lock<std::shared_mutex> lock(g_output_override_mutex);
+    return g_deferred_virtual_output_name_override == output_name;
+  }
+
   void request_deferred_virtual_output_reapply_shutdown() {
     auto &worker = deferred_virtual_output_reapply_worker();
     {

@@ -2282,7 +2282,14 @@ namespace nvhttp {
         }
         return result;
       };
-      const auto initial = probe_session_capture();
+      auto initial = probe_session_capture();
+      if (initial == video::capture_probe_result_e::display_unavailable &&
+          session->virtual_display &&
+          config::is_virtual_output_override_deferred(session->virtual_display_device_id)) {
+        // The virtual override is queued until unlock. Probe the existing
+        // capture selection so the client can reach the lock screen.
+        initial = video::probe_capture(capture_config);
+      }
       if (initial != video::capture_probe_result_e::display_unavailable) {
         // Preserve locked-desktop and transient backend recovery. Encoder
         // failures are handled by the independent encoder-validation path.

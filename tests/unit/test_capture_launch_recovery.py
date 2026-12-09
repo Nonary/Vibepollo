@@ -170,9 +170,13 @@ struct video_t {
  enum class virtual_display_layout_e { extended, exclusive };
  struct dd_t { enum class config_option_e { verify_only, ensure_only_display }; };
 } video;
-std::optional<std::string> output = "physical";
+std::optional<std::string> output = "physical", deferred_output;
 auto runtime_output_name_override() { return output; }
-void set_runtime_output_name_override(std::optional<std::string> v) { output = v; }
+bool is_virtual_output_override_deferred(const std::string &output_name) { return deferred_output == output_name; }
+void set_runtime_output_name_override(std::optional<std::string> v) {
+ output = v;
+ deferred_output.reset();
+}
 }
 namespace rtsp_stream {
 struct launch_session_t {
@@ -294,7 +298,7 @@ int main() {
    session->virtual_display_device_id = *virtual_id;
    session->display_config_preapplied = false;
    output = *virtual_id;
-   config::output = output;
+   config::output = config::is_virtual_output_override_deferred(*virtual_id) ? std::nullopt : output;
   }
   std::optional<unsigned> hint = 7;
   bool revert = false;
@@ -320,8 +324,16 @@ int main() {
  assert(run_virtual({capture_failed, ready}));
  assert(video::first_probed_output == "selected-display" && std::count(calls.begin(), calls.end(), "create") == 1);
  lose_display_during_open = false;
- assert(run_virtual({ready})); // A physical fallback must never satisfy the missing virtual target.
+ assert(run_virtual({ready})); // A missing virtual target ordinarily requires recovery.
  assert(video::first_probed_output == "virtual" && std::count(calls.begin(), calls.end(), "create") == 1);
+ config::deferred_output = "selected-virtual";
+ assert(run_virtual({ready}));
+ assert(!video::first_probed_output && (calls == std::vector<std::string>{"capture"}));
+ assert(config::deferred_output == "selected-virtual" && !config::output);
+ assert(run_virtual({capture_failed})); // Secure-desktop failures can retry after admission.
+ assert(!video::first_probed_output && (calls == std::vector<std::string>{"capture"}));
+ assert(run_virtual({display_unavailable, ready}));
+ assert(!video::first_probed_output && std::count(calls.begin(), calls.end(), "create") == 1);
  assert(run_virtual({ready}, "")); // An unpublished identity must also go through recovery.
  assert(video::first_probed_output == "virtual" && std::count(calls.begin(), calls.end(), "create") == 1);
  recovery_display_active = false;
