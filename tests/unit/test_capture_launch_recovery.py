@@ -76,6 +76,7 @@ std::mutex encoder_probe_mutex;
 struct formats_t { int dev_type = 1; } formats;
 struct encoder_t { formats_t *platform_formats = &formats; } encoder;
 encoder_t *chosen_encoder = &encoder;
+auto current_encoder_selection() { struct selection_t { encoder_t *encoder; }; return selection_t {chosen_encoder}; }
 int enumerations = 0;
 void refresh_displays(int, std::vector<std::string> &outputs, int &selected) {
   ++enumerations;

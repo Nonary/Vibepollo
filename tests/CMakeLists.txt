@@ -694,6 +694,8 @@ sunshine_register_component(NAME test_component_rtsp_pending_policy TEST_SOURCE 
     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/rtsp_pending_policy.cpp")
 sunshine_register_component(NAME test_component_pyrowave_udp_probe TEST_SOURCE unit/test_pyrowave_udp_probe.cpp
     LINK_LIBRARIES Boost::asio Boost::system ${SUNSHINE_TEST_SOCKET_LIBRARIES})
+sunshine_register_component(NAME test_component_rtsp_launch_registry TEST_SOURCE unit/test_rtsp_launch_registry.cpp
+    PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/rtsp_pending_policy.cpp")
 sunshine_register_component(NAME test_component_pyrowave_policy TEST_SOURCE unit/test_pyrowave_policy.cpp
     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrowave_policy.cpp")
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -1477,6 +1479,11 @@ if(SUNSHINE_TEST_ENABLE_COMPONENT AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
                 "${SUNSHINE_TEST_REPOSITORY_ROOT}" "${CMAKE_CXX_COMPILER}"
                 "--include-dirs=$<TARGET_PROPERTY:nlohmann_json::nlohmann_json,INTERFACE_INCLUDE_DIRECTORIES>")
         set_tests_properties(test_component_discovery_shutdown PROPERTIES LABELS "component" TIMEOUT 90)
+        add_test(NAME test_component_encoder_probe_submission
+            COMMAND "${SUNSHINE_TEST_WGC_PYTHON_EXECUTABLE}"
+                "${CMAKE_CURRENT_LIST_DIR}/unit/test_encoder_probe_submission.py"
+                "${SUNSHINE_TEST_REPOSITORY_ROOT}" "${CMAKE_CXX_COMPILER}")
+        set_tests_properties(test_component_encoder_probe_submission PROPERTIES LABELS "component" TIMEOUT 30)
         add_test(NAME test_component_video_capture_demand
             COMMAND "${SUNSHINE_TEST_WGC_PYTHON_EXECUTABLE}"
                 "${CMAKE_CURRENT_LIST_DIR}/unit/test_video_capture_demand.py"
@@ -2181,11 +2188,14 @@ if(Python3_Interpreter_FOUND AND SUNSHINE_TEST_GXX)
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/input/test_continuous_audio_request.py"
             --compiler "${SUNSHINE_TEST_GXX}")
     set_tests_properties(regression_continuous_audio_request PROPERTIES LABELS "component" TIMEOUT 30)
+    add_library(sunshine_test_remote_input_reconnect_dependencies INTERFACE)
+    target_link_libraries(sunshine_test_remote_input_reconnect_dependencies INTERFACE
+        nlohmann_json::nlohmann_json OpenSSL::Crypto)
     add_test(NAME regression_remote_input_reconnect
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_remote_input_reconnect.py"
             --compiler "${SUNSHINE_TEST_GXX}"
             --build-dir "${CMAKE_CURRENT_BINARY_DIR}/remote_input_reconnect"
-            --json-include "$<TARGET_PROPERTY:nlohmann_json::nlohmann_json,INTERFACE_INCLUDE_DIRECTORIES>")
+            --include-dirs "$<TARGET_PROPERTY:sunshine_test_remote_input_reconnect_dependencies,INTERFACE_INCLUDE_DIRECTORIES>")
     set_tests_properties(regression_remote_input_reconnect PROPERTIES LABELS "component" TIMEOUT 120)
     add_test(NAME regression_stream_disconnect_lifecycle
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_stream_disconnect_lifecycle.py"
@@ -2370,7 +2380,7 @@ if(WIN32 AND TARGET pyrowave::capi)
     target_compile_features(test_pyrowave_windows_gpu PRIVATE cxx_std_20)
     target_compile_definitions(test_pyrowave_windows_gpu PRIVATE
         "PYROWAVE_TEST_SHADER_PATH=L\"${SUNSHINE_TEST_REPOSITORY_ROOT}/src_assets/windows/assets/shaders/directx/convert_pyrowave_cs.hlsl\"")
-    target_link_libraries(test_pyrowave_windows_gpu PRIVATE pyrowave::capi d3d11 dxgi d3dcompiler)
+    target_link_libraries(test_pyrowave_windows_gpu PRIVATE pyrowave::capi d3d11 dxgi d3dcompiler nlohmann_json::nlohmann_json)
     if(SUNSHINE_EXPERIMENTAL_PYROWAVE_D3D12)
         target_sources(test_pyrowave_windows_gpu PRIVATE
             "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/platform/windows/pyrowave_d3d12_conversion.cpp")
@@ -2380,6 +2390,8 @@ if(WIN32 AND TARGET pyrowave::capi)
         set_tests_properties(pyrowave_windows_d3d12_gpu PROPERTIES SKIP_RETURN_CODE 77 LABELS "integration;gpu;experimental")
     endif()
     add_test(NAME pyrowave_windows_gpu COMMAND test_pyrowave_windows_gpu)
+    add_test(NAME pyrowave_windows_missing_adapter COMMAND test_pyrowave_windows_gpu --missing-adapter)
+    set_tests_properties(pyrowave_windows_missing_adapter PROPERTIES LABELS "component" TIMEOUT 30)
     set_tests_properties(pyrowave_windows_gpu PROPERTIES SKIP_RETURN_CODE 77 LABELS "integration;gpu")
 endif()
 

@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <nlohmann/json_fwd.hpp>
 #include <optional>
 #include <set>
 #include <span>
@@ -16,6 +17,8 @@
 #include <vector>
 
 namespace proc::catalog {
+  bool has_apps_array(const nlohmann::json &document);
+
   using byte_buffer_t = std::vector<std::uint8_t>;
   using image_reader_t = std::function<std::optional<byte_buffer_t>(const std::string &)>;
   using image_content_reader_t = std::function<std::optional<std::string>(const std::string &)>;

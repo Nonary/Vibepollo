@@ -34,7 +34,10 @@ PREFIX = r"""
 #include <thread>
 #include <vector>
 #include "src/thread_safe.h"
+#include "src/sync.h"
+// Simulate Windows: drop the host platform macros the extracted code branches on.
 #undef __linux__
+#undef __APPLE__
 #define _WIN32
 std::ostringstream log_output;
 #define BOOST_LOG(level) log_output
@@ -49,6 +52,10 @@ namespace mail {
 using LUID = int;
 namespace platf {
   using adapter_id_t = int;
+  struct display_t {
+    int adapter, client_frame_rate, width = 1920, height = 1080;
+    bool is_codec_supported(const std::string &, const auto &) const { return true; }
+  };
   struct adapter_resolution {
     int status = 0;
     std::string description, pnp_id;
@@ -89,6 +96,9 @@ int validations = 0, pyrowave_probes = 0, probe_targets = 0, key_lookups = 0;
 std::function<void()> inside_validation;
 int shutdown_on_lookup = 0;
 namespace video {
+  enum class capture_source_e { synthetic_black, active_output };
+  struct capture_ctx_t {};
+  int active_adapter = 7;
   struct advertised_encoder_capabilities_t {
     int hevc_mode = 0, av1_mode = 0, pyrowave_mode = 0;
     std::array<bool, 3> yuv444_for_codec {};
@@ -104,14 +114,15 @@ namespace video {
       std::string name;
       test_storage_t capabilities;
       bool operator[](flag_e flag) const { return capabilities[flag]; }
+      codec_flags_t capability_flags() const { return capabilities; }
     } h264 {"h264"}, hevc {"hevc"}, av1 {"av1"};
+    const codec_t &codec_from_config(const auto &) const { return h264; }
     std::string_view name = "test-encoder";
     int flags = 1;
     static std::string_view from_flag(flag_e) { return {}; }
   } first, second, amdvce_experimental, amdvce_ffmpeg;
   constexpr int REF_FRAMES_INVALIDATION = 1;
   const std::vector<encoder_t *> encoders {&first, &second};
-  encoder_t *chosen_encoder = nullptr;
   int active_hevc_mode = 0, active_av1_mode = 0;
   std::atomic_int active_pyrowave_mode {0};
   std::atomic_bool native_amf_probe_retry_allowed {false};
@@ -145,7 +156,7 @@ namespace video {
 CACHE_LOOKUP = r"""
   probe_target_t resolve_probe_target(bool = true, safe::signal_t * = nullptr) {
     ++probe_targets;
-    return {.required_adapter = 7};
+    return {.required_adapter = active_adapter};
   }
   std::string current_adapter = "7";
   probe_cache_key_t build_probe_cache_key(const probe_target_t *target = nullptr, safe::signal_t * = nullptr) {
@@ -166,13 +177,15 @@ STAGED_VALIDATION = r"""
                         std::optional<int> *observed, const std::string &, int, int, safe::signal_t *,
                         encoder_probe_flags_t &flags, bool &amf_retry) {
     ++validations;
-    flags.h264.set();
-    flags.hevc.set();
-    flags.av1.set();
+    const bool usable = active_adapter == 7 ? &encoder == &second : &encoder == &first;
+    flags.h264.set(encoder_t::PASSED, usable);
+    flags.hevc.set(encoder_t::PASSED, usable);
+    flags.av1.set(encoder_t::PASSED, usable);
+    if (usable) { flags.h264.set(); flags.hevc.set(); flags.av1.set(); }
     amf_retry = true;
     if (inside_validation) inside_validation();
-    *observed = 7;
-    return &encoder == &second;
+    *observed = active_adapter;
+    return usable;
   }
 """
 
@@ -208,6 +221,9 @@ int main(int argc, char **argv) {
     require(advertised_encoder_capabilities_for_http().probe_complete && validations == 2,
             "a completed cache hit must avoid another probe");
     require(VDISPLAY::requests == VDISPLAY::releases, "temporary display lease must be returned");
+  } else if (scenario == "remote-input") {
+    require(advertised_encoder_capabilities_for_http().probe_complete, "seed a successful probe");
+    @@CHECK_REMOTE_INPUT@@
   } else if (scenario.starts_with("route-")) {
     const auto discover = scenario == "route-windows-serverinfo" ? windows_serverinfo :
                           scenario == "route-windows-applist" ? windows_applist :
@@ -253,7 +269,7 @@ int main(int argc, char **argv) {
             "shutdown during the lifecycle-gate cache lookup must prevent new probe work");
   } else if (scenario == "in-flight") {
     require(advertised_encoder_capabilities_for_http().probe_complete, "seed a positive cache");
-    const auto completed = chosen_encoder;
+    const auto completed = current_encoder_selection();
     const auto completed_caps = last_encoder_probe_supported_yuv444_for_codec;
     first.h264.capabilities.reset();
     native_amf_probe_retry_allowed.store(false);
@@ -270,7 +286,8 @@ int main(int argc, char **argv) {
             "an interrupted probe must not publish or reuse an unrelated adapter's capabilities");
     require(validations == before + 1 && pyrowave_probes == 1, "shutdown must stop before the next candidate");
     require(!flags_visible_during_validation, "tentative codec and AMF flags must remain private");
-    require(chosen_encoder == completed && active_hevc_mode == 3 && active_av1_mode == 3 &&
+    const auto retained = current_encoder_selection();
+    require(retained.encoder == completed.encoder && retained.adapter == completed.adapter && active_hevc_mode == 3 && active_av1_mode == 3 &&
             last_encoder_probe_supported_yuv444_for_codec == completed_caps &&
             first.h264.capabilities.none() && !native_amf_probe_retry_allowed.load(),
             "cancelled validation must preserve completed encoder state");
@@ -286,6 +303,48 @@ int main(int argc, char **argv) {
   } else {
     require(false, "unknown scenario");
   }
+}
+"""
+
+
+def remote_encoder_open(video):
+    """Run capture_async's backend choice and encode_run's codec opening through FFmpeg admission."""
+    capture = definition(video, "  void capture_async(")
+    choose = capture[capture.index("      // Remote Input's private source"):capture.index("      const auto initialization_deadline")]
+    dispatch = capture[capture.index("      auto &session_encoder = *enc_ptr;"):].split("const auto encode_result = ", 1)[1]
+    dispatch = dispatch[:dispatch.index(");") + 1]
+    run = definition(video, "  encode_run_result_e encode_run(")
+    opening = run[run.index("    bool initialization_was_cancelled"):run.index("#if defined(__linux__)")]
+    avcodec = definition(video, "  std::unique_ptr<avcodec_encode_session_t> make_avcodec_encode_session(")
+    admission = avcodec[avcodec.index("    const auto &video_format"):avcodec.index("    auto codec = avcodec_find_encoder")]
+
+    # Keep the selection, call arguments, flag propagation and capability checks verbatim.
+    # Stop at FFmpeg's codec lookup, recording the accepted backend instead of opening a GPU.
+    return r"""
+const encoder_t *accepted_encoder;
+void open_session(capture_thread_async_ctx_t &source_ctx, config_t config) {
+  accepted_encoder = nullptr;
+  auto make_encode_session = [](auto *disp, const encoder_t &encoder, const config_t &config,
+                                int, int, int, int, int, bool *, bool *, void * = nullptr,
+                                std::optional<encoder_t::codec_flags_t> probe_flags = {}) -> const encoder_t * {
+""" + admission + """
+    return &encoder;
+  };
+  auto encode_run = [&](int, int, int, config_t &config, auto disp, int encode_device,
+                        const encoder_t *prepared_session, auto &, const encoder_t &encoder,
+                        const auto &codec_flags, int, int, int initialization_deadline,
+                        int initialization_cancelled, int &, int &) {
+""" + opening + """
+    return session;
+  };
+  // Timing, packet delivery, HDR and shutdown plumbing are inert in this H.264 case.
+  int frame_nr{}, mail{}, images{}, encode_device{}, pending_hdr_info{}, channel_data{};
+  int initialization_deadline{}, initialization_cancelled{}, last_hdr_info{}, rtx_hdr_metadata_refresh{};
+  const encoder_t *prepared_session = nullptr;
+  auto display = opened_source;
+""" + choose + """
+  auto &session_encoder = *enc_ptr;
+  accepted_encoder = """ + dispatch + """;
 }
 """
 
@@ -309,6 +368,59 @@ def main():
     cache_start = video.index("    struct probe_cache_key_t")
     cache_end = video.index("#ifdef _WIN32\n    platf::adapter_id_t adapter_id_from_luid", cache_start)
     cache = video[cache_start:cache_end]
+    has_selection = "current_encoder_selection()" in cache
+    if not has_selection:
+        # Compatibility for --revision controls that predate the handoff.
+        cache += """
+  encoder_t *chosen_encoder = nullptr;
+  struct legacy_selection_t { encoder_t *encoder; std::optional<int> adapter; };
+  auto current_encoder_selection() { return legacy_selection_t {chosen_encoder, std::nullopt}; }
+"""
+    # Model a hybrid host whose first DXGI adapter (1) differs from the probed GPU (7).
+    black_source = """
+struct config_t {
+  int framerate = 60, videoFormat = 0, dynamicRange = 0, chromaSamplingType = 0;
+  capture_source_e capture_source = capture_source_e::synthetic_black;
+};
+struct synthetic_vram_display_t : platf::display_t {
+  synthetic_vram_display_t(const config_t &, std::optional<int> required) { adapter = required.value_or(1); }
+  bool valid() const { return true; }
+};
+int adapter_id_from_luid(int luid) { return luid; }
+""" + definition(video, "  std::shared_ptr<platf::display_t> make_black_display(")
+    check_remote = 'require(open_remote_input()->adapter == 7, "wrong black source adapter");'
+    if "encoder_selection_t session_selection(" in video:
+        black_source += "\n" + definition(video, "  struct capture_thread_async_ctx_t") + ";\n"
+        black_source += """
+const encoder_t *opened_encoder;
+std::shared_ptr<platf::display_t> opened_source;
+void captureThread(std::shared_ptr<safe::queue_t<capture_ctx_t>>,
+                   sync_util::sync_t<std::weak_ptr<platf::display_t>> &, safe::signal_t &,
+                   const encoder_t &encoder, const std::optional<int> &adapter) {
+  opened_encoder = &encoder;
+  opened_source = make_black_display({}, adapter);
+}
+""" + definition(video, "  int start_capture_async(capture_thread_async_ctx_t &capture_thread_ctx) {")
+        black_source += remote_encoder_open(video)
+        check_remote = """
+    capture_thread_async_ctx_t ctx;
+    require(start_capture_async(ctx) == 0, "start private source");
+    ctx.capture_thread.join();
+    require(opened_encoder == &second && opened_source && opened_source->adapter == 7, "open the validated adapter");
+    second.name = "first-probed-encoder";
+    config::video.encoder = std::string(second.name);
+    active_adapter = 8;
+    current_adapter = "8";
+    require(probe_encoders() == 0, "complete a second probe");
+    require(!second.h264[encoder_t::PASSED], "second probe must invalidate the old encoder on GPU 8");
+    const auto latest = ctx.session_selection(capture_source_e::active_output);
+    require(latest.encoder == &first && latest.adapter == 8, "normal selection follows the new probe");
+    open_session(ctx, config_t {});
+    require(accepted_encoder == &second, "Remote Input must open H.264 on the original encoder after reprobe");
+"""
+    else:
+        black_args = "{}, current_encoder_selection().adapter" if has_selection else "{}"
+        black_source += f"\nauto open_remote_input() {{ return make_black_display({black_args}); }}\n"
     policy_start = video.index("    bool probe_cache_matches(")
     policy_end = video.index("    void log_probe_cache_miss(", policy_start)
     cache_policy = video[policy_start:policy_end]
@@ -331,7 +443,8 @@ def main():
 
     staged = ""
     if "struct encoder_probe_flags_t" in video:
-        staged = definition(video, "  struct encoder_probe_flags_t") + ";\n" + STAGED_VALIDATION
+        cache = definition(video, "  struct encoder_probe_flags_t") + ";\n" + cache
+        staged = STAGED_VALIDATION
 
     routes = []
     for route in ("serverinfo", "applist"):
@@ -357,9 +470,9 @@ def main():
             "  std::mutex encoder_probe_mutex;",
             status, signature,
             "  advertised_encoder_capabilities_t advertised_encoder_capabilities(bool, bool *, std::string *);",
-            advertised, staged, probe, HTTP_STUBS,
+            advertised, staged, probe, black_source, HTTP_STUBS,
             definition(http, "    http_encoder_capabilities_t advertised_encoder_capabilities_for_http() {"),
-            *routes, CHECKS,
+            *routes, CHECKS.replace("@@CHECK_REMOTE_INPUT@@", check_remote),
         )))
         includes = ["-I" + path for path in args.include_dirs.split(";") if path]
         subprocess.run(
@@ -368,7 +481,7 @@ def main():
         )
         failures = []
         for scenario in (
-            "normal", "queued", "after-gate", "in-flight",
+            "normal", "queued", "after-gate", "in-flight", "remote-input",
             "route-windows-serverinfo", "route-windows-applist",
             "route-other-serverinfo", "route-other-applist",
         ):

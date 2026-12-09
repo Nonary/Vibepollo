@@ -3795,7 +3795,6 @@ namespace webrtc_stream {
       teardown.join_capture();
 
       lifecycle_lock.lock();
-      bool finalized_shared_runtime = false;
       {
         std::unique_lock<std::mutex> capture_lock(webrtc_capture.mutex);
         webrtc_capture.normal_display_capture.reset();
@@ -3831,22 +3830,26 @@ namespace webrtc_stream {
           platf::frame_limiter_streaming_stop(platf::frame_limiter_owner::webrtc);
 #endif
         }
+      }
 
-        // The dedicated reservation has covered the entire unlocked join
-        // interval. Drop it only after lifecycle ownership is restored, then
-        // ignore at most the caller's still-held close reservation.
-        teardown_sessions.fetch_sub(1, std::memory_order_acq_rel);
-        capture_teardown_reserved = false;
-        const stream::session::shared_runtime_finalize_context_t finalize_context {
-          .ignore_current_webrtc_teardown = teardown_reserved && *teardown_reserved,
-          .apply_deferred_config = false,
-          .force_display_revert_when_idle = true,
-          .virtual_display_guid_bytes = teardown.virtual_display_guid_bytes,
-        };
-        finalized_shared_runtime = stream::session::finalize_shared_runtime_if_idle(
-          "webrtc_capture_stop",
-          finalize_context
-        );
+      // A deferred pause can terminate the app and release its display. Keep
+      // cleanup visible while dropping our owners, then finalize the resulting state.
+      stream::session::cleanup_reservation_t cleanup_reservation;
+      teardown_sessions.fetch_sub(1, std::memory_order_acq_rel);
+      capture_teardown_reserved = false;
+      release_webrtc_teardown_reservation(teardown_reserved);
+      stream::session::retry_deferred_last_session_pause();
+      const stream::session::shared_runtime_finalize_context_t finalize_context {
+        .apply_deferred_config = false,
+        .force_display_revert_when_idle = true,
+        .virtual_display_guid_bytes = teardown.virtual_display_guid_bytes,
+      };
+      const bool finalized_shared_runtime = stream::session::finalize_shared_runtime_if_idle(
+        "webrtc_capture_stop",
+        finalize_context
+      );
+      {
+        std::lock_guard capture_lock(webrtc_capture.mutex);
         webrtc_capture.launch_session.reset();
         if (finalized_shared_runtime) {
           // The centralized finalizer invalidates any output override lease.
@@ -3858,13 +3861,6 @@ namespace webrtc_stream {
       webrtc_capture.teardown_cv.notify_all();
 
       if (finalized_shared_runtime) {
-        // Bridge observability across the protocol-counter release without
-        // making config's activity predicate block this proven-idle apply.
-        stream::session::cleanup_reservation_t cleanup_reservation;
-        // Cleanup is complete. Release the current protocol teardown before
-        // consulting config's comprehensive activity predicate, otherwise the
-        // final owner would indefinitely defer its own pending reload.
-        release_webrtc_teardown_reservation(teardown_reserved);
         config::maybe_apply_deferred();
       }
       return finalized_shared_runtime;
@@ -6022,7 +6018,10 @@ namespace webrtc_stream {
         stream::session::teardown_sessions.load(std::memory_order_acquire) != 0;
       if (last_session &&
           !has_active_or_pending_sessions() &&
-          !rtsp_owns_runtime) {
+          !rtsp_owns_runtime && proc::proc.rtsp_pause != proc::rtsp_pause_e::terminating) {
+        if (proc::proc.rtsp_pause == proc::rtsp_pause_e::deferred) {
+          proc::proc.rtsp_pause = proc::rtsp_pause_e::ready;
+        }
         proc::proc.pause(true);
       }
       // Earlier concurrent closes see the other teardown owner and release

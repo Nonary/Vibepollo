@@ -234,6 +234,18 @@ int main() {
   };
   expect(VDISPLAY_SUNSHINE::invoke(client, id, width, height, refresh), true,
          "positive helper rate remains supported");
+#if HELPER_TAKES_CLIENT
+  // A Windows rate match must not certify a descriptor of a different size:
+  // the driver cannot switch the reused target to the new client resolution.
+  client.state.entries[0].width = width + 16;
+  expect(VDISPLAY_SUNSHINE::invoke(client, id, width, height, refresh), false,
+         "positive helper rate with a different descriptor size is rejected");
+  client.state.entries[0].width = width;
+  client.query_succeeds = false;
+  expect(VDISPLAY_SUNSHINE::invoke(client, id, width, height, refresh), true,
+         "positive helper rate survives a failed descriptor query");
+  client.query_succeeds = true;
+#endif
 
   coordinator.devices = display_device::EnumeratedDeviceList {
     display_device::EnumeratedDevice {.virtual_display = true, .stable_display_id = id}

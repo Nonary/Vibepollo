@@ -13,9 +13,15 @@
 #include <charconv>
 #include <cstdint>
 #include <filesystem>
+#include <nlohmann/json.hpp>
 #include <sstream>
 
 namespace proc::catalog {
+  bool has_apps_array(const nlohmann::json &document) {
+    const auto apps = document.find("apps");
+    return apps != document.end() && apps->is_array();
+  }
+
   namespace {
     std::string numeric_id(const std::vector<std::string> &parts, std::optional<int> index = std::nullopt) {
       boost::crc_32_type crc;
