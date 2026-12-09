@@ -1238,12 +1238,15 @@ namespace platf::steam {
     return result;
   }
 
-  std::vector<game_t> discover_catalog(const std::vector<fs::path> &requested_roots) {
+  static std::vector<game_t> discover_catalog_impl(const std::vector<fs::path> &requested_roots, bool include_uninstalled) {
 #ifdef _WIN32
     windows_discovery::discovery_scope scope;
 #endif
 #if defined(__linux__)
     if (machine_host_mode()) {
+      if (!include_uninstalled) {
+        return discover(requested_roots);
+      }
       const auto catalog = machine_steam_catalog();
       return catalog && catalog->available ? catalog->games : std::vector<game_t> {};
     }
@@ -1268,7 +1271,7 @@ namespace platf::steam {
         continue;
       }
       try {
-        apply_user_metadata(steam_root, found, true);
+        apply_user_metadata(steam_root, found, include_uninstalled);
         enrich_from_appinfo(steam_root / "appcache/appinfo.vdf", found);
       } catch (...) {
         // Preserve installed discovery if Steam is rewriting either cache.
@@ -1293,6 +1296,14 @@ namespace platf::steam {
       result.push_back(std::move(game));
     }
     return result;
+  }
+
+  std::vector<game_t> discover_catalog(const std::vector<fs::path> &requested_roots) {
+    return discover_catalog_impl(requested_roots, /*include_uninstalled=*/true);
+  }
+
+  std::vector<game_t> discover_installed_catalog(const std::vector<fs::path> &requested_roots) {
+    return discover_catalog_impl(requested_roots, /*include_uninstalled=*/false);
   }
 
   std::string launch_uri(std::uint32_t app_id) {

@@ -57,10 +57,10 @@ namespace confighttp {
     }
     try {
       const auto provider_available = platf::steam::available();
-      // Count from the same catalog the sync imports from. Plain discover()
-      // carries no play history on Windows, so recent mode would select nothing.
+      // Plain discover() misses play history on Windows. The installed
+      // catalog includes that history, which recent sync counts need.
       const auto counts = platf::steam::sync::policy::status_counts(
-        platf::steam::discover_catalog(),
+        platf::steam::discover_installed_catalog(),
         config::steam.sync_all_installed,
         config::steam.recent_games,
         config::steam.recent_max_age_days,

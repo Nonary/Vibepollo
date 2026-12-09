@@ -354,9 +354,8 @@ TEST(SteamSync, StatusCountsMatchRecentSelectionAndIgnoreUninstalledHistory) {
   EXPECT_EQ(platf::steam::sync::policy::status_counts(catalog, true, 0, 0, exclusions, false, 1000).selected_game_count, 3U);
 }
 
-// Regression: the status page used discover(), which skips Steam's play
-// history on Windows, so recent mode showed "0 selected" while a real sync
-// (which uses discover_catalog()) imported the recently played games.
+// Regression: plain discover() misses local play history on Windows.
+// Status uses the installed catalog so recent counts match sync.
 TEST(SteamSync, StatusCountsSeeLocalPlayHistoryForInstalledGames) {
   namespace fs = std::filesystem;
   const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count() ^ static_cast<long long>(std::random_device {}());
@@ -382,7 +381,7 @@ TEST(SteamSync, StatusCountsSeeLocalPlayHistoryForInstalledGames) {
     } } } } })VDF";
   }
 
-  const auto counts = platf::steam::sync::policy::status_counts(platf::steam::discover_catalog({base}), false, 10, 30, {}, false, now);
+  const auto counts = platf::steam::sync::policy::status_counts(platf::steam::discover_installed_catalog({base}), false, 10, 30, {}, false, now);
   EXPECT_EQ(counts.game_count, 2U);
   EXPECT_EQ(counts.selected_game_count, 1U);
   fs::remove_all(base, ec);
