@@ -1169,5 +1169,14 @@ TEST(SteamDiscovery, ReadsLastPlayedFromLocalUserData) {
   ASSERT_EQ(games.size(), 1);
   EXPECT_EQ(games[0].last_played, 123456);
   EXPECT_EQ(games[0].last_updated, 999);
+
+  const auto appinfo = base / "appcache/appinfo.vdf";
+  fs::create_directories(appinfo.parent_path());
+  write_test_appinfo(appinfo, 42);
+  // Truncate the last string terminator so reading appinfo throws.
+  fs::resize_file(appinfo, fs::file_size(appinfo) - 1);
+  const auto installed = discover_installed_catalog({base});
+  ASSERT_EQ(installed.size(), 1U);
+  EXPECT_EQ(installed[0].last_played, 123456U);
   fs::remove_all(base);
 }
