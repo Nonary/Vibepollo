@@ -3004,8 +3004,9 @@ namespace proc {
     if (_steam_tracking_active) {
       const auto now = std::chrono::steady_clock::now();
       const bool previously_associated = !_steam_tracker.tree().empty();
-      const bool allow_launcher_handoff = _app.auto_detach && now - _app_launch_time < auto_detach_window &&
-                                          _steam_tracker.has_only_working_directory_evidence();
+      // An install-path match can be a launcher. Keep polling through an
+      // early gap so the tracker can pick up the game when it starts.
+      const bool allow_launcher_handoff = _app.auto_detach && now - _app_launch_time < auto_detach_window;
       constexpr auto tracking_poll_interval = 100ms;
       std::optional<platf::steam::lifecycle::association_result> polled;
       if (_steam_last_tracking_poll.time_since_epoch().count() == 0 || now - _steam_last_tracking_poll >= tracking_poll_interval) {

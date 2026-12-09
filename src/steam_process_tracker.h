@@ -109,8 +109,6 @@ namespace platf::steam::lifecycle {
     association_result finish();
     association_result finish(const process_snapshot &after);
     bool has_ever_associated() const { return has_ever_associated_; }
-    // A launcher can inherit the install directory as its working directory.
-    bool has_only_working_directory_evidence() const { return !tree_.empty() && !has_install_path_evidence_; }
     // Whether any retained PID is present in a current snapshot. Incomplete
     // snapshots conservatively retain the prior running state.
     bool has_live_processes(const process_snapshot &current) const;
@@ -125,7 +123,6 @@ namespace platf::steam::lifecycle {
     tracked_tree tree_;
     bool begun_ = false;
     bool has_ever_associated_ = false;
-    bool has_install_path_evidence_ = false;
   };
 
   enum class signal_kind { terminate, kill };
