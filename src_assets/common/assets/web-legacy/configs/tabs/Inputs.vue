@@ -179,6 +179,12 @@ const platform = computed(() =>
       v-model="config.enable_input_only_mode"
       class="mb-3"
     />
+
+    <ConfigFieldRenderer
+      setting-key="remote_input_enable_audio"
+      v-model="config.remote_input_enable_audio"
+      class="mb-3"
+    />
   </div>
 </template>
 

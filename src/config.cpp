@@ -1061,6 +1061,7 @@ namespace config {
     true,  // high resolution scrolling
     true,  // native pen/touch support
     false,  // enable input only mode
+    false,  // remote_input_enable_audio
     true,  // forward_rumble
   };
 
@@ -2296,6 +2297,7 @@ namespace config {
     bool_f(vars, "high_resolution_scrolling", input.high_resolution_scrolling);
     bool_f(vars, "native_pen_touch", input.native_pen_touch);
     bool_f(vars, "enable_input_only_mode", input.enable_input_only_mode);
+    bool_f(vars, "remote_input_enable_audio", input.remote_input_enable_audio);
 
     bool_f(vars, "system_tray", sunshine.system_tray);
     bool_f(vars, "lid_close_ends_streams", sunshine.lid_close_ends_streams);

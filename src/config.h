@@ -357,6 +357,7 @@ namespace config {
     bool native_pen_touch;
 
     bool enable_input_only_mode;
+    bool remote_input_enable_audio;  ///< Capture and transmit audio during Remote Input sessions while keeping video disabled.
     bool forward_rumble;
   };
 

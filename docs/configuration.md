@@ -1745,6 +1745,11 @@ application can select a display using ordinary app routing, but follows the
 normal game lifecycle and does not acquire an independent monitor role alongside
 a running game.
 
+### remote_input_enable_audio
+
+Capture and stream host audio during Remote Input sessions while keeping video
+capture disabled (`synthetic_black`). The default is `false`.
+
 ### remote_monitor_mute_audio
 
 Do not capture or transmit host audio for Remote Monitor sessions. Video and

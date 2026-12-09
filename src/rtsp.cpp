@@ -2593,8 +2593,15 @@ namespace rtsp_stream {
       config.audio.flags[audio::config_t::CONTINUOUS_AUDIO] = true;
     }
 
-    config.audio.input_only =
-      session->input_only || session->role == remote_session::role_e::input;
+    const auto effective_audio_role =
+      (session->input_only || session->role == remote_session::role_e::input) ?
+        remote_session::role_e::input :
+        session->role;
+    config.audio.input_only = !remote_session::uses_audio(
+      effective_audio_role,
+      config::video.remote_monitor_mute_audio,
+      config::input.remote_input_enable_audio
+    );
 
     if (config.monitor.vrr_low_latency) {
       BOOST_LOG(info) << "Client requested VRR low-latency stream policy";

@@ -511,8 +511,11 @@ namespace remote_session {
 
   bool input_uses_display_or_audio(const role_e role) { return role != role_e::input; }
 
-  bool uses_audio(const role_e role, const bool mute_remote_monitor) {
-    return role != role_e::input && !(role == role_e::monitor && mute_remote_monitor);
+  bool uses_audio(const role_e role, const bool mute_remote_monitor, const bool enable_remote_input_audio) {
+    if (role == role_e::input) {
+      return enable_remote_input_audio;
+    }
+    return !(role == role_e::monitor && mute_remote_monitor);
   }
 
   bool uses_host_audio(const role_e role) { return role == role_e::monitor; }

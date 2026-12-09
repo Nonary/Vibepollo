@@ -1183,6 +1183,7 @@
     "auto_capture_sink": "Automatically select audio capture sink",
     "enable_discovery": "Enable network discovery",
     "enable_input_only_mode": "Enable input-only mode",
+    "remote_input_enable_audio": "Stream audio on Remote Input",
     "enable_pairing": "Enable client pairing",
     "envvar_compatibility_mode": "Environment variable compatibility mode",
     "fallback_mode": "Fallback display mode",
