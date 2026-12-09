@@ -1077,12 +1077,12 @@ namespace platf::frame_limiter_nvcp {
     maybe_restore_from_overrides_file();
   }
 
-  bool is_available(bool *frame_limit_disabled) {
+  bool is_available(frame_limit_state *frame_limit) {
     std::scoped_lock lock(g_mutex);
     const auto recovery = maybe_restore_from_overrides_file();
 
-    if (frame_limit_disabled) {
-      *frame_limit_disabled = false;
+    if (frame_limit) {
+      *frame_limit = frame_limit_state::unknown;
     } else if (g_state.initialized) {
       return true;
     }
@@ -1100,13 +1100,15 @@ namespace platf::frame_limiter_nvcp {
     }
 
     status = NvAPI_DRS_LoadSettings(session);
-    if (status == NVAPI_OK && frame_limit_disabled && recovery == recovery_status::clear) {
+    if (status == NVAPI_OK && frame_limit && recovery == recovery_status::clear) {
       if (auto profile = resolve_profile(session, nullptr)) {
         NVDRS_SETTING setting = {};
         setting.version = NVDRS_SETTING_VER;
         const auto cap_status = drs_get_setting(session, profile, FRL_FPS_ID, &setting);
-        *frame_limit_disabled = cap_status == NVAPI_SETTING_NOT_FOUND ||
-                                (cap_status == NVAPI_OK && setting.u32CurrentValue == FRL_FPS_DISABLED);
+        if (cap_status == NVAPI_OK || cap_status == NVAPI_SETTING_NOT_FOUND) {
+          const bool disabled = cap_status == NVAPI_SETTING_NOT_FOUND || setting.u32CurrentValue == FRL_FPS_DISABLED;
+          *frame_limit = disabled ? frame_limit_state::disabled : frame_limit_state::enabled;
+        }
       }
     }
     NvAPI_DRS_DestroySession(session);

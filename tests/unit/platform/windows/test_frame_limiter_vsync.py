@@ -149,6 +149,7 @@ namespace {
  bool stalled=false, nvcp_available=true, nvcp_cap_success=true, nvcp_save_success=true;
  bool nvcp_recovery_pending = false;
  bool nvcp_frame_limit_disabled = true;
+ bool nvcp_restore_frame_limit = false;
  auto rtss_refresh_result = platf::rtss_apply_result::safe_to_fallback;
  auto recovery_result=platf::rtss_recovery_audit_result::clear;
  std::string applied_sync;
@@ -168,9 +169,12 @@ namespace platf {
  bool rtss_warmup_process() { return true; }
  rtss_status_t rtss_get_status() { return {}; }
  namespace frame_limiter_nvcp {
-  bool is_available(bool *frame_limit_disabled) {
-   if (frame_limit_disabled) {
-    *frame_limit_disabled = nvcp_available && !nvcp_recovery_pending && nvcp_frame_limit_disabled;
+  bool is_available(frame_limit_state *frame_limit) {
+   if (frame_limit) {
+    *frame_limit = frame_limit_state::unknown;
+    if (nvcp_available && !nvcp_recovery_pending) {
+     *frame_limit = nvcp_frame_limit_disabled ? frame_limit_state::disabled : frame_limit_state::enabled;
+    }
    }
    return nvcp_available;
   }
@@ -179,10 +183,21 @@ namespace platf {
    if (nvcp_recovery_pending) {
     return {.frame_limit_recovery_pending = disable_limit};
    }
+   const bool suppress_cap = disable_limit && !nvcp_frame_limit_disabled && nvcp_cap_success;
+   if (suppress_cap && nvcp_save_success) {
+    nvcp_frame_limit_disabled = true;
+    nvcp_restore_frame_limit = true;
+   }
    return {limit && nvcp_cap_success && nvcp_save_success,
-           nvcp_save_success && (limit && nvcp_cap_success || disable_limit || vsync || smooth_motion)};
+           nvcp_save_success && (limit && nvcp_cap_success || suppress_cap || vsync || smooth_motion)};
   }
-  void streaming_stop() { ++stops; }
+  void streaming_stop() {
+   ++stops;
+   if (nvcp_restore_frame_limit) {
+    nvcp_frame_limit_disabled = false;
+    nvcp_restore_frame_limit = false;
+   }
+  }
  }
 }
 namespace proc {
@@ -531,6 +546,7 @@ int main() {
   frame_limiter_streaming_refresh();
   assert(frame_limiter_get_status().active_provider == frame_limiter_provider::none);
   assert(frame_limiter_get_status().rtss_limit_unconfirmed);
+  assert(calls.size() == 1);
   const int previous_rtss_stops = rtss_stops;
   frame_limiter_streaming_stop(owner);
   assert(rtss_stops == previous_rtss_stops + 1);
@@ -538,9 +554,16 @@ int main() {
  }
  nvcp_available = true;
 
- // Status polling and an RTSS refresh can each confirm the combined limit
- // once NVIDIA recovery is clear and the driver cap reads back as disabled.
+ // Either entry point can suppress an enabled cap restored by recovery.
  for (bool refresh_first : {false, true}) {
+  const auto retry = [&]() {
+   if (refresh_first) {
+    frame_limiter_streaming_refresh();
+    return frame_limiter_active_provider();
+   }
+   return frame_limiter_get_status().active_provider;
+  };
+
   nvcp_recovery_pending = true;
   calls.clear();
   frame_limiter_streaming_start(owner, policy);
@@ -548,23 +571,31 @@ int main() {
 
   nvcp_recovery_pending = false;
   nvcp_frame_limit_disabled = false;
-  if (refresh_first) {
-   frame_limiter_streaming_refresh();
-   assert(frame_limiter_active_provider() == frame_limiter_provider::none);
-  }
-  assert(frame_limiter_get_status().rtss_limit_unconfirmed);
+  nvcp_save_success = false;
+  assert(retry() == frame_limiter_provider::none);
+  assert(!nvcp_frame_limit_disabled && calls.size() == 2);
+  assert(calls.back().disable_limit && !calls.back().limit && !calls.back().vsync);
 
-  nvcp_frame_limit_disabled = true;
-  if (refresh_first) {
-   frame_limiter_streaming_refresh();
-   assert(frame_limiter_active_provider() == frame_limiter_provider::rtss);
-  }
+  nvcp_save_success = true;
+  assert(retry() == frame_limiter_provider::rtss);
   const auto recovered_status = frame_limiter_get_status();
   assert(recovered_status.active_provider == frame_limiter_provider::rtss);
   assert(!recovered_status.rtss_limit_unconfirmed);
-  assert(calls.size() == 1);
+  assert(nvcp_frame_limit_disabled && calls.size() == 3);
+  const int previous_stops = stops;
   frame_limiter_streaming_stop(owner);
+  assert(stops == previous_stops + 1 && !nvcp_frame_limit_disabled);
  }
+
+ // A cap that is already disabled only needs readback after recovery.
+ nvcp_recovery_pending = true;
+ calls.clear();
+ frame_limiter_streaming_start(owner, policy);
+ nvcp_recovery_pending = false;
+ nvcp_frame_limit_disabled = true;
+ assert(frame_limiter_get_status().active_provider == frame_limiter_provider::rtss);
+ assert(calls.size() == 1);
+ frame_limiter_streaming_stop(owner);
 
  rtss_refresh_result = rtss_apply_result::safe_to_fallback;
  check_fallback(frame_limiter_provider::rtss, false, false);
