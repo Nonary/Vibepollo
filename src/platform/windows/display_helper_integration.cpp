@@ -3219,6 +3219,17 @@ namespace display_helper_integration {
     return pending_apply_state().has_value();
   }
 
+  bool has_pending_apply_for_session_display(const rtsp_stream::launch_session_t &session) {
+    std::lock_guard<std::mutex> lock(pending_apply_mutex());
+    const auto &pending = pending_apply_state();
+    return pending && pending->has_session &&
+           pending->session_id == session.id &&
+           pending->session_snapshot.unique_id == session.unique_id &&
+           pending->session_snapshot.client_uuid == session.client_uuid &&
+           pending->request.configuration &&
+           device_id_equals_ci(pending->request.configuration->m_device_id, session.virtual_display_device_id);
+  }
+
   void clear_pending_apply() {
     std::unique_lock<std::mutex> execution_lock(pending_apply_execution_mutex());
     clear_pending_apply_queue_locked();

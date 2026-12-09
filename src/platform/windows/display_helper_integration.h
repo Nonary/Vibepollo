@@ -71,6 +71,9 @@ namespace display_helper_integration {
   // Returns true if a deferred APPLY request is currently queued.
   bool has_pending_apply();
 
+  // Returns true if a queued APPLY targets this launch session's virtual display.
+  bool has_pending_apply_for_session_display(const rtsp_stream::launch_session_t &session);
+
   // Retry a deferred APPLY request once a user session is available. The
   // optional predicate lets an owned shutdown worker abandon a long helper
   // operation before teardown begins.

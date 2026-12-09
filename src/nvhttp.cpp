@@ -2285,9 +2285,10 @@ namespace nvhttp {
       auto initial = probe_session_capture();
       if (initial == video::capture_probe_result_e::display_unavailable &&
           session->virtual_display &&
-          config::is_virtual_output_override_deferred(session->virtual_display_device_id)) {
-        // The virtual override is queued until unlock. Probe the existing
-        // capture selection so the client can reach the lock screen.
+          (config::is_virtual_output_override_deferred(session->virtual_display_device_id) ||
+           display_helper_integration::has_pending_apply_for_session_display(*session))) {
+        // Probe the existing capture selection while the override is deferred
+        // or the session's APPLY still needs a live stream after unlock.
         initial = video::probe_capture(capture_config);
       }
       if (initial != video::capture_probe_result_e::display_unavailable) {

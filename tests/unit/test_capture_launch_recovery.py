@@ -152,6 +152,7 @@ int main() {
 }
 '''
 
+display_helper_source = (root / 'src/platform/windows/display_helper_integration.cpp').read_text()
 recovery = common + r'''
 #include <array>
 #include <cstring>
@@ -180,6 +181,8 @@ void set_runtime_output_name_override(std::optional<std::string> v) {
 }
 namespace rtsp_stream {
 struct launch_session_t {
+ unsigned id = 1;
+ std::string unique_id = "session";
  bool input_only = false, secondary_game_client = false;
  int width = 1920, height = 1080, fps = 60000;
  std::array<unsigned char, 16> virtual_display_guid_bytes {};
@@ -243,6 +246,27 @@ int probe_encoders() { calls.push_back("encoder"); return !encoder_ok; }
 namespace display_helper_integration {
 constexpr auto kStreamStartApplyVerificationTimeout = std::chrono::seconds(6);
 enum class ApplyRetryPolicy { StreamStart };
+struct PendingApplyState {
+ bool has_session = true;
+ unsigned session_id = 1;
+ struct { std::string unique_id = "session", client_uuid = "client"; } session_snapshot;
+ struct {
+  struct configuration_t { std::string m_device_id; };
+  std::optional<configuration_t> configuration {configuration_t {"selected-virtual"}};
+ } request;
+};
+std::optional<PendingApplyState> &pending_apply_state() {
+ static std::optional<PendingApplyState> state;
+ return state;
+}
+std::mutex &pending_apply_mutex() {
+ static std::mutex mutex;
+ return mutex;
+}
+bool device_id_equals_ci(const std::string &lhs, const std::string &rhs) {
+ return !lhs.empty() && lhs == rhs; // Mock IDs use a single spelling.
+}
+''' + function(display_helper_source, '  bool has_pending_apply_for_session_display(') + r'''
 namespace helpers {
 std::optional<int> build_request_from_session(const config::video_t &, const rtsp_stream::launch_session_t &s, bool) {
  assert(s.virtual_display_layout_override == config::video_t::virtual_display_layout_e::exclusive);
@@ -334,6 +358,22 @@ int main() {
  assert(!video::first_probed_output && (calls == std::vector<std::string>{"capture"}));
  assert(run_virtual({display_unavailable, ready}));
  assert(!video::first_probed_output && std::count(calls.begin(), calls.end(), "create") == 1);
+ // Unlock has published the override, but APPLY is still queued before RTSP admission.
+ auto &pending_apply = display_helper_integration::pending_apply_state();
+ pending_apply.emplace();
+ assert(run_virtual({ready}));
+ assert(!video::first_probed_output && (calls == std::vector<std::string>{"capture"}));
+ assert(!config::deferred_output && config::output == "selected-virtual" && pending_apply);
+ assert(run_virtual({display_unavailable, ready}));
+ assert(!video::first_probed_output && std::count(calls.begin(), calls.end(), "create") == 1);
+ pending_apply->session_id = 2;
+ assert(run_virtual({ready}));
+ assert(video::first_probed_output == "virtual" && std::count(calls.begin(), calls.end(), "create") == 1);
+ pending_apply->session_id = 1;
+ pending_apply->request.configuration->m_device_id = "other-virtual";
+ assert(run_virtual({ready}));
+ assert(video::first_probed_output == "virtual" && std::count(calls.begin(), calls.end(), "create") == 1);
+ pending_apply.reset();
  assert(run_virtual({ready}, "")); // An unpublished identity must also go through recovery.
  assert(video::first_probed_output == "virtual" && std::count(calls.begin(), calls.end(), "create") == 1);
  recovery_display_active = false;
