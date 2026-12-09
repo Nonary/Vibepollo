@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Run the production watchdog start/stop and missed-REVERT replay on real threads.
 
-start_watchdog(), the stop functions, the watchdog globals and
-retry_failed_revert_if_idle() are compiled from display_helper_integration.cpp.
-Helper IPC, the lifecycle gate and host state are stubs. A fake worker runs the
-production replay once per tick the test requests, so each ordering is exact.
+The watchdog start, stop, idle check and replay are compiled from
+display_helper_integration.cpp. Helper IPC, the lifecycle gate and host state
+are stubs. The fake worker runs the idle check before replay and again after
+replay on each requested tick so the tests control the ordering.
 
 usage: test_display_helper_failed_revert_watchdog.py [repo] [--compiler c++]
        [--source-file display_helper_integration.cpp]
@@ -61,13 +61,15 @@ namespace nvhttp {
 }
 
 namespace rtsp_stream {
-  bool has_pending_launch_or_startup() { return false; }
+  std::atomic<bool> launch_pending = false;
+  bool has_pending_launch_or_startup() { return launch_pending.load(); }
   int session_count_no_cleanup();
 }
 
 namespace proc {
   struct proc_t {
-    int current_app_id() { return 0; }
+    std::atomic<int> app_id = 0;
+    int current_app_id() { return app_id.load(); }
   } proc;
 }
 
@@ -90,7 +92,8 @@ namespace display_helper_integration {
 namespace {
   display_helper::failed_revert_policy::slot_t g_failed_revert;
 
-  bool stream_is_active_or_pending() { return false; }
+  std::atomic<bool> stream_active = false;
+  bool stream_is_active_or_pending() { return stream_active.load(); }
   std::optional<std::uint64_t> active_session_generation() { return std::nullopt; }
 
 @GLOBALS@
@@ -101,9 +104,11 @@ namespace {
 
 @FINISH_STOP@
 
+@IDLE@
+
 @RETRY@
 
-  // The test's worker: one production replay per requested tick.
+  // The test's worker: one retry cycle per requested tick.
   std::mutex tick_mutex;
   std::condition_variable_any tick_cv;
   int ticks_requested = 0;
@@ -115,7 +120,10 @@ namespace {
     std::unique_lock lock(tick_mutex);
     while (tick_cv.wait(lock, stop, [] { return ticks_requested > ticks_done; })) {
       lock.unlock();
-      retry_failed_revert_if_idle();
+      if (!watchdog_should_stop(stop)) {
+        retry_failed_revert_if_idle();
+        (void) watchdog_should_stop(stop);
+      }
       lock.lock();
       ++ticks_done;
       tick_cv.notify_all();
@@ -167,6 +175,9 @@ namespace {
     reverts = 0;
     last_allow_disabled_recovery = false;
     after_replay = nullptr;
+    stream_active = false;
+    rtsp_stream::launch_pending = false;
+    proc::proc.app_id = 0;
     std::lock_guard lock(tick_mutex);
     ticks_requested = ticks_done = 0;
     workers_started = 0;
@@ -215,6 +226,34 @@ namespace {
           "a REVERT missed after the worker stopped itself starts a new worker that replays it");
   }
 
+  void settings_revert_retires_the_idle_watchdog() {
+    reset();
+    miss_revert_on_another_thread(false);
+    const bool waiting = watchdog_running() && g_failed_revert.pending();
+    // A later settings save delivered REVERT before the worker claimed it.
+    g_failed_revert.clear();
+    const bool stopped = tick() && !watchdog_running();
+    check(waiting && stopped && reverts == 0,
+          "a delivered settings REVERT retires the idle watchdog without a replay");
+  }
+
+  void empty_retry_slot_keeps_the_watchdog_for_stream_or_app() {
+    reset();
+    stream_active = true;
+    display_helper_integration::start_watchdog();
+    const bool kept_for_stream = tick() && watchdog_running();
+    stream_active = false;
+    rtsp_stream::launch_pending = true;
+    const bool kept_for_launch = tick() && watchdog_running();
+    rtsp_stream::launch_pending = false;
+    proc::proc.app_id = 5;
+    const bool kept_for_app = tick() && watchdog_running();
+    proc::proc.app_id = 0;
+    const bool stopped = tick() && !watchdog_running();
+    check(kept_for_stream && kept_for_launch && kept_for_app && stopped,
+          "the empty retry slot keeps the watchdog while a stream, launch or paused app needs it");
+  }
+
   void stream_end_keeps_the_watchdog_for_a_missed_revert() {
     reset();
     display_helper_integration::start_watchdog();
@@ -249,6 +288,8 @@ bool display_helper_integration::revert(
 int main() {
   revert_missed_while_the_worker_finishes_a_replay();
   revert_missed_after_the_worker_stopped_itself();
+  settings_revert_retires_the_idle_watchdog();
+  empty_retry_slot_keeps_the_watchdog_for_stream_or_app();
   stream_end_keeps_the_watchdog_for_a_missed_revert();
   display_helper_integration::stop_watchdog(true);
   std::cout << "Failed REVERT watchdog failures=" << failures << '\n';
@@ -276,6 +317,7 @@ def main():
                .replace("@GLOBALS@", globals_block)
                .replace("@FINISH_STOP@", function(
                    source, "  static void finish_watchdog_stop_locked(const std::optional<std::uint64_t> &expected_generation) {"))
+               .replace("@IDLE@", function(source, "  static bool watchdog_should_stop(std::stop_token st) {"))
                .replace("@RETRY@", function(source, "  static void retry_failed_revert_if_idle() {"))
                .replace("@START@", function(source, "  void start_watchdog() {"))
                .replace("@STOP@", stop))

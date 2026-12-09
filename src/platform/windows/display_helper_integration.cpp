@@ -2256,48 +2256,57 @@ namespace {
     return j.dump();
   }
 
+  // A settings save can deliver the REVERT before this worker claims it.
+  // Check whether the watchdog still has work before starting or reconnecting
+  // the helper, which may have already exited after restoring the displays.
+  static bool watchdog_should_stop(std::stop_token st) {
+    if (!st.stop_requested() && !g_failed_revert.pending() && !stream_is_active_or_pending()) {
+      // Keep the heartbeat for a paused app or a launch that has not registered a stream yet.
+      std::unique_lock lifecycle_lock(nvhttp::stream_lifecycle_mutex(), std::try_to_lock);
+      if (lifecycle_lock.owns_lock() &&
+          !rtsp_stream::has_pending_launch_or_startup() &&
+          rtsp_stream::session_count_no_cleanup() == 0 &&
+          proc::proc.current_app_id() <= 0) {
+        // Recheck the slot under the watchdog mutex in case another REVERT missed.
+        (void) display_helper_integration::stop_watchdog_unless_failed_revert();
+      }
+    }
+    return st.stop_requested();
+  }
+
   // Runs on the watchdog worker, so it reads the app id rather than calling
   // running() for the same reason as the worker's interval selection.
   static void retry_failed_revert_if_idle() {
     if (!g_failed_revert.pending()) {
       return;
     }
-    bool reverted = false;
-    {
-      // Hold the gate so a launch cannot APPLY between this idle check and
-      // the REVERT. Never wait for it from this worker.
-      std::unique_lock<std::mutex> lifecycle_lock(nvhttp::stream_lifecycle_mutex(), std::try_to_lock);
-      if (!lifecycle_lock.owns_lock()) {
-        return;
-      }
-      const auto request = g_failed_revert.take_if_replayable({
-        stream_is_active_or_pending(),
-        rtsp_stream::has_pending_launch_or_startup(),
-        proc::proc.current_app_id() > 0,
-      });
-      if (!request) {
-        return;
-      }
-      BOOST_LOG(info) << "Display helper: helper is reachable again; retrying the REVERT it missed.";
-      reverted = display_helper_integration::revert(
-        request->prefer_golden_if_current_missing,
-        request->override_managed_ownership,
-        request->allow_disabled_recovery,
-        nullptr,
-        request->retain_paused_app ?
-          display_helper_integration::RevertOwnershipPolicy::RetainPausedNormalGame :
-          display_helper_integration::RevertOwnershipPolicy::AllOwnersMustRelease,
-        request->remove_display_after_restore ?
-          display_helper_integration::FinalRestoreDisplayPolicy::RemoveAfterRestore :
-          display_helper_integration::FinalRestoreDisplayPolicy::Retain
-      );
+    // Hold the gate so a launch cannot APPLY between this idle check and
+    // the REVERT. Never wait for it from this worker.
+    std::unique_lock<std::mutex> lifecycle_lock(nvhttp::stream_lifecycle_mutex(), std::try_to_lock);
+    if (!lifecycle_lock.owns_lock()) {
+      return;
     }
-    // A paused app still needs the watchdog's heartbeat until /resume or exit.
-    // Another REVERT can miss the helper after this replay. Its start finds
-    // this worker running and returns, so the stop keeps the worker for it.
-    if (reverted && rtsp_stream::session_count_no_cleanup() == 0 && proc::proc.current_app_id() <= 0) {
-      (void) display_helper_integration::stop_watchdog_unless_failed_revert();
+    const auto request = g_failed_revert.take_if_replayable({
+      stream_is_active_or_pending(),
+      rtsp_stream::has_pending_launch_or_startup(),
+      proc::proc.current_app_id() > 0,
+    });
+    if (!request) {
+      return;
     }
+    BOOST_LOG(info) << "Display helper: helper is reachable again; retrying the REVERT it missed.";
+    (void) display_helper_integration::revert(
+      request->prefer_golden_if_current_missing,
+      request->override_managed_ownership,
+      request->allow_disabled_recovery,
+      nullptr,
+      request->retain_paused_app ?
+        display_helper_integration::RevertOwnershipPolicy::RetainPausedNormalGame :
+        display_helper_integration::RevertOwnershipPolicy::AllOwnersMustRelease,
+      request->remove_display_after_restore ?
+        display_helper_integration::FinalRestoreDisplayPolicy::RemoveAfterRestore :
+        display_helper_integration::FinalRestoreDisplayPolicy::Retain
+    );
   }
 
   static void watchdog_proc(std::stop_token st) {
@@ -2327,6 +2336,9 @@ namespace {
 
     while (!st.stop_requested()) {
       try {
+        if (watchdog_should_stop(st)) {
+          break;
+        }
         if (!dd_feature_enabled()) {
           if (helper_ready) {
             platf::display_helper_client::reset_connection();
@@ -2355,11 +2367,14 @@ namespace {
           (proc::proc.current_app_id() > 0);
         const auto interval = suspended ? kSuspendedInterval : kActiveInterval;
         sleep_interruptible(interval);
-        if (st.stop_requested()) {
+        if (watchdog_should_stop(st)) {
           break;
         }
 
         if (!ping_with_stream_owner()) {
+          if (watchdog_should_stop(st)) {
+            break;
+          }
           // Avoid logging ping failures to reduce log spam; proceed to reconnect
           platf::display_helper_client::reset_connection();
           helper_ready = ensure_helper_started();
