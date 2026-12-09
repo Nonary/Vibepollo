@@ -47,7 +47,8 @@ using namespace std::literals;
 std::ostringstream log_output;
 struct config_t {
   int width, height, framerate, bitrate, slices, refs, csc, videoFormat,
-      dynamicRange, unused, chromaSamplingType;
+      dynamicRange, unused;
+  int chromaSamplingType = 0;
 };
 int live = 0, created = 0, peak = 0;
 bool hdr = false, unsupported = false, invalid = false, throws = false;
