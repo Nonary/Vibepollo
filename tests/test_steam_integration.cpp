@@ -243,7 +243,11 @@ TEST(SteamDiscovery, CatalogIncludesPlayedUninstalledGamesWithNames) {
     } } } } })VDF";
   }
   write_test_appinfo(base / "appcache/appinfo.vdf", 4242, "History Game");
+  const auto cover = base / "appcache/librarycache/4242_library_600x900_2x.jpg";
+  fs::create_directories(cover.parent_path());
+  std::ofstream(cover) << "Synthetic cover";
 
+  EXPECT_TRUE(discover_installed_catalog({base}).empty());
   const auto games = discover_catalog({base});
   ASSERT_EQ(games.size(), 1U);
   EXPECT_EQ(games[0].app_id, 4242U);
@@ -251,6 +255,7 @@ TEST(SteamDiscovery, CatalogIncludesPlayedUninstalledGamesWithNames) {
   EXPECT_FALSE(games[0].installed);
   EXPECT_EQ(games[0].last_played, 1700000000U);
   EXPECT_EQ(games[0].playtime_minutes, 321U);
+  EXPECT_EQ(games[0].portrait_path, cover);
   fs::remove_all(base, ec);
 }
 

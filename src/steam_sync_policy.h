@@ -21,9 +21,8 @@ namespace platf::steam::sync {
       std::size_t selected_game_count = 0;  ///< Games the current sync mode would import.
     };
 
-    // Summarize a discover_catalog() result for the status page. The selection
-    // is exactly select_games(), so it sees the same play history as a real
-    // sync; the other totals ignore uninstalled play-history entries.
+    // Count installed games for the status page. Use the same selection
+    // policy and play history as sync.
     status_counts_t status_counts(const std::vector<game_t> &catalog, bool sync_all_installed, int recent_games, int recent_max_age_days, const std::vector<config::id_name_t> &exclusions = {}, bool include_tools = false, std::uint64_t now = 0);
     // Reconcile only entries marked steam-managed. Existing manual and
     // Playnite entries are retained untouched. Returns whether root changed.
