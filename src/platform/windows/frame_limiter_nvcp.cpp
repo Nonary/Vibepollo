@@ -1077,11 +1077,13 @@ namespace platf::frame_limiter_nvcp {
     maybe_restore_from_overrides_file();
   }
 
-  bool is_available() {
+  bool is_available(bool *frame_limit_disabled) {
     std::scoped_lock lock(g_mutex);
-    maybe_restore_from_overrides_file();
+    const auto recovery = maybe_restore_from_overrides_file();
 
-    if (g_state.initialized) {
+    if (frame_limit_disabled) {
+      *frame_limit_disabled = false;
+    } else if (g_state.initialized) {
       return true;
     }
 
@@ -1098,6 +1100,15 @@ namespace platf::frame_limiter_nvcp {
     }
 
     status = NvAPI_DRS_LoadSettings(session);
+    if (status == NVAPI_OK && frame_limit_disabled && recovery == recovery_status::clear) {
+      if (auto profile = resolve_profile(session, nullptr)) {
+        NVDRS_SETTING setting = {};
+        setting.version = NVDRS_SETTING_VER;
+        const auto cap_status = drs_get_setting(session, profile, FRL_FPS_ID, &setting);
+        *frame_limit_disabled = cap_status == NVAPI_SETTING_NOT_FOUND ||
+                                (cap_status == NVAPI_OK && setting.u32CurrentValue == FRL_FPS_DISABLED);
+      }
+    }
     NvAPI_DRS_DestroySession(session);
     NvAPI_Unload();
 
@@ -1149,7 +1160,7 @@ namespace platf::frame_limiter_nvcp {
       // A snapshot now would read that stream's overrides as the originals and
       // overwrite the file, so leave the driver profile alone for this stream.
       BOOST_LOG(warning) << "NVIDIA Control Panel overrides: an earlier recovery file is still pending; not applying overrides for this stream";
-      return {.frame_limit_recovery_pending = recovery == recovery_status::frame_limit_pending};
+      return {.frame_limit_recovery_pending = force_frame_limit_off || recovery == recovery_status::frame_limit_pending};
     }
 
     if (!ensure_initialized()) {

@@ -147,7 +147,8 @@ namespace {
  int stops=0;
  int rtss_starts=0, rtss_stops=0, applied_rate=0;
  bool stalled=false, nvcp_available=true, nvcp_cap_success=true, nvcp_save_success=true;
- bool nvcp_frame_limit_recovery_pending = false;
+ bool nvcp_recovery_pending = false;
+ bool nvcp_frame_limit_disabled = true;
  auto rtss_refresh_result = platf::rtss_apply_result::safe_to_fallback;
  auto recovery_result=platf::rtss_recovery_audit_result::clear;
  std::string applied_sync;
@@ -167,11 +168,16 @@ namespace platf {
  bool rtss_warmup_process() { return true; }
  rtss_status_t rtss_get_status() { return {}; }
  namespace frame_limiter_nvcp {
-  bool is_available() { return nvcp_available; }
+  bool is_available(bool *frame_limit_disabled) {
+   if (frame_limit_disabled) {
+    *frame_limit_disabled = nvcp_available && !nvcp_recovery_pending && nvcp_frame_limit_disabled;
+   }
+   return nvcp_available;
+  }
   start_result streaming_start(int fps, bool limit, bool disable_limit, bool vsync, bool, bool smooth_motion) {
    calls.push_back({fps,limit,disable_limit,vsync});
-   if (nvcp_frame_limit_recovery_pending) {
-    return {.frame_limit_recovery_pending = true};
+   if (nvcp_recovery_pending) {
+    return {.frame_limit_recovery_pending = disable_limit};
    }
    return {limit && nvcp_cap_success && nvcp_save_success,
            nvcp_save_success && (limit && nvcp_cap_success || disable_limit || vsync || smooth_motion)};
@@ -510,11 +516,11 @@ int main() {
  check_fallback(frame_limiter_provider::none, true, false);
  recovery_result=rtss_recovery_audit_result::clear;
 
- // A pending NVIDIA cap leaves the combined result unconfirmed even if
- // RTSS successfully starts and refreshes its requested limit.
+ // A pending NVIDIA snapshot blocks cap suppression regardless of which
+ // settings it contains, even if RTSS applies the requested limit.
  rtss_result = rtss_apply_result::applied;
  rtss_refresh_result = rtss_apply_result::applied;
- nvcp_frame_limit_recovery_pending = true;
+ nvcp_recovery_pending = true;
  for (bool available : {true, false}) {
   nvcp_available = available;
   calls.clear();
@@ -531,7 +537,35 @@ int main() {
   assert(!frame_limiter_get_status().rtss_limit_unconfirmed);
  }
  nvcp_available = true;
- nvcp_frame_limit_recovery_pending = false;
+
+ // Status polling and an RTSS refresh can each confirm the combined limit
+ // once NVIDIA recovery is clear and the driver cap reads back as disabled.
+ for (bool refresh_first : {false, true}) {
+  nvcp_recovery_pending = true;
+  calls.clear();
+  frame_limiter_streaming_start(owner, policy);
+  assert(frame_limiter_active_provider() == frame_limiter_provider::none);
+
+  nvcp_recovery_pending = false;
+  nvcp_frame_limit_disabled = false;
+  if (refresh_first) {
+   frame_limiter_streaming_refresh();
+   assert(frame_limiter_active_provider() == frame_limiter_provider::none);
+  }
+  assert(frame_limiter_get_status().rtss_limit_unconfirmed);
+
+  nvcp_frame_limit_disabled = true;
+  if (refresh_first) {
+   frame_limiter_streaming_refresh();
+   assert(frame_limiter_active_provider() == frame_limiter_provider::rtss);
+  }
+  const auto recovered_status = frame_limiter_get_status();
+  assert(recovered_status.active_provider == frame_limiter_provider::rtss);
+  assert(!recovered_status.rtss_limit_unconfirmed);
+  assert(calls.size() == 1);
+  frame_limiter_streaming_stop(owner);
+ }
+
  rtss_refresh_result = rtss_apply_result::safe_to_fallback;
  check_fallback(frame_limiter_provider::rtss, false, false);
 
