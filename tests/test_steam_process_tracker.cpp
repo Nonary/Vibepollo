@@ -230,13 +230,20 @@ TEST(SteamProcessTracker, ProtonCommandLineIsAssociationEvidence) {
 
 TEST(SteamProcessTracker, ReportsBaselineOnlyAndUntrackableSeparately) {
   const auto root = std::filesystem::path("/games/Example");
-  const auto existing = process(60, 1, "/games/Example/game", root.string().c_str());
+  auto existing = process(60, 1, "/games/Example/game", root.string().c_str());
+  existing.start_time_ticks = 100;
   const auto baseline = snapshot({existing});
   EXPECT_EQ(lifecycle::associate(baseline, baseline, root).outcome,
             lifecycle::association_outcome::baseline_only);
   const auto unrelated = snapshot({existing, process(61, 1, "/usr/bin/editor", "/tmp")});
   EXPECT_EQ(lifecycle::associate(baseline, unrelated, root).outcome,
             lifecycle::association_outcome::untrackable);
+
+  auto reused = existing;
+  reused.start_time_ticks = 200;
+  const auto replacement = lifecycle::associate(baseline, snapshot({reused}), root);
+  EXPECT_EQ(replacement.outcome, lifecycle::association_outcome::untrackable);
+  EXPECT_TRUE(replacement.tree.empty());
 }
 
 TEST(SteamProcessTracker, UsesAvailableRecordsFromAnIncompleteProcSnapshot) {
@@ -311,8 +318,7 @@ TEST(SteamProcessTracker, LaunchPollEndsTheAppWhenTheTrackedGameExits) {
   lifecycle::association_result associated;
   associated.outcome = lifecycle::association_outcome::associated;
   lifecycle::association_result gone;
-  gone.outcome = lifecycle::association_outcome::untrackable;
-  gone.reason = "no new processes";
+  gone.outcome = lifecycle::association_outcome::baseline_only;
   lifecycle::association_result snapshot_failed;
   snapshot_failed.reason = "post-launch process snapshot is unavailable";
 
@@ -332,3 +338,33 @@ TEST(SteamProcessTracker, LaunchPollEndsTheAppWhenTheTrackedGameExits) {
   EXPECT_EQ(lifecycle::decide_launch_poll(false, gone, false), launch_poll_action::detach);
   EXPECT_EQ(lifecycle::decide_launch_poll(false, snapshot_failed, false), launch_poll_action::detach);
 }
+
+#ifdef __linux__
+TEST(SteamProcessTracker, LaunchPollKeepsStreamingAcrossAnUntrackableLauncherHandoff) {
+  using lifecycle::launch_poll_action;
+  class empty_snapshot_provider final : public lifecycle::process_snapshot_provider {
+  public:
+    std::optional<lifecycle::process_snapshot> snapshot() override {
+      return lifecycle::process_snapshot {};
+    }
+  };
+
+  lifecycle::tracker tracker(std::make_shared<empty_snapshot_provider>());
+  ASSERT_TRUE(tracker.begin("/games/Example"));
+
+  const auto launcher = process(40, 1, "/usr/bin/launcher", "/games/Example");
+  ASSERT_TRUE(tracker.finish(snapshot({launcher})).associated());
+
+  const auto game = process(41, 1, "/usr/bin/wine", "/tmp", {"wine", "Game.exe"});
+  const auto handoff = tracker.finish(snapshot({game}));
+  ASSERT_EQ(handoff.outcome, lifecycle::association_outcome::untrackable);
+  EXPECT_TRUE(tracker.tree().empty());
+  EXPECT_EQ(lifecycle::decide_launch_poll(true, handoff, true), launch_poll_action::keep_waiting);
+  EXPECT_EQ(lifecycle::decide_launch_poll(true, handoff, false), launch_poll_action::detach);
+
+  auto incomplete = snapshot({});
+  incomplete.complete = false;
+  EXPECT_EQ(lifecycle::decide_launch_poll(true, tracker.finish(incomplete), false),
+            launch_poll_action::game_running);
+}
+#endif

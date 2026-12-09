@@ -389,16 +389,25 @@ association_result associate(const process_snapshot &baseline,
   }
 
   std::map<process_id_t, process_info> fresh;
+  bool reused_baseline_pid = false;
   for (const auto &[pid, process] : after.processes) {
-    // PID reuse is intentionally conservative: a PID present in the baseline
-    // is never attributed to this launch.
-    if (!baseline.processes.contains(pid)) {
+    // Keep reused baseline PIDs out of the owned tree while recording evidence
+    // of a new process for the liveness decision.
+    const auto existing = baseline.processes.find(pid);
+    if (existing == baseline.processes.end()) {
       fresh.emplace(pid, process);
+    } else if (existing->second.start_time_ticks != 0 && process.start_time_ticks != 0 &&
+               existing->second.start_time_ticks != process.start_time_ticks) {
+      reused_baseline_pid = true;
     }
   }
   if (fresh.empty()) {
-    result.outcome = association_outcome::baseline_only;
-    result.reason = "no process appeared after the launch baseline";
+    if (reused_baseline_pid) {
+      result.reason = "a new process reused a baseline PID";
+    } else {
+      result.outcome = association_outcome::baseline_only;
+      result.reason = "no process appeared after the launch baseline";
+    }
     return result;
   }
 
@@ -545,9 +554,15 @@ launch_poll_action decide_launch_poll(bool previously_associated,
     if (polled->associated()) {
       return launch_poll_action::game_running;
     }
-    // A complete snapshot with no retained PID means the tracked tree has
-    // exited. A failed snapshot proves nothing, so the game keeps running.
     if (previously_associated && polled->reason.find("unavailable") == std::string::npos) {
+#if defined(__linux__)
+      // A launcher can hand off to a reparented process outside the install
+      // directory between polls. New, unassociated processes leave that
+      // possibility open even after all tracked PIDs disappear.
+      if (polled->outcome == association_outcome::untrackable) {
+        return launch_window_open ? launch_poll_action::keep_waiting : launch_poll_action::detach;
+      }
+#endif
       return launch_poll_action::game_exited;
     }
   }
@@ -608,24 +623,14 @@ association_result tracker::finish(const process_snapshot &after) {
     } else {
       tree_ = result.tree;
     }
-  } else if (!tree_.empty()) {
-    const bool retained = std::any_of(tree_.processes.begin(), tree_.processes.end(),
-                                      [&](const auto &entry) {
-                                        const auto found = after.processes.find(entry.first);
-                                        if (found == after.processes.end()) {
-                                          return false;
-                                        }
-                                        return entry.second.info.start_time_ticks == 0 ||
-                                               found->second.start_time_ticks == 0 ||
-                                               entry.second.info.start_time_ticks == found->second.start_time_ticks;
-                                      });
-    if (retained || !after.complete) {
-      result.outcome = association_outcome::associated;
-      result.tree = tree_;
-      result.reason = "retained previously associated game process tree";
-    } else {
-      tree_ = {};
-    }
+  } else if (has_live_processes(after)) {
+    result.outcome = association_outcome::associated;
+    result.tree = tree_;
+    result.reason = "retained previously associated game process tree";
+  } else if (!after.complete) {
+    result.reason = "complete post-launch process snapshot is unavailable";
+  } else {
+    tree_ = {};
   }
   return result;
 }

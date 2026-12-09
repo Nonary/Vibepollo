@@ -3025,14 +3025,14 @@ namespace proc {
           placebo = false;
           return _app_id;
         case launch_poll_action::keep_waiting:
-          // Keep the stream alive while Steam is still starting the game. This
-          // preserves the existing detached/placebo behavior if association
-          // eventually fails, without turning polling into a blocking wait.
           return _app_id;
         case launch_poll_action::detach:
           BOOST_LOG(warning) << provider_name << " app " << provider_id
-                             << " process tree remained untrackable after the 15 second launch window;"
-                                " retaining detached streaming behavior.";
+                             << (_steam_tracking_associated
+                                   ? " lost its tracked process tree."
+                                   : " process tree remained untrackable after the 15 second launch window.")
+                             << " Keeping the stream open in detached mode.";
+          _steam_tracking_associated = false;
           _steam_tracking_active = false;
           placebo = true;
           return _app_id;

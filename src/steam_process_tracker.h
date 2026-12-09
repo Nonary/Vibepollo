@@ -163,10 +163,10 @@ namespace platf::steam::lifecycle {
 
   // What the app's running() poll does with the tracker's latest result.
   enum class launch_poll_action {
-    keep_waiting,  ///< Not associated yet; the launch window is still open.
+    keep_waiting,  ///< The launch window is still open and tracking is inconclusive.
     game_running,  ///< The game's process tree is associated and alive.
-    game_exited,  ///< The associated tree is gone; end the app like any exited process.
-    detach,  ///< Never associated within the launch window; keep streaming detached.
+    game_exited,  ///< The associated tree is gone. Follow the normal app exit path.
+    detach,  ///< Tracking is inconclusive after the launch window. Keep streaming detached.
   };
 
   // polled is empty when this call skipped polling (rate limit). A snapshot
