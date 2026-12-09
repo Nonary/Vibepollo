@@ -63,29 +63,31 @@ namespace config {
  }
 }
 ''')
-    put('src/globals.h',r'''
+    put('src/thread_pool.h',r'''
 #pragma once
 #include <cassert>
 #include <functional>
 #include <utility>
 
-struct limiter_test_task_pool {
- std::function<void()> pending_retry;
+namespace thread_pool_util {
+ struct ThreadPool {
+  inline static std::function<void()> pending_retry;
 
- template<class Callback, class Duration>
- void pushDelayed(Callback callback, Duration) {
-  assert(!pending_retry);
-  pending_retry = std::move(callback);
- }
+  explicit ThreadPool(int workers) { assert(workers == 1); }
 
- void run_retry() {
-  assert(pending_retry);
-  auto retry = std::exchange(pending_retry, {});
-  retry();
- }
-};
+  template<class Callback, class Duration>
+  void pushDelayed(Callback callback, Duration) {
+   assert(!pending_retry);
+   pending_retry = std::move(callback);
+  }
 
-inline limiter_test_task_pool task_pool;
+  static void run_retry() {
+   assert(pending_retry);
+   auto retry = std::exchange(pending_retry, {});
+   retry();
+  }
+ };
+}
 ''')
     put('src/logging.h',r'''
 #pragma once
@@ -165,7 +167,9 @@ namespace platf {
 #include "src/platform/windows/frame_limiter.h"
 #include "src/platform/windows/frame_limiter_nvcp.h"
 #include "src/platform/windows/misc.h"
-#include "src/globals.h"
+#include "src/thread_pool.h"
+
+using retry_pool = thread_pool_util::ThreadPool;
 namespace {
  struct call { int fps; bool limit; bool disable_limit; bool vsync; bool smooth_motion; };
  std::vector<call> calls;
@@ -173,6 +177,8 @@ namespace {
  int rtss_starts=0, rtss_stops=0, applied_rate=0;
  bool stalled=false, nvcp_available=true, nvcp_cap_success=true, nvcp_save_success=true;
  bool nvcp_recovery_pending = false;
+ bool nvcp_init_success = true;
+ bool nvcp_vsync_success = true;
  bool nvcp_frame_limit_disabled = true;
  bool nvcp_restore_frame_limit = false;
  auto rtss_refresh_result = platf::rtss_apply_result::safe_to_fallback;
@@ -211,16 +217,21 @@ namespace platf {
    if (nvcp_recovery_pending) {
     return {.recovery_pending = true};
    }
+   if (!nvcp_init_success) {
+    return {};
+   }
    const bool suppress_cap = disable_limit && !nvcp_frame_limit_disabled && nvcp_cap_success;
    if (suppress_cap && nvcp_save_success) {
     nvcp_frame_limit_disabled = true;
     nvcp_restore_frame_limit = true;
    }
-   const bool dirty = (limit && nvcp_cap_success) || suppress_cap || vsync || smooth_motion;
+   const bool set_vsync = vsync && nvcp_vsync_success;
+   const bool dirty = (limit && nvcp_cap_success) || suppress_cap || set_vsync || smooth_motion;
    return {
     .frame_limit_applied = limit && nvcp_cap_success && nvcp_save_success,
     .settings_applied = dirty && nvcp_save_success,
     .save_failed = dirty && !nvcp_save_success,
+    .vsync_applied = set_vsync && nvcp_save_success,
    };
   }
   void streaming_stop() {
@@ -586,8 +597,8 @@ int main() {
   nvcp_recovery_pending = false;
   nvcp_available = true;
   nvcp_frame_limit_disabled = false;
-  task_pool.run_retry();
-  assert(calls.size() == 1 && !task_pool.pending_retry);
+  retry_pool::run_retry();
+  assert(calls.size() == 1 && !retry_pool::pending_retry);
  }
  nvcp_available = true;
 
@@ -633,7 +644,7 @@ int main() {
  assert(frame_limiter_get_status().active_provider == frame_limiter_provider::rtss);
  assert(calls.size() == 1);
  frame_limiter_streaming_stop(owner);
- task_pool.run_retry();
+ retry_pool::run_retry();
 
  // Unattended RTSS replays all overrides after a VSync-only snapshot clears.
  config::frame_limiter.disable_vsync = true;
@@ -643,7 +654,7 @@ int main() {
   nvcp_recovery_pending = true;
   nvcp_available = false;
   frame_limiter_streaming_start(owner, policy);
-  task_pool.run_retry();
+  retry_pool::run_retry();
   assert(calls.size() == 1);
   assert(frame_limiter_active_provider() == frame_limiter_provider::none);
 
@@ -651,20 +662,67 @@ int main() {
   nvcp_available = true;
   nvcp_frame_limit_disabled = restored_cap_disabled;
   nvcp_save_success = false;
-  task_pool.run_retry();
+  retry_pool::run_retry();
   assert(frame_limiter_active_provider() == frame_limiter_provider::none);
   assert(calls.size() == 2 && calls.back().vsync && calls.back().smooth_motion);
 
   nvcp_save_success = true;
-  task_pool.run_retry();
+  retry_pool::run_retry();
   assert(frame_limiter_active_provider() == frame_limiter_provider::rtss);
-  assert(calls.size() == 3 && calls.back().disable_limit);
+  assert(calls.size() == 3 && calls.back().disable_limit == !restored_cap_disabled);
   assert(calls.back().vsync && calls.back().smooth_motion);
-  assert(nvcp_frame_limit_disabled && !task_pool.pending_retry);
+  assert(nvcp_frame_limit_disabled && !retry_pool::pending_retry);
   frame_limiter_streaming_stop(owner);
   assert(nvcp_frame_limit_disabled == restored_cap_disabled);
  }
 
+ // RTSS can retain exclusive ownership while a recovered, disabled NVIDIA
+ // cap lets us replay VSync without a limiter change.
+ rtss_result = rtss_apply_result::retained_exclusive;
+ rtss_refresh_result = rtss_apply_result::retained_exclusive;
+ policy.smooth_motion = false;
+ calls.clear();
+ nvcp_recovery_pending = true;
+ frame_limiter_streaming_start(owner, policy);
+ frame_limiter_streaming_refresh();
+ nvcp_recovery_pending = false;
+ nvcp_frame_limit_disabled = false;
+ retry_pool::run_retry();
+ assert(calls.size() == 1 && retry_pool::pending_retry);
+
+ nvcp_frame_limit_disabled = true;
+ retry_pool::run_retry();
+ assert(calls.size() == 2 && calls.back().vsync && !calls.back().disable_limit && !calls.back().limit);
+ assert(!retry_pool::pending_retry && frame_limiter_active_provider() == frame_limiter_provider::none);
+ assert(frame_limiter_get_status().rtss_limit_unconfirmed);
+ frame_limiter_streaming_stop(owner);
+ rtss_result = rtss_apply_result::applied;
+ rtss_refresh_result = rtss_apply_result::applied;
+
+ // A successful availability probe cannot confirm a VSync write.
+ config::frame_limiter.provider = "none";
+ calls.clear();
+ nvcp_recovery_pending = true;
+ frame_limiter_streaming_start(owner, policy);
+ assert(calls.size() == 1 && calls.back().vsync);
+ nvcp_recovery_pending = false;
+ nvcp_init_success = false;
+ retry_pool::run_retry();
+ assert(calls.size() == 2 && retry_pool::pending_retry);
+
+ nvcp_init_success = true;
+ nvcp_vsync_success = false;
+ retry_pool::run_retry();
+ assert(calls.size() == 3 && retry_pool::pending_retry);
+
+ nvcp_vsync_success = true;
+ retry_pool::run_retry();
+ assert(calls.size() == 4 && calls.back().vsync && !retry_pool::pending_retry);
+ const int previous_vsync_stops = stops;
+ frame_limiter_streaming_stop(owner);
+ assert(stops == previous_vsync_stops + 1);
+
+ policy.smooth_motion = true;
  // Explicit NVIDIA selection keeps its cap request through unavailable DRS
  // and rechecks RTSS ownership before claiming the limiter slot.
  config::frame_limiter.provider = "nvidia-control-panel";
@@ -682,14 +740,14 @@ int main() {
  nvcp_recovery_pending = false;
  nvcp_available = true;
  recovery_result = rtss_recovery_audit_result::retained_exclusive;
- task_pool.run_retry();
+ retry_pool::run_retry();
  assert(calls.size() == 1);
  assert(frame_limiter_active_provider() == frame_limiter_provider::none);
  recovery_result = rtss_recovery_audit_result::clear;
- task_pool.run_retry();
+ retry_pool::run_retry();
  assert(frame_limiter_active_provider() == frame_limiter_provider::nvidia_control_panel);
  assert(calls.size() == 2 && calls.back().limit && calls.back().fps == 60);
- assert(calls.back().vsync && calls.back().smooth_motion && !task_pool.pending_retry);
+ assert(calls.back().vsync && calls.back().smooth_motion && !retry_pool::pending_retry);
  frame_limiter_streaming_stop(frame_limiter_owner::webrtc);
 
  // A safe RTSS refresh fallback also retains its NVIDIA request if blocked.
@@ -705,9 +763,9 @@ int main() {
  assert(calls.size() == 2 && calls.back().limit);
  assert(frame_limiter_active_provider() == frame_limiter_provider::none);
  nvcp_recovery_pending = false;
- task_pool.run_retry();
+ retry_pool::run_retry();
  assert(frame_limiter_active_provider() == frame_limiter_provider::nvidia_control_panel);
- assert(calls.size() == 3 && calls.back().limit && !task_pool.pending_retry);
+ assert(calls.size() == 3 && calls.back().limit && !retry_pool::pending_retry);
  frame_limiter_streaming_stop(owner);
  stalled = false;
 

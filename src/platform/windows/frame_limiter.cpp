@@ -9,11 +9,11 @@
 
   #include "src/config.h"
   #include "src/display_device.h"
-  #include "src/globals.h"
   #include "src/logging.h"
   #include "src/platform/windows/display.h"
   #include "src/platform/windows/frame_limiter_nvcp.h"
   #include "src/platform/windows/misc.h"
+  #include "src/thread_pool.h"
 
   #include <algorithm>
   #include <array>
@@ -145,12 +145,16 @@ namespace platf {
         return available;
       }
 
+      auto attempt = request;
       if (suppress_cap) {
-        if (g_rtss_limit_unconfirmed || frame_limit == frame_limit_state::unknown) {
-          return available;
-        }
-        if (frame_limit == frame_limit_state::disabled && !g_nvcp_force_vsync_off && !g_nvcp_apply_smooth_motion) {
-          g_deferred_nvcp = nvcp_request::none;
+        if (frame_limit == frame_limit_state::disabled) {
+          if (!g_nvcp_force_vsync_off && !g_nvcp_apply_smooth_motion) {
+            g_deferred_nvcp = nvcp_request::none;
+            return available;
+          }
+          // Overrides can proceed without changing either provider's cap.
+          attempt = nvcp_request::overrides;
+        } else if (g_rtss_limit_unconfirmed || frame_limit == frame_limit_state::unknown) {
           return available;
         }
       } else if (request == nvcp_request::apply_cap) {
@@ -161,12 +165,15 @@ namespace platf {
         }
       }
 
-      const auto result = start_nvcp(request, g_nvcp_force_vsync_off);
+      const auto result = start_nvcp(attempt, g_nvcp_force_vsync_off);
       if (result.recovery_pending) {
         return available;
       }
 
       bool complete = !result.save_failed;
+      if (attempt == nvcp_request::overrides && g_nvcp_force_vsync_off) {
+        complete = complete && result.vsync_applied;
+      }
       if (suppress_cap) {
         available = frame_limiter_nvcp::is_available(&frame_limit);
         complete = complete && frame_limit == frame_limit_state::disabled;
@@ -193,10 +200,10 @@ namespace platf {
       if (g_deferred_nvcp == nvcp_request::none || g_nvcp_retry_scheduled) {
         return;
       }
-      g_nvcp_retry_scheduled = true;
-      // The final owner clears the request under the same lock. The callback
-      // only uses the current owner's policy and never refreshes RTSS itself.
-      task_pool.pushDelayed([] {
+      // Driver calls and the lifecycle lock can block while RTSS refreshes.
+      // Keep retries off the shared input worker.
+      static thread_pool_util::ThreadPool retry_pool {1};
+      retry_pool.pushDelayed([] {
         std::scoped_lock lock {g_lifecycle_mutex};
         g_nvcp_retry_scheduled = false;
         if (g_deferred_nvcp != nvcp_request::none) {
@@ -204,6 +211,7 @@ namespace platf {
           schedule_nvcp_retry();
         }
       }, std::chrono::seconds {5});
+      g_nvcp_retry_scheduled = true;
     }
 
     const char *frame_limiter_owner_to_string(frame_limiter_owner owner) {

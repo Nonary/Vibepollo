@@ -1452,6 +1452,7 @@ namespace platf::frame_limiter_nvcp {
     return {
       .frame_limit_applied = apply_frame_limit && g_state.frame_limit_applied && saved,
       .settings_applied = saved || smooth_motion_already_enabled,
+      .vsync_applied = g_state.vsync_applied && saved,
     };
   }
 

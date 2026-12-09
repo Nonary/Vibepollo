@@ -13,6 +13,7 @@ namespace platf::frame_limiter_nvcp {
     bool settings_applied = false;
     bool recovery_pending = false;
     bool save_failed = false;
+    bool vsync_applied = false;
   };
 
   enum class frame_limit_state {
