@@ -59,8 +59,9 @@ namespace confighttp {
       const auto provider_available = platf::steam::available();
       // Plain discover() misses play history on Windows. The installed
       // catalog includes that history, which recent sync counts need.
+      const auto installed = platf::steam::discover_installed_catalog();
       const auto counts = platf::steam::sync::policy::status_counts(
-        platf::steam::discover_installed_catalog(),
+        installed,
         config::steam.sync_all_installed,
         config::steam.recent_games,
         config::steam.recent_max_age_days,
@@ -78,6 +79,28 @@ namespace confighttp {
 #else
       out["playnite_available"] = true;
 #endif
+      const auto query = request->parse_query_string();
+      if (const auto include_games = query.find("include_games"); include_games != query.end() && include_games->second == "1") {
+        auto games = nlohmann::json::array();
+        for (const auto &game : installed) {
+          if (game.name.empty()) {
+            continue;
+          }
+          games.push_back({
+            {"appid", game.app_id},
+            {"name", game.name},
+            {"filtered", !platf::steam::sync::policy::is_importable(game, config::steam.include_tools)},
+          });
+        }
+        out["games"] = std::move(games);
+        try {
+          send_response(response, out);
+          return;
+        } catch (const nlohmann::json::type_error &) {
+          // Keep status available when a game name contains invalid UTF-8.
+          out.erase("games");
+        }
+      }
       send_response(response, out);
     } catch (const std::exception &error) {
       bad_request(response, request, error.what());
