@@ -147,6 +147,8 @@ namespace {
  int stops=0;
  int rtss_starts=0, rtss_stops=0, applied_rate=0;
  bool stalled=false, nvcp_available=true, nvcp_cap_success=true, nvcp_save_success=true;
+ bool nvcp_frame_limit_recovery_pending = false;
+ auto rtss_refresh_result = platf::rtss_apply_result::safe_to_fallback;
  auto recovery_result=platf::rtss_recovery_audit_result::clear;
  std::string applied_sync;
  auto rtss_result=platf::rtss_apply_result::applied;
@@ -159,7 +161,7 @@ namespace platf {
   applied_sync=config::rtss.frame_limit_type;
   return config::frame_limiter.enable ? rtss_result : rtss_apply_result::safe_to_fallback;
  }
- rtss_apply_result rtss_streaming_refresh(int, int) { return rtss_apply_result::safe_to_fallback; }
+ rtss_apply_result rtss_streaming_refresh(int, int) { return rtss_refresh_result; }
  bool rtss_hooks_stalled() { return stalled; }
  void rtss_streaming_stop(bool) { ++rtss_stops; applied_rate=0; applied_sync.clear(); }
  bool rtss_warmup_process() { return true; }
@@ -168,6 +170,9 @@ namespace platf {
   bool is_available() { return nvcp_available; }
   start_result streaming_start(int fps, bool limit, bool disable_limit, bool vsync, bool, bool smooth_motion) {
    calls.push_back({fps,limit,disable_limit,vsync});
+   if (nvcp_frame_limit_recovery_pending) {
+    return {.frame_limit_recovery_pending = true};
+   }
    return {limit && nvcp_cap_success && nvcp_save_success,
            nvcp_save_success && (limit && nvcp_cap_success || disable_limit || vsync || smooth_motion)};
   }
@@ -504,6 +509,31 @@ int main() {
  recovery_result=rtss_recovery_audit_result::retained_exclusive;
  check_fallback(frame_limiter_provider::none, true, false);
  recovery_result=rtss_recovery_audit_result::clear;
+
+ // A pending NVIDIA cap leaves the combined result unconfirmed even if
+ // RTSS successfully starts and refreshes its requested limit.
+ rtss_result = rtss_apply_result::applied;
+ rtss_refresh_result = rtss_apply_result::applied;
+ nvcp_frame_limit_recovery_pending = true;
+ for (bool available : {true, false}) {
+  nvcp_available = available;
+  calls.clear();
+  frame_limiter_streaming_start(owner, policy);
+  assert(calls.size() == 1 && calls.front().disable_limit);
+  assert(frame_limiter_active_provider() == frame_limiter_provider::none);
+  assert(frame_limiter_get_status().rtss_limit_unconfirmed);
+  frame_limiter_streaming_refresh();
+  assert(frame_limiter_get_status().active_provider == frame_limiter_provider::none);
+  assert(frame_limiter_get_status().rtss_limit_unconfirmed);
+  const int previous_rtss_stops = rtss_stops;
+  frame_limiter_streaming_stop(owner);
+  assert(rtss_stops == previous_rtss_stops + 1);
+  assert(!frame_limiter_get_status().rtss_limit_unconfirmed);
+ }
+ nvcp_available = true;
+ nvcp_frame_limit_recovery_pending = false;
+ rtss_refresh_result = rtss_apply_result::safe_to_fallback;
+ check_fallback(frame_limiter_provider::rtss, false, false);
 
  // A Lossless Scaling app requests the limiter even with global limiting and
  // automatic virtual-display overrides disabled. RTSS must still audit ownership.

@@ -11,6 +11,7 @@ namespace platf::frame_limiter_nvcp {
   struct start_result {
     bool frame_limit_applied = false;
     bool settings_applied = false;
+    bool frame_limit_recovery_pending = false;
   };
 
   bool is_available();

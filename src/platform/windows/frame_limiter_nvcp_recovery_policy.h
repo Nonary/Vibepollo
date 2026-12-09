@@ -9,20 +9,20 @@
 
 namespace platf::frame_limiter_nvcp_recovery_policy {
 
+  struct process_identity {
+    bool running = false;
+    std::optional<std::uint64_t> start_time = std::nullopt;
+  };
+
   /**
-   * Whether the process that wrote the recovery file is still running.
+   * Whether a running process should be treated as the recovery file's owner.
    *
-   * A running PID is not enough: after a crash and a reboot, Windows often hands
-   * the recorded PID to an unrelated process. The owner counts as alive only when
-   * the PID is running now and its creation time equals the one stored in the
-   * file. A file without a stored creation time cannot prove a live owner.
-   *
-   * @param recorded_start_time Creation time stored in the recovery file.
-   * @param running_start_time Creation time of the process now using that PID,
-   *        or empty when no process with that PID is running.
+   * Creation times distinguish a live owner from a reused PID. When either
+   * time is unavailable, a live PID keeps ownership as in older builds.
    */
-  inline bool owner_is_alive(std::optional<std::uint64_t> recorded_start_time, std::optional<std::uint64_t> running_start_time) {
-    return recorded_start_time && running_start_time && *recorded_start_time == *running_start_time;
+  inline bool owner_is_alive(std::optional<std::uint64_t> recorded_start_time, const process_identity &process) {
+    return process.running &&
+           (!recorded_start_time || !process.start_time || *recorded_start_time == *process.start_time);
   }
 
 }  // namespace platf::frame_limiter_nvcp_recovery_policy

@@ -81,6 +81,7 @@ namespace platf {
     bool g_nvcp_started = false;
     bool g_rtss_cleanup_needed = false;
     bool g_rtss_limit_unconfirmed = false;
+    bool g_nvcp_frame_limit_recovery_pending = false;
     bool g_stream_limiter_requested = false;
     bool g_nvcp_force_vsync_off = false;
     bool g_nvcp_apply_smooth_motion = false;
@@ -239,6 +240,7 @@ namespace platf {
     g_nvcp_started = false;
     g_rtss_cleanup_needed = false;
     g_rtss_limit_unconfirmed = false;
+    g_nvcp_frame_limit_recovery_pending = false;
     g_stream_limiter_requested = false;
     g_gen1_framegen_fix_active = policy.capture_fix_enabled;
     g_gen2_framegen_fix_active = false;
@@ -433,9 +435,7 @@ namespace platf {
             g_active_provider = frame_limiter_provider::rtss;
             g_rtss_limit_unconfirmed = result == rtss_apply_result::retained_exclusive;
             provider_selected = true;
-            if (result == rtss_apply_result::applied) {
-              BOOST_LOG(info) << "Frame limiter provider 'rtss' applied";
-            } else {
+            if (g_rtss_limit_unconfirmed) {
               BOOST_LOG(warning) << "RTSS retained exclusive frame-limiter ownership, but the requested limit was not confirmed";
             }
             break;
@@ -453,7 +453,8 @@ namespace platf {
       }
     }
 
-    const bool want_disable_nv_frame_limit = g_active_provider == frame_limiter_provider::rtss && nvidia_gpu_present && nvcp_ready;
+    // Check NVIDIA recovery even if the availability probe could not load DRS.
+    const bool want_disable_nv_frame_limit = g_active_provider == frame_limiter_provider::rtss && nvidia_gpu_present;
 
     if ((want_disable_nv_frame_limit || want_nv_vsync_override || want_smooth_motion) && !nvcp_already_invoked) {
       const auto result = frame_limiter_nvcp::streaming_start(
@@ -465,9 +466,17 @@ namespace platf {
         want_smooth_motion
       );
       nvcp_already_invoked = true;
+      if (want_disable_nv_frame_limit && result.frame_limit_recovery_pending) {
+        g_nvcp_frame_limit_recovery_pending = true;
+        g_rtss_limit_unconfirmed = true;
+        BOOST_LOG(warning) << "RTSS frame limit is unconfirmed while recovery of an earlier NVIDIA frame limit is pending";
+      }
       if (want_smooth_motion && !result.settings_applied) {
         BOOST_LOG(warning) << "Requested NVIDIA Smooth Motion but NVIDIA Control Panel overrides failed";
       }
+    }
+    if (g_active_provider == frame_limiter_provider::rtss && !g_rtss_limit_unconfirmed) {
+      BOOST_LOG(info) << "Frame limiter provider 'rtss' applied";
     }
     g_nvcp_started = nvcp_already_invoked;
   }
@@ -592,6 +601,7 @@ namespace platf {
     g_nvcp_started = false;
     g_rtss_cleanup_needed = false;
     g_rtss_limit_unconfirmed = false;
+    g_nvcp_frame_limit_recovery_pending = false;
     g_stream_limiter_requested = false;
     g_nvcp_force_vsync_off = false;
     g_nvcp_apply_smooth_motion = false;
@@ -606,9 +616,12 @@ namespace platf {
 
     const auto result =
       rtss_streaming_refresh(g_last_effective_limit.rtss_numerator, g_last_effective_limit.rtss_denominator);
-    g_rtss_limit_unconfirmed = result != rtss_apply_result::applied;
+    // An RTSS refresh cannot confirm that the competing NVIDIA limit was cleared.
+    g_rtss_limit_unconfirmed = result != rtss_apply_result::applied || g_nvcp_frame_limit_recovery_pending;
     if (result == rtss_apply_result::applied) {
-      BOOST_LOG(info) << "Frame limiter provider 'rtss' refreshed";
+      if (!g_rtss_limit_unconfirmed) {
+        BOOST_LOG(info) << "Frame limiter provider 'rtss' refreshed";
+      }
     } else if (result == rtss_apply_result::retained_exclusive) {
       BOOST_LOG(warning) << "RTSS refresh was not confirmed; keeping RTSS as the exclusive frame-limiter provider";
     } else if (rtss_hooks_stalled() && frame_limiter_nvcp::is_available()) {
