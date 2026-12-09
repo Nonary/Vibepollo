@@ -2839,7 +2839,7 @@ namespace proc {
         } else {
           BOOST_LOG(debug) << provider_name << " app " << provider_id
                            << " process baseline captured for install directory ["
-                           << provider_directory << "]";
+                           << provider_directory << "] (" << _steam_tracker.baseline_size() << " processes)";
         }
       }
       BOOST_LOG(info) << "Executing: ["sv << _app.cmd << "] in ["sv << working_dir << ']';
@@ -3020,24 +3020,35 @@ namespace proc {
     if (_steam_tracking_active) {
       const auto now = std::chrono::steady_clock::now();
       constexpr auto tracking_poll_interval = 100ms;
-      if (_steam_last_tracking_poll.time_since_epoch().count() == 0 || now - _steam_last_tracking_poll >= tracking_poll_interval) {
+      const auto provider_name = !_app.steam_id.empty() ? "Steam" : "Lutris";
+      const auto provider_id = !_app.steam_id.empty() ? _app.steam_id : _app.lutris_id;
+      // Once the launch window has closed, poll before giving up, so detaching
+      // never rests on a poll from before the deadline.
+      const bool launch_window_closed = !_steam_tracking_associated && now >= _steam_tracking_deadline;
+      if (_steam_last_tracking_poll.time_since_epoch().count() == 0 || now - _steam_last_tracking_poll >= tracking_poll_interval ||
+          launch_window_closed) {
         _steam_last_tracking_poll = now;
         const auto tracking = _steam_tracker.finish();
         if (tracking.associated()) {
           if (!_steam_tracking_associated) {
-            const auto provider_name = !_app.steam_id.empty() ? "Steam" : "Lutris";
-            const auto provider_id = !_app.steam_id.empty() ? _app.steam_id : _app.lutris_id;
             BOOST_LOG(info) << provider_name << " app " << provider_id
                             << " associated with " << tracking.tree.processes.size()
-                            << " tracked process(es).";
+                            << " tracked process(es): " << platf::steam::lifecycle::describe_tree(tracking.tree)
+                            << (tracking.detail.empty() ? "" : "; ") << tracking.detail;
           }
           _steam_tracking_associated = true;
           placebo = false;
         } else if (_steam_tracking_associated && tracking.reason.find("unavailable") == std::string::npos) {
           // A complete snapshot with no retained PID means the tracked game
           // tree has exited. Let the normal cleanup path run below.
+          BOOST_LOG(info) << provider_name << " app " << provider_id << " tracked process tree exited.";
           _steam_tracking_associated = false;
           _steam_tracking_active = false;
+        } else if (!_steam_tracking_associated && _steam_tracker.last_reason_changed()) {
+          // Log each new state of an association still in progress, so a
+          // launch that is never tracked leaves a timeline of why.
+          BOOST_LOG(debug) << provider_name << " app " << provider_id
+                           << " not associated yet: " << _steam_tracker.last_reason();
         }
       }
 
@@ -3051,9 +3062,9 @@ namespace proc {
         return _app_id;
       }
 
-      BOOST_LOG(warning) << "Steam app " << _app.steam_id
-                         << " process tree remained untrackable after the 15 second launch window;"
-                            " retaining detached streaming behavior.";
+      BOOST_LOG(warning) << provider_name << " app " << provider_id
+                         << " process tree remained untrackable after the 15 second launch window ("
+                         << _steam_tracker.last_reason() << "); retaining detached streaming behavior.";
       _steam_tracking_active = false;
       placebo = true;
       return _app_id;
