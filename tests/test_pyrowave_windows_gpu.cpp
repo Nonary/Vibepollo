@@ -5,6 +5,7 @@
 #include <d3d11_4.h>
 #include <iostream>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 #include <vulkan/vulkan_core.h>
 // Vulkan types must precede the PyroWave C API.
@@ -32,6 +33,15 @@ namespace {
 
 int main(int argc, char **argv) {
   try {
+    if (argc == 2 && std::string_view(argv[1]) == "--missing-adapter") {
+      LUID missing {};
+      require(AllocateLocallyUniqueId(&missing), "could not allocate an unused adapter LUID");
+      std::string detail;
+      require(!pyrowave::d3d11::probe(&missing, detail), "probe selected a different adapter");
+      std::cout << detail << '\n';
+      require(detail == "no Vulkan 1.1 device matches the capture adapter" || detail == "Vulkan loader unavailable" || detail == "Vulkan 1.1 instance unavailable" || detail == "cannot query Vulkan 1.1 physical devices", "probe entered PyroWave for a missing adapter");
+      return 0;
+    }
     ComPtr<IDXGIFactory1> factory;
     require(SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))), "DXGI factory failed");
     unsigned cases = 0;
@@ -56,7 +66,7 @@ int main(int argc, char **argv) {
       ComPtr<ID3D11DeviceContext> capture_context;
       require(SUCCEEDED(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &capture_device, nullptr, &capture_context)), "capture device failed");
       pyrowave_device device = nullptr;
-      require(pyrowave_create_device_by_compat(0, 0, nullptr, nullptr, reinterpret_cast<const pyrowave_luid *>(&desc.AdapterLuid), &device) == PYROWAVE_SUCCESS, "decoder device failed");
+      require(pyrowave_create_device_by_compat(0, 0, nullptr, nullptr, reinterpret_cast<const pyrowave_luid *>(&desc.AdapterLuid), VK_QUEUE_GLOBAL_PRIORITY_MEDIUM, &device) == PYROWAVE_SUCCESS, "decoder device failed");
 
       struct device_guard_t {
         pyrowave_device device;

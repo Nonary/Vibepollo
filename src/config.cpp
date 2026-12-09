@@ -933,6 +933,7 @@ namespace config {
 
     video_t::virtual_display_mode_e::per_client,  // virtual_display_mode
     video_t::virtual_display_layout_e::exclusive,  // virtual_display_layout
+    true,  // virtual_display_keep_while_paused
 
     4,  // virtual_display_max_clients
     false,  // remote_monitor_mute_audio
@@ -977,7 +978,7 @@ namespace config {
     },  // display_device
 
     0,  // max_bitrate
-    20,  // minimum_fps_target (0 = framerate)
+    20,  // minimum_fps_target (FPS; 0 uses the capture/encoder path fallback)
     true,  // wgc_pacing_smoothing
     "1920x1080x60",  // fallback_mode
     false,  // ignore_encoder_probe_failure
@@ -1096,7 +1097,7 @@ namespace config {
     #endif
 
     int default_min_log_level() {
-      if (version_compare::is_prerelease_channel(PROJECT_VERSION)) {
+      if (version_compare::is_prerelease_build(PROJECT_BUILD_CHANNEL, PROJECT_VERSION)) {
         return 1;
       }
       return 2;
@@ -1152,6 +1153,7 @@ namespace config {
     const sunshine_t default_sunshine = sunshine;
 
     std::unordered_map<std::string, std::string> command_line_overrides;
+    std::bitset<flag::FLAG_SIZE> command_line_flag_toggles;
 
     void reset_runtime_config_to_defaults() {
       const auto preserved_username = sunshine.username;
@@ -1465,6 +1467,16 @@ namespace config {
     input = to_bool(tmp);
   }
 
+#ifdef _WIN32
+  bool vulkan_hdr_layer_preference(std::string_view file_content) {
+    auto vars = parse_config(file_content);
+    merge_config_overrides(vars, command_line_overrides);
+    bool enabled = default_video.dd.vulkan_hdr_layer;
+    bool_f(vars, "vulkan_hdr_layer", enabled);
+    return enabled;
+  }
+#endif
+
   void double_f(std::unordered_map<std::string, std::string> &vars, const std::string &name, double &input) {
     std::string tmp;
     string_f(vars, name, tmp);
@@ -1700,21 +1712,21 @@ namespace config {
     }
   }
 
-  int apply_flags(const char *line) {
+  int apply_flags(const char *line, std::bitset<flag::FLAG_SIZE> &target) {
     int ret = 0;
     while (*line != '\0') {
       switch (*line) {
         case '0':
-          config::sunshine.flags[config::flag::PIN_STDIN].flip();
+          target[flag::PIN_STDIN].flip();
           break;
         case '1':
-          config::sunshine.flags[config::flag::FRESH_STATE].flip();
+          target[flag::FRESH_STATE].flip();
           break;
         case '2':
-          config::sunshine.flags[config::flag::FORCE_VIDEO_HEADER_REPLACE].flip();
+          target[flag::FORCE_VIDEO_HEADER_REPLACE].flip();
           break;
         case 'p':
-          config::sunshine.flags[config::flag::UPNP].flip();
+          target[flag::UPNP].flip();
           break;
         default:
           BOOST_LOG(warning) << "config: Unrecognized flag: ["sv << *line << ']' << std::endl;
@@ -1935,7 +1947,7 @@ namespace config {
     string_f(vars, "output_name", video.output_name);
 
     const auto virtual_display_mode_it = vars.find("virtual_display_mode");
-    const bool virtual_display_mode_specified =
+    [[maybe_unused]] const bool virtual_display_mode_specified =
       virtual_display_mode_it != vars.end() && !virtual_display_mode_it->second.empty();
     generic_f(vars, "virtual_display_mode", video.virtual_display_mode, virtual_display_mode_from_view);
 #ifdef _WIN32
@@ -1957,6 +1969,7 @@ namespace config {
     }
 #endif
     generic_f(vars, "virtual_display_layout", video.virtual_display_layout, virtual_display_layout_from_view);
+    bool_f(vars, "virtual_display_keep_while_paused", video.virtual_display_keep_while_paused);
     int_between_f(vars, "virtual_display_max_clients", video.virtual_display_max_clients, {1, 8});
     bool_f(vars, "remote_monitor_mute_audio", video.remote_monitor_mute_audio);
     bool_f(vars, "remote_monitor_disconnect_on_stream_end", video.remote_monitor_disconnect_on_stream_end);
@@ -2217,7 +2230,7 @@ namespace config {
     }
 #endif
 
-    int_between_f(vars, "fec_percentage", stream.fec_percentage, {1, 255});
+    int_between_f(vars, "fec_percentage", stream.fec_percentage, {0, 255});
     int_between_f(vars, "pacing_max_bitrate_kbps", stream.pacing_max_bitrate_kbps, {0, 10000000});
     int_between_f(vars, "packetsize", stream.packetsize, {0, PACKETSIZE_MAX});
     vars.erase("pyrowave_send_rate_mbps");
@@ -2285,6 +2298,7 @@ namespace config {
     bool_f(vars, "enable_input_only_mode", input.enable_input_only_mode);
 
     bool_f(vars, "system_tray", sunshine.system_tray);
+    bool_f(vars, "lid_close_ends_streams", sunshine.lid_close_ends_streams);
     bool_f(vars, "hide_tray_controls", sunshine.hide_tray_controls);
     bool_f(vars, "enable_pairing", sunshine.enable_pairing);
     bool_f(vars, "enable_discovery", sunshine.enable_discovery);
@@ -2370,9 +2384,10 @@ namespace config {
     config::apply_playnite(vars);
 #endif
 
+    sunshine.flags ^= command_line_flag_toggles;
     auto it = vars.find("flags"s);
     if (it != std::end(vars)) {
-      apply_flags(it->second.c_str());
+      apply_flags(it->second.c_str(), sunshine.flags);
 
       vars.erase(it);
     }
@@ -2462,6 +2477,7 @@ namespace config {
   }
 
   int parse(int argc, char *argv[]) {
+    std::bitset<flag::FLAG_SIZE> cli_flag_toggles;
     std::unordered_map<std::string, std::string> cmd_vars;
 #ifdef _WIN32
     bool shortcut_launch = false;
@@ -2490,7 +2506,7 @@ namespace config {
 
           break;
         }
-        if (apply_flags(line + 1)) {
+        if (apply_flags(line + 1, cli_flag_toggles)) {
           logging::print_help(*argv);
           return -1;
         }
@@ -2536,6 +2552,7 @@ namespace config {
       auto vars = parse_config(file_handler::read_file(sunshine.config_file.c_str()));
 
       command_line_overrides = cmd_vars;
+      command_line_flag_toggles = cli_flag_toggles;
 
       merge_config_overrides(vars, cmd_vars);
       update_base_adapter_config_snapshot(vars);
@@ -2630,6 +2647,7 @@ namespace config {
     std::shared_mutex g_apply_gate;  // writers=apply; readers=session start/resume
     std::shared_mutex g_output_override_mutex;
     std::optional<std::string> g_runtime_output_name_override;
+    std::optional<std::string> g_exclusive_private_capture;
     std::uint64_t g_next_runtime_output_override_lease {0};
     std::uint64_t g_runtime_output_override_lease {0};
 #ifdef _WIN32
@@ -3075,17 +3093,19 @@ namespace config {
     }
 #endif
 
-    std::uint64_t set_runtime_output_name_override_impl(std::optional<std::string> output_name) {
+    std::uint64_t set_runtime_output_name_override_impl(std::optional<std::string> output_name, std::optional<std::string> exclusive_private_capture = std::nullopt, bool replace_private_only = false) {
 #ifdef _WIN32
       bool should_schedule_deferred_reapply = false;
 #endif
       std::uint64_t lease = 0;
 
       std::unique_lock<std::shared_mutex> lock(g_output_override_mutex);
+      if (replace_private_only && !g_exclusive_private_capture) return 0;
       // Increment for every publication or clear. A recovery rollback can
       // therefore clear only the exact override it published, even if a
       // newer session selects the same device id.
       lease = ++g_next_runtime_output_override_lease;
+      g_exclusive_private_capture = std::move(exclusive_private_capture);
       if (!output_name) {
         g_runtime_output_name_override.reset();
         g_runtime_output_override_lease = 0;
@@ -3245,8 +3265,8 @@ namespace config {
     (void) set_runtime_output_name_override_impl(std::move(output_name));
   }
 
-  runtime_output_override_lease_t set_runtime_output_name_override_with_lease(std::string output_name) {
-    return set_runtime_output_name_override_impl(std::move(output_name));
+  runtime_output_override_lease_t set_runtime_output_name_override_with_lease(std::string output_name, std::optional<std::string> exclusive_private_capture) {
+    return set_runtime_output_name_override_impl(std::move(output_name), std::move(exclusive_private_capture));
   }
 
   bool clear_runtime_output_name_override_if_lease(runtime_output_override_lease_t lease) {
@@ -3257,6 +3277,7 @@ namespace config {
     std::unique_lock<std::shared_mutex> lock(g_output_override_mutex);
     bool cleared = false;
     if (g_runtime_output_override_lease == lease) {
+      g_exclusive_private_capture.reset();
       g_runtime_output_name_override.reset();
       g_runtime_output_override_lease = 0;
       cleared = true;
@@ -3298,6 +3319,15 @@ namespace config {
     }
   }
 #endif
+
+  runtime_output_override_lease_t replace_retained_private_capture(std::optional<std::string> physical_output) {
+    return set_runtime_output_name_override_impl(std::move(physical_output), std::nullopt, true);
+  }
+
+  std::optional<std::string> exclusive_private_capture_output() {
+    std::shared_lock<std::shared_mutex> lock(g_output_override_mutex);
+    return g_exclusive_private_capture;
+  }
 
   std::optional<std::string> runtime_output_name_override() {
     std::shared_lock<std::shared_mutex> lock(g_output_override_mutex);

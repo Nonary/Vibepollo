@@ -271,6 +271,83 @@ printf 'DualSense installation failures cannot report installer success.\n'
 )
 printf 'Retired running kernels require a reboot, not mismatched header installation.\n'
 
+# An existing Hyprland KMS policy requires its UWSM session, not Plasma/KWin.
+(
+  machine_config="$workdir/machine.conf"
+  installed=''
+  fixture_owner='0:0'
+  getent() { [[ "$*" == 'passwd fixture' ]] && printf 'fixture:x:1000:1000::%s:/bin/bash\n' "$workdir"; }
+  # Simulate the system file owner while checking the fixture's actual mode.
+  stat() { printf '%s:%s\n' "$fixture_owner" "$(command stat -c '%a' -- "${!#}")"; }
+  pacman() { [[ "$1" == -Qq && " $installed " == *" $2 "* ]]; }
+  printf 'desktop_user=fixture\ndesktop_backend=hyprland-kms\n' > "$machine_config"
+  chmod 600 "$machine_config"
+  installed='hyprland uwsm sddm' check_failures=0
+  check_desktop "$machine_config" > "$workdir/desktop" 2>&1
+  ((check_failures == 0))
+  grep -F 'Hyprland and UWSM are installed' "$workdir/desktop"
+  if grep -F 'KDE Plasma' "$workdir/desktop"; then exit 1; fi
+  reboot_required=1
+  print_summary "$machine_config" > "$workdir/summary"
+  grep -F '1. Reboot' "$workdir/summary"
+  grep -F "2. In SDDM, select 'Hyprland (uwsm-managed)' and log in" "$workdir/summary"
+  grep -F '3. Open https://localhost:47990' "$workdir/summary"
+  if grep -Eq 'KDE Plasma|greeter|login screen' "$workdir/summary"; then exit 1; fi
+  for installed in 'sddm' 'hyprland sddm' 'uwsm sddm'; do
+    check_failures=0
+    check_desktop "$machine_config" > "$workdir/desktop" 2>&1
+    ((check_failures == 1))
+    grep -F 'desktop_backend=hyprland-kms requires Hyprland and UWSM' "$workdir/desktop"
+  done
+  installed='hyprland uwsm' check_failures=0
+  check_desktop "$machine_config" > "$workdir/desktop" 2>&1
+  ((check_failures == 0))
+  grep -F 'sddm is not installed' "$workdir/desktop"
+  ln -s "$machine_config" "$workdir/policy-link"
+  if configured_desktop_backend "$workdir/policy-link"; then exit 1; fi
+  # An omitted backend and an explicit KWin selection use the same checks.
+  for policy in 'desktop_user=fixture\n' 'desktop_user=fixture\ndesktop_backend=kwin\n'; do
+    printf "$policy" > "$machine_config"
+    installed='hyprland uwsm sddm' check_failures=0
+    check_desktop "$machine_config" > "$workdir/desktop" 2>&1 || true
+    grep -F 'KDE Plasma is not installed' "$workdir/desktop"
+    reboot_required=0
+    print_summary "$machine_config" > "$workdir/summary"
+    grep -F '1. Log in to the configured KDE Plasma (Wayland) desktop' "$workdir/summary"
+    grep -F '2. Open https://localhost:47990' "$workdir/summary"
+  done
+  for invalid in 'desktop_backend=kwin' 'desktop_backend=hyprland-kms' 'desktop_user=extra' 'unknown=1'; do
+    printf 'desktop_user=fixture\ndesktop_backend=hyprland-kms\n%s\n' "$invalid" > "$machine_config"
+    check_failures=0
+    check_desktop "$machine_config" > "$workdir/desktop" 2>&1
+    ((check_failures == 1))
+    grep -F 'Invalid machine policy' "$workdir/desktop"
+  done
+  printf 'desktop_user=fixture\ndesktop_backend=hyprland-kms\n' > "$machine_config"
+  printf 'desktop_user=missing\ndesktop_backend=hyprland-kms\n' > "$workdir/missing-user.conf"
+  chmod 600 "$workdir/missing-user.conf"
+  if configured_desktop_backend "$workdir/missing-user.conf"; then exit 1; fi
+  chmod 644 "$machine_config"
+  if configured_desktop_backend "$machine_config"; then exit 1; fi
+  chmod 600 "$machine_config"
+  fixture_owner=1000:1000
+  if configured_desktop_backend "$machine_config"; then exit 1; fi
+  installed='hyprland uwsm sddm' check_failures=0
+  check_desktop "$workdir/absent.conf" > "$workdir/desktop" 2>&1 || true
+  grep -F 'KDE Plasma is not installed' "$workdir/desktop"
+)
+printf 'An existing Hyprland KMS policy checks Hyprland/UWSM instead of Plasma.\n'
+
+# Pacman prints the package hook's instructions before the installer summary.
+(
+  source "$repo/packaging/linux/Arch/vibepollo.install"
+  do_print_next_steps > "$workdir/package-steps"
+  grep -F '2. Log in as the configured desktop user' "$workdir/package-steps"
+  grep -F "'Hyprland (uwsm-managed)' in SDDM" "$workdir/package-steps"
+  grep -F '3. Open https://localhost:47990' "$workdir/package-steps"
+  if grep -F 'Pairing works at the login screen' "$workdir/package-steps"; then exit 1; fi
+)
+
 # First install must request a reboot even if driver status later reports loaded.
 (
   pacman() { [[ "$*" == '-Q vibepollo' ]] && return "$package_status"; }

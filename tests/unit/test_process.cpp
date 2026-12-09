@@ -12,11 +12,20 @@
 #include <algorithm>
 #include <filesystem>
 #include <map>
+#include <nlohmann/json.hpp>
 
 namespace {
   using proc::catalog::alias_state_t;
   using proc::catalog::app_identity_t;
   using proc::display_policy::app_override_e;
+
+  TEST(ProcessCatalog, RequiresAnAppsArrayAndAcceptsAnEmptyList) {
+    for (const char *invalid : {"null", "[]", "{}", R"({"apps":null})", R"({"apps":{}})", R"({"apps":"desktop"})"}) {
+      EXPECT_FALSE(proc::catalog::has_apps_array(nlohmann::json::parse(invalid))) << invalid;
+    }
+    EXPECT_TRUE(proc::catalog::has_apps_array(nlohmann::json::parse(R"({"apps":[]})")));
+    EXPECT_TRUE(proc::catalog::has_apps_array(nlohmann::json::parse(R"({"apps":[{"name":"Desktop"}]})")));
+  }
 
   TEST(ProcessDisplayPolicy, GlobalVirtualModeIsInheritedWithoutAppOverride) {
     EXPECT_TRUE(proc::display_policy::resolve_virtual_display_request(true, app_override_e::inherit));

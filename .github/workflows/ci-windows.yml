@@ -15,6 +15,18 @@ on:
       release_version:
         required: true
         type: string
+      release_channel:
+        required: false
+        type: string
+        default: ''
+      stable_anchor_tag:
+        required: false
+        type: string
+        default: ''
+      stable_anchor_commit:
+        required: false
+        type: string
+        default: ''
       release_tag:
         required: false
         type: string
@@ -25,6 +37,11 @@ on:
         default: ''
       daily_unsigned:
         description: Enforce unsigned daily driver safety and execute mandatory tests
+        required: false
+        type: boolean
+        default: false
+      daily_validation_only:
+        description: Create a local-only numeric tag for a nonpublishing daily validation build
         required: false
         type: boolean
         default: false
@@ -180,8 +197,8 @@ jobs:
             echo "::error::Source CI run ${SOURCE_RUN_ID} built ${source_sha}, not release commit ${RELEASE_COMMIT}."
             exit 1
           fi
-          if [[ "${source_event}" != "push" ]]; then
-            echo "::error::Source run must be a push run of .github/workflows/ci.yml (optionally @ref); got ${source_event} / ${source_path}."
+          if [[ "${source_event}" != "push" && "${source_event}" != "workflow_dispatch" ]]; then
+            echo "::error::Source run must be a push or workflow_dispatch run of .github/workflows/ci.yml (optionally @ref); got ${source_event} / ${source_path}."
             exit 1
           fi
           if [[ "${source_path}" != ".github/workflows/ci.yml" && "${source_path}" != ".github/workflows/ci.yml@"* ]]; then
@@ -346,6 +363,37 @@ jobs:
           fetch-depth: ${{ inputs.daily_unsigned && '0' || '1' }}
           fetch-tags: ${{ inputs.daily_unsigned }}
           submodules: recursive
+
+      - name: Create local-only validation tag
+        if: inputs.daily_validation_only
+        shell: pwsh
+        env:
+          DAILY_UNSIGNED_INPUT: ${{ inputs.daily_unsigned }}
+          CHANNEL_INPUT: ${{ inputs.release_channel }}
+          TAG_INPUT: ${{ inputs.release_tag }}
+          VERSION_INPUT: ${{ inputs.release_version }}
+          SOURCE_INPUT: ${{ inputs.release_commit }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:DAILY_UNSIGNED_INPUT -ne 'true' -or $env:CHANNEL_INPUT -ne 'nightly' -or
+              $env:TAG_INPUT -cne $env:VERSION_INPUT -or $env:TAG_INPUT -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+$' -or
+              $env:SOURCE_INPUT -cnotmatch '^[0-9a-f]{40}$') {
+            throw 'A local validation tag requires an unsigned nightly with an exact numeric version and source.'
+          }
+          $head = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $head -cne $env:SOURCE_INPUT) { throw 'Validation source does not match the checkout.' }
+          git show-ref --verify --quiet "refs/tags/$env:TAG_INPUT"
+          if ($LASTEXITCODE -eq 0) {
+            $kind = (git cat-file -t "refs/tags/$env:TAG_INPUT").Trim()
+            $target = (git rev-parse "refs/tags/$($env:TAG_INPUT)^{commit}").Trim()
+            if ($kind -ne 'tag' -or $target -cne $head) { throw 'Existing validation tag is not an exact annotated reservation.' }
+            $message = (git for-each-ref --format='%(contents)' "refs/tags/$env:TAG_INPUT" | Out-String).Replace("`r`n", "`n").Trim()
+            if ($message -cne "Vibepollo release channel: nightly`nSource branch: canary" -and $message -cne 'Local-only nightly validation') { throw 'Existing validation tag does not identify the nightly channel and source.' }
+          } else {
+            git -c user.name='Validation Only' -c user.email='validation@example.invalid' tag -a $env:TAG_INPUT -m 'Local-only nightly validation'
+            if ($LASTEXITCODE -ne 0) { throw 'Unable to create local validation tag.' }
+          }
+          Write-Host 'Created or verified a local-only tag; validation artifacts cannot be published by this run.'
 
       - name: Enforce unsigned daily build policy
         if: inputs.daily_unsigned
@@ -627,7 +675,7 @@ jobs:
           .\scripts\download_truehdr_runtime_release.ps1 @args
           "SUNSHINE_TRUEHDR_RUNTIME_DIR=$env:TRUEHDR_RUNTIME_ROOT" >> $env:GITHUB_ENV
 
-      - name: Self-sign only the daily gamepad catalog and setup tool
+      - name: Self-sign the daily UMDF gamepad with the pinned identity
         if: inputs.daily_unsigned
         shell: pwsh
         env:
@@ -658,6 +706,9 @@ jobs:
           COMMIT: ${{ inputs.release_commit }}
           REQUIRE_TRUEHDR_RUNTIME: ${{ inputs.require_truehdr_runtime }}
           DAILY_UNSIGNED: ${{ inputs.daily_unsigned }}
+          BUILD_CHANNEL: ${{ inputs.daily_unsigned && 'nightly' || inputs.release_channel }}
+          STABLE_ANCHOR_TAG: ${{ inputs.stable_anchor_tag }}
+          STABLE_ANCHOR_COMMIT: ${{ inputs.stable_anchor_commit }}
         run: |
           echo "Using BUILD_VERSION=${BUILD_VERSION}"
 
@@ -738,7 +789,6 @@ jobs:
           echo "::remove-matcher owner=gcc::"
 
       - name: Test native AMF lifecycle behavior
-        if: inputs.build_tests
         shell: msys2 {0}
         run: |
           set -euo pipefail
@@ -982,7 +1032,7 @@ jobs:
             throw "Administrative extraction of unsigned MSI failed with exit code $($process.ExitCode)."
           }
           $vulkanInstaller = Join-Path $extractRoot 'Apollo\drivers\sunshine\install.ps1'
-          & powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $vulkanInstaller -RegisterVulkanLayerOnly -ValidateOnly
+          & powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $vulkanInstaller -ValidateVulkanLayerOnly
           if ($LASTEXITCODE -ne 0) {
             throw "Unsigned MSI Vulkan layer payload validation failed with exit code $LASTEXITCODE."
           }
@@ -1007,6 +1057,10 @@ jobs:
             'release-lock.json',
             'tools/VibeshineVhfGamepadDeviceSetup.exe'
           )
+          $vhfMetadata = Get-Content -LiteralPath (Join-Path $packageDir 'manifest.json') -Raw | ConvertFrom-Json
+          if ($null -ne $vhfMetadata.PSObject.Properties['features'] -and $vhfMetadata.features.mouse_mapper -eq 1) {
+            $expected = @($expected + @('mouse_mapper/VibeshineVhfMouseMapper.cat', 'mouse_mapper/VibeshineVhfMouseMapper.inf', 'mouse_mapper/VibeshineVhfMouseMapper.sys') | Sort-Object)
+          }
           if ($env:DAILY_UNSIGNED -eq 'true') { $expected = @(($expected + 'driver/VibeshineVhfGamepad.cer') | Sort-Object) }
           $actual = @(Get-ChildItem -LiteralPath $packageDir -Recurse -File | ForEach-Object {
             $_.FullName.Substring($packageDir.Length).TrimStart('\', '/').Replace('\', '/')
@@ -1070,6 +1124,9 @@ jobs:
             if ((Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash -cne (Get-FileHash -LiteralPath $packaged -Algorithm SHA256).Hash) {
               throw "Packaged $driver installer is not the policy-tested source script."
             }
+          }
+          foreach ($scriptName in @('driver-inventory.ps1', 'install-bundled-drivers.ps1')) {
+            if ((Get-FileHash (Join-Path $PWD "src_assets/windows/drivers/$scriptName")).Hash -cne (Get-FileHash (Join-Path $extractRoot "Apollo/drivers/$scriptName")).Hash) { throw "Packaged shared driver script differs from tested source: $scriptName" }
           }
           & powershell.exe -NoProfile -NonInteractive -File packaging/windows/test_gamepad_published_package.ps1 -FixtureRoot $gamepadRoot -RepositoryRoot $PWD
           if ($LASTEXITCODE -ne 0) { throw 'Actual daily MSI gamepad package validation failed.' }
@@ -1639,7 +1696,7 @@ jobs:
           $virtualDisplayInf = Join-Path $virtualDisplayRoot 'SunshineVirtualDisplayDriver.inf'
           $virtualDisplayDll = Join-Path $virtualDisplayRoot 'SunshineVirtualDisplayDriver.dll'
           $vulkanInstaller = Join-Path $virtualDisplayRoot 'install.ps1'
-          & powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $vulkanInstaller -RegisterVulkanLayerOnly -ValidateOnly
+          & powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $vulkanInstaller -ValidateVulkanLayerOnly
           if ($LASTEXITCODE -ne 0) {
             $failures.Add("Signed MSI Vulkan layer payload validation failed with exit code $LASTEXITCODE.")
           }
@@ -1765,6 +1822,11 @@ jobs:
               'release-lock.json',
               'tools\VibeshineVhfGamepadDeviceSetup.exe'
             )
+            $vhfManifest = Get-Content -LiteralPath $vhfManifestPath -Raw | ConvertFrom-Json
+            $vhfHasMapper = $null -ne $vhfManifest.PSObject.Properties['features'] -and $vhfManifest.features.mouse_mapper -eq 1
+            if ($vhfHasMapper) {
+              $vhfRequired += @('mouse_mapper\VibeshineVhfMouseMapper.inf', 'mouse_mapper\VibeshineVhfMouseMapper.sys', 'mouse_mapper\VibeshineVhfMouseMapper.cat')
+            }
             foreach ($relative in $vhfRequired) {
               $path = Join-Path $vhfPackageDir $relative
               if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or (Get-Item -LiteralPath $path).Length -le 0) {
@@ -1794,6 +1856,17 @@ jobs:
                     $vhfManifest.signing.channel -cne 'msi-request-signing') {
                   throw 'manifest metadata does not match the pinned producer release'
                 }
+                if ($vhfHasMapper) {
+                  $vhfManifestPayload = @($vhfManifestPayload + @('mouse_mapper/VibeshineVhfMouseMapper.cat', 'mouse_mapper/VibeshineVhfMouseMapper.inf', 'mouse_mapper/VibeshineVhfMouseMapper.sys') | Sort-Object)
+                  if ($vhfManifest.mouse_mapper.transport_version -ne 1 -or $vhfManifest.mouse_mapper.kernel_signing -notin @('unsigned-producer', 'windows-kernel-policy')) { throw 'Unsupported mapper transport/signing metadata.' }
+                  # Upstream unsigned publication does not establish kernel
+                  # trust. The final production MSI still must qualify /kp.
+                  $mapperSignTool = Resolve-SignTool
+                  foreach ($mapperMember in @('mouse_mapper/VibeshineVhfMouseMapper.inf', 'mouse_mapper/VibeshineVhfMouseMapper.sys')) {
+                    & $mapperSignTool verify '/v' '/kp' '/c' (Join-Path $vhfPackageDir 'mouse_mapper/VibeshineVhfMouseMapper.cat') (Join-Path $vhfPackageDir $mapperMember)
+                    if ($LASTEXITCODE -ne 0) { throw "Final MSI mapper kernel policy/catalog membership failed: $mapperMember; an unsigned producer release is not kernel installation approval." }
+                  }
+                }
                 $manifestPaths = @($vhfManifest.files | ForEach-Object { [string] $_.path } | Sort-Object)
                 if (($manifestPaths -join "`n") -cne ($vhfManifestPayload -join "`n")) {
                   throw 'manifest payload list is not exact'
@@ -1807,6 +1880,7 @@ jobs:
                   'driver/VibeshineVhfGamepad.dll',
                   'tools/VibeshineVhfGamepadDeviceSetup.exe'
                 )
+                if ($vhfHasMapper) { $vhfUnsignedProducer = @($vhfUnsignedProducer + @('mouse_mapper/VibeshineVhfMouseMapper.cat', 'mouse_mapper/VibeshineVhfMouseMapper.sys') | Sort-Object) }
                 if ((@($vhfManifest.signing.signed_downstream) -join "`n") -cne ($vhfDownstreamSigned -join "`n") -or
                     (@($vhfManifest.signing.unsigned_payloads) -join "`n") -cne ($vhfUnsignedProducer -join "`n") -or
                     $vhfManifest.signing.catalog_membership.basis -cne 'fresh-inf2cat' -or

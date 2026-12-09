@@ -119,6 +119,16 @@ else()
         set_target_properties(vibepollo_touch_map PROPERTIES OUTPUT_NAME "vibepollo-touch-map")
         target_include_directories(vibepollo_touch_map PRIVATE ${GIO_INCLUDE_DIRS})
         target_link_libraries(vibepollo_touch_map PRIVATE ${GIO_LIBRARIES})
+        if(KWIN_FOUND)
+            find_package(KF6Screen QUIET)
+            if(TARGET KF6::Screen)
+                add_library(vibepollo_kwin_output_identity MODULE
+                        "${CMAKE_SOURCE_DIR}/src/platform/linux/kwin_output_identity.cpp")
+                set_target_properties(vibepollo_kwin_output_identity PROPERTIES PREFIX "" OUTPUT_NAME "kwin-output-identity")
+                target_link_libraries(vibepollo_kwin_output_identity PRIVATE KF6::Screen)
+                install(TARGETS vibepollo_kwin_output_identity LIBRARY DESTINATION "/usr/lib/vibepollo")
+            endif()
+        endif()
         add_executable(vibepollo_display_power
                 "${CMAKE_SOURCE_DIR}/packaging/linux/vibepollo-display-power.c")
         set_target_properties(vibepollo_display_power PROPERTIES OUTPUT_NAME "vibepollo-display-power")
@@ -214,6 +224,9 @@ else()
         option(VIBESHINE_ARCH_KWIN_BRIDGE_REFRESH
                 "Validate and activate the KWin bridge after Arch package transactions" OFF)
         if(VIBESHINE_ARCH_KWIN_BRIDGE_REFRESH)
+            if(NOT TARGET vibepollo_kwin_output_identity)
+                message(FATAL_ERROR "The Arch host package requires KWin capture and libKScreen for managed SDR recovery")
+            endif()
             if(NOT VIBESHINE_KWIN_GPU_LIBRARY_INSTALL_DIR STREQUAL "/usr/lib/vibepollo/kwin-bridge")
                 message(FATAL_ERROR "The Arch KWin bridge must install to its inactive package directory")
             endif()
@@ -506,20 +519,43 @@ endif()
 set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
 set(CPACK_RPM_PACKAGE_AUTOREQ ON)
 
-# Application and status icons use the application ID for every package type.
-install(FILES "${CMAKE_SOURCE_DIR}/apollo.svg"
-        DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/scalable/apps"
-        RENAME "${PROJECT_FQDN}.svg")
-
-if(${SUNSHINE_TRAY} STREQUAL 1)
+# application icon
+if(NOT ${SUNSHINE_BUILD_FLATPAK})
     install(FILES "${CMAKE_SOURCE_DIR}/apollo.svg"
-            DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/scalable/status"
-            RENAME "${PROJECT_FQDN}-tray.svg")
-    foreach(state playing pausing locked)
-        install(FILES "${SUNSHINE_SOURCE_ASSETS_DIR}/common/assets/web/public/images/apollo-${state}.svg"
+            DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/scalable/apps")
+else()
+    install(FILES "${CMAKE_SOURCE_DIR}/apollo.svg"
+            DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/scalable/apps"
+            RENAME "${PROJECT_FQDN}.svg")
+endif()
+
+# tray icon
+if(${SUNSHINE_TRAY} STREQUAL 1)
+    if(NOT ${SUNSHINE_BUILD_FLATPAK})
+        install(FILES "${CMAKE_SOURCE_DIR}/apollo.svg"
                 DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/scalable/status"
-                RENAME "${PROJECT_FQDN}-${state}.svg")
-    endforeach()
+                RENAME "apollo-tray.svg")
+        install(FILES "${SUNSHINE_SOURCE_ASSETS_DIR}/common/assets/web/public/images/apollo-playing.svg"
+                DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/scalable/status")
+        install(FILES "${SUNSHINE_SOURCE_ASSETS_DIR}/common/assets/web/public/images/apollo-pausing.svg"
+                DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/scalable/status")
+        install(FILES "${SUNSHINE_SOURCE_ASSETS_DIR}/common/assets/web/public/images/apollo-locked.svg"
+                DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/scalable/status")
+    else()
+        # flatpak icons must be prefixed with the app id or they will not be included in the flatpak
+        install(FILES "${CMAKE_SOURCE_DIR}/apollo.svg"
+                DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/scalable/status"
+                RENAME "${PROJECT_FQDN}-tray.svg")
+        install(FILES "${SUNSHINE_SOURCE_ASSETS_DIR}/common/assets/web/public/images/apollo-playing.svg"
+                DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/scalable/status"
+                RENAME "${PROJECT_FQDN}-playing.svg")
+        install(FILES "${SUNSHINE_SOURCE_ASSETS_DIR}/common/assets/web/public/images/apollo-pausing.svg"
+                DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/scalable/status"
+                RENAME "${PROJECT_FQDN}-pausing.svg")
+        install(FILES "${SUNSHINE_SOURCE_ASSETS_DIR}/common/assets/web/public/images/apollo-locked.svg"
+                DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/scalable/status"
+                RENAME "${PROJECT_FQDN}-locked.svg")
+    endif()
 
     set(CPACK_DEBIAN_PACKAGE_DEPENDS "\
                     ${CPACK_DEBIAN_PACKAGE_DEPENDS}, \

@@ -101,6 +101,22 @@ class BridgeRefreshTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "allocator interface is unsupported"):
                 HELPER["verify_native_abi"](self.kwin, self.header, self.libdir, None)
 
+    def test_renderer_signature_is_checked_after_allocator_rename(self):
+        commands = []
+        with patch.dict(HELPER, exports=lambda *_: {HELPER["RENDER_HOOK"]},
+                        command=lambda args, *_: commands.append(args) or ""):
+            HELPER["verify_native_abi"](self.kwin, self.header, self.libdir, None)
+        self.assertEqual(len(commands), 2)
+        self.assertIn("-fsyntax-only", commands[-1])
+        self.assertIn(str(self.header), commands[-1])
+
+    def test_legacy_and_modern_signals_are_ambiguous(self):
+        for modern in (HELPER["NATIVE_ALLOCATOR"], HELPER["RENDER_HOOK"]):
+            with self.subTest(modern=modern), \
+                    patch.dict(HELPER, exports=lambda *_: {HELPER["LEGACY_ALLOCATOR"], modern}):
+                with self.assertRaisesRegex(ValueError, "both legacy and modern"):
+                    HELPER["verify_native_abi"](self.kwin, self.header, self.libdir, None)
+
     def test_package_wires_transaction_paths_and_dropin_precedence(self):
         pre = (ARCH / f"00-{PRODUCT}-kwin-bridge-deactivate.hook").read_text()
         post = (ARCH / f"95-{PRODUCT}-kwin-bridge.hook").read_text()

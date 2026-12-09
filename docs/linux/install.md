@@ -5,19 +5,19 @@ and it is developed and tested on **CachyOS with KDE Plasma 6 on Wayland**. Othe
 distributions should work but get less testing. There is no AppImage, Flatpak, Debian, Fedora, or
 Docker build in this beta.
 
-An explicit, experimental [Hyprland physical-display subset](hyprland.md) is available through
-the manual native-package path. It requires UWSM and does not provide private outputs, HDR
-or Steam/Xwayland application launching.
+For an experimental [Hyprland physical-display host](hyprland.md), install the native package
+manually and select the UWSM-managed session. The installer script supports subsequent upgrades
+when the machine policy selects `hyprland-kms`. Streaming requires an enabled physical SDR output.
 
 ## Requirements
 
 | Requirement | Detail |
 | --- | --- |
 | Distribution | Arch Linux or CachyOS, x86_64. Vibepollo is tuned for CachyOS. |
-| Desktop | KDE Plasma 6 on **Wayland**, started by **SDDM** or **Plasma Login Manager**. GNOME, other compositors, X11 sessions, and remote logins are not streamed. |
+| Desktop | KDE Plasma 6 on **Wayland**, started by **SDDM** or **Plasma Login Manager**. The experimental Hyprland KMS policy supports a UWSM-managed Hyprland desktop. Other compositors, X11 sessions, and remote logins are not streamed. |
 | Kernel | Linux **6.16 or newer**, plus the headers for the kernel you boot (for example `linux-cachyos-headers`). The virtual-display driver is built with DKMS during installation. |
 | GPU | A GPU with a hardware **H.264** encoder. Testing has focused on NVIDIA and modern AMD GPUs; older cards may not work properly. NVIDIA uses NVENC through `nvidia-utils`; AMD needs `libva-mesa-driver`; Intel needs `intel-media-driver`. HEVC and AV1 are used when available. |
-| Pre-login streaming | NVIDIA only. AMD and Intel machines stream after you log in. |
+| Pre-login streaming | NVIDIA only, with Plasma Login Manager or [SDDM running KWin on Wayland](sddm.md). The SDDM greeter has its own display-server configuration. AMD and Intel machines stream after you log in. |
 | Accounts | One interactive desktop account. Machines with several accounts choose the streaming owner once (see [Choosing the streaming user](#choosing-the-streaming-user)). |
 | Secure Boot | Supported. The package signs its kernel module; on kernels that enforce module signatures you approve a one-time MOK enrollment at the next reboot. Do not disable Secure Boot. |
 
@@ -56,9 +56,10 @@ running kernel are required: installing headers for a newer kernel is not enough
 The script verifies the virtual-display module after package installation and
 builds it if necessary; a missing module or build failure stops installation.
 
-The KWin bridge routes managed virtual-display scanout allocations through GBM.
-On Arch and CachyOS, package hooks check the installed KWin interface and
-activate the package-built bridge for the next compositor launch. A running
+The KWin bridge allocates managed scanout buffers on a real render GPU through
+GBM. Software buffers use the virtual KMS device. On Arch and CachyOS, package
+hooks verify the renderer function the bridge calls against the installed KWin
+headers and library, then activate the bridge for the next compositor launch. A running
 compositor keeps the bridge it already loaded. After the first upgrade from
 an older bridge, sign out and back in once or reboot to load the new bridge.
 
@@ -66,6 +67,19 @@ KMS capture tries direct DMA-BUF import, then a GPU copy into an
 encoder-compatible buffer, then CPU upload for framebuffers with a known
 linear layout. The GPU copy remains available before you sign out and when
 the installed KWin interface cannot activate the bridge.
+
+For a normal exclusive stream, the host makes the reserved virtual output
+primary and keeps the physical displays lit while the client negotiates its
+encoder. It disables those displays only after the encoder produces a packet
+from a real frame on that connector at the requested mode. HDR requires PQ
+metadata and a high-bit-depth framebuffer. The host checks the connector again
+after the layout changes and restores the previous displays if that check fails.
+
+During an ordinary SDR desktop session, the host can recover through KWin's
+8-bit screencast. The session worker matches the published output to the leased
+DRM connector by name and EDID, verifies its mode and captures only that output.
+HDR and VRR keep their event-driven KMS path. The host logs the recovery path
+and waits for the same connector if it disappears.
 
 ### Legacy driver-source leftovers
 
@@ -146,9 +160,10 @@ there are four.
    if asked. A kernel that still holds an older driver, or a pending Secure Boot key
    enrollment, needs one reboot. On the Secure Boot path the firmware shows the blue MOK Manager
    screen: choose **Enroll MOK**, continue, and enter the password you typed during installation.
-2. **Pair Moonlight.** Open <https://localhost:47990> on the machine, create the Web UI username
-   and password, then enter the Moonlight PIN. The Web UI stays reachable at the login screen,
-   so you can pair from another device before logging in. Log in to Plasma (Wayland) for desktop streaming.
+2. **Log in and pair Moonlight.** Start the configured desktop session. Select Plasma (Wayland)
+   for KWin or 'Hyprland (uwsm-managed)' in SDDM for Hyprland KMS. Open <https://localhost:47990>
+   on the machine, create the Web UI login, then enter the Moonlight PIN. Pre-login pairing from
+   another device is available on supported NVIDIA hosts with Plasma Login Manager or [SDDM running KWin on Wayland](sddm.md).
 3. **Open the firewall** if one is enabled. The package ships definitions for both common firewalls:
 
    ```bash
@@ -176,26 +191,30 @@ sudo vibepollo configure USER
 sudo systemctl enable --now vibepollo-session-controller.service
 ```
 
-### Authorizing application commands
+### Application and preparation commands
 
-Custom application commands and per-app preparation commands require administrator approval.
-After reviewing the commands saved in `/var/lib/vibepollo/apps.json`, approve that snapshot:
+Commands you save in the Web UI run as soon as they are needed. No separate approval step is
+required.
 
-```bash
-sudo vibepollo authorize-commands
-```
+- **Normal commands** run as the streaming desktop user, in that user's desktop session, with
+  its display, audio and D-Bus.
+- **Commands with "Run elevated" turned on** run as root, as if you had run them with `sudo`.
+  They do not get the desktop's display or audio. `SUDO_USER`, `SUDO_UID` and `SUDO_GID` name
+  the streaming user, so a script can hand work back to that account, for example with
+  `runuser -u "$SUDO_USER" -- ...`.
 
-Run this again after adding or changing commands. Saving an application in the Web UI does
-not approve it. This command collects application launch, detached and preparation commands
-from `apps.json`; it does not authorize global preparation commands from `vibepollo.conf`.
-An unapproved command is rejected by the session broker and can exit with status 126.
+This applies to application launch, detached, preparation and global preparation commands.
+Anyone who can sign in to the Web UI can add a command that runs as root, so protect the
+Web UI credentials like an administrator password.
 
-Managed Steam and Lutris launches use fixed numeric-ID operations instead of approving
-arbitrary commands. The exact reserved helper syntax, such as
-`/usr/libexec/vibeshine/vibepollo-session-exec lutris 16`, selects that fixed operation even
-when entered manually. It does not approve other command strings or shell arguments.
-On a Linux machine-service host, run Lutris synchronization once after upgrading to refresh
-older managed entries. Other custom launch and preparation commands still require approval.
+Earlier releases required `sudo vibepollo authorize-commands` after every change. That step
+is gone. The command still exists but only prints a notice, and upgrading removes the old
+`/etc/vibepollo/session-commands` allowlist.
+
+Managed Steam and Lutris launches use fixed numeric-ID operations. The exact reserved helper
+syntax, such as `/usr/libexec/vibeshine/vibeshine-session-exec lutris 16`, selects that fixed
+operation even when entered manually. On a Linux machine-service host, run Lutris
+synchronization once after upgrading to refresh older managed entries.
 
 ## Verify
 

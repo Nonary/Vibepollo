@@ -2,7 +2,7 @@ param(
     [switch]$Uninstall,
     [switch]$ValidateOnly,
     [switch]$AllowUnsignedCatalogForValidation,
-    [switch]$RegisterVulkanLayerOnly,
+    [switch]$ValidateVulkanLayerOnly,
     [switch]$UnregisterVulkanLayerOnly,
     [ValidateSet(0, 1)]
     [int]$DailyUnsignedPolicy = 0,
@@ -140,6 +140,9 @@ function Get-DriverInstallSafetyInventory {
         [int]$TimeoutSeconds = 15
     )
 
+    if (Get-Command Get-SharedDriverInventory -ErrorAction SilentlyContinue) {
+        return Get-SharedDriverInventory -InfName $InfName -HardwareId $HardwareId
+    }
     $requestJson = ConvertTo-Json -InputObject ([pscustomobject]@{ InfName = $InfName; HardwareId = $HardwareId }) -Compress
     $requestBase64 = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($requestJson))
     $queryScript = @'
@@ -541,7 +544,9 @@ function Invoke-DriverProcess {
         [int]$TimeoutSeconds = 300
     )
 
+    if ('VibeshineDriverInventory' -as [type]) { [VibeshineDriverInventory]::Invalidate() }
     $process = Start-Process -FilePath $FilePath -ArgumentList (ConvertTo-ProcessArgumentString -ArgumentList $ArgumentList) -WorkingDirectory $scriptDir -PassThru -WindowStyle Hidden
+    try {
     if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
         try {
             $process.Kill()
@@ -555,6 +560,10 @@ function Invoke-DriverProcess {
     }
     if ($process.ExitCode -eq 3010) {
         $script:rebootRequired = $true
+    }
+    } finally {
+        if ('VibeshineDriverInventory' -as [type]) { [VibeshineDriverInventory]::Invalidate() }
+        $process.Dispose()
     }
 }
 
@@ -663,6 +672,7 @@ function Invoke-DriverHealthProcess {
         [int]$TimeoutSeconds = 120
     )
 
+    if ('VibeshineDriverInventory' -as [type]) { [VibeshineDriverInventory]::Invalidate() }
     $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
     $startInfo.FileName = $FilePath
     $startInfo.Arguments = ConvertTo-ProcessArgumentString -ArgumentList $ArgumentList
@@ -702,6 +712,7 @@ function Invoke-DriverHealthProcess {
             Output = (($output | ForEach-Object { [string]$_ }) -join "`n")
         }
     } finally {
+        if ('VibeshineDriverInventory' -as [type]) { [VibeshineDriverInventory]::Invalidate() }
         $process.Dispose()
     }
 }
@@ -789,44 +800,14 @@ function Open-LocalMachineRegistryKey {
         [Microsoft.Win32.RegistryView]$View,
 
         [Parameter(Mandatory = $true)]
-        [string]$SubKey,
-
-        [bool]$Writable = $false,
-        [bool]$Create = $false
+        [string]$SubKey
     )
 
     $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $View)
     try {
-        if ($Create) {
-            return $baseKey.CreateSubKey($SubKey, $Writable)
-        }
-
-        return $baseKey.OpenSubKey($SubKey, $Writable)
+        return $baseKey.OpenSubKey($SubKey, $true)
     } finally {
         $baseKey.Dispose()
-    }
-}
-
-function Register-VulkanLayer {
-    # Check both DLL/manifest pairs before removing any working registration.
-    Assert-VulkanLayerPackage
-    Unregister-VulkanLayer
-    foreach ($layer in $vulkanLayers) {
-        $jsonFullPath = (Resolve-Path -LiteralPath $layer.Manifest).Path
-        $key = Open-LocalMachineRegistryKey `
-            -View $layer.View `
-            -SubKey $vulkanImplicitLayersSubKey `
-            -Writable $true `
-            -Create $true
-        if (-not $key) {
-            throw "[SunshineVirtualDisplay] Unable to open HKLM:\$vulkanImplicitLayersSubKey in $($layer.View)."
-        }
-        try {
-            $key.SetValue($jsonFullPath, 0, [Microsoft.Win32.RegistryValueKind]::DWord)
-            Write-Host "[SunshineVirtualDisplay] Vulkan HDR implicit layer registered in $($layer.View): $jsonFullPath"
-        } finally {
-            $key.Dispose()
-        }
     }
 }
 
@@ -834,8 +815,7 @@ function Unregister-VulkanLayer {
     foreach ($view in @([Microsoft.Win32.RegistryView]::Registry64, [Microsoft.Win32.RegistryView]::Registry32)) {
         $key = Open-LocalMachineRegistryKey `
             -View $view `
-            -SubKey $vulkanImplicitLayersSubKey `
-            -Writable $true
+            -SubKey $vulkanImplicitLayersSubKey
         if (-not $key) {
             continue
         }
@@ -1155,6 +1135,10 @@ function Get-RetainedSunshineInventory {
         [ValidateSet('Health', 'Packages')][string]$Kind,
         [int]$TimeoutSeconds = 15
     )
+    if (Get-Command Get-SharedDriverInventory -ErrorAction SilentlyContinue) {
+        $inventory = Get-SharedDriverInventory -InfName 'SunshineVirtualDisplayDriver.inf' -HardwareId $hardwareId
+        return [pscustomobject]@{ Nodes=@($inventory.Devices); SignedDrivers=@($inventory.Devices); Packages=@($inventory.Packages) }
+    }
     # Retained-device checks run after the initial safety gate, including after
     # repair. Keep every CIM/DISM inventory behind the same bounded child edge.
     $request = [pscustomobject]@{ Kind = $Kind; HardwareId = $hardwareId }
@@ -1829,20 +1813,11 @@ function Install-SunshineVirtualDisplayDriver {
     Invoke-InstallerHealthCheck
 }
 
-if ($RegisterVulkanLayerOnly -and $UnregisterVulkanLayerOnly) {
-    throw '[SunshineVirtualDisplay] RegisterVulkanLayerOnly and UnregisterVulkanLayerOnly cannot be used together.'
-}
-
-if ($RegisterVulkanLayerOnly) {
+$sharedInventoryPath = Join-Path $PSScriptRoot '../driver-inventory.ps1'
+if (Test-Path -LiteralPath $sharedInventoryPath) { . $sharedInventoryPath }
+if ($ValidateVulkanLayerOnly) {
     Assert-VulkanLayerPackage
-    if ($ValidateOnly) {
-        Write-Host '[SunshineVirtualDisplay] Vulkan HDR layer package validated.'
-        exit 0
-    }
-
-    Assert-Administrator
-    Register-VulkanLayer
-    Write-Host '[SunshineVirtualDisplay] Vulkan HDR layer registration complete.'
+    Write-Host '[SunshineVirtualDisplay] Vulkan HDR layer package validated.'
     exit 0
 }
 
@@ -1912,7 +1887,6 @@ try {
     Undo-DisplayTrustProvisioning
     throw
 }
-Register-VulkanLayer
 
 Install-SunshineVirtualDisplayDriver
 Start-VirtualDisplayBrokerIfNeeded

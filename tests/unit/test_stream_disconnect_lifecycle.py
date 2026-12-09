@@ -58,7 +58,12 @@ def program(root, revision=None):
         steam = read("src/steam_controller_protocol.h")
         packet_types = "".join(f"#define {name} {value}\n" for name, value in
                                re.findall(r"#define (STEAM_\w+_PACKET_TYPE) (0x[0-9A-Fa-f]+)", steam)) + packet_types
+    process_header = read("src/process.h")
+    pause_gate = ("if (proc::proc.rtsp_pause == proc::rtsp_pause_e::ready" if "enum class rtsp_pause_e" in process_header
+                  else "if (!rtsp_pending && !webrtc_active)")
     snippets = {
+        "PAUSE_STATE": block(process_header, "enum class rtsp_pause_e") + ";" if "enum class rtsp_pause_e" in process_header else "",
+        "PAUSE_FIELD": "rtsp_pause_e rtsp_pause = rtsp_pause_e::ready;" if "enum class rtsp_pause_e" in process_header else "",
         "STATE": block(header, "enum class state_e : int") + ";",
         "REASON": block(stream, "enum class stop_reason_e") + ";" if "enum class stop_reason_e" in stream else "",
         "REASON_FIELD": "std::atomic<stop_reason_e> stop_reason {stop_reason_e::none};" if "enum class stop_reason_e" in stream else "",
@@ -68,7 +73,7 @@ def program(root, revision=None):
         "WIRE_ENCRYPTED": block(stream, "typedef struct control_encrypted_t") + " *control_encrypted_p;",
         "ENCODE": block(stream, "template<std::size_t max_payload_size>"),
         "PACKET_TYPES": packet_types,
-        "SEND_METHOD": block(stream, "int send(const std::string_view &payload, net::peer_t peer, bool haptics = false)"),
+        "SEND_METHOD": block(stream, "int send(const std::string_view &payload, net::peer_t peer, bool haptics = false"),
         "FLUSH_METHOD": block(stream, "void flush()"),
         "STOP": block(stream, "void stop(session_t &session)"),
         "GRACEFUL_STOP": block(stream, "void graceful_stop(session_t &session)"),
@@ -77,11 +82,13 @@ def program(root, revision=None):
         "STOPPING": block(stream, "if (session->state.load(std::memory_order_acquire) == session::state_e::STOPPING)"),
         "DISCONNECT": block(route, "for (auto &slot : to_cleanup)"),
         "NVHTTP_DISCONNECT": block(nvhttp, "bool disconnect_client(const std::string &uuid)"),
-        "RTSP_DECLARATION": next(line.strip() for line in rtsp_header.splitlines()
-                                 if "client_disconnect_result_t disconnect_client_sessions_with_result(" in line),
+        "RTSP_DECLARATION": re.search(
+            r"client_disconnect_result_t disconnect_client_sessions_with_result\([^;]+;",
+            rtsp_header,
+        ).group(),
         "RTSP_WITH_RESULT": block(rtsp, "client_disconnect_result_t disconnect_client_sessions_with_result("),
         "RTSP_WITHOUT_RESULT": block(rtsp, "bool disconnect_client_sessions("),
-        "PAUSE_GATE": block(stream, "if (!rtsp_pending && !webrtc_active)"),
+        "PAUSE_GATE": block(stream, pause_gate),
         "PAUSE_ADMISSION": pause,
     }
     template = pathlib.Path(__file__).with_suffix(".cpp.in").read_text()
@@ -97,6 +104,7 @@ def program(root, revision=None):
 
 CASES = (
     "devices_disconnect",
+    "devices_disconnect_multiple_monitors",
     "request_ownership",
     "graceful_delivery",
     "transport_failure",

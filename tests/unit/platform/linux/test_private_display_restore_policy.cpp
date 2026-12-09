@@ -7,6 +7,9 @@
 #include <limits>
 #include <map>
 #include <nlohmann/json.hpp>
+#include <src/input_geometry_policy.h>
+#include <src/platform/linux/private_display_encoded_frame.h>
+#include <src/platform/linux/private_display_input_geometry.h>
 #include <src/platform/linux/private_display_restore_policy.h>
 #include <src/platform/linux/private_display_handoff_policy.h>
 #include <src/platform/linux/private_display_snapshot_policy.h>
@@ -31,6 +34,20 @@ namespace {
     output["modes"] = {{{"id", "25"}, {"size", {{"width", 2560}, {"height", 1440}}}, {"refreshRate", 60.0}}};
     return output;
   }
+}
+
+TEST(LinuxPrivateDisplayRestorePolicy, RestoresWideGamutOnlyForSupportedManagedOutputs) {
+  auto saved = external_desktop();
+  saved["outputs"][1]["name"] = "Virtual-1";
+  saved["outputs"][1]["wcg"] = false;
+  auto current = saved;
+  current["outputs"][1]["wcg"] = true;
+  EXPECT_TRUE(policy::snapshot_matches(saved, current, true));
+  EXPECT_FALSE(policy::snapshot_matches(saved, current, true, {"Virtual-1"}));
+  current["outputs"][1]["wcg"] = false;
+  EXPECT_TRUE(policy::snapshot_matches(saved, current, true, {"Virtual-1"}));
+  current["outputs"][1].erase("wcg");
+  EXPECT_TRUE(policy::snapshot_matches(saved, current, true, {"Virtual-1"}));
 }
 
 TEST(LinuxPrivateDisplayRestorePolicy, SavesDesktopBeforeHotplugCanEnablePanelAndExtendMonitor) {
@@ -220,6 +237,49 @@ TEST(LinuxPrivateDisplayRestorePolicy, PublishedPhysicalOrRetainedPrivateGuardPr
     }));
     EXPECT_EQ(operations, (std::vector<std::string> {"permission", "capture guard", "permission",
                                                    "current guard active", "permission", "retire previous"}));
+  }
+}
+
+TEST(LinuxPrivateDisplayRestorePolicy, WorkingPeerCannotQualifyAClientWithNoCompletedFrame) {
+  struct output_t { bool owned_client; bool has_frame; bool managed_connector = false; };
+  const auto ready = [](output_t output) { return output.has_frame; };
+  EXPECT_FALSE(policy::capture_ready_for_composition(
+    std::vector<output_t> {{false, true}, {true, true}, {true, false}}, ready));
+  EXPECT_TRUE(policy::capture_ready_for_composition(
+    std::vector<output_t> {{false, false}, {true, true}, {true, true}}, ready));
+  EXPECT_TRUE(policy::capture_ready_for_composition(
+    std::vector<output_t> {{false, false}, {false, true}}, ready));
+}
+
+TEST(LinuxPrivateDisplayRestorePolicy, PreexistingNormalGameStillRequiresItsOwnManagedFrame) {
+  struct output_t { bool owned_client; bool managed_connector; bool has_frame; };
+  const auto ready = [](output_t output) { return output.has_frame; };
+  const output_t working_physical {false, false, true};
+  const output_t working_monitor {true, true, true};
+  const output_t missing_game {false, true, false};
+  EXPECT_FALSE(policy::capture_ready_for_composition(std::vector {working_physical, missing_game}, ready));
+  EXPECT_FALSE(policy::capture_ready_for_composition(std::vector {working_monitor, missing_game}, ready));
+  EXPECT_TRUE(policy::capture_ready_for_composition(
+    std::vector {working_monitor, output_t {false, true, true}}, ready));
+}
+
+TEST(LinuxPrivateDisplayRestorePolicy, RequiresAFrameBeforeRetirementAndAgainAfterModeset) {
+  for (bool before : {false, true}) {
+    for (bool after : {false, true}) {
+      std::vector<std::string> observations;
+      const auto result = policy::retire_after_frame(true,
+        [&] { observations.emplace_back("target frame"); return before; },
+        [] { return true; },
+        [&] { observations.emplace_back("retirement"); return true; },
+        [&] { observations.emplace_back("target rebound"); return after; });
+      if (!before) {
+        EXPECT_EQ(result, policy::retirement_e::no_frame);
+        EXPECT_EQ(observations, (std::vector<std::string> {"target frame"}));
+      } else {
+        EXPECT_EQ(result, after ? policy::retirement_e::verified : policy::retirement_e::capture_lost);
+        EXPECT_EQ(observations, (std::vector<std::string> {"target frame", "retirement", "target rebound"}));
+      }
+    }
   }
 }
 
@@ -1206,4 +1266,103 @@ TEST(LinuxPrivateDisplayHandoff, ImmediateSameGreeterRebindPreservesIntentForNex
     {true, "boot-a", "greeter", 8}, orphan_desktop(), handoff_identities));
   EXPECT_FALSE(handoff_policy::refresh_greeter_generation(record.dump(), "957:greeter",
     {true, "boot-a", "greeter", 8}, orphan_desktop(), std::map<std::string, std::string> {{"DP-1", "changed-monitor"}}));
+}
+
+namespace {
+  nlohmann::json display_geometry_output(const char *name, int x, int width, int height, double scale) {
+    nlohmann::json size {{"width", width}, {"height", height}};
+    return {
+      {"connected", true}, {"enabled", true}, {"name", name}, {"currentModeId", "native"}, {"scale", scale},
+      {"pos", {{"x", x}, {"y", 0}}}, {"size", size},
+      {"modes", {{{"id", "native"}, {"size", size}, {"refreshRate", 60}}}},
+    };
+  }
+
+  struct absolute_port_t {
+    int offset_x = 0, offset_y = 0;
+    int env_width = 0, env_height = 0;
+    int env_logical_width = 0, env_logical_height = 0;
+    std::uint64_t capture_generation = 0, geometry_sequence = 0;
+    bool geometry_valid = false;
+  };
+}
+
+TEST(DeferredRetirementInput, ScaledAbsoluteMappingFollowsCommitAndRollback) {
+  namespace display = platf::linux_private_display;
+  using input::geometry::snapshot_result_e;
+
+  nlohmann::json configuration {{"outputs", {
+    display_geometry_output("DP-1", 0, 3840, 2160, 2.0),
+    display_geometry_output("Virtual-1", 1920, 2560, 1440, 1.25),
+  }}};
+  const auto mode_size = [](const auto &output, const std::string &id) {
+    for (const auto &mode : output.at("modes")) {
+      if (mode.at("id") == id) return std::pair {mode.at("size").value("width", 0u), mode.at("size").value("height", 0u)};
+    }
+    return std::pair {0u, 0u};
+  };
+  display::encoded_frame_gate_t gate {{"/sys/devices/faux/vibeshine/drm/card7", "Virtual-1", 81}, false};
+  input::geometry::transport_t transport;
+  absolute_port_t port;
+  int cancellations = 0;
+  const auto apply = [&](platf::input_geometry_snapshot_t mapping, std::uint64_t capture_generation) {
+    mapping.capture_generation = capture_generation;
+    return transport.refresh(mapping, port, [&] { ++cancellations; });
+  };
+  const auto publish = [&] {
+    gate.update_input_geometry(display::output_input_geometry(configuration, "Virtual-1", mode_size));
+    return gate.input_geometry();
+  };
+
+  EXPECT_FALSE(gate.input_geometry());
+  const auto prepared = publish();
+  ASSERT_TRUE(prepared && prepared->valid);
+  EXPECT_EQ(apply(*prepared, 31), snapshot_result_e::initial);
+  EXPECT_EQ(port.offset_x, 1920);
+  EXPECT_EQ(port.env_width, 4480);
+  EXPECT_EQ(port.env_height, 2160);
+  EXPECT_EQ(port.env_logical_width, 3968);
+  EXPECT_EQ(port.env_logical_height, 1152);
+  EXPECT_EQ(prepared->output_logical_width, 2048);
+  EXPECT_EQ(prepared->output_logical_height, 1152);
+
+  configuration["outputs"][0]["enabled"] = false;
+  configuration["outputs"][1]["pos"]["x"] = 0;
+  const auto retired = publish();
+  ASSERT_TRUE(retired && retired->valid);
+  EXPECT_GT(retired->geometry_sequence, prepared->geometry_sequence);
+  EXPECT_EQ(apply(*retired, 31), snapshot_result_e::updated);
+  EXPECT_EQ(port.offset_x, 0);
+  EXPECT_EQ(port.env_width, 2560);
+  EXPECT_EQ(port.env_height, 1440);
+  EXPECT_EQ(port.env_logical_width, 2048);
+  EXPECT_EQ(port.env_logical_height, 1152);
+
+  configuration["outputs"][0]["enabled"] = true;
+  configuration["outputs"][1]["pos"]["x"] = 1920;
+  const auto rollback = publish();
+  ASSERT_TRUE(rollback && rollback->valid);
+  EXPECT_GT(rollback->geometry_sequence, retired->geometry_sequence);
+  EXPECT_EQ(apply(*rollback, 31), snapshot_result_e::updated);
+  EXPECT_EQ(apply(*retired, 31), snapshot_result_e::stale);
+  EXPECT_EQ(port.offset_x, 1920);
+  EXPECT_EQ(port.env_width, 4480);
+  EXPECT_EQ(port.env_logical_width, 3968);
+
+  // Incomplete readback during a modeset suspends absolute input. It cannot
+  // borrow the still-lit physical display or revive the previous mapping.
+  configuration["outputs"].erase(1);
+  const auto missing = publish();
+  ASSERT_TRUE(missing);
+  EXPECT_FALSE(missing->valid);
+  EXPECT_EQ(apply(*missing, 31), snapshot_result_e::updated);
+  EXPECT_EQ(apply(*rollback, 31), snapshot_result_e::stale);
+  EXPECT_FALSE(port.geometry_valid);
+
+  // A prior capture can finish publishing after the replacement has opened.
+  EXPECT_EQ(apply(*retired, 32), snapshot_result_e::updated);
+  EXPECT_EQ(apply(*rollback, 31), snapshot_result_e::stale);
+  EXPECT_EQ(port.offset_x, 0);
+  EXPECT_EQ(port.env_logical_width, 2048);
+  EXPECT_EQ(cancellations, 4);
 }

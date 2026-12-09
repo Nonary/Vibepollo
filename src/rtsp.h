@@ -33,6 +33,10 @@
 #endif
 
 // Resolve circular dependencies
+namespace platf {
+  class capture_qualification_t;
+}
+
 namespace stream {
   struct session_t;
 }
@@ -45,6 +49,9 @@ namespace rtsp_stream {
     // until the active capture has acquired its own reference. Deliberately
     // omitted from retained app/display-recovery snapshots.
     std::shared_ptr<void> display_power_guard;
+    // Only this launch's negotiated encoder can confirm its pending exclusive layout.
+    // Retained app snapshots intentionally leave this transaction empty.
+    std::shared_ptr<platf::capture_qualification_t> capture_qualification;
     // Pre-display role snapshot, shared by pending launch and active capture.
     // Native app metadata can retain the original until app termination;
     // display-request/recovery snapshots deliberately omit this owner.
@@ -60,6 +67,7 @@ namespace rtsp_stream {
     // Pending launch only, protected by the stream lifecycle mutex. Once a
     // monitor stream is published its join path owns transport-loss handling.
     bool monitor_stream_published = false;
+    bool new_monitor_display = false;
     // Bound to this pending launch and then to the admitted stream generation.
     std::string monitor_profile_uuid;
     std::optional<display_target::descriptor_t> exact_monitor_target;
@@ -150,10 +158,11 @@ namespace rtsp_stream {
     // True only after the NVHTTP display-preparation path has resolved the
     // effective virtual/physical output request for this launch.
     bool virtual_display_request_resolved = false;
+    bool capture_display_recovery = false;  ///< Preserve forced recovery over an app output pin.
     std::optional<config::video_t::virtual_display_mode_e> virtual_display_mode_override;
     std::optional<config::video_t::virtual_display_layout_e> virtual_display_layout_override;
     std::optional<config::video_t::dd_t::config_option_e> dd_config_option_override;
-    bool virtual_display_preparation_override = false;  ///< Lift inherited VerifyOnly for a virtual target only.
+    bool virtual_display_preparation_override = false;  ///< Allow an explicit virtual choice to apply its layout.
     std::optional<bool> display_preparation_client_virtual_override;  ///< Client choice before resumed app policy is seeded.
     std::optional<std::string> output_name_override;
     bool display_config_preapplied = false;
@@ -162,6 +171,8 @@ namespace rtsp_stream {
     bool display_config_preapply_attempted = false;
     std::array<std::uint8_t, 16> virtual_display_guid_bytes {};
     std::string virtual_display_device_id;
+    // A normal Linux game may capture only this reserved output until the user switches monitors.
+    std::optional<std::string> exclusive_private_capture;
     std::optional<std::chrono::steady_clock::time_point> virtual_display_ready_since;
     std::optional<bool> virtual_display_hdr_enabled;
     bool virtual_display_recreated_on_demand = false;
@@ -357,6 +368,13 @@ namespace rtsp_stream {
    * @param expire_pending False requests a conservative snapshot without expiry callbacks.
    */
   bool has_pending_launch_or_startup(bool expire_pending = true);
+  bool has_pending_monitor_launch(std::string_view client_uuid, std::uint64_t generation);
+  /**
+   * @brief Like has_pending_launch_or_startup(), but ignores the given launch and
+   *        the launches of every session clear() is joining.
+   * @param launch_session_id The launch of the session being joined.
+   */
+  bool has_other_pending_launch_or_startup(uint32_t launch_session_id);
 
   /**
    * @brief Publish whether an HDR stream launch is pending before the RTSP session is active.
@@ -408,8 +426,11 @@ namespace rtsp_stream {
    * @return True if one or more sessions were stopped.
    */
   bool disconnect_client_sessions(const std::string &client_uuid);
-  // Preserve abrupt cancellation for administrative callers unless requested.
-  client_disconnect_result_t disconnect_client_sessions_with_result(const std::string &client_uuid, bool graceful = false);
+  // Preserve abrupt teardown for administrative callers unless the paired-client route opts in.
+  // before_removal runs under the lifecycle gate before either transport registry is scanned.
+  client_disconnect_result_t disconnect_client_sessions_with_result(
+    const std::string &client_uuid, bool graceful = false, const std::function<void()> &before_removal = {}
+  );
 
   /**
    * @brief Runs the RTSP server loop.

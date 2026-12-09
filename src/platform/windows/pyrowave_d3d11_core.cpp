@@ -14,9 +14,11 @@
 #endif
 
 #include "src/pyrowave_protocol.h"
+#include "src/utility.h"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
@@ -26,6 +28,7 @@
 #include <limits>
 #include <map>
 #include <span>
+#include <string_view>
 #include <vulkan/vulkan_core.h>
 #include <wrl/client.h>
 // vulkan_core.h must precede pyrowave.h.
@@ -96,24 +99,14 @@ namespace pyrowave::d3d11 {
       return std::chrono::duration<double, std::milli>(end - start).count();
     }
 
-    pyrowave_result create_device_for(const LUID *luid, pyrowave_device *device) {
-      if (luid) {
-        return pyrowave_create_device_by_compat(0, 0, nullptr, nullptr, reinterpret_cast<const pyrowave_luid *>(luid), device);
-      }
-      return pyrowave_create_default_device(device);
+    PFN_vkGetInstanceProcAddr instance_proc_addr(HMODULE loader) {
+      return loader ? reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(loader, "vkGetInstanceProcAddr")) : nullptr;
     }
 
-    static_assert(sizeof(LUID) == sizeof(pyrowave_luid), "LUID and pyrowave_luid differ");
-
-    bool supports_d3d11_import(pyrowave_device device, bool ten_bit, std::string &detail) {
+    bool supports_d3d11_import(PFN_vkGetInstanceProcAddr get_proc, VkInstance instance, VkPhysicalDevice gpu, bool ten_bit, std::string &detail) {
       // The upstream interop probe requires every supported handle family,
       // including opaque timelines and KMT textures. Intel can import our NT
       // textures and D3D fences without supporting those unrelated paths.
-      VkInstance instance = VK_NULL_HANDLE;
-      VkPhysicalDevice gpu = VK_NULL_HANDLE;
-      pyrowave_device_get_vk_device_handles(device, &instance, &gpu, nullptr);
-      const auto loader = GetModuleHandleW(L"vulkan-1.dll");
-      const auto get_proc = loader ? reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(loader, "vkGetInstanceProcAddr")) : nullptr;
       const auto get_image = get_proc ? reinterpret_cast<PFN_vkGetPhysicalDeviceImageFormatProperties2>(get_proc(instance, "vkGetPhysicalDeviceImageFormatProperties2")) : nullptr;
       const auto get_semaphore = get_proc ? reinterpret_cast<PFN_vkGetPhysicalDeviceExternalSemaphoreProperties>(get_proc(instance, "vkGetPhysicalDeviceExternalSemaphoreProperties")) : nullptr;
       if (!get_image || !get_semaphore) {
@@ -146,6 +139,97 @@ namespace pyrowave::d3d11 {
         return false;
       }
       return true;
+    }
+
+    template<typename T, typename Enumerate>
+    std::vector<T> enumerate_vulkan(Enumerate enumerate) {
+      // A hot-plug can change the device count between the two calls.
+      for (int attempt = 0; attempt < 3; ++attempt) {
+        uint32_t count = 0;
+        if (enumerate(&count, nullptr) != VK_SUCCESS || !count) {
+          break;
+        }
+        std::vector<T> entries(count);
+        const auto result = enumerate(&count, entries.data());
+        if (result == VK_SUCCESS) {
+          entries.resize(count);
+          return entries;
+        }
+        if (result != VK_INCOMPLETE) {
+          break;
+        }
+      }
+      return {};
+    }
+
+    struct vulkan_adapter_t {
+      pyrowave_luid luid;
+      pyrowave_uuid device;
+      pyrowave_uuid driver;
+    };
+
+    // Query physical devices before asking PyroWave to open a logical device.
+    std::vector<vulkan_adapter_t> vulkan_capture_adapters(HMODULE loader, const LUID *requested, std::string &detail) {
+      const auto get_proc = instance_proc_addr(loader);
+      const auto create = get_proc ? reinterpret_cast<PFN_vkCreateInstance>(get_proc(nullptr, "vkCreateInstance")) : nullptr;
+      const auto destroy = reinterpret_cast<PFN_vkDestroyInstance>(GetProcAddress(loader, "vkDestroyInstance"));
+      VkApplicationInfo app {VK_STRUCTURE_TYPE_APPLICATION_INFO};
+      app.pApplicationName = "pyrowave-c";
+      app.pEngineName = "Granite";
+      app.apiVersion = VK_API_VERSION_1_1;
+      VkInstanceCreateInfo info {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+      info.pApplicationInfo = &app;
+      VkInstance instance = VK_NULL_HANDLE;
+      if (!create || !destroy || create(&info, nullptr, &instance) != VK_SUCCESS) {
+        detail = "Vulkan 1.1 instance unavailable";
+        return {};
+      }
+      const auto release = util::fail_guard([&] {
+        destroy(instance, nullptr);
+      });
+      const auto enumerate = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(get_proc(instance, "vkEnumeratePhysicalDevices"));
+      const auto properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(get_proc(instance, "vkGetPhysicalDeviceProperties"));
+      const auto properties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(get_proc(instance, "vkGetPhysicalDeviceProperties2"));
+      const auto extensions = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(get_proc(instance, "vkEnumerateDeviceExtensionProperties"));
+      if (!enumerate || !properties || !properties2 || !extensions) {
+        detail = "cannot query Vulkan 1.1 physical devices";
+        return {};
+      }
+      detail = "no Vulkan 1.1 device matches the capture adapter";
+      std::vector<vulkan_adapter_t> compatible;
+      static_assert(sizeof(LUID) == VK_LUID_SIZE);
+      const auto devices = enumerate_vulkan<VkPhysicalDevice>([&](auto count, auto out) {
+        return enumerate(instance, count, out);
+      });
+      for (auto gpu : devices) {
+        VkPhysicalDeviceProperties basic;
+        properties(gpu, &basic);
+        if (basic.apiVersion < VK_API_VERSION_1_1) {
+          continue;
+        }
+        VkPhysicalDeviceIDProperties id {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+        VkPhysicalDeviceProperties2 props {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &id};
+        properties2(gpu, &props);
+        if (!id.deviceLUIDValid || (requested && std::memcmp(requested, id.deviceLUID, VK_LUID_SIZE) != 0)) {
+          continue;
+        }
+        const auto available = enumerate_vulkan<VkExtensionProperties>([&](auto count, auto out) {
+          return extensions(gpu, nullptr, count, out);
+        });
+        const auto has = [&](std::string_view name) {
+          return std::any_of(available.begin(), available.end(), [&](const auto &ext) {
+            return name == ext.extensionName;
+          });
+        };
+        if (!has("VK_KHR_external_memory_win32") || !has("VK_KHR_external_semaphore_win32")) {
+          detail = "capture adapter lacks Vulkan Win32 memory or semaphore sharing";
+          continue;
+        }
+        if (supports_d3d11_import(get_proc, instance, gpu, false, detail)) {
+          compatible.push_back({std::bit_cast<pyrowave_luid>(id.deviceLUID), std::bit_cast<pyrowave_uuid>(id.deviceUUID), std::bit_cast<pyrowave_uuid>(id.driverUUID)});
+        }
+      }
+      return compatible;
     }
   }  // namespace
 
@@ -252,13 +336,17 @@ namespace pyrowave::d3d11 {
         return false;
       }
 
-      auto result = create_device_for(&desc.AdapterLuid, &pw_device);
+      const auto luid = std::bit_cast<pyrowave_luid>(desc.AdapterLuid);
+      auto result = pyrowave_create_device_by_compat(0, 0, nullptr, nullptr, &luid, VK_QUEUE_GLOBAL_PRIORITY_MEDIUM, &pw_device);
       if (result != PYROWAVE_SUCCESS) {
         error(std::string("no Vulkan device matches the capture adapter: ") + pyrowave_result_string(result));
         return false;
       }
       std::string detail;
-      if (!supports_d3d11_import(pw_device, config.ten_bit, detail)) {
+      VkInstance instance;
+      VkPhysicalDevice gpu;
+      pyrowave_device_get_vk_device_handles(pw_device, &instance, &gpu, nullptr);
+      if (!supports_d3d11_import(instance_proc_addr(GetModuleHandleW(L"vulkan-1.dll")), instance, gpu, config.ten_bit, detail)) {
         error(detail);
         return false;
       }
@@ -825,7 +913,7 @@ namespace pyrowave::d3d11 {
       return result_e::skipped;
     }
 
-    auto result = pyrowave_encoder_encode_gpu_synchronous(state.pw_encoder, &acquire, &release, &state.pw_buffers, &rate);
+    auto result = pyrowave_encoder_encode_gpu(state.pw_encoder, &acquire, &release, &state.pw_buffers, &rate);
     if (result != PYROWAVE_SUCCESS) {
       state.error(std::string("encode failed: ") + pyrowave_result_string(result));
       return result_e::failed;
@@ -883,7 +971,8 @@ namespace pyrowave::d3d11 {
         return result_e::failed;
       }
       const auto &frame = packet_span[0];
-      auto written = pyrowave::policy::write_record_frame(std::span<const std::uint8_t>(state.scratch.data() + frame.offset, frame.size), framing.shard_payload, out, framing.max_frame_bytes);
+      auto written = pyrowave::policy::write_record_frame(std::span<const std::uint8_t>(state.scratch.data() + frame.offset, frame.size),
+        framing.shard_payload, out, framing.max_frame_bytes, framing.frame_header_bytes);
       if (!written) {
         state.error("the encoder produced a malformed bitstream");
         return result_e::failed;
@@ -904,19 +993,24 @@ namespace pyrowave::d3d11 {
   }
 
   bool probe(const LUID *luid, std::string &detail) {
-    pyrowave_device device = nullptr;
-    auto result = create_device_for(luid, &device);
-    if (result != PYROWAVE_SUCCESS) {
-      detail = std::string("no usable Vulkan device: ") + pyrowave_result_string(result);
+    const auto loader = LoadLibraryExW(L"vulkan-1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!loader) {
+      detail = "Vulkan loader unavailable";
       return false;
     }
-
-    bool ok = true;
-    if (!supports_d3d11_import(device, false, detail)) {
-      ok = false;
-    }
-
-    if (ok) {
+    const auto unload = util::fail_guard([&] {
+      FreeLibrary(loader);
+    });
+    for (const auto &candidate : vulkan_capture_adapters(loader, luid, detail)) {
+      pyrowave_device device = nullptr;
+      auto result = pyrowave_create_device_by_compat(0, 0, &candidate.device, &candidate.driver, &candidate.luid, VK_QUEUE_GLOBAL_PRIORITY_MEDIUM, &device);
+      if (result != PYROWAVE_SUCCESS) {
+        detail = std::string("no usable Vulkan device: ") + pyrowave_result_string(result);
+        continue;
+      }
+      const auto release = util::fail_guard([&] {
+        pyrowave_device_destroy(device);
+      });
       // Encoder creation checks the subgroup, int16 and 8-bit storage features.
       pyrowave_encoder_create_info info {};
       info.device = device;
@@ -927,13 +1021,12 @@ namespace pyrowave::d3d11 {
       result = pyrowave_encoder_create(&info, &encoder);
       if (result != PYROWAVE_SUCCESS) {
         detail = std::string("the GPU cannot run the encoder: ") + pyrowave_result_string(result);
-        ok = false;
       } else {
         pyrowave_encoder_destroy(encoder);
+        detail.clear();
+        return true;
       }
     }
-
-    pyrowave_device_destroy(device);
-    return ok;
+    return false;
   }
 }  // namespace pyrowave::d3d11

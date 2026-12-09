@@ -12,6 +12,8 @@ root = Path(__file__).resolve().parents[2]
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--source-dir', type=Path, default=root / 'src')
 parser.add_argument('--xml-output', type=Path)
+parser.add_argument('--compiler', default='g++')
+parser.add_argument('--include-dir', action='append', default=[])
 args = parser.parse_args()
 source = args.source_dir
 nvhttp = (source / 'nvhttp.cpp').read_text()
@@ -29,7 +31,10 @@ def function(signature):
 if 'void add_client_display_warning(' not in nvhttp:
     raise SystemExit('NEGATIVE CONTROL: successful responses have no warning observer')
 legacy_observer = 'bool client_display_warning_requested(' not in nvhttp
+host_message = 'void add_client_warning(' in nvhttp
 helper = ('template<class Client>\n' if legacy_observer else '') + function('void add_client_display_warning(')
+if host_message:
+    helper = function('void add_client_warning(') + '\n' + helper
 capture = '' if legacy_observer else 'template<class Client, class App>\n' + function('bool client_display_warning_requested(')
 observe_call = 'add_client_display_warning(tree, args, session, client, joining);' if legacy_observer else 'add_client_display_warning(tree, session, joining);'
 capture_call = '(void) args; (void) session; (void) client;' if legacy_observer else 'session.client_display_warning_requested = client_display_warning_requested(args, client, proc::proc.resolve_app(session.appid));'
@@ -38,7 +43,28 @@ layout_parser = function('  std::optional<config::video_t::virtual_display_layou
 linux = (source / 'platform/linux/private_display.cpp').read_text()
 start = linux.index('    const auto mode = session.virtual_display_mode_override.value_or(config::video.virtual_display_mode);', linux.index('  prepare_result_t prepare_session('))
 selection = linux[start:linux.index('\n    session.virtual_display = false;', start)]
-program = r'''
+precedence = r'''
+ {
+   // The first warning wins, and a refused stream never carries one.
+   pt::ptree first; first.put("root.<xmlattr>.status_code", 200); first.put("root.gamesession", 1);
+   add_client_warning(first, "first_code", "First message.");
+   add_client_warning(first, "second_code", "Second message.");
+   assert(first.get<std::string>("root.clientWarning") == "first_code");
+   assert(first.get<std::string>("root.clientWarningMessage") == "First message.");
+   pt::ptree refused; refused.put("root.<xmlattr>.status_code", 503); refused.put("root.gamesession", 0);
+   add_client_warning(refused, "code", "Message.");
+   assert(!refused.get_child_optional("root.clientWarning") && !refused.get_child_optional("root.clientWarningMessage"));
+   // Characters XML forbids are removed; an over-long message is left out.
+   pt::ptree cleaned; cleaned.put("root.<xmlattr>.status_code", 200); cleaned.put("root.resume", 1);
+   add_client_warning(cleaned, "code", "Line one\n\tLine\x01 two");
+   assert(cleaned.get<std::string>("root.clientWarningMessage") == "Line one\n Line two");
+   pt::ptree oversized; oversized.put("root.<xmlattr>.status_code", 200); oversized.put("root.resume", 1);
+   add_client_warning(oversized, "code", std::string(513, 'x'));
+   assert(oversized.get<std::string>("root.clientWarning") == "code" && !oversized.get_child_optional("root.clientWarningMessage"));
+   checks += 4;
+ }
+''' if host_message else ''
+program = (f'constexpr bool host_message = {"true" if host_message else "false"};\n') + r'''
 #include "src/session_display_policy.h"
 #include "src/app_display_policy.h"
 #include <boost/algorithm/string.hpp>
@@ -58,7 +84,7 @@ struct launch_session_t {
  bool virtual_display = false, client_requests_virtual_display = false, virtual_display_failed = false, client_display_warning_requested = false, input_only = false;
  remote_session::role_e role = remote_session::role_e::game;
  int appid = 42;
- std::optional<bool> client_virtual_display_override;
+ std::optional<bool> client_virtual_display_override, display_preparation_client_virtual_override;
  std::optional<std::string> output_name_override;
  std::optional<config::video_t::virtual_display_mode_e> virtual_display_mode_override;
  std::optional<config::video_t::virtual_display_layout_e> virtual_display_layout_override;
@@ -121,11 +147,37 @@ int main(int argc, char **argv) {
    const auto code = tree.get<std::string>("root.clientWarning", "");
    assert(!code.empty() == expected);
    assert(code.empty() || code == "virtual_display_disabled_by_client");
+   const auto message = tree.get<std::string>("root.clientWarningMessage", "");
+   assert(!host_message || message.empty() == code.empty()); // Code and message travel together.
+   assert(message.empty() || message.find("virtual display") != std::string::npos);
    tree.get_child("root").erase("clientWarning");
+   tree.get_child("root").erase("clientWarningMessage");
    assert(tree == before); // Observer changes neither status, URL nor success flag.
    assert(config::video.dd.configuration_option == Prep::verify_only);
    ++checks;
  };
+ for (const auto mode : {Mode::shared, Mode::per_client, Mode::disabled}) {
+   config::video.virtual_display_mode = mode;
+   rtsp_stream::launch_session_t routed;
+   for (const auto *alias : {"sunshine:virtual_display", "  SUNSHINE:sudovda_virtual_display  "}) {
+     routed.output_name_override = alias;
+     assert(linux_requests_virtual(routed));
+     routed.client_virtual_display_override = false;
+     assert(!linux_requests_virtual(routed));
+     routed.client_virtual_display_override.reset();
+     // The paired client selected Disabled before application fields supplied this alias.
+     routed.virtual_display_mode_override = Mode::disabled;
+     routed.display_preparation_client_virtual_override = false;
+     assert(!linux_requests_virtual(routed));
+     routed.display_preparation_client_virtual_override.reset();
+     routed.virtual_display_mode_override.reset();
+   }
+   routed.output_name_override = "HDMI-A-1";
+   assert(!linux_requests_virtual(routed));
+   routed.output_name_override.reset();
+   assert(linux_requests_virtual(routed) == (mode != Mode::disabled));
+ }
+ config::video.virtual_display_mode = Mode::per_client;
  rtsp_stream::launch_session_t physical;
  physical.client_virtual_display_override = false;
  physical.virtual_display_mode_override = Mode::disabled;
@@ -203,6 +255,7 @@ int main(int argc, char **argv) {
  observe(changed_client, zero, physical, client, false);
  assert(changed_client.get<std::string>("root.clientWarning", "").empty());
  ++checks;
+ ''' + precedence + r'''
  if (argc == 2) {
    pt::ptree tree; tree.put("root.<xmlattr>.status_code", 200); tree.put("root.resume", 1);
    tree.put("root.sessionUrl0", "rtsp://127.0.0.1:48010");
@@ -219,5 +272,6 @@ with tempfile.TemporaryDirectory(prefix='client-display-warning-') as temporary:
     cpp = directory / 'test.cpp'
     cpp.write_text(program)
     binary = directory / 'test'
-    subprocess.run(['g++', '-std=c++20', '-Wall', '-Wextra', '-Werror', '-I', str(source.parent), str(cpp), '-o', str(binary)], check=True)
+    includes = ['-I' + path for entry in args.include_dir for path in entry.split(';') if path]
+    subprocess.run([args.compiler, '-std=c++20', '-Wall', '-Wextra', '-Werror', '-I', str(source.parent), *includes, str(cpp), '-o', str(binary)], check=True)
     subprocess.run([str(binary)] + ([str(args.xml_output)] if args.xml_output else []), check=True)

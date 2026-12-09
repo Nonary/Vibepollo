@@ -23,24 +23,28 @@ retain suspend-transition retry behavior and never admit an unverified replaceme
 See [Hyprland's systemd startup guide](https://wiki.hypr.land/Useful-Utilities/Systemd-start/).
 
 Install the native package manually following [the Linux installation guide](install.md#install-manually).
-The recommended installer script retains its Plasma requirements. After package
-configuration selects the intended desktop account, an administrator can add
-this setting to the existing root-owned mode 0600 `/etc/vibepollo/machine.conf`:
+A first install with the recommended installer script still requires Plasma.
+After package configuration selects the intended desktop account, edit the
+existing root-owned mode 0600 `/etc/vibepollo/machine.conf`. Replace the
+`desktop_backend=kwin` line with the setting below. On an older configuration
+that omits the backend, add the line once.
 
 ```ini
 desktop_backend=hyprland-kms
 ```
 
 Keep the existing `desktop_user` line. The package's configure/upgrade path
-preserves this selection; omitting the setting selects `kwin`. A policy or
-session change stops the host and its applications before binding a new
-generation, interrupting active streams. The Plasma Login greeter continues to
-use the KWin backend, independent of the desktop policy. SDDM greeter streaming
-is not provided.
+preserves this selection; omitting the setting selects `kwin`. With the setting
+present, upgrades through the installer script, including package-backed local
+deploys on Arch-based systems, check for Hyprland and UWSM instead of Plasma and
+KWin. To pair a client, start the UWSM-managed Hyprland session, then enter
+the Moonlight PIN in the Web UI. Changing the policy or session stops the host
+and its applications before binding a new generation, interrupting active
+streams. Supported greeters use KWin independently of the desktop policy.
+For SDDM pre-login streaming, see [the Wayland greeter requirements](sddm.md).
 
 The supported slice captures an already enabled **physical SDR output through
-KMS**, with audio/input and administrator-authorized native Wayland application
-commands. Set `output_name` to an exact physical connector name from display
+KMS**, with audio/input and native Wayland application commands. Set `output_name` to an exact physical connector name from display
 enumeration before streaming; empty and numeric output aliases are rejected.
 Capture checks that selected connector's current DRM `HDR_OUTPUT_METADATA`
 state at initialization and before delivering frames. A zero blob or valid

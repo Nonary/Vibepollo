@@ -18,6 +18,7 @@ def method(source, signature):
 
 
 root = Path(sys.argv[1]).resolve()
+json_include = ["-I", sys.argv[3]] if len(sys.argv) > 3 else []
 platform = root / "src/platform/linux"
 read = lambda name: (platform / name).read_text()
 graphics = method(read("graphics.cpp"), "std::optional<rgb_t> rgb_import_t::prepare")
@@ -33,6 +34,8 @@ for name, file, owner in [
     ("vaapi", "vaapi.cpp", "class va_vram_t"),
 ]:
     convert = method(read(file).split(owner, 1)[1], "int convert(")
+    if name == "nvenc":
+        packed_frame = method(convert, "if (system_memory)")
     start = convert.index("if (descriptor.sequence == 0)")
     end = convert.index("sws.load_vram(", start)
     methods.append(f"int {name}() {{ {convert[start:end]} return rgb; }}")
@@ -45,12 +48,14 @@ assert "snapshot_device.copy(snapshot, snapshot_render_device, frame, import)" i
 
 program = r"""
 #include "src/platform/linux/dmabuf_surface.h"
+#include "src/utility.h"
 #include <cassert>
 #include <fcntl.h>
 #include <functional>
 #include <iostream>
 #include <optional>
 #include <string>
+#include <utility>
 
 using Surface = egl::surface_descriptor_t;
 int tier;
@@ -70,7 +75,16 @@ template<class F> bool snapshot_copy(const Surface &s, const F &accept) {
 int upload(const Surface &s) { assert(&s == original); calls += 'C'; return 3; }
 struct Handle { int *get() const { return nullptr; } };
 namespace gbm { using device = int; }
-namespace gl { struct { void Finish() {} } ctx; }
+int finishes = 0, upload_error = 0;
+#define GL_NO_ERROR 0
+namespace gl {
+  struct {
+    void BindTexture(int,int) {}
+    void (*Flush)() = nullptr;
+    void (*Finish)() = [] { ++finishes; };
+    int GetError() { return std::exchange(upload_error, 0); }
+  } ctx;
+}
 int eglGetCurrentContext() { return 1; }
 int eglQueryAPI() { return 1; }
 #define BOOST_LOG(level) std::clog
@@ -98,13 +112,26 @@ struct Gl {
   Handle display, gbm;
   int img = 0, rgb = 0;
   unsigned sequence = 0;
-  struct { Surface sd; unsigned sequence = 0; } descriptor;
+  struct { Surface sd; unsigned sequence = 0; bool borrowed_dmabuf = false; } descriptor;
   @METHODS@
   int ram() {
     struct { Surface &sd; } surface {descriptor.sd};
     struct capture_e { enum { error = -1 }; };
     @RAM@
     return *rgb_opt;
+  }
+};
+struct NativeRam {
+  const bool system_memory = true;
+  int width = 2, height = 1;
+  struct Image { std::uint8_t *data; int width, height, pixel_pitch, row_pitch; };
+  struct {
+    Image *uploaded = nullptr;
+    void load_ram(Image &img) { uploaded = &img; }
+  } sws;
+  int convert(Image &img) {
+    @PACKED_FRAME@
+    return 0;
   }
 };
 struct Vk {
@@ -154,15 +181,34 @@ int main() {
     assert(uploaded == (image && *image == 3));
     return image ? *image : -1;
   });
+  gl.descriptor.borrowed_dmabuf = true;
+  s.modifier = 0; tier = 1; ++gl.descriptor.sequence;
+  const int finished_before = finishes;
+  assert(gl.ffmpeg_cuda() == 1 && finishes == finished_before + 1);
   close(s.fds[0]);
+
+  NativeRam relay;
+  std::uint8_t pixels[8] {};
+  NativeRam::Image image {pixels, 2, 1, 4, 8};
+  assert(relay.convert(image) == 0 && relay.sws.uploaded == &image);
+  upload_error = 1;
+  assert(relay.convert(image) == -1);
+  assert(relay.convert(image) == 0);
+  for (NativeRam::Image malformed : {
+        NativeRam::Image{nullptr,2,1,4,8}, {pixels,1,1,4,8}, {pixels,2,2,4,8},
+        {pixels,2,1,3,8}, {pixels,2,1,4,9}}) {
+    relay.sws.uploaded = nullptr;
+    assert(relay.convert(malformed) == -1 && !relay.sws.uploaded);
+  }
+  std::cout << "Native NVENC: packed SDR relay upload and failure gates passed\n";
 }
 """
 program = "#include <memory>\n#include <tuple>\n" + program
-for key, value in dict(GRAPHICS=graphics, METHODS="\n".join(methods), RAM=ram, VULKAN=vulkan, PYRO=pyro).items():
+for key, value in dict(GRAPHICS=graphics, METHODS="\n".join(methods), RAM=ram, PACKED_FRAME=packed_frame, VULKAN=vulkan, PYRO=pyro).items():
     program = program.replace("@" + key + "@", value)
 with tempfile.TemporaryDirectory() as tmp:
     source = Path(tmp) / "routes.cpp"
     binary = Path(tmp) / "routes"
     source.write_text(program)
-    subprocess.run([sys.argv[2], "-std=c++23", "-I", root, source, "-o", binary], check=True)
+    subprocess.run([sys.argv[2], "-std=c++23", "-I", root, *json_include, source, "-o", binary], check=True)
     subprocess.run([binary], check=True)
