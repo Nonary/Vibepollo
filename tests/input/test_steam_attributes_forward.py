@@ -49,13 +49,11 @@ platf_types = ''.join(struct(common, n) for n in ('gamepad_id_t', 'gamepad_arriv
 lvg_attrs = block(client_h, 'struct steam_controller_attributes {') + ';\n'
 relay = block(vhf, '  void vhf_gamepad_t::attributes(').replace('vhf_gamepad_t::', '')
 decode = '\n'.join(block(inp, m) for m in (
-    '  std::optional<packet_size_bounds_t> packet_size_bounds(',
     '  void copy_steam_attribute_string(',
     '  void forward_steam_attributes(',
     '  void passthrough(std::shared_ptr<input_t> &input, PSS_CONTROLLER_ARRIVAL_PACKET packet)',
     '  void passthrough(std::shared_ptr<input_t> &input, PSS_STEAM_CONTROLLER_ATTRIBUTES_PACKET packet)',
 ))
-size_types = struct(inp, 'validated_input_packet_t') + struct(inp, 'packet_size_bounds_t')
 
 code = r'''
 #include <algorithm>
@@ -74,6 +72,7 @@ code = r'''
 #include <string>
 #include <string_view>
 #include <vector>
+#include "src/input_validation_policy.h"
 #include "src/steam_controller_protocol.h"
 #include "src/platform/windows/vhf_gamepad_policy.h"
 @LVG_ATTRS@
@@ -151,7 +150,6 @@ struct input_t {
   bool persist_gamepads = false;
   int feedback_queue = 0;
 };
-@SIZE_TYPES@
 @DECODE@
 
 SS_CONTROLLER_ARRIVAL_PACKET arrival_packet(std::uint8_t n, std::uint8_t type, std::uint16_t caps) {
@@ -178,16 +176,28 @@ int main() {
   auto reset = [&] { logs.clear(); platf::forwarded.clear(); platf::impl->client.calls.clear(); platf::impl->client.status = ERROR_SUCCESS;
                      for (auto &s : platf::impl->slots) s = {}; gamepadMask.reset(); platf::alloc_result = 0; platf::alloc_calls = 0; };
 
-  const auto bounds = packet_size_bounds(SS_STEAM_CONTROLLER_ATTRIBUTES_MAGIC);
-  check(bounds && bounds->min_total_size == 84 && bounds->max_total_size == 84 && sizeof(SS_STEAM_CONTROLLER_ATTRIBUTES_PACKET) == 84,
-        "the size table admits exactly the 84-byte attributes packet");
+  auto attrs = attributes_packet(2);
+  static_assert(sizeof(attrs) == 84);
+  const auto validate_size = [&attrs](std::size_t size) {
+    std::vector<std::uint8_t> bytes(size);
+    std::memcpy(bytes.data(), &attrs, std::min(size, sizeof(attrs)));
+    // The declared size is big endian and fits in the low byte for these fixtures.
+    bytes[3] = static_cast<std::uint8_t>(size - sizeof(attrs.header.size));
+    return input::validation::validate_packet(bytes);
+  };
+  const auto valid = validate_size(sizeof(attrs));
+  check(valid && valid.packet->magic == SS_STEAM_CONTROLLER_ATTRIBUTES_MAGIC && valid.packet->total_size == sizeof(attrs),
+        "an 84-byte attributes packet passes wire validation");
+  using input::validation::packet_validation_error_e;
+  check(validate_size(sizeof(attrs) - 1).error == packet_validation_error_e::invalid_size &&
+        validate_size(sizeof(attrs) + 1).error == packet_validation_error_e::invalid_size,
+        "short and oversized attributes packets are rejected by wire validation");
 
   // The normal order: arrival, then attributes, for a Steam Controller client that reads them.
   reset();
   auto input = std::make_shared<input_t>();
   auto arrival = arrival_packet(2, LI_CTYPE_STEAM, LI_CCAP_STEAM_ATTRIBUTES | LI_CCAP_STEAM_SETTINGS);
   passthrough(input, &arrival);
-  auto attrs = attributes_packet(2);
   passthrough(input, &attrs);
   bool decoded = platf::forwarded.size() == 1 && platf::forwarded[0].id.globalIndex == input->gamepads[2].id &&
                  platf::forwarded[0].id.clientRelativeIndex == 2 && platf::forwarded[0].transport == LI_SCATTR_TRANSPORT_BLE &&
@@ -321,7 +331,7 @@ int main() {
   check(platf::forwarded.empty() && platf::alloc_calls == 1, "nothing is decoded while controller input is disabled");
   return failures != 0;
 }
-'''.replace('@PLATF_TYPES@', platf_types).replace('@RELAY@', relay).replace('@SIZE_TYPES@', size_types).replace('@DECODE@', decode)
+'''.replace('@PLATF_TYPES@', platf_types).replace('@RELAY@', relay).replace('@DECODE@', decode)
 code = code.replace('@LVG_ATTRS@', 'namespace lvg {\n' + lvg_attrs + '}\n')
 
 # The user-facing warning is one sentence everywhere it appears.
@@ -339,9 +349,11 @@ with tempfile.TemporaryDirectory(prefix='steam-attrs-') as directory:
                                     'constexpr DWORD ERROR_SUCCESS=0, ERROR_NOT_FOUND=1168, ERROR_REVISION_MISMATCH=1306;\n')
     (work / 'winioctl.h').write_text('#pragma once\n#define FILE_DEVICE_UNKNOWN 0x22\n#define METHOD_BUFFERED 0\n#define FILE_READ_DATA 1\n#define FILE_WRITE_DATA 2\n#define CTL_CODE(d,f,m,a) (((d)<<16)|((a)<<14)|((f)<<2)|(m))\n')
     (work / 'test.cpp').write_text(code)
+    validation_policy = work / 'input_validation_policy.cpp'
+    validation_policy.write_text(read('src/input_validation_policy.cpp'), encoding='utf-8')
     subprocess.run(['g++', '-std=c++20', '-g', '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
-                    f'-I{work}', f'-I{ROOT}', f'-I{ROOT / "third-party"}', f'-I{DRIVER / "include"}',
-                    str(work / 'test.cpp'), str(ROOT / 'src/platform/windows/vhf_gamepad_policy.cpp'),
+                    f'-I{work}', f'-I{ROOT}', f'-I{ROOT / "src"}', f'-I{ROOT / "third-party"}', f'-I{DRIVER / "include"}',
+                    str(work / 'test.cpp'), str(validation_policy), str(ROOT / 'src/platform/windows/vhf_gamepad_policy.cpp'),
                     '-o', str(work / 'test')], check=True)
     result = subprocess.run([str(work / 'test')], capture_output=True, text=True, env=dict(os.environ, ASAN_OPTIONS='detect_leaks=0'))
     print(result.stdout, end='')
