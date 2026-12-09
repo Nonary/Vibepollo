@@ -313,6 +313,10 @@ namespace platf::dxgi {
     return 0;
   }
 
+  bool display_wgc_ipc_vram_t::probe_first_frame(std::chrono::steady_clock::time_point deadline) {
+    return _ipc_session && _ipc_session->probe_first_frame(deadline);
+  }
+
   capture_e display_wgc_ipc_vram_t::snapshot(const pull_free_image_cb_t &pull_free_image_cb, std::shared_ptr<platf::img_t> &img_out, std::chrono::milliseconds timeout, bool cursor_visible) {
     if (!_ipc_session) {
       return capture_e::error;
@@ -697,6 +701,10 @@ namespace platf::dxgi {
     );
 
     return 0;
+  }
+
+  bool display_wgc_ipc_ram_t::probe_first_frame(std::chrono::steady_clock::time_point deadline) {
+    return _ipc_session && _ipc_session->probe_first_frame(deadline);
   }
 
   capture_e display_wgc_ipc_ram_t::snapshot(const pull_free_image_cb_t &pull_free_image_cb, std::shared_ptr<platf::img_t> &img_out, std::chrono::milliseconds timeout, bool cursor_visible) {

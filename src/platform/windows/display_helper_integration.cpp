@@ -3230,6 +3230,17 @@ namespace display_helper_integration {
            device_id_equals_ci(pending->request.configuration->m_device_id, session.virtual_display_device_id);
   }
 
+  void cancel_pending_apply_for_session(const rtsp_stream::launch_session_t &session) {
+    std::lock_guard execution_lock(pending_apply_execution_mutex());
+    std::lock_guard lock(pending_apply_mutex());
+    auto &pending = pending_apply_state();
+    if (pending && pending->has_session && pending->session_id == session.id &&
+        pending->session_snapshot.unique_id == session.unique_id &&
+        pending->session_snapshot.client_uuid == session.client_uuid) {
+      pending.reset();
+    }
+  }
+
   void clear_pending_apply() {
     std::unique_lock<std::mutex> execution_lock(pending_apply_execution_mutex());
     clear_pending_apply_queue_locked();
@@ -3525,6 +3536,12 @@ namespace display_helper_integration {
                       << " existing virtual display identity from the stream topology baseline.";
     }
     return topology;
+  }
+
+  void restore_physical_topology(const std::vector<std::vector<std::string>> &topology) {
+    DisplayTopologyDefinition restore;
+    restore.topology = topology;
+    (void) apply_topology_definition(restore, "physical capture fallback");
   }
 
   bool apply_remote_composed_topology(const DisplayTopologyDefinition &topology) {

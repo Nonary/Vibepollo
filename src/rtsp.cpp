@@ -215,6 +215,7 @@ namespace rtsp_stream {
     snapshot->exact_monitor_target = exact_monitor_target;
     snapshot->secondary_game_client = secondary_game_client;
     snapshot->remote_capture_output = remote_capture_output;
+    snapshot->physical_fallback_output = physical_fallback_output;
     snapshot->rtsp_source_address = rtsp_source_address;
     snapshot->gcm_key = gcm_key;
     snapshot->iv = iv;

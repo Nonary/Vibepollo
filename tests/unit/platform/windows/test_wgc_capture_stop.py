@@ -26,17 +26,17 @@ def read(path):
     candidate=before/Path(path).name if before else root/path
     return (candidate if candidate.exists() else root/path).read_text()
 ipc=read('src/platform/windows/ipc/ipc_session.cpp');h=read('src/platform/windows/ipc/ipc_session.h')
-start=ipc.index('  void ipc_session_t::initialize_if_needed() {')
-pre=ipc[start+len('  void ipc_session_t::initialize_if_needed() {'):ipc.index('    // Check if properly initialized',start)]
-connect_start=ipc.index('    control_pipe->wait_for_client_connection(5000);')
-stop_block='    if (stop_requested()) {\n      return;\n    }\n'
-if ipc[:connect_start].endswith(stop_block+'\n'):connect_start-=len(stop_block)+1
+init=re.search(r'^  void ipc_session_t::initialize_if_needed\([^\n]*\) \{',ipc,re.M)
+pre=ipc[init.end():ipc.index('    // Check if properly initialized',init.end())]
+connect_start=ipc.rindex('    if (stop_requested()) {', init.end(), ipc.index('control_pipe->wait_for_client_connection('))
 connect=ipc[connect_start:ipc.index('    // Send config data to helper process')]
-start=ipc.index('    if (!control_pipe->send(config_span, 5000)) {')
-if ipc[:start].endswith(stop_block):start-=len(stop_block)
+config_span=ipc.index('    auto config_span =')
+start=ipc.index('    if (stop_requested()) {', config_span)
 send=ipc[start:ipc.index('    const auto handle_wait_start',start)]
 start=ipc.index('    const auto handle_wait_start')
-wait=ipc[start:ipc.index('    auto cleanup_on_failure',start)].replace('std::chrono::steady_clock','TestClock')
+wait=ipc[start:ipc.index('    auto cleanup_on_failure',start)]
+pre=pre.replace('std::chrono::steady_clock','TestClock')
+wait=wait.replace('std::chrono::steady_clock','TestClock')
 methods=[]
 for name in ('request_stop','stop_requested'):
     m=re.search(r'^    (?:void|bool) '+name+r'\([^\n]*\) (?:const )?noexcept \{[\s\S]*?^    }',h,re.M)
@@ -77,6 +77,7 @@ code=r'''
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <sstream>
 #include <thread>
@@ -119,7 +120,7 @@ struct IPC {
  bool should_swap_to_dxgi(){return false;}bool should_reinit(){return false;}bool is_initialized(){return _initialized;}
  bool set_cursor_visible(bool){return !stop_requested();}
  void handle_desktop_switch_message(std::span<const uint8_t>){}
- void initialize_if_needed(){
+ void initialize_if_needed([[maybe_unused]] std::optional<TestClock::time_point> startup_deadline = std::nullopt){
 // PRE
 // CONNECT
  std::array<uint8_t,1> config_span{};

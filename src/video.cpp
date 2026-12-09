@@ -2886,7 +2886,10 @@ namespace video {
   }
 #endif
 
-  static std::optional<int> probe_encoders_impl(safe::signal_t *shutdown);
+  static std::optional<int> probe_encoders_impl(
+    safe::signal_t *shutdown,
+    std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt
+  );
 
   advertised_encoder_capabilities_t advertised_encoder_capabilities(
     const bool probe_before_negative,
@@ -3031,8 +3034,9 @@ namespace video {
         current_display_index = -1;
         return true;
       }
+      const auto exact_name = display_device::map_output_name(*required_output);
       const auto exact = std::find_if(display_names.begin(), display_names.end(), [&](const auto &candidate) {
-        return boost::iequals(candidate, *required_output);
+        return boost::iequals(candidate, exact_name);
       });
       if (exact == display_names.end()) {
 #ifdef SUNSHINE_BUILD_SESSION_KWIN_CAPTURE
@@ -7414,8 +7418,18 @@ namespace video {
   }
 
 #ifdef _WIN32
-  capture_probe_result_e probe_capture(const config_t &config) {
-    std::lock_guard<std::mutex> lock(encoder_probe_mutex);
+  capture_probe_result_e probe_capture(
+    const config_t &config,
+    std::optional<std::chrono::steady_clock::time_point> first_frame_deadline
+  ) {
+    std::unique_lock lock(encoder_probe_mutex, std::defer_lock);
+    if (first_frame_deadline) {
+      if (std::chrono::steady_clock::now() >= *first_frame_deadline || !lock.try_lock()) {
+        return capture_probe_result_e::capture_failed;
+      }
+    } else {
+      lock.lock();
+    }
     if (!chosen_encoder) {
       return capture_probe_result_e::encoder_unavailable;
     }
@@ -7445,6 +7459,16 @@ namespace video {
     // as a live capture instance or retain its backend across RTSP admission.
     auto display = platf::display(type, outputs[selected], config);
     if (display) {
+      if (first_frame_deadline) {
+        // WGC opens the Windows output before its IPC capture helper starts.
+        // Check that the helper actually publishes a frame for this output.
+        if (auto *wgc = dynamic_cast<platf::dxgi::display_wgc_ipc_vram_t *>(display.get())) {
+          return wgc->probe_first_frame(*first_frame_deadline) ? capture_probe_result_e::ready : capture_probe_result_e::capture_failed;
+        }
+        if (auto *wgc = dynamic_cast<platf::dxgi::display_wgc_ipc_ram_t *>(display.get())) {
+          return wgc->probe_first_frame(*first_frame_deadline) ? capture_probe_result_e::ready : capture_probe_result_e::capture_failed;
+        }
+      }
       return capture_probe_result_e::ready;
     }
     return platf::dxgi::capture_initialization_display_unavailable ?
@@ -7817,12 +7841,17 @@ namespace video {
     return 1;
   }
 
-  static std::optional<int> probe_encoders_impl(safe::signal_t *shutdown) {
-    const auto cancelled = [shutdown]() { return shutdown && shutdown->peek(); };
+  static std::optional<int> probe_encoders_impl(
+    safe::signal_t *shutdown,
+    std::optional<std::chrono::steady_clock::time_point> deadline
+  ) {
+    const auto cancelled = [shutdown, deadline]() {
+      return (shutdown && shutdown->peek()) || (deadline && std::chrono::steady_clock::now() >= *deadline);
+    };
     std::unique_lock lock(encoder_probe_mutex, std::defer_lock);
-    if (shutdown) {
-      // A discovery request can still answer from the cache while another
-      // probe owns the encoder. Never queue behind a driver during shutdown.
+    if (shutdown || deadline) {
+      // Discovery can answer from cache while another probe owns the encoder.
+      // Bounded stream startup also needs to keep moving.
       if (cancelled() || !lock.try_lock() || cancelled()) {
         return std::nullopt;
       }
@@ -8289,6 +8318,12 @@ namespace video {
   int probe_encoders() {
     return probe_encoders_impl(nullptr).value_or(-1);
   }
+
+#ifdef _WIN32
+  int probe_encoders_until(std::chrono::steady_clock::time_point deadline) {
+    return probe_encoders_impl(nullptr, deadline).value_or(-1);
+  }
+#endif
 
   // Linux only declaration
   typedef int (*vaapi_init_avcodec_hardware_input_buffer_fn)(platf::avcodec_encode_device_t *encode_device, AVBufferRef **hw_device_buf);

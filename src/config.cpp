@@ -3089,14 +3089,19 @@ namespace config {
     }
 #endif
 
-    std::uint64_t set_runtime_output_name_override_impl(std::optional<std::string> output_name, std::optional<std::string> exclusive_private_capture = std::nullopt, bool replace_private_only = false) {
+    std::uint64_t set_runtime_output_name_override_impl(
+      std::optional<std::string> output_name,
+      std::optional<std::string> exclusive_private_capture = std::nullopt,
+      bool replace_private_only = false,
+      std::stop_token stop_token = std::stop_token()
+    ) {
 #ifdef _WIN32
       bool should_schedule_deferred_reapply = false;
 #endif
       std::uint64_t lease = 0;
 
       std::unique_lock<std::shared_mutex> lock(g_output_override_mutex);
-      if (replace_private_only && !g_exclusive_private_capture) return 0;
+      if (stop_token.stop_requested() || (replace_private_only && !g_exclusive_private_capture)) return 0;
       // Increment for every publication or clear. A recovery rollback can
       // therefore clear only the exact override it published, even if a
       // newer session selects the same device id.
@@ -3289,6 +3294,10 @@ namespace config {
   }
 
 #ifdef _WIN32
+  runtime_output_override_lease_t publish_recovered_output(std::string output_name, std::stop_token stop_token) {
+    return set_runtime_output_name_override_impl(std::move(output_name), std::nullopt, false, stop_token);
+  }
+
   bool is_virtual_output_override_deferred(const std::string &output_name) {
     std::shared_lock<std::shared_mutex> lock(g_output_override_mutex);
     return g_deferred_virtual_output_name_override == output_name;

@@ -89,11 +89,11 @@ def admission(preflight=False):
     mutation_gate = function(nvhttp[mutation_gate_start:], 'if (request_virtual_display)')
     mutation_call = statement(nvhttp, 'apply_virtual_display_request(', end)
     startup_predicates = re.findall(
-        r'const auto display_startup_cancelled = \[display_startup_deadline\] \{.*?\n[ \t]+\};', nvhttp, re.S)
+        r'const auto display_startup_cancelled = \[&?display_startup_deadline\] \{.*?\n[ \t]+\};', nvhttp, re.S)
     assert len(startup_predicates) == 2, 'expected launch and resume startup predicates'
     startup_predicate_functions = '\n'.join(
         f'std::function<bool()> production_startup_cancelled_{i}(Time display_startup_deadline) {{\n' +
-        body.replace('std::chrono::steady_clock::now()', 'clock_now()') +
+        body.replace('[&display_startup_deadline]', '[display_startup_deadline]').replace('std::chrono::steady_clock::now()', 'clock_now()') +
         '\nreturn display_startup_cancelled;\n}' for i, body in enumerate(startup_predicates))
     # This admission replay starts AFTER capture has confirmed display failure.
     # Ordinary topology observations cannot authorize a VDD anymore; the
@@ -742,6 +742,7 @@ def resume():
     return common + r'''
 struct ResumeSession {
   bool virtual_display = false, virtual_display_failed = false;
+  bool requested_resolution_only = false;
   bool virtual_display_needs_resume_apply = false, virtual_display_recreated_on_demand = false;
   std::string virtual_display_device_id, client_name;
   std::array<uint8_t, 16> virtual_display_guid_bytes {};
@@ -761,6 +762,9 @@ namespace VDISPLAY {
   }
 }
 template<class... T> void stage_retained_rtsp_virtual_display_recovery(T &&...) {}
+int *startup = nullptr;
+constexpr bool is_input_only = false;
+void resolve_physical_startup_fallback(int &, const ResumeSession &) {}
 namespace display_helper_integration {
   bool disarm_pending_restore(const std::function<bool()> &, Time, bool = false) { return true; }
   bool restore_in_progress(const std::function<bool()> &, Time) { return false; }
@@ -826,11 +830,12 @@ def target_entry():
     """
     nvhttp = (args.nvhttp_source or root / 'src/nvhttp.cpp').read_text()
     classification = statement(nvhttp, 'bool is_input_only = config::input.enable_input_only_mode')
-    begin = nvhttp.index('const auto display_startup_deadline =', nvhttp.index(classification))
+    startup = re.search(r'stream_display_startup_t display_startup \{|const auto display_startup_deadline =', nvhttp[nvhttp.index(classification):])
+    begin = nvhttp.index(classification) + startup.start()
     end = nvhttp.index('request_audio_hold.attach(launch_session->audio_context_guard);', begin)
     entry = nvhttp[begin:end + len('request_audio_hold.attach(launch_session->audio_context_guard);')]
     prepare = statement(nvhttp, 'prepare_virtual_display_for_session(', end)
-    input_match = re.search(r'if \([^)]*is_input_only[^)]*\) \{', nvhttp[nvhttp.index('void prepare_virtual_display_for_session('):])
+    input_match = re.search(r'if \(is_input_only\) \{', nvhttp[nvhttp.index('void prepare_virtual_display_for_session('):])
     input_begin = nvhttp.index('void prepare_virtual_display_for_session(') + input_match.start()
     input_end = nvhttp.index('} else {', input_begin)
     input_guard = nvhttp[input_begin:input_end + len('} else {')]
@@ -854,6 +859,7 @@ namespace rtsp_stream {
     std::shared_ptr<void> audio_context_guard;
   };
 }
+struct stream_display_startup_t { Time deadline; };
 int disabled_requests = 0, creation_mutations = 0, preapply_requests = 0, apply_calls = 0;
 Time entry_deadline {}, apply_deadline {};
 bool entry_input_only = false;
@@ -886,7 +892,7 @@ void prepare_virtual_display_for_session(
   std::optional<video::encoder_probe_adapter_hint_lease_t> &,
   VDISPLAY::policy::retained_resume_recovery_rearm_t *,
   const std::function<void()> &disarm_startup_restore,
-  const std::function<bool()> &display_startup_cancelled, Time display_startup_deadline, bool, bool) {
+  const std::function<bool()> &display_startup_cancelled, Time display_startup_deadline, bool, bool, bool = false, bool = true, stream_display_startup_t * = nullptr) {
   entry_deadline = display_startup_deadline;
   auto disable_virtual_display_request = [] { ++disabled_requests; };
 """ + input_guard + r"""
