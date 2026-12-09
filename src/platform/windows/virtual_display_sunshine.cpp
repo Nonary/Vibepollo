@@ -7933,15 +7933,8 @@ namespace VDISPLAY_SUNSHINE {
                            << " failed.";
 
         if (retry_owned_replacement && attempt < kMaxInitializationAttempts) {
-          // Let the departed monitor finish leaving PnP before the same
-          // connector arrives again; an immediate depart/arrive is the
-          // enumeration wedge described in #397.
-          for (int slice = 0; slice < 15 && !stop_token.stop_requested(); ++slice) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-          }
-          if (stop_token.stop_requested()) {
-            return std::nullopt;
-          }
+          // The next create attempt honors the cooldown recorded at removal.
+          // Leave the remaining stream-start budget for the session APPLY.
           continue;
         }
         if (!allow_driver_recovery) {

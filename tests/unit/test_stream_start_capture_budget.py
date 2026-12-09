@@ -1,4 +1,4 @@
-"""Exercise production budget publication, readback and capture retry sleeps."""
+"""Exercise the shared APPLY budget, owned replacement retries, and capture settling."""
 import argparse
 from pathlib import Path
 import subprocess
@@ -23,6 +23,13 @@ def main():
     end = video.index('\n  /**', start)
     retry = video[start:end].replace('std::chrono::steady_clock::now()', 'Clock::now()')
     retry = retry.replace('std::this_thread::sleep_for(delay);', 'sleep_for(delay);')
+    driver = (root / 'src/platform/windows/virtual_display_sunshine.cpp').read_text()
+    create = driver.index('      auto result = create_virtual_display_once(')
+    start = driver.index('      if (!result) {', create)
+    end = driver.index('        if (!allow_driver_recovery)', start)
+    owned_retry = driver[start:end] + '      }\n'
+    owned_retry = owned_retry.replace('std::this_thread::sleep_for(', 'sleep_for(')
+    owned_retry = owned_retry.replace('BOOST_LOG(warning)', 'std::clog')
     program = r'''
 #include <algorithm>
 #include <atomic>
@@ -32,6 +39,7 @@ def main():
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <vector>
 #ifndef _WIN32
@@ -73,6 +81,19 @@ namespace platf {
 }
 struct config_t {};
 @RETRY@
+std::optional<std::chrono::steady_clock::time_point> owned_replacement_retry_time(std::stop_token stop_token = {}) {
+  constexpr bool result = false;
+  constexpr bool retry_owned_replacement = true;
+  constexpr int kMaxInitializationAttempts = 3;
+  for (int attempt = 1; attempt <= kMaxInitializationAttempts; ++attempt) {
+    if (attempt == 2) {
+      return Clock::now();
+    }
+@OWNED_RETRY@
+    return std::nullopt;
+  }
+  return std::nullopt;
+}
 void check(bool condition, const char *message) {
   if (!condition) { std::cerr << message << '\n'; std::exit(1); }
 }
@@ -107,9 +128,18 @@ int main() {
   publish(ApplyRetryPolicy::StreamStart, Clock::now()+250ms);
   reset_display(output,0,"display",{});
   check(output && output->recovery_capture_instance==7 && sleeps.empty(),"successful capture keeps recovery tracking");
+  setup();
+  const auto startup_deadline = Clock::now() + 1s;
+  const auto retry_time = owned_replacement_retry_time();
+  check(retry_time && *retry_time < startup_deadline,
+        "owned replacement retry must leave time in the original APPLY budget");
+  std::stop_source cancelled;
+  cancelled.request_stop();
+  check(!owned_replacement_retry_time(cancelled.get_token()),
+        "cancelled owned replacement must not retry");
   std::cout << "PASS: budget publication, expiry, capped retries, full apply and capture success\n";
 }
-'''.replace('@PUBLISH@', publish).replace('@REMAINING@', remaining).replace('@RETRY@', retry)
+'''.replace('@PUBLISH@', publish).replace('@REMAINING@', remaining).replace('@RETRY@', retry).replace('@OWNED_RETRY@', owned_retry)
     with tempfile.TemporaryDirectory(prefix='stream-start-budget-') as directory:
         source = Path(directory) / 'budget.cpp'
         source.write_text(program)
