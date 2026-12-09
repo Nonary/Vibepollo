@@ -108,6 +108,7 @@ namespace platf::steam::lifecycle {
               const association_options &options = {});
     association_result finish();
     association_result finish(const process_snapshot &after);
+    bool has_ever_associated() const { return has_ever_associated_; }
     // Whether any retained PID is present in a current snapshot. Incomplete
     // snapshots conservatively retain the prior running state.
     bool has_live_processes(const process_snapshot &current) const;
@@ -121,6 +122,7 @@ namespace platf::steam::lifecycle {
     association_options options_;
     tracked_tree tree_;
     bool begun_ = false;
+    bool has_ever_associated_ = false;
   };
 
   enum class signal_kind { terminate, kill };
@@ -160,5 +162,21 @@ namespace platf::steam::lifecycle {
 
   // Native controller used by production integration.
   std::shared_ptr<process_controller> native_process_controller();
+
+  // What the app's running() poll does with the tracker's latest result.
+  enum class launch_poll_action {
+    keep_waiting,  ///< The launch window is still open and tracking is inconclusive.
+    game_running,  ///< The game's process tree is associated and alive.
+    game_exited,  ///< The associated tree is gone. Follow the normal app exit path.
+    detach,  ///< Tracking is inconclusive after the launch window. Keep streaming detached.
+  };
+
+  // polled is empty when this call skipped polling (rate limit). A snapshot
+  // failure ("unavailable") never ends an associated game. An early launch
+  // handoff resumes startup polling after the provisional tree disappears.
+  launch_poll_action decide_launch_poll(bool previously_associated,
+                                        const std::optional<association_result> &polled,
+                                        bool launch_window_open,
+                                        bool allow_launcher_handoff = false);
 
 }  // namespace platf::steam::lifecycle
