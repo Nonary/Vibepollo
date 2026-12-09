@@ -230,6 +230,7 @@ namespace platf {
   using adapteraddrs_t = util::c_ptr<IP_ADAPTER_ADDRESSES>;
 
   std::mutex mouse_keys_mutex;
+  std::size_t mouse_keys_streaming_users = 0;
   bool enabled_mouse_keys = false;
   // Mouse Keys was left on after a stream because turning it off would have
   // hidden the cursor (see restore_mouse_keys_locked).
@@ -1670,6 +1671,11 @@ namespace platf {
   }
 
   void streaming_will_start() {
+    {
+      const auto lock = std::lock_guard(mouse_keys_mutex);
+      ++mouse_keys_streaming_users;
+    }
+
     static std::once_flag load_wlanapi_once_flag;
     std::call_once(load_wlanapi_once_flag, []() {
       // wlanapi.dll is not installed by default on Windows Server, so we load it dynamically
@@ -1765,6 +1771,10 @@ namespace platf {
              lhs.iTimeToMaxSpeed == rhs.iTimeToMaxSpeed && lhs.iCtrlSpeed == rhs.iCtrlSpeed;
     }
 
+    bool turns_mouse_keys_off(const MOUSEKEYS &current, const MOUSEKEYS &target) {
+      return (current.dwFlags & MKF_MOUSEKEYSON) && !(target.dwFlags & MKF_MOUSEKEYSON);
+    }
+
     /**
      * @brief The Mouse Keys settings that undo Sunshine's change and nothing else.
      *
@@ -1819,8 +1829,31 @@ namespace platf {
       return mouse_keys_owner_t {session_id, logon_time};
     }
 
-    // The owner of the record this process wrote, guarded by mouse_keys_mutex.
+    // Guarded by mouse_keys_mutex. The session-local event stays alive while
+    // its owner holds a handle, across stream and task-pool threads and until process exit.
+    HANDLE mouse_keys_lease = nullptr;
     std::optional<mouse_keys_owner_t> mouse_keys_record_owner;
+
+    bool claim_mouse_keys_lease() {
+      SetLastError(ERROR_SUCCESS);
+      const auto lease = CreateEventW(nullptr, TRUE, FALSE, L"Local\\VibepolloMouseKeys");
+      if (!lease) {
+        return false;
+      }
+      if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(lease);
+        return false;
+      }
+      mouse_keys_lease = lease;
+      return true;
+    }
+
+    void release_mouse_keys_lease() {
+      if (mouse_keys_lease) {
+        CloseHandle(mouse_keys_lease);
+        mouse_keys_lease = nullptr;
+      }
+    }
 
     /**
      * @brief Path of the record that Sunshine owns a logon's Mouse Keys settings.
@@ -1838,8 +1871,7 @@ namespace platf {
 
     constexpr std::string_view mouse_keys_record_tag = "vibepollo-mouse-keys-v2";
 
-    void write_mouse_keys_record(const MOUSEKEYS &original) {
-      const auto owner = current_mouse_keys_owner();
+    void write_mouse_keys_record(const MOUSEKEYS &original, const std::optional<mouse_keys_owner_t> &owner) {
       if (owner) {
         try {
           std::ofstream file {mouse_keys_record_path(owner->session_id), std::ios::binary | std::ios::trunc};
@@ -1926,6 +1958,7 @@ namespace platf {
       mouse_keys_restore_deferred = false;
       mouse_keys_restore_failing = false;
       clear_mouse_keys_record();
+      release_mouse_keys_lease();
     }
 
     /**
@@ -2004,7 +2037,7 @@ namespace platf {
         return mouse_keys_restore_e::failed;
       }
 
-      if (GetSystemMetrics(SM_MOUSEPRESENT) || raw_input_mouse_present() == false) {
+      if (!turns_mouse_keys_off(current, target) || GetSystemMetrics(SM_MOUSEPRESENT) || raw_input_mouse_present() == false) {
         release_mouse_keys_locked();
         return mouse_keys_restore_e::restored;
       }
@@ -2056,19 +2089,47 @@ namespace platf {
       }
     }
 
+    /// @pre `mouse_keys_mutex` is held and there are no active streams or owned settings.
+    void recover_mouse_keys_record_locked() {
+      const auto owner = current_mouse_keys_owner();
+      std::error_code ec;
+      if (!owner || !std::filesystem::exists(mouse_keys_record_path(owner->session_id), ec)) {
+        return;
+      }
+      if (!claim_mouse_keys_lease()) {
+        // A replacement process can start before the old process has exited.
+        schedule_mouse_keys_poll_locked();
+        return;
+      }
+      const auto original = read_mouse_keys_record(*owner);
+      if (!original) {
+        release_mouse_keys_lease();
+        return;
+      }
+
+      BOOST_LOG(info) << "Sunshine exited before restoring the original state of Mouse Keys; restoring it now."sv;
+      previous_mouse_keys_state = *original;
+      enabled_mouse_keys = true;
+      mouse_keys_record_owner = owner;
+      restore_or_defer_mouse_keys_locked();
+    }
+
     /**
-     * @brief Retry a restore that Windows refused or that was deferred.
+     * @brief Retry Mouse Keys restoration while streaming is idle.
      *
-     * A refused restore is retried like a stream end. A deferred one runs once no
-     * mouse is connected: the next mouse to arrive is then counted normally. An
-     * enumeration error or a failed read proves nothing, so it only retries. A
-     * later stream's end also retries the restore.
+     * A refused restore is retried like a stream end. If a deferred restore
+     * would still turn Mouse Keys off, wait until no mouse is listed so the next
+     * arrival is counted normally. A later stream's end also retries the restore.
      */
     void poll_mouse_keys_restore() {
       const auto lock = std::lock_guard(mouse_keys_mutex);
       mouse_keys_restore_poll_scheduled = false;
+      if (mouse_keys_streaming_users > 0) {
+        schedule_mouse_keys_poll_locked();
+        return;
+      }
       if (!enabled_mouse_keys) {
-        mouse_keys_restore_deferred = false;
+        recover_mouse_keys_record_locked();
         return;
       }
       if (!mouse_keys_restore_deferred) {
@@ -2086,8 +2147,9 @@ namespace platf {
           return;
         }
 
-        if (raw_input_mouse_present() == false && SystemParametersInfoW(SPI_SETMOUSEKEYS, 0, &target, 0)) {
-          BOOST_LOG(info) << "No mouse is connected anymore; restored the original state of Mouse Keys."sv;
+        if ((!turns_mouse_keys_off(current, target) || raw_input_mouse_present() == false) &&
+            SystemParametersInfoW(SPI_SETMOUSEKEYS, 0, &target, 0)) {
+          BOOST_LOG(info) << "Restored Mouse Keys settings after deferral."sv;
           release_mouse_keys_locked();
           return;
         }
@@ -2099,23 +2161,9 @@ namespace platf {
 
   void recover_mouse_keys() {
     const auto lock = std::lock_guard(mouse_keys_mutex);
-    if (enabled_mouse_keys) {
-      return;
+    if (!enabled_mouse_keys && mouse_keys_streaming_users == 0) {
+      recover_mouse_keys_record_locked();
     }
-    const auto owner = current_mouse_keys_owner();
-    if (!owner) {
-      return;
-    }
-    const auto original = read_mouse_keys_record(*owner);
-    if (!original) {
-      return;
-    }
-
-    BOOST_LOG(info) << "Sunshine exited before restoring the original state of Mouse Keys; restoring it now."sv;
-    previous_mouse_keys_state = *original;
-    enabled_mouse_keys = true;
-    mouse_keys_record_owner = owner;
-    restore_or_defer_mouse_keys_locked();
   }
 
   void enable_mouse_keys() {
@@ -2129,17 +2177,29 @@ namespace platf {
 
     // If there is no mouse connected, enable Mouse Keys to force the cursor to appear
     if (!GetSystemMetrics(SM_MOUSEPRESENT)) {
+      if (!claim_mouse_keys_lease()) {
+        return;
+      }
+      const auto owner = current_mouse_keys_owner();
+
       BOOST_LOG(info) << "A mouse was not detected. Sunshine will enable Mouse Keys while streaming to force the mouse cursor to appear.";
 
       // Get the current state of Mouse Keys so we can restore it when streaming is over
       previous_mouse_keys_state.cbSize = sizeof(previous_mouse_keys_state);
       if (SystemParametersInfoW(SPI_GETMOUSEKEYS, 0, &previous_mouse_keys_state, 0)) {
+        if (owner) {
+          // A stream can begin before a startup recovery retry claims the record.
+          if (const auto original = read_mouse_keys_record(*owner)) {
+            previous_mouse_keys_state = mouse_keys_restore_target(previous_mouse_keys_state, *original);
+          }
+        }
         auto new_mouse_keys_state = streaming_mouse_keys_state();
         if (SystemParametersInfoW(SPI_SETMOUSEKEYS, 0, &new_mouse_keys_state, 0)) {
           // Remember to restore the previous settings when we stop streaming,
           // even if Sunshine exits first.
           enabled_mouse_keys = true;
-          write_mouse_keys_record(previous_mouse_keys_state);
+          write_mouse_keys_record(previous_mouse_keys_state, owner);
+          return;
         } else {
           auto winerr = GetLastError();
           BOOST_LOG(warning) << "Unable to enable Mouse Keys: "sv << winerr;
@@ -2148,6 +2208,7 @@ namespace platf {
         auto winerr = GetLastError();
         BOOST_LOG(warning) << "Unable to get current state of Mouse Keys: "sv << winerr;
       }
+      release_mouse_keys_lease();
     }
   }
 
@@ -2174,6 +2235,9 @@ namespace platf {
 
     // Restore Mouse Keys back to the previous settings if we turned it on
     const auto lock = std::lock_guard(mouse_keys_mutex);
+    if (mouse_keys_streaming_users > 0 && --mouse_keys_streaming_users > 0) {
+      return;
+    }
     if (enabled_mouse_keys) {
       restore_or_defer_mouse_keys_locked();
     }

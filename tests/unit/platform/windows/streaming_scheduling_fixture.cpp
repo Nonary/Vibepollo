@@ -1,15 +1,20 @@
 // The production globals/helpers/callbacks are extracted without rewriting.
 // These fake boundaries never invoke Windows or change the test host's state.
+#include <algorithm>
 #include <atomic>
 #include <barrier>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -17,6 +22,8 @@
 using namespace std::literals;
 using ULONG = std::uint32_t;
 using DWORD = std::uint32_t;
+using UINT = unsigned int;
+using LPWSTR = wchar_t *;
 using NTSTATUS = std::int32_t;
 using BOOL = int;
 using BOOLEAN = unsigned char;
@@ -24,6 +31,7 @@ using HANDLE = void *;
 using HMODULE = void *;
 constexpr BOOL TRUE = 1, FALSE = 0;
 constexpr DWORD ERROR_SUCCESS = 0, TIMERR_NOERROR = 0;
+constexpr DWORD ERROR_ALREADY_EXISTS = 183, ERROR_INSUFFICIENT_BUFFER = 122, RIM_TYPEMOUSE = 0;
 constexpr DWORD HIGH_PRIORITY_CLASS = 0x80, NORMAL_PRIORITY_CLASS = 0x20;
 constexpr DWORD ABOVE_NORMAL_PRIORITY_CLASS = 0x8000, BELOW_NORMAL_PRIORITY_CLASS = 0x4000;
 constexpr DWORD IDLE_PRIORITY_CLASS = 0x40, REALTIME_PRIORITY_CLASS = 0x100;
@@ -37,7 +45,7 @@ constexpr int wlan_interface_state_connected = 1, wlan_intf_opcode_media_streami
 
 std::ostringstream log_output;
 struct MOUSEKEYS {
-  DWORD cbSize = 0, dwFlags = 0, iMaxSpeed = 0, iTimeToMaxSpeed = 0;
+  DWORD cbSize = 0, dwFlags = 0, iMaxSpeed = 0, iTimeToMaxSpeed = 0, iCtrlSpeed = 0;
 };
 struct WLAN_INTERFACE_INFO {
   int isState = 0, InterfaceGuid = 0;
@@ -134,6 +142,36 @@ BOOL SetPriorityClass(HANDLE, DWORD priority) {
   return TRUE;
 }
 DWORD GetLastError() { return 5; }
+void SetLastError(DWORD) {}
+HANDLE CreateEventW(void *, BOOL, BOOL, const wchar_t *) {
+  static int event;
+  return &event;
+}
+void CloseHandle(HANDLE) {}
+// The scheduling fixture exercises Mouse Keys against an in-memory desktop.
+struct WTSINFOW {
+  struct {
+    std::int64_t QuadPart;
+  } LogonTime;
+};
+constexpr HANDLE WTS_CURRENT_SERVER_HANDLE = nullptr;
+constexpr int WTSSessionInfo = 24;
+DWORD GetCurrentProcessId() { return 42; }
+BOOL ProcessIdToSessionId(DWORD, DWORD *) { return FALSE; }
+BOOL WTSQuerySessionInformationW(HANDLE, DWORD, int, LPWSTR *, DWORD *) { return FALSE; }
+void WTSFreeMemory(void *) {}
+std::filesystem::path appdata() { return {}; }
+struct RAWINPUTDEVICELIST {
+  DWORD dwType;
+};
+UINT GetRawInputDeviceList(RAWINPUTDEVICELIST *, UINT *count, UINT) {
+  *count = 0;
+  return 0;
+}
+struct {
+  template<class Task, class Delay>
+  void pushDelayed(Task &&, Delay) {}
+} task_pool;
 HMODULE LoadLibraryExA(const char *, void *, int) { return nullptr; }
 void *GetProcAddress(HMODULE, const char *) { return nullptr; }
 BOOL FreeLibrary(HMODULE) { return TRUE; }
@@ -315,9 +353,10 @@ int main(int argc, char **argv) {
     os.mouse_present = false;
     const auto original = os.mouse_keys;
     start(); platf::enable_mouse_keys(); platf::enable_mouse_keys();
+    check(os.mouse_gets == 1, "repeated checks keep one original Mouse Keys snapshot");
     stop();
     check(os.mouse_keys.dwFlags == original.dwFlags && os.mouse_keys.iMaxSpeed == original.iMaxSpeed &&
-          os.mouse_keys.iTimeToMaxSpeed == original.iTimeToMaxSpeed && os.mouse_gets == 1,
+          os.mouse_keys.iTimeToMaxSpeed == original.iTimeToMaxSpeed && os.mouse_keys.iCtrlSpeed == original.iCtrlSpeed,
           "final cleanup preserves existing Mouse Keys snapshot behavior");
   } else if (scenario == "paused-watchdog") {
     start(); os.paused = true; stop();

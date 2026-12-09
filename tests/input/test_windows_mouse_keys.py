@@ -44,6 +44,9 @@ struct log_sink {
 #define BOOST_LOG(level) log_sink{}
 using DWORD = unsigned;
 using UINT = unsigned;
+using HANDLE = void *;
+constexpr int TRUE = 1, FALSE = 0;
+constexpr int ERROR_SUCCESS = 0, ERROR_ALREADY_EXISTS = 183;
 struct MOUSEKEYS {
   DWORD cbSize, dwFlags, iMaxSpeed, iTimeToMaxSpeed, iCtrlSpeed,
     dwReserved1, dwReserved2;
@@ -60,6 +63,19 @@ unsigned get_calls = 0, sets = 0;
 int last_error = 5;
 int GetSystemMetrics(unsigned) { return mouse_present; }
 int GetLastError() { return last_error; }
+void SetLastError(int error) { last_error = error; }
+bool lease_open = false, peer_holds_lease = false;
+HANDLE CreateEventW(void *, int, int, const wchar_t *) {
+  if (lease_open || peer_holds_lease) {
+    SetLastError(ERROR_ALREADY_EXISTS);
+    return &peer_holds_lease;
+  }
+  lease_open = true;
+  return &lease_open;
+}
+void CloseHandle(HANDLE handle) {
+  if (handle == &lease_open) lease_open = false;
+}
 int SystemParametersInfoW(unsigned action, unsigned, void *data, unsigned) {
   std::lock_guard lock(desktop_mutex);
   auto state = static_cast<MOUSEKEYS *>(data);
@@ -153,9 +169,11 @@ void run_polls() {
   task_pool.delayed.clear();
   for (auto &task : due) task();
 }
-// A new host process: in-memory state and queued polls are gone, while the
-// desktop's settings and the record on disk remain.
-void restart_host() {
+// Switch to a new host process while the desktop and record remain.
+void restart_host(bool writer_alive = false) {
+  peer_holds_lease = writer_alive && lease_open;
+  release_mouse_keys_lease();
+  mouse_keys_streaming_users = 0;
   enabled_mouse_keys = false;
   mouse_keys_restore_deferred = false;
   mouse_keys_restore_poll_scheduled = false;
@@ -185,7 +203,7 @@ bool deferred_on() {
 }
 bool released(const MOUSEKEYS &expected) {
   return desktop == expected && !enabled_mouse_keys && !mouse_keys_restore_deferred && !record_exists() &&
-         task_pool.delayed.empty();
+         !lease_open && task_pool.delayed.empty();
 }
 int main(int argc, char **argv) {
   if (argc != 2) return 2;
@@ -266,6 +284,19 @@ int main(int argc, char **argv) {
   raw_mice = 0; run_polls();
   check(released(original), "poll restores once no mouse is listed");
 
+  defer_restore(); start_mouse_keys_stream(); raw_mice = 0; sets = 0;
+  run_polls();
+  check(deferred_on() && sets == 0, "a later stream holds Mouse Keys after the mouse disconnects");
+  restore_mouse_keys(); run_polls();
+  check(released(original), "ending the later stream resumes restoration");
+
+  reset(); start_mouse_keys_stream(); fail_set = true; restore_mouse_keys();
+  start_mouse_keys_stream(); fail_set = false; sets = 0; run_polls();
+  check(desktop == streaming && enabled_mouse_keys && sets == 0 && task_pool.delayed.size() == 1,
+        "a queued retry after a failed write also waits for the active stream");
+  restore_mouse_keys(); run_polls();
+  check(released(original), "ending the later stream retries the failed restore");
+
   // An enumeration error is not an empty list.
   defer_restore(); raw_fail = true; run_polls();
   check(deferred_on(), "enumeration error while the mouse stays connected keeps Mouse Keys on");
@@ -292,6 +323,19 @@ int main(int argc, char **argv) {
   reset(); enable_mouse_keys(); restart_host(); recover_mouse_keys();
   check(released(original), "host restart mid-stream restores the original settings at startup");
 
+  reset(); enable_mouse_keys(); restart_host(true); sets = 0;
+  recover_mouse_keys(); enable_mouse_keys(); run_polls();
+  check(sets == 0 && desktop == streaming && !enabled_mouse_keys && record_exists() && task_pool.delayed.size() == 1,
+        "a second host leaves a live writer's Mouse Keys settings and record alone");
+  peer_holds_lease = false; run_polls();
+  check(released(original), "the second host can recover after the writer exits");
+
+  reset(); enable_mouse_keys(); restart_host(true); recover_mouse_keys();
+  peer_holds_lease = false; start_mouse_keys_stream(); run_polls();
+  check(enabled_mouse_keys && desktop == streaming && record_exists(), "a new stream takes over an abandoned record");
+  restore_mouse_keys(); run_polls();
+  check(released(original), "taking over the record retains the writer's original settings");
+
   defer_restore(); restart_host(); desktop = original; sets = 0; recover_mouse_keys();
   check(released(original) && sets == 0,
         "restart after Windows reset the settings drops the record without writing");
@@ -304,6 +348,13 @@ int main(int argc, char **argv) {
   recover_mouse_keys();
   check(desktop == original && sets == 0 && !record_exists() && !enabled_mouse_keys,
         "unreadable record is discarded");
+
+  reset(); enable_mouse_keys(); raw_mice = 1;
+  desktop.dwFlags &= ~MKF_MOUSEKEYSON; sets = 0; restore_mouse_keys();
+  check(released(original) && sets == 1, "stream end restores the speeds if the user already turned Mouse Keys off");
+
+  defer_restore(); desktop.dwFlags &= ~MKF_MOUSEKEYSON; sets = 0; run_polls();
+  check(released(original) && sets == 1, "deferred poll restores the speeds if the user turned Mouse Keys off");
 
   // Changes the user makes while restoration is deferred.
   defer_restore(); desktop.iMaxSpeed = 63; run_polls();
@@ -402,6 +453,12 @@ def main():
     helpers = function(source, '  namespace {\n    MOUSEKEYS streaming_mouse_keys_state()')
     recover = function(source, '  void recover_mouse_keys()')
     enable = function(source, '  void enable_mouse_keys()')
+    start = function(source, '  void streaming_will_start()')
+    # Keep the Mouse Keys portion of each callback. The scheduling fixture
+    # exercises the complete callbacks, including the other platform work.
+    retain = ('void start_mouse_keys_stream() {\n'
+              + start[start.index('\n') + 1:start.index('    static std::once_flag')]
+              + '    enable_mouse_keys();\n}\n')
     stop = function(source, '  void streaming_will_stop()')
     restore = 'void restore_mouse_keys() {\n' + stop[stop.index('    // Restore Mouse Keys'):]
     with tempfile.TemporaryDirectory(prefix='mouse-keys-test-') as directory:
@@ -409,7 +466,7 @@ def main():
         executable = Path(directory) / 'test'
         records = Path(directory) / 'appdata'
         records.mkdir()
-        cpp.write_text(PRELUDE + globals_source + helpers + '\n' + recover + '\n' + enable + '\n' + restore + TESTS)
+        cpp.write_text(PRELUDE + globals_source + helpers + '\n' + recover + '\n' + enable + '\n' + retain + restore + TESTS)
         command = [args.compiler, '-std=c++20', '-Wall', '-Wextra', '-Werror', '-pthread']
         try:
             subprocess.run(command + ['-fsanitize=undefined', str(cpp), '-o', str(executable)],
