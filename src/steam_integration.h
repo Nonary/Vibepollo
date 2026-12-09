@@ -104,6 +104,9 @@ namespace platf::steam {
   // library/play-history metadata. This remains entirely local and does not
   // require a Steam Web API key or a public profile.
   std::vector<game_t> discover_catalog(const std::vector<std::filesystem::path> &roots = {});
+  // Discover installed games with the same local play history and app
+  // metadata used by discover_catalog().
+  std::vector<game_t> discover_installed_catalog(const std::vector<std::filesystem::path> &roots = {});
   std::vector<std::filesystem::path> default_library_roots();
   // On the Linux machine host this reports the active desktop session's
   // scanner status without exposing that user's library paths to the host.
