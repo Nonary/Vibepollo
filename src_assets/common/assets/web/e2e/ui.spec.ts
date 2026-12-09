@@ -512,6 +512,45 @@ test('search reaches integration settings and Linux adapters accept a render-dev
   );
 });
 
+for (const includeGames of [true, false]) {
+  const title = includeGames
+    ? 'Integrations loads Steam status and games in one request'
+    : 'Integrations accepts a Steam status-only response';
+  test(title, async ({ page }) => {
+    await host(page, 'windows');
+    const requests: string[] = [];
+    const games = [{ appid: 400, name: 'Portal', filtered: false }];
+    await localRoute(page, '**/api/steam/**', async (route) => {
+      const url = new URL(route.request().url());
+      requests.push(url.pathname + url.search);
+      if (url.pathname === '/api/steam/status') {
+        await route.fulfill({
+          json: {
+            enabled: true,
+            available: true,
+            game_count: 1,
+            importable_game_count: 1,
+            ...(includeGames && url.searchParams.get('include_games') === '1' ? { games } : {}),
+          },
+        });
+      } else {
+        await route.fulfill({ json: { games } });
+      }
+    });
+
+    await page.goto('/v2/integrations');
+    const steam = page.locator('.integration-row--steam');
+    await expect(steam.getByText('1 selected for synchronization', { exact: true })).toBeVisible();
+    await steam.getByText('Choose synchronized games', { exact: true }).click();
+    await expect(steam.getByText('Portal', { exact: true })).toBeVisible();
+
+    expect(requests).toEqual([
+      '/api/steam/status?include_games=1',
+      ...(includeGames ? [] : ['/api/steam/games']),
+    ]);
+  });
+}
+
 test('Windows Playnite policies load and save inside v2', async ({ page }) => {
   const patches = await host(page, 'windows');
   await page.goto('/v2/integrations#playnite-policies');

@@ -437,6 +437,15 @@ function steamIncludeToolsEnabled(): boolean {
   return steam.value?.include_tools === true;
 }
 
+function setSteamGames(games: unknown, resetDraft = true): void {
+  steamGames.value = (Array.isArray(games) ? games : []).filter(
+    (game): game is SteamGame =>
+      Boolean(game) && typeof game === 'object' && !Array.isArray(game),
+  );
+  steamGamesError.value = '';
+  if (resetDraft) resetSteamExclusionDraft();
+}
+
 async function loadSteamGames(resetDraft = true): Promise<void> {
   steamGamesLoading.value = true;
   steamGamesError.value = '';
@@ -446,11 +455,7 @@ async function loadSteamGames(resetDraft = true): Promise<void> {
       payload && typeof payload === 'object' && !Array.isArray(payload)
         ? (payload as { games?: unknown }).games
         : payload;
-    steamGames.value = (Array.isArray(games) ? games : []).filter(
-      (game): game is SteamGame =>
-        Boolean(game) && typeof game === 'object' && !Array.isArray(game),
-    );
-    if (resetDraft) resetSteamExclusionDraft();
+    setSteamGames(games, resetDraft);
   } catch (cause) {
     steamGames.value = [];
     steamGamesError.value = message(cause, t('ui.integrations.errors.steamGames'));
@@ -483,7 +488,10 @@ async function load(preserveNotice = false): Promise<void> {
   if (!system.metadata) await system.refreshHost();
 
   const steamResult = providerSupported(system.metadata, 'steam')
-    ? (await Promise.allSettled([apiGet<SteamStatus>('/api/steam/status')]))[0] : undefined;
+    ? (await Promise.allSettled([
+        apiGet<SteamStatus & { games?: unknown }>('/api/steam/status?include_games=1'),
+      ]))[0]
+    : undefined;
   const lutrisResult = providerSupported(system.metadata, 'lutris')
     ? (await Promise.allSettled([apiGet<LutrisStatus>('/api/lutris/status')]))[0]
     : undefined;
@@ -551,7 +559,11 @@ async function load(preserveNotice = false): Promise<void> {
     nextErrors.playnite = message(appsResult.reason, t('ui.integrations.errors.playniteApps'));
   }
 
-  if (steamResult?.status === 'fulfilled') await loadSteamGames();
+  if (steamResult?.status === 'fulfilled') {
+    const games = steamResult.value?.games;
+    if (Array.isArray(games)) setSteamGames(games);
+    else await loadSteamGames();
+  }
   if (lutrisResult?.status === 'fulfilled') await loadLutrisGames();
 
   errors.value = nextErrors;
