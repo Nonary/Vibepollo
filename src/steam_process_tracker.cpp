@@ -555,14 +555,6 @@ launch_poll_action decide_launch_poll(bool previously_associated,
       return launch_poll_action::game_running;
     }
     if (previously_associated && polled->reason.find("unavailable") == std::string::npos) {
-#if defined(__linux__)
-      // A launcher can hand off to a reparented process outside the install
-      // directory between polls. New, unassociated processes leave that
-      // possibility open even after all tracked PIDs disappear.
-      if (polled->outcome == association_outcome::untrackable) {
-        return launch_window_open ? launch_poll_action::keep_waiting : launch_poll_action::detach;
-      }
-#endif
       return launch_poll_action::game_exited;
     }
   }
@@ -595,6 +587,7 @@ association_result tracker::finish(const process_snapshot &after) {
   }
   auto result = associate(baseline_, after, install_dir_, options_);
   if (result.associated()) {
+    has_ever_associated_ = true;
     if (!tree_.empty()) {
       // Preserve already-associated processes and add descendants discovered
       // on later polls. This matters when the original game binary is a
@@ -658,6 +651,7 @@ void tracker::clear() {
   options_ = {};
   tree_ = {};
   begun_ = false;
+  has_ever_associated_ = false;
 }
 
 stop_result stop_tree(const tracked_tree &tree,

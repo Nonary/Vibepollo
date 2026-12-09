@@ -339,8 +339,7 @@ TEST(SteamProcessTracker, LaunchPollEndsTheAppWhenTheTrackedGameExits) {
   EXPECT_EQ(lifecycle::decide_launch_poll(false, snapshot_failed, false), launch_poll_action::detach);
 }
 
-#ifdef __linux__
-TEST(SteamProcessTracker, LaunchPollKeepsStreamingAcrossAnUntrackableLauncherHandoff) {
+TEST(SteamProcessTracker, LaunchPollEndsAfterTrackedGameExitsWithUnrelatedProcesses) {
   using lifecycle::launch_poll_action;
   class empty_snapshot_provider final : public lifecycle::process_snapshot_provider {
   public:
@@ -351,20 +350,34 @@ TEST(SteamProcessTracker, LaunchPollKeepsStreamingAcrossAnUntrackableLauncherHan
 
   lifecycle::tracker tracker(std::make_shared<empty_snapshot_provider>());
   ASSERT_TRUE(tracker.begin("/games/Example"));
+  EXPECT_FALSE(tracker.has_ever_associated());
 
   const auto launcher = process(40, 1, "/usr/bin/launcher", "/games/Example");
-  ASSERT_TRUE(tracker.finish(snapshot({launcher})).associated());
+  auto game = process(41, 40, "/usr/bin/wine", "/tmp", {"wine", "Game.exe"});
+  game.start_time_ticks = 100;
+  ASSERT_TRUE(tracker.finish(snapshot({launcher, game})).associated());
+  ASSERT_TRUE(tracker.has_ever_associated());
 
-  const auto game = process(41, 1, "/usr/bin/wine", "/tmp", {"wine", "Game.exe"});
+  game.parent_pid = 1;
   const auto handoff = tracker.finish(snapshot({game}));
-  ASSERT_EQ(handoff.outcome, lifecycle::association_outcome::untrackable);
-  EXPECT_TRUE(tracker.tree().empty());
-  EXPECT_EQ(lifecycle::decide_launch_poll(true, handoff, true), launch_poll_action::keep_waiting);
-  EXPECT_EQ(lifecycle::decide_launch_poll(true, handoff, false), launch_poll_action::detach);
+  EXPECT_TRUE(handoff.associated());
+  EXPECT_EQ(lifecycle::decide_launch_poll(tracker.has_ever_associated(), handoff, false),
+            launch_poll_action::game_running);
 
-  auto incomplete = snapshot({});
+  const auto editor = process(42, 1, "/usr/bin/editor", "/tmp");
+  auto incomplete = snapshot({editor});
   incomplete.complete = false;
   EXPECT_EQ(lifecycle::decide_launch_poll(true, tracker.finish(incomplete), false),
             launch_poll_action::game_running);
+
+  const bool previously_associated = tracker.has_ever_associated();
+  const auto exited = tracker.finish(snapshot({editor}));
+  ASSERT_EQ(exited.outcome, lifecycle::association_outcome::untrackable);
+  EXPECT_TRUE(tracker.tree().empty());
+  EXPECT_EQ(lifecycle::decide_launch_poll(previously_associated, exited, true), launch_poll_action::game_exited);
+  EXPECT_EQ(lifecycle::decide_launch_poll(previously_associated, exited, false), launch_poll_action::game_exited);
+  EXPECT_TRUE(tracker.has_ever_associated());
+
+  ASSERT_TRUE(tracker.begin("/games/Example"));
+  EXPECT_FALSE(tracker.has_ever_associated());
 }
-#endif

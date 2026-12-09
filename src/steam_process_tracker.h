@@ -108,6 +108,8 @@ namespace platf::steam::lifecycle {
               const association_options &options = {});
     association_result finish();
     association_result finish(const process_snapshot &after);
+    // A confirmed association rules out launcher auto-detach for this launch.
+    bool has_ever_associated() const { return has_ever_associated_; }
     // Whether any retained PID is present in a current snapshot. Incomplete
     // snapshots conservatively retain the prior running state.
     bool has_live_processes(const process_snapshot &current) const;
@@ -121,6 +123,7 @@ namespace platf::steam::lifecycle {
     association_options options_;
     tracked_tree tree_;
     bool begun_ = false;
+    bool has_ever_associated_ = false;
   };
 
   enum class signal_kind { terminate, kill };

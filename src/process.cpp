@@ -1063,7 +1063,6 @@ namespace proc {
       _steam_tracker(std::move(other._steam_tracker)),
       _steam_process_controller(std::move(other._steam_process_controller)),
       _steam_tracking_active(other._steam_tracking_active),
-      _steam_tracking_associated(other._steam_tracking_associated),
       _steam_tracking_deadline(other._steam_tracking_deadline),
       _steam_last_tracking_poll(other._steam_last_tracking_poll),
       _process(std::move(other._process)),
@@ -1113,7 +1112,6 @@ namespace proc {
       _steam_tracker = std::move(other._steam_tracker);
       _steam_process_controller = std::move(other._steam_process_controller);
       _steam_tracking_active = other._steam_tracking_active;
-      _steam_tracking_associated = other._steam_tracking_associated;
       _steam_tracking_deadline = other._steam_tracking_deadline;
       _steam_last_tracking_poll = other._steam_last_tracking_poll;
       _process = std::move(other._process);
@@ -2816,7 +2814,6 @@ namespace proc {
       if (!provider_id.empty() && !provider_directory.empty()) {
         _steam_tracker.clear();
         _steam_tracking_active = _steam_tracker.begin(provider_directory);
-        _steam_tracking_associated = false;
         _steam_tracking_deadline = std::chrono::steady_clock::now() + 15s;
         _steam_last_tracking_poll = {};
         if (!_steam_tracking_active) {
@@ -3004,6 +3001,7 @@ namespace proc {
 #endif
 
     if (_steam_tracking_active) {
+      const bool previously_associated = _steam_tracker.has_ever_associated();
       const auto now = std::chrono::steady_clock::now();
       constexpr auto tracking_poll_interval = 100ms;
       std::optional<platf::steam::lifecycle::association_result> polled;
@@ -3014,25 +3012,21 @@ namespace proc {
       const auto provider_name = !_app.steam_id.empty() ? "Steam" : "Lutris";
       const auto provider_id = !_app.steam_id.empty() ? _app.steam_id : _app.lutris_id;
       using platf::steam::lifecycle::launch_poll_action;
-      switch (platf::steam::lifecycle::decide_launch_poll(_steam_tracking_associated, polled, now < _steam_tracking_deadline)) {
+      switch (platf::steam::lifecycle::decide_launch_poll(previously_associated, polled, now < _steam_tracking_deadline)) {
         case launch_poll_action::game_running:
-          if (!_steam_tracking_associated && polled) {
+          if (!previously_associated && polled) {
             BOOST_LOG(info) << provider_name << " app " << provider_id
                             << " associated with " << polled->tree.processes.size()
                             << " tracked process(es).";
           }
-          _steam_tracking_associated = true;
           placebo = false;
           return _app_id;
         case launch_poll_action::keep_waiting:
           return _app_id;
         case launch_poll_action::detach:
           BOOST_LOG(warning) << provider_name << " app " << provider_id
-                             << (_steam_tracking_associated
-                                   ? " lost its tracked process tree."
-                                   : " process tree remained untrackable after the 15 second launch window.")
+                             << " process tree remained untrackable after the 15 second launch window."
                              << " Keeping the stream open in detached mode.";
-          _steam_tracking_associated = false;
           _steam_tracking_active = false;
           placebo = true;
           return _app_id;
@@ -3040,7 +3034,6 @@ namespace proc {
           // The tracked game tree has exited. Fall through to the normal
           // cleanup path below, which ends the app like any exited process.
           BOOST_LOG(info) << provider_name << " app " << provider_id << " tracked process tree exited.";
-          _steam_tracking_associated = false;
           _steam_tracking_active = false;
           break;
       }
@@ -3055,7 +3048,8 @@ namespace proc {
     } else if (_app.wait_all && _process_group && platf::process_group_running((std::uintptr_t) _process_group.native_handle())) {
       // A launcher may exit before the game processes in its group.
       return _app_id;
-    } else if (_app.auto_detach && std::chrono::steady_clock::now() - _app_launch_time < 5s) {
+    } else if (_app.auto_detach && !_steam_tracker.has_ever_associated() &&
+               std::chrono::steady_clock::now() - _app_launch_time < 5s) {
       BOOST_LOG(info) << "App exited with code ["sv << _process.native_exit_code() << "] within 5 seconds of launch. Treating the app as a detached command."sv;
       BOOST_LOG(info) << "Adjust this behavior in the Applications tab or apps.json if this is not what you want."sv;
       BOOST_LOG(info) << "Playnite launch path complete; treating app as placebo (status-driven).";
@@ -3295,7 +3289,8 @@ namespace proc {
 #ifdef _WIN32
     return _app_id > 0 && !placebo && (_process || _process_group);
 #else
-    return _app_id > 0 && !placebo && (_steam_tracking_associated || static_cast<bool>(_process));
+    return _app_id > 0 && !placebo &&
+           ((_steam_tracking_active && _steam_tracker.has_ever_associated()) || static_cast<bool>(_process));
 #endif
   }
 
@@ -3407,7 +3402,6 @@ namespace proc {
     }
     _steam_tracker.clear();
     _steam_tracking_active = false;
-    _steam_tracking_associated = false;
     _steam_tracking_deadline = {};
     _steam_last_tracking_poll = {};
 
