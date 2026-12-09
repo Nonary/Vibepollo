@@ -672,10 +672,10 @@ namespace platf {
     mi.dy = scaled_y;
 
     auto *raw = (input_raw_t *) input.get();
-    if (use_vhf_keyboard_mouse(raw)) {
-      raw->vhf->keyboard_mouse_absolute(
-        static_cast<std::uint16_t>(std::clamp<long>(scaled_x, 0, 65535)),
-        static_cast<std::uint16_t>(std::clamp<long>(scaled_y, 0, 65535)));
+    if (use_vhf_keyboard_mouse(raw) &&
+        raw->vhf->keyboard_mouse_absolute(
+          static_cast<std::uint16_t>(std::clamp<long>(scaled_x, 0, 65535)),
+          static_cast<std::uint16_t>(std::clamp<long>(scaled_y, 0, 65535)))) {
       return;
     }
     send_input(i);

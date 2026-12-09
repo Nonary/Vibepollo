@@ -52,6 +52,7 @@
 #include "host_stream_control.h"
 #include "update.h"
 #include "confighttp.h"
+#include "assets.h"
 #include "crypto.h"
 #include "file_handler.h"
 #include "globals.h"
@@ -1562,7 +1563,7 @@ namespace confighttp {
         return;
       }
 
-      const fs::path file_path = fs::path {WEB_DIR} / fs::path {relative_path};
+      const fs::path file_path = assets::path("web") / fs::path {relative_path};
       std::error_code error;
       if (!fs::is_regular_file(file_path, error) || error) {
         not_found(response, request);
@@ -1645,7 +1646,7 @@ namespace confighttp {
   void getFaviconImage(resp_https_t response, req_https_t request) {
     print_req(request);
 
-    std::ifstream in(WEB_DIR "images/apollo.ico", std::ios::binary);
+    std::ifstream in(assets::path("web/images/apollo.ico"), std::ios::binary);
     SimpleWeb::CaseInsensitiveMultimap headers;
     headers.emplace("Content-Type", "image/x-icon");
     headers.emplace("X-Frame-Options", "DENY");
@@ -1664,7 +1665,7 @@ namespace confighttp {
   void getApolloLogoImage(resp_https_t response, req_https_t request) {
     print_req(request);
 
-    std::ifstream in(WEB_DIR "images/logo-apollo-45.png", std::ios::binary);
+    std::ifstream in(assets::path("web/images/logo-apollo-45.png"), std::ios::binary);
     SimpleWeb::CaseInsensitiveMultimap headers;
     headers.emplace("Content-Type", "image/png");
     headers.emplace("X-Frame-Options", "DENY");
@@ -1691,7 +1692,7 @@ namespace confighttp {
   void getNodeModules(resp_https_t response, req_https_t request) {
     print_req(request);
 
-    fs::path webDirPath(WEB_DIR);
+    const auto webDirPath = assets::path("web");
     fs::path nodeModulesPath(webDirPath / "assets");
 
     // .relative_path is needed to shed any leading slash that might exist in the request path
@@ -4579,7 +4580,7 @@ namespace confighttp {
       // Use validate_app_image_path to resolve and validate the path
       std::string validated_path = proc::validate_app_image_path(app_image_path);
 
-      if (validated_path == DEFAULT_APP_IMAGE_PATH) {
+      if (validated_path == proc::default_app_image_path()) {
         BOOST_LOG(debug) << "Application at index " << index << " does not have a valid cover image";
         not_found(response, request, "Cover image not found");
         return;
@@ -6665,7 +6666,7 @@ namespace confighttp {
       return;
     }
     print_req(request);
-    std::string content = file_handler::read_file(WEB_DIR "api-tokens.html");
+    std::string content = file_handler::read_file(assets::path("web/api-tokens.html").string().c_str());
     SimpleWeb::CaseInsensitiveMultimap headers;
     headers.emplace("Content-Type", "text/html; charset=utf-8");
     response->write(content, headers);

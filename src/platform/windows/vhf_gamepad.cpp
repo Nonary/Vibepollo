@@ -914,14 +914,12 @@ namespace platf {
     DWORD status = already_connected ? ERROR_SUCCESS : impl->client.connect();
     lvg::km::query_response km_info {};
     if (status == ERROR_SUCCESS) status = impl->client.query_keyboard_mouse(&km_info);
-    // Both mouse coordinate modes and buttons must reach one ordered mouse
-    // class queue. Older producers expose independent HID mouse collections;
-    // admitting them here would reintroduce cross-device drag reordering.
-    constexpr auto required = lvg::km::keyboard | lvg::km::ordered_mouse | lvg::km::virtual_desktop_absolute;
-    if (status == ERROR_SUCCESS &&
-        ((km_info.capabilities & required) != required || km_info.absolute_target_generation == 0 ||
-         (km_info.capabilities & lvg::km::primary_absolute_mouse) != 0)) {
-      BOOST_LOG(info) << "VHF keyboard/mouse requires an ordered mouse driver with full virtual-desktop coordinates"sv;
+    constexpr auto ordered = lvg::km::keyboard | lvg::km::ordered_mouse | lvg::km::virtual_desktop_absolute;
+    const bool supports_ordered_mouse = (km_info.capabilities & ordered) == ordered &&
+                                        km_info.absolute_target_generation != 0 &&
+                                        (km_info.capabilities & lvg::km::primary_absolute_mouse) == 0;
+    if (status == ERROR_SUCCESS && !supports_ordered_mouse &&
+        (km_info.capabilities & lvg::km::k_relative_capabilities) != lvg::km::k_relative_capabilities) {
       status = ERROR_NOT_SUPPORTED;
     }
     const bool open_attempted = status == ERROR_SUCCESS;
@@ -943,7 +941,7 @@ namespace platf {
     }
     impl->keyboard_mouse_owned = true;
     impl->keyboard_mouse_teardown_confirmed = false;
-    impl->absolute_generation = km_info.absolute_target_generation;
+    impl->absolute_generation = supports_ordered_mouse ? km_info.absolute_target_generation : 0;
     impl->keyboard_mouse_consumer = (km_info.capabilities & lvg::km::consumer) != 0;
     BOOST_LOG(info) << "VHF keyboard/mouse input enabled"sv;
     return true;
@@ -1065,16 +1063,23 @@ namespace platf {
     });
   }
 
-  void vhf_gamepad_t::keyboard_mouse_absolute(std::uint16_t x, std::uint16_t y) {
-    std::unique_lock lock {impl->lifetime};
-    // Startup requires a single ordered mouse queue with virtual-desktop
-    // coordinates. Send all positions through it, including secondary displays.
-    // An uncertain submission is consumed here, never replayed with SendInput.
-    auto request = lvg::km::request<lvg::km::absolute_request>();
-    request.x = x;
-    request.y = y;
-    request.target_generation = impl->absolute_generation;
-    std::ignore = impl->submit_keyboard_mouse_locked(request);
+  bool vhf_gamepad_t::keyboard_mouse_absolute(std::uint16_t x, std::uint16_t y) {
+    {
+      std::unique_lock lock {impl->lifetime};
+      if (impl->absolute_generation != 0) {
+        auto request = lvg::km::request<lvg::km::absolute_request>();
+        request.x = x;
+        request.y = y;
+        request.target_generation = impl->absolute_generation;
+        std::ignore = impl->submit_keyboard_mouse_locked(request);
+        return true;
+      }
+
+      // A legacy driver can route relative reports together. Switch the whole
+      // pointer to SendInput only after the shared VHF child is removed.
+      impl->keyboard_mouse_faulted = true;
+    }
+    return !keyboard_mouse_fallback_safe();
   }
 
   int vhf_gamepad_t::alloc(

@@ -132,7 +132,7 @@ namespace platf {
     bool keyboard_mouse_fallback(const std::function<void()> &);
     void keyboard_mouse_key(std::uint16_t,bool); bool keyboard_mouse_consumer_supported() const;
     void keyboard_mouse_consumer(std::uint16_t,bool); void keyboard_mouse_button(std::uint8_t,bool);
-    void keyboard_mouse_relative(int,int,int,int); void keyboard_mouse_absolute(std::uint16_t,std::uint16_t);
+    void keyboard_mouse_relative(int,int,int,int); bool keyboard_mouse_absolute(std::uint16_t,std::uint16_t);
   };
   struct vhf_gamepad_t::impl_t {
     std::shared_mutex lifetime; lvg::client client; recovery_t recovery; std::atomic<unsigned> active_count{0};
@@ -168,19 +168,18 @@ int main() {
   using namespace platf;
   using lvg::boundary;
   // Auto prefers a compatible driver and routes through it from the first
-  // event. Missing, old, incomplete, and inaccessible drivers stay on Win32.
+  // event. Missing, incomplete, and inaccessible drivers stay on Win32.
   boundary={};injected.clear();
   auto automatic=input();
   assert(automatic->vhf_keyboard_mouse && boundary.opens==1);
   keyboard_update(automatic,0x41,false,0);keyboard_update(automatic,0x41,true,0);
   assert(injected.empty() && boundary.events.size()==2);
-  for(int failure=0;failure<10;++failure){
+  for(int failure : {0,1,2,3,5,6,7,8,9}){
     boundary={};injected.clear();
     if(failure==0)boundary.connect_status=ERROR_NOT_SUPPORTED;
     if(failure==1)boundary.query_status=ERROR_NOT_SUPPORTED;
     if(failure==2)boundary.capabilities=lvg::km::keyboard;
     if(failure==3)boundary.open_status=ERROR_ACCESS_DENIED;
-    if(failure==4)boundary.capabilities=lvg::km::k_relative_capabilities|lvg::km::bound_absolute_mouse|lvg::km::primary_absolute_mouse;
     if(failure==5)boundary.capabilities &= ~lvg::km::ordered_mouse;
     if(failure==6)boundary.capabilities &= ~lvg::km::virtual_desktop_absolute;
     if(failure==7)boundary.generation=0;
@@ -201,7 +200,7 @@ int main() {
   auto ordinary=input(); assert(boundary.connects==0); keyboard_update(ordinary,0x41,false,0);
   assert(boundary.events.empty() && injected.size()==1 && injected[0].type==INPUT_KEYBOARD);
 
-  // A missing/old driver falls back before accepting an event and closes only
+  // An unsupported query falls back before accepting an event and closes only
   // a newly opened handle, preserving the existing SendInput path.
   boundary={};injected.clear();boundary.query_status=ERROR_NOT_SUPPORTED;config::input.keyboard_mouse_backend="vhf";
   auto missing=input();assert(boundary.connects==1 && boundary.opens==0 && boundary.aborts==0 && boundary.closes==1);
@@ -212,6 +211,30 @@ int main() {
   boundary={};injected.clear();boundary.open_status=ERROR_ACCESS_DENIED;
   auto denied_open=input();move_mouse(denied_open,1,-1);
   assert(!denied_open->vhf_keyboard_mouse && boundary.opens==1 && boundary.aborts==1 && boundary.closes==1 && injected.size()==1);
+
+  // A legacy driver can inject keys, buttons and relative motion. An absolute
+  // report must wait for synchronous removal before any Win32 mouse injection.
+  boundary={};injected.clear();
+  boundary.capabilities=lvg::km::k_relative_capabilities|lvg::km::bound_absolute_mouse|lvg::km::primary_absolute_mouse;
+  auto legacy=input();
+  keyboard_update(legacy,0x41,false,0);
+  button_mouse(legacy,1,false);
+  move_mouse(legacy,2,-1);
+  scroll(legacy,120);
+  assert(legacy->vhf_keyboard_mouse && boundary.opens==1 && injected.empty());
+  assert(boundary.events.size()==4 && boundary.events[0].type==1 && boundary.events[2].type==4);
+  boundary.abort_status=ERROR_ACCESS_DENIED;
+  abs_mouse(legacy,target_touch_port,0,65535);
+  assert(boundary.aborts>=1 && boundary.events.size()==4 && injected.empty());
+  boundary.abort_status=ERROR_SUCCESS;
+  legacy->vhf->impl->keyboard_mouse_retry_at={};
+  abs_mouse(legacy,target_touch_port,0,65535);
+  assert(boundary.events.size()==4 && injected.size()==1 && injected[0].mi.dy==65535);
+  button_mouse(legacy,1,true);
+  keyboard_update(legacy,0x41,true,0);
+  assert(injected.size()==1); // Held input belonged to the removed child.
+  move_mouse(legacy,2,-1);
+  assert(injected.size()==2 && injected.back().mi.dx==2);
 
   // An already-open shared gamepad connection remains open after a failed KM
   // query, and likewise if a connected driver advertises incomplete capability.
@@ -450,7 +473,7 @@ def main():
         'void vhf_gamepad_t::keyboard_mouse_consumer(',
         'void vhf_gamepad_t::keyboard_mouse_button(',
         'void vhf_gamepad_t::keyboard_mouse_relative(',
-        'void vhf_gamepad_t::keyboard_mouse_absolute(',
+        'bool vhf_gamepad_t::keyboard_mouse_absolute(',
     ))
     input_methods = '\n'.join(block(input_source, marker) for marker in (
         'input_t input()',

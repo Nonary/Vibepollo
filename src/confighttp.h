@@ -26,8 +26,6 @@
 
 #include <Simple-Web-Server/server_https.hpp>
 
-#define WEB_DIR SUNSHINE_ASSETS_DIR "/web/"
-
 using namespace std::chrono_literals;
 
 namespace confighttp {

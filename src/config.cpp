@@ -36,6 +36,7 @@
 // local includes
 #include "amf/amf_config_policy.h"
 #include "amf/amf_lifecycle.h"
+#include "assets.h"
 #include "config.h"
 #include "control_peer_timeout.h"
 #include "virtual_display_scale.h"
@@ -2210,7 +2211,7 @@ namespace config {
 #ifndef __ANDROID__
     // TODO: Android can possibly support this
     if (!fs::exists(stream.file_apps.c_str())) {
-      fs::copy_file(SUNSHINE_ASSETS_DIR "/apps.json", stream.file_apps);
+      fs::copy_file(assets::path("apps.json"), stream.file_apps);
       fs::permissions(
         stream.file_apps,
         fs::perms::owner_read | fs::perms::owner_write,
@@ -2464,7 +2465,7 @@ namespace config {
 #endif
   }
 
-  int parse(int argc, char *argv[], const std::filesystem::path &config_directory) {
+  int parse(int argc, char *argv[]) {
     std::unordered_map<std::string, std::string> cmd_vars;
 #ifdef _WIN32
     bool shortcut_launch = false;
@@ -2502,11 +2503,7 @@ namespace config {
 
         auto pos = std::find(line, line_end, '=');
         if (pos == line_end) {
-          // Keep a positional profile anchored to the caller's directory even
-          // when bundle resources require a different working directory.
-          sunshine.config_file = config_directory.empty() || !*line
-            ? std::string {line}
-            : (config_directory / fs::path {line}).string();
+          sunshine.config_file = line;
         } else {
           TUPLE_EL(var, 1, parse_option(line, line_end));
           if (!var) {

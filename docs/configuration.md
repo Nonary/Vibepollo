@@ -808,10 +808,11 @@ controller of another client. This option does not create or redirect controller
             The bundled driver supports VHF keyboard and mouse input.
             VHF keyboard repeat follows Windows settings; a modifier sent only as a temporary
             packet flag may not remain active during a repeated key. Mouse scrolling uses whole detents.
-            Unicode text, unsupported keys, and absolute pointer positions outside the primary display
-            use SendInput. Mixed VHF and SendInput events may be processed in a different order, which
-            can affect absolute dragging on secondary displays. The keyboard and mouse enable settings
-            still apply. Restart Vibepollo after changing this setting.
+            Unicode text and unsupported keys use SendInput. Drivers with ordered mouse support
+            handle absolute positions across the virtual desktop. Older compatible drivers handle
+            keyboard and relative mouse input through VHF. An absolute position switches both to
+            SendInput once Vibepollo confirms removal of the virtual keyboard and mouse. The keyboard
+            and mouse enable settings still apply. Restart Vibepollo after changing this setting.
             @caution{Applies to Windows only. VHF requires a compatible virtual input driver.}
         </td>
     </tr>

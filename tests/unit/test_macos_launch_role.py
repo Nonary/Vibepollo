@@ -9,6 +9,14 @@ parser = argparse.ArgumentParser()
 parser.add_argument('--compiler', default='clang++')
 args = parser.parse_args()
 root = Path(__file__).resolve().parents[2]
+# The host keeps the launcher's cwd for relative app and profile paths.
+startup = (root / 'src/main.cpp').read_text()
+assert 'config::parse(argc, argv)' in startup
+startup_without_steamos = re.sub(r'#ifdef SUNSHINE_BUILD_STEAMOS\n.*?\n#endif', '', startup, flags=re.S)
+assert 'std::filesystem::current_path(' not in startup_without_steamos
+macos_platform = (root / 'src/platform/macos/misc.mm').read_text()
+assert 'NSBundle.mainBundle.resourceURL.fileSystemRepresentation' in macos_platform
+
 source = (root / 'src/nvhttp.cpp').read_text()
 assert source.count('prepare_macos_launch_display(*launch_session);') == 2
 assert source.count('launch_session->macos_virtual_display_requested = macos_virtual_display_requested(*launch_session);') == 2

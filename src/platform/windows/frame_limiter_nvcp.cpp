@@ -1392,6 +1392,32 @@ namespace platf::frame_limiter_nvcp {
     return frame_limit_success || g_state.vsync_applied || g_state.llm_applied || g_state.ull_cpl_applied || g_state.ull_enabled_applied || g_state.smooth_motion_applied || g_state.smooth_motion_mask_applied || smooth_motion_already_enabled;
   }
 
+  bool streaming_update_limit(int fps) {
+    std::scoped_lock lock(g_mutex);
+    if (fps <= 0 || !g_state.frame_limit_applied || !g_state.session || !g_state.profile) {
+      return false;
+    }
+
+    // Reuse the active profile and its original restoration snapshot.
+    NVDRS_SETTING setting = {};
+    setting.version = NVDRS_SETTING_VER;
+    setting.settingId = FRL_FPS_ID;
+    setting.settingType = NVDRS_DWORD_TYPE;
+    setting.settingLocation = NVDRS_CURRENT_PROFILE_LOCATION;
+    setting.u32CurrentValue = static_cast<NvU32>(std::clamp(fps, (int) (FRL_FPS_MIN + 1), (int) FRL_FPS_MAX));
+    auto status = drs_set_setting(g_state.session, g_state.profile, &setting);
+    if (status != NVAPI_OK) {
+      log_nvapi_error(status, "DRS_SetSetting(FRL_FPS resume)");
+      return false;
+    }
+    status = NvAPI_DRS_SaveSettings(g_state.session);
+    if (status != NVAPI_OK) {
+      log_nvapi_error(status, "DRS_SaveSettings(resume)");
+      return false;
+    }
+    return true;
+  }
+
   void streaming_stop() {
     std::scoped_lock lock(g_mutex);
     if (!g_state.initialized || !g_state.session || !g_state.profile) {

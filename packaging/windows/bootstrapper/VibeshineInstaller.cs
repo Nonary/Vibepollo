@@ -2625,6 +2625,41 @@ namespace VibepolloInstaller {
       }
     }
 
+    internal static string ValidateInstallRootDestination(string installPath, Func<string, bool> isRegisteredRoot) {
+      var fullPath = Path.GetFullPath(installPath);
+      if (string.Equals(fullPath, Path.GetPathRoot(fullPath), StringComparison.OrdinalIgnoreCase)) {
+        throw new InvalidOperationException("Choose a folder below the filesystem root.");
+      }
+      fullPath = fullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+      bool nonempty;
+      try {
+        nonempty = Directory.EnumerateFileSystemEntries(fullPath).Any();
+      } catch (DirectoryNotFoundException) {
+        return fullPath;
+      }
+
+      if (nonempty && !isRegisteredRoot(fullPath)) {
+        throw new InvalidOperationException(
+          "The selected install folder is not empty and is not a registered Vibepollo, Apollo, Vibeshine, or Sunshine install folder. "
+          + "Choose a new empty folder.");
+      }
+      return fullPath;
+    }
+
+    private static bool IsRegisteredInstallRoot(string installRoot) {
+      return GetInstalledProductRegistrations(true)
+        .Any(product => string.Equals(NormalizePath(product.InstallLocation), installRoot, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static InstallerResult InstallRootValidationFailure(string installPath, Exception error) {
+      var logPath = BuildLogPath("install_path_validation");
+      var detail = "The install folder could not be used: " + error.Message + " Path: " + installPath;
+      AppendInstallerLogMessage(logPath, detail);
+      return new InstallerResult {
+        Operation = InstallerOperation.Install, ExitCode = 1603, LogPath = logPath, Message = detail
+      };
+    }
+
     public static bool IsSunshineVirtualDisplayDriverEnabledInConfiguration(string installDirectory) {
       foreach (var configPath in BuildSunshineConfigPathCandidates(installDirectory)) {
         bool enabled;
@@ -3686,6 +3721,12 @@ namespace VibepolloInstaller {
           installVirtualGamepadDriver,
           installUsbIpTransport,
           saveInstallLogs);
+      }
+
+      try {
+        installDirectory = ValidateInstallRootDestination(installDirectory, IsRegisteredInstallRoot);
+      } catch (Exception ex) {
+        return InstallRootValidationFailure(installDirectory, ex);
       }
 
       SweepStaleInstallerRecoveryDirectories();
@@ -6254,6 +6295,24 @@ namespace VibepolloInstaller {
         cliArgs.Add("SUPPRESSMSGBOXES=1");
       }
       PreserveCliInstallDirectory(cliArgs);
+      if (isInstallOperation) {
+        var installRoot = GetPropertyValue(cliArgs, "INSTALL_ROOT");
+        try {
+          var rootArguments = cliArgs.Where(arg => arg.StartsWith("INSTALL_ROOT=", StringComparison.OrdinalIgnoreCase)).ToList();
+          if (rootArguments.Count > 1) {
+            throw new InvalidOperationException("Specify only one INSTALL_ROOT property.");
+          }
+          if (rootArguments.Count == 1) {
+            var destination = ValidateInstallRootDestination(installRoot, IsRegisteredInstallRoot);
+            cliArgs[cliArgs.IndexOf(rootArguments[0])] = CreatePropertyArgument("INSTALL_ROOT", destination);
+          } else if (!string.IsNullOrWhiteSpace(injectedMsiPath) && string.IsNullOrWhiteSpace(arguments.MsiPathOverride)) {
+            installRoot = DefaultInstallDirectory;
+            ValidateInstallRootDestination(installRoot, IsRegisteredInstallRoot);
+          }
+        } catch (Exception ex) {
+          return InstallRootValidationFailure(installRoot, ex);
+        }
+      }
       PreserveCliVirtualDisplayDriverSelection(cliArgs);
 
       var logPath = TryGetMsiLogPath(cliArgs);

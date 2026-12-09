@@ -48,6 +48,7 @@
 
 // local includes
 #include "misc.h"
+#include "src/assets.h"
 #include "src/platform/common_services.h"
 #include "src/boost_process_shim.h"
 #include "src/entry_handler.h"
@@ -58,6 +59,23 @@ using namespace std::literals;
 namespace fs = std::filesystem;
 namespace bp = boost_process_shim;
 namespace v2 = boost::process::v2;
+
+const char *assets::root() {
+  static const auto directory = []() -> std::string {
+    const fs::path configured {SUNSHINE_ASSETS_DIR};
+    if (configured.is_absolute()) {
+      return configured.string();  // Homebrew
+    }
+
+    @autoreleasepool {
+      if (const char *resources = NSBundle.mainBundle.resourceURL.fileSystemRepresentation) {
+        return (fs::path {resources} / "assets").string();
+      }
+    }
+    return configured.string();
+  }();
+  return directory.c_str();
+}
 
 namespace platf {
 

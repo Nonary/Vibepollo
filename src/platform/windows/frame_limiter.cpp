@@ -78,6 +78,7 @@ namespace platf {
     frame_limiter_provider g_active_provider = frame_limiter_provider::none;
     std::mutex g_lifecycle_mutex;
     std::uint8_t g_stream_owner_mask = 0;
+    bool g_rtsp_resume_pending = false;
     bool g_nvcp_started = false;
     bool g_rtss_cleanup_needed = false;
     bool g_nvcp_force_vsync_off = false;
@@ -93,6 +94,43 @@ namespace platf {
     bool g_prev_rtss_frame_limit_type_set = false;
     std::string g_prev_capture_mode;
     bool g_prev_capture_mode_set = false;
+
+    frame_limit_t effective_stream_limit(const framegen::stream_start_policy_t &policy) {
+      std::uint32_t effective_limit_millihz = policy.frame_limit_millihz > 0 ?
+                                                  policy.frame_limit_millihz :
+                                                  (policy.fps_scaled > 0 ?
+                                                     static_cast<std::uint32_t>(policy.fps_scaled) :
+                                                     framegen::normalize_refresh_millihz(policy.fps));
+      if (policy.lossless_rtss_limit && *policy.lossless_rtss_limit > 0) {
+        effective_limit_millihz = integer_fps_to_millihz(*policy.lossless_rtss_limit);
+      }
+      if (config::frame_limiter.fps_limit_millihz > 0) {
+        effective_limit_millihz = config::frame_limiter.fps_limit_millihz;
+      }
+      return make_frame_limit(effective_limit_millihz);
+    }
+
+    void update_resumed_rtsp_limit(const framegen::stream_start_policy_t &policy) {
+      const auto limit = effective_stream_limit(policy);
+      if (limit.millihz == 0 || limit.millihz == g_last_effective_limit.millihz) {
+        return;
+      }
+
+      bool applied = false;
+      if (g_active_provider == frame_limiter_provider::rtss) {
+        applied = rtss_streaming_refresh(limit.rtss_numerator, limit.rtss_denominator) == rtss_apply_result::applied;
+      } else if (g_active_provider == frame_limiter_provider::nvidia_control_panel) {
+        log_nvcp_fractional_rounding(limit);
+        applied = frame_limiter_nvcp::streaming_update_limit(limit.nvcp_fps);
+      } else {
+        return;
+      }
+      if (applied) {
+        g_last_effective_limit = limit;
+      } else {
+        BOOST_LOG(warning) << "Could not update the frame limit on RTSP resume";
+      }
+    }
 
     const char *frame_limiter_owner_to_string(frame_limiter_owner owner) {
       switch (owner) {
@@ -220,6 +258,14 @@ namespace platf {
   ) {
     std::scoped_lock lock {g_lifecycle_mutex};
     const auto owner_bit = static_cast<std::uint8_t>(owner);
+    // A secondary RTSP client may already hold the transport bit. The first
+    // primary start can update the cap once shared capture has no WebRTC owner.
+    if (owner == frame_limiter_owner::rtsp && g_rtsp_resume_pending) {
+      g_rtsp_resume_pending = false;
+      if ((g_stream_owner_mask & static_cast<std::uint8_t>(frame_limiter_owner::webrtc)) == 0) {
+        update_resumed_rtsp_limit(policy);
+      }
+    }
     if ((g_stream_owner_mask & owner_bit) != 0) {
       BOOST_LOG(debug) << "Frame limiter start ignored for existing " << frame_limiter_owner_to_string(owner) << " owner.";
       return;
@@ -314,18 +360,7 @@ namespace platf {
     g_nvcp_apply_smooth_motion = want_smooth_motion;
 
     bool nvcp_already_invoked = false;
-    std::uint32_t effective_limit_millihz = policy.frame_limit_millihz > 0 ?
-                                                policy.frame_limit_millihz :
-                                                (policy.fps_scaled > 0 ?
-                                                   static_cast<std::uint32_t>(policy.fps_scaled) :
-                                                   framegen::normalize_refresh_millihz(policy.fps));
-    if (policy.lossless_rtss_limit && *policy.lossless_rtss_limit > 0) {
-      effective_limit_millihz = integer_fps_to_millihz(*policy.lossless_rtss_limit);
-    }
-    if (config::frame_limiter.fps_limit_millihz > 0) {
-      effective_limit_millihz = config::frame_limiter.fps_limit_millihz;
-    }
-    const auto effective_limit = make_frame_limit(effective_limit_millihz);
+    const auto effective_limit = effective_stream_limit(policy);
     g_last_effective_limit = effective_limit;
 
     BOOST_LOG(debug) << "Frame limiter decision: configured_provider="
@@ -536,6 +571,9 @@ namespace platf {
     // only the RTSS process alive would still restore its limit and NVCP settings.
     g_stream_owner_mask |= static_cast<std::uint8_t>(frame_limiter_owner::application);
     g_stream_owner_mask &= static_cast<std::uint8_t>(~owner_bit);
+    if (owner == frame_limiter_owner::rtsp) {
+      g_rtsp_resume_pending = true;
+    }
     BOOST_LOG(debug) << "Frame limiter overrides retained for the resumable application after "
                      << frame_limiter_owner_to_string(owner) << " suspended.";
   }
@@ -591,6 +629,7 @@ namespace platf {
     g_nvcp_force_vsync_off = false;
     g_nvcp_apply_smooth_motion = false;
     g_last_effective_limit = {};
+    g_rtsp_resume_pending = false;
   }
 
   void frame_limiter_streaming_refresh() {

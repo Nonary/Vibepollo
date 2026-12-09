@@ -54,9 +54,9 @@ namespace platf {
     void keyboard_mouse_consumer(std::uint16_t usage, bool pressed);
     void keyboard_mouse_button(std::uint8_t button, bool pressed);
     void keyboard_mouse_relative(int x, int y, int wheel, int pan);
-    // Coordinates span the full virtual desktop. Startup rejects producers
-    // without one ordered mouse queue; uncertain events are never replayed.
-    void keyboard_mouse_absolute(std::uint16_t x, std::uint16_t y);
+    // Returns false when a legacy child has been removed and the caller can
+    // deliver this absolute report with SendInput.
+    bool keyboard_mouse_absolute(std::uint16_t x, std::uint16_t y);
 
     /**
      * @brief Creates a virtual controller in the driver.

@@ -48,6 +48,7 @@
 // local includes
 #include "app_audio_termination.h"
 #include "app_catalog_policy.h"
+#include "assets.h"
 #include "app_framegen_config.h"
 #include "audio.h"
 #include "config.h"
@@ -3918,11 +3919,16 @@ namespace proc {
     }
   }  // namespace
 
+  const std::string &default_app_image_path() {
+    static const auto path = std::string {assets::root()} + "/box.png";
+    return path;
+  }
+
   std::string validate_app_image_path(std::string app_image_path) {
     return catalog::validate_image_path(
       std::move(app_image_path),
-      SUNSHINE_ASSETS_DIR,
-      DEFAULT_APP_IMAGE_PATH,
+      assets::root(),
+      default_app_image_path(),
       read_image_for_validation
     );
   }
@@ -3960,12 +3966,12 @@ namespace proc {
 
   std::optional<std::string> read_configured_app_image(const std::string &image_path) {
     return catalog::read_configured_image(
-      image_path, SUNSHINE_ASSETS_DIR, read_image_for_validation, read_validated_app_image);
+      image_path, assets::root(), read_image_for_validation, read_validated_app_image);
   }
 
   std::string configured_app_image_version(const ctx_t &app) {
     return catalog::configured_image_version(
-      app.image_path, SUNSHINE_ASSETS_DIR, app.art_version, read_image_for_validation,
+      app.image_path, assets::root(), app.art_version, read_image_for_validation,
       [](const std::string &path) -> std::optional<std::string> {
         std::error_code ec;
         const auto modified = std::filesystem::last_write_time(path, ec);
@@ -4061,7 +4067,7 @@ namespace proc {
 
   std::string calculate_app_cover_fingerprint(std::string app_image_path) {
     const auto file_path = validate_app_image_path(std::move(app_image_path));
-    if (file_path == DEFAULT_APP_IMAGE_PATH) {
+    if (file_path == default_app_image_path()) {
       return "default";
     }
 
@@ -4193,7 +4199,7 @@ namespace proc {
     identity.uuid = ctx.uuid;
     if (ctx.uuid.empty()) {
       const auto validated = validate_app_image_path(ctx.image_path);
-      if (validated != DEFAULT_APP_IMAGE_PATH) {
+      if (validated != default_app_image_path()) {
         identity.legacy_image_identity = calculate_sha256(validated).value_or(validated);
       }
     } else {
@@ -4247,7 +4253,7 @@ namespace proc {
       // Legacy fallback for app entries that predate UUID normalization.
       to_hash.push_back(app_name);
       auto file_path = validate_app_image_path(app_image_path);
-      if (file_path != DEFAULT_APP_IMAGE_PATH) {
+      if (file_path != default_app_image_path()) {
         auto file_hash = calculate_sha256(file_path);
         if (file_hash) {
           to_hash.push_back(file_hash.value());

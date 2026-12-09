@@ -58,9 +58,31 @@ internal static class InstallSuccessRegression {
     window.Close();
     Console.WriteLine(name + ": " + title + ", exit " + exitCode + ", " + result.ComponentFailures.Count + " component diagnostics");
   }
+  static void CheckInstallDestination(string directory) {
+    var root = Path.GetFullPath(Path.Combine(directory, "install-root-" + Guid.NewGuid().ToString("N")));
+    Directory.CreateDirectory(root);
+    try {
+      var fresh = Path.Combine(root, "fresh");
+      Check(InstallerRunner.ValidateInstallRootDestination(fresh, _ => false) == fresh, "Allow a new destination");
+      Check(InstallerRunner.ValidateInstallRootDestination(root, _ => false) == root, "Allow an empty destination");
+      File.WriteAllText(Path.Combine(root, "unrelated.txt"), "fixture");
+      bool rejected = false;
+      try {
+        InstallerRunner.ValidateInstallRootDestination(root, _ => false);
+      } catch (InvalidOperationException) {
+        rejected = true;
+      }
+      Check(rejected, "Reject an unrelated nonempty destination");
+      Check(InstallerRunner.ValidateInstallRootDestination(root, candidate => candidate == root) == root,
+        "Allow a nonempty destination owned by an existing installation");
+    } finally {
+      Directory.Delete(root, true);
+    }
+  }
   [STAThread]
   static int Main(string[] args) {
     var directory = args[0];
+    CheckInstallDestination(directory);
     var diagnostic = Path.Combine(directory, "shared-unavailable.log");
     Check(File.ReadAllText(diagnostic).Contains("USBIP_TRANSPORT_INFO"), "Readiness detail remains in the MSI log");
     var saved = (string)typeof(InstallerRunner).GetMethod("PersistInstallLog", PrivateStatic)

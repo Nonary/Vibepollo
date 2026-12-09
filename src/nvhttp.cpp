@@ -64,6 +64,7 @@
 #include "logging.h"
 #include "network.h"
 #include "nvhttp.h"
+#include "assets.h"
 #include "power_action.h"
 #include "power_action_http.h"
 #include "nvhttp_bitrate_policy.h"
@@ -7048,7 +7049,7 @@ launch_session->exact_target_hold.reset();
         app_image = proc::validate_app_image_path(running_app->image_path);
       }
     } else if (const auto artwork = remote_session::synthetic_artwork_filename(synthetic_control)) {
-      app_image = (fs::path {SUNSHINE_ASSETS_DIR} / "remote-session" / std::string {*artwork}).string();
+      app_image = (assets::path("remote-session") / std::string {*artwork}).string();
     } else {
       app_image = proc::proc.get_app_image((int) util::from_view(appid));
     }
@@ -7056,7 +7057,7 @@ launch_session->exact_target_hold.reset();
     fg.disable();
 
     auto image = proc::read_validated_app_image(app_image);
-    if (!image) image = proc::read_validated_app_image(DEFAULT_APP_IMAGE_PATH);
+    if (!image) image = proc::read_validated_app_image(proc::default_app_image_path());
     SimpleWeb::CaseInsensitiveMultimap headers;
     headers.emplace("Content-Type", "image/png");
     response->write(SimpleWeb::StatusCode::success_ok, image.value_or(std::string {}), headers);

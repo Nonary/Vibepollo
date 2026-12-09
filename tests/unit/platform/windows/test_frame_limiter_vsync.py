@@ -146,6 +146,7 @@ namespace {
  std::vector<call> calls;
  int stops=0;
  int rtss_starts=0, rtss_stops=0, applied_rate=0;
+ std::vector<int> nvcp_updates, rtss_updates;
  bool stalled=false;
  std::string applied_sync;
  auto rtss_result=platf::rtss_apply_result::applied;
@@ -157,7 +158,11 @@ namespace platf {
   ++rtss_starts; applied_rate=numerator/denominator;
   applied_sync=config::rtss.frame_limit_type; return rtss_result;
  }
- rtss_apply_result rtss_streaming_refresh(int, int) { return rtss_apply_result::safe_to_fallback; }
+ rtss_apply_result rtss_streaming_refresh(int numerator, int denominator) {
+  rtss_updates.push_back(numerator/denominator);
+  applied_rate=numerator/denominator;
+  return rtss_apply_result::applied;
+ }
  bool rtss_hooks_stalled() { return stalled; }
  void rtss_streaming_stop(bool) { ++rtss_stops; applied_rate=0; applied_sync.clear(); }
  bool rtss_warmup_process() { return true; }
@@ -167,6 +172,7 @@ namespace platf {
   bool streaming_start(int fps, bool limit, bool disable_limit, bool vsync, bool, bool) {
    calls.push_back({fps,limit,disable_limit,vsync}); return true;
   }
+  bool streaming_update_limit(int fps) { nvcp_updates.push_back(fps); return true; }
   void streaming_stop() { ++stops; }
  }
 }
@@ -305,8 +311,10 @@ int main() {
      frame_limiter_streaming_start(peer,joining);
      frame_limiter_streaming_stop(peer);
      unchanged();
-     frame_limiter_streaming_start(first,joining);
-     frame_limiter_streaming_start(first,joining); // repeated start
+     auto resuming=joining;
+     resuming.frame_limit_millihz=120000; // Retain other shared policy fields.
+     frame_limiter_streaming_start(first,resuming);
+     frame_limiter_streaming_start(first,resuming); // repeated start
      unchanged();
     }
     frame_limiter_streaming_start(peer,joining);
@@ -352,6 +360,34 @@ int main() {
   }
  }
  std::cout << suspend_scenarios << " suspend/resume, joining-client and termination scenarios passed\n";
+
+ // An RTSP primary can change its cap after suspension without restoring
+ // and reapplying the original provider snapshot.
+ for (const auto *provider : {"rtss", "nvidia-control-panel"}) {
+  config::frame_limiter={}; config::rtss={}; config::video={};
+  config::frame_limiter.enable=true;
+  config::frame_limiter.provider=provider;
+  calls.clear(); nvcp_updates.clear(); rtss_updates.clear();
+  stops=0; rtss_starts=0; rtss_stops=0;
+  auto policy=framegen::make_stream_start_policy({.fps=60});
+  frame_limiter_streaming_start(frame_limiter_owner::rtsp,policy);
+  release_transport(frame_limiter_owner::rtsp,true);
+  join_secondary_rtsp();
+  assert(nvcp_updates.empty() && rtss_updates.empty());
+  policy=framegen::make_stream_start_policy({.fps=120});
+  frame_limiter_streaming_start(frame_limiter_owner::rtsp,policy);
+  frame_limiter_streaming_start(frame_limiter_owner::rtsp,policy);
+  assert(stops==0 && rtss_stops==0);
+  if (std::string(provider)=="rtss") {
+   assert(rtss_starts==1 && rtss_updates==std::vector<int>{120} && nvcp_updates.empty());
+  } else {
+   assert(calls.size()==1 && calls.front().fps==60);
+   assert(nvcp_updates==std::vector<int>{120} && rtss_updates.empty());
+  }
+  release_transport(frame_limiter_owner::rtsp,true);
+  end_application();
+  assert(rtss_stops==1 && stops<=1);
+ }
 
  // An intentionally uncapped session also owns its policy. Joining clients
  // cannot turn limiting on, either during capture or after a retained pause.

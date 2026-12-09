@@ -10,6 +10,7 @@ namespace platf::frame_limiter_nvcp {
 
   bool is_available();
   bool streaming_start(int fps, bool apply_frame_limit, bool force_frame_limit_off, bool force_vsync_off, bool force_low_latency_off, bool apply_smooth_motion);
+  bool streaming_update_limit(int fps);
   void streaming_stop();
   void restore_pending_overrides();
 

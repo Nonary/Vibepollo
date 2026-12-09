@@ -413,6 +413,17 @@ int main(void) {
   CHECK(!application_request_is_safe(5, metadata_request));
   CHECK(execute_request(4, elevated_request, &greeter_identity, getgid()) == 126);
 
+  // A legacy elevation flag carries the ordinary desktop launch metadata.
+  char *prefer_elevated[] = {"broker", "app", "", "/usr/bin/true",
+    "--prefer-elevated", "APOLLO_APP_STATUS=TERMINATING", NULL};
+  CHECK(application_request_is_safe(6, prefer_elevated));
+  CHECK(application_environment_offset(6, prefer_elevated) == 5);
+  CHECK(execute_request(6, prefer_elevated, &metadata_greeter, getgid()) == 126);
+  prefer_elevated[1] = "app-wayland-hdr";
+  CHECK(application_request_is_safe(6, prefer_elevated));
+  prefer_elevated[5] = "LD_PRELOAD=unsafe";
+  CHECK(!application_request_is_safe(6, prefer_elevated));
+
   char resolved_directory[PATH_MAX] = {0};
   resolve_application_directory("/srv/games", "/usr/bin/true", resolved_directory,
                                 sizeof(resolved_directory));

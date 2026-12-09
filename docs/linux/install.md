@@ -170,9 +170,9 @@ sudo systemctl enable --now vibepollo-session-controller.service
 Normal application and preparation commands run as the streaming desktop user with access to the
 session's display, audio and D-Bus.
 
-For a command marked **Run elevated**, an administrator must add the exact working directory and
-command to `/etc/vibepollo/elevated-commands`. The file must be owned by `root:root` with mode
-`0600`. Each entry is the working directory, a literal tab, and the exact command on one line.
+Commands marked **Run elevated** continue to run as the streaming desktop user until an
+administrator adds the exact working directory and command to `/etc/vibepollo/elevated-commands`.
+The file must be owned by `root:root` with mode `0600`. Each entry is the working directory, a literal tab, and the exact command on one line.
 Leave the directory field empty when the command has no configured working directory. Approved
 commands with an empty directory run from `/`. Blank lines and lines starting with `#` are allowed.
 Use trusted executable paths and scripts with administrator-controlled files and directories.

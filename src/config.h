@@ -552,7 +552,7 @@ namespace config {
   // Only the last completed apply_config publishes this lock-free snapshot.
   hardware_metrics_settings_t get_hardware_metrics_settings();
 
-  int parse(int argc, char *argv[], const std::filesystem::path &config_directory = {});
+  int parse(int argc, char *argv[]);
   std::unordered_map<std::string, std::string> parse_config(const std::string_view &file_content);
 
   /**

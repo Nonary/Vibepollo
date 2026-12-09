@@ -12,10 +12,10 @@
     #include <Windows.h>
     #include <accctrl.h>
     #include <aclapi.h>
-    #define TRAY_ICON WEB_DIR "images/apollo.ico"
-    #define TRAY_ICON_PLAYING WEB_DIR "images/apollo-playing.ico"
-    #define TRAY_ICON_PAUSING WEB_DIR "images/apollo-pausing.ico"
-    #define TRAY_ICON_LOCKED WEB_DIR "images/apollo-locked.ico"
+    #define TRAY_ICON SUNSHINE_ASSETS_DIR "/web/images/apollo.ico"
+    #define TRAY_ICON_PLAYING SUNSHINE_ASSETS_DIR "/web/images/apollo-playing.ico"
+    #define TRAY_ICON_PAUSING SUNSHINE_ASSETS_DIR "/web/images/apollo-pausing.ico"
+    #define TRAY_ICON_LOCKED SUNSHINE_ASSETS_DIR "/web/images/apollo-locked.ico"
   #elif defined(__linux__) || defined(linux) || defined(__linux)
     #define TRAY_ICON SUNSHINE_TRAY_PREFIX "-tray"
     #define TRAY_ICON_PLAYING SUNSHINE_TRAY_PREFIX "-playing"
@@ -23,10 +23,10 @@
     #define TRAY_ICON_LOCKED SUNSHINE_TRAY_PREFIX "-locked"
   #elif defined(__APPLE__) || defined(__MACH__)
     // SVGs stay crisp as menu bar template images; the PNGs have a shadow baked in.
-    #define TRAY_ICON WEB_DIR "images/logo-apollo.svg"
-    #define TRAY_ICON_PLAYING WEB_DIR "images/apollo-playing.svg"
-    #define TRAY_ICON_PAUSING WEB_DIR "images/apollo-pausing.svg"
-    #define TRAY_ICON_LOCKED WEB_DIR "images/apollo-locked.svg"
+    #define TRAY_ICON macos_tray_icon.c_str()
+    #define TRAY_ICON_PLAYING macos_tray_icon_playing.c_str()
+    #define TRAY_ICON_PAUSING macos_tray_icon_pausing.c_str()
+    #define TRAY_ICON_LOCKED macos_tray_icon_locked.c_str()
     #include "platform/macos/misc.h"
 
     #include <dispatch/dispatch.h>
@@ -52,6 +52,7 @@
   #include <tray/src/tray.h>
 
   // local includes
+  #include "assets.h"
   #include "config.h"
   #include "confighttp.h"
   #include "logging.h"
@@ -138,6 +139,10 @@ namespace system_tray {
 
   #if defined(__APPLE__) || defined(__MACH__)
   static void tray_open_at_login_cb(struct tray_menu *item);
+  static const auto macos_tray_icon = assets::path("web/images/logo-apollo.svg").string();
+  static const auto macos_tray_icon_playing = assets::path("web/images/apollo-playing.svg").string();
+  static const auto macos_tray_icon_pausing = assets::path("web/images/apollo-pausing.svg").string();
+  static const auto macos_tray_icon_locked = assets::path("web/images/apollo-locked.svg").string();
   #endif
 
   // Tray menu

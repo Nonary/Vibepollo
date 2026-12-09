@@ -536,6 +536,10 @@ static bool executable_parent_directory(const char *command, char *directory,
   return true;
 }
 
+static int application_environment_offset(int argc, char **argv) {
+  return argc > 4 && !strcmp(argv[4], "--prefer-elevated") ? 5 : 4;
+}
+
 static bool application_request_is_safe(int argc, char **argv) {
   // <operation> <working-directory> <command>. The working directory comes
   // from the application's configuration and may be empty; when set it must
@@ -545,7 +549,8 @@ static bool application_request_is_safe(int argc, char **argv) {
     if (argc != 4) return false;
   } else {
     if (strcmp(argv[1], "app") && strcmp(argv[1], "app-wayland-hdr")) return false;
-    if (!vibepollo_stream_environment_is_safe((size_t) (argc - 4), &argv[4])) return false;
+    const int offset = application_environment_offset(argc, argv);
+    if (!vibepollo_stream_environment_is_safe((size_t) (argc - offset), &argv[offset])) return false;
   }
   return safe_text(argv[2], PATH_MAX - 1, true) &&
          (!argv[2][0] || argv[2][0] == '/') && safe_text(argv[3], 65535, false);
@@ -1456,9 +1461,12 @@ static int execute_request(int argc, char **argv,
   const char *big_picture_uri = NULL;
   size_t stream_environment_count = 0;
   char **stream_environment = NULL;
+  bool prefer_elevated = false;
   if (argc >= 4 && (!strcmp(argv[1], "app") || !strcmp(argv[1], "app-wayland-hdr"))) {
-    stream_environment_count = (size_t) (argc - 4);
-    stream_environment = &argv[4];
+    const int offset = application_environment_offset(argc, argv);
+    prefer_elevated = offset == 5;
+    stream_environment_count = (size_t) (argc - offset);
+    stream_environment = &argv[offset];
     // Reject the entire metadata list before any identity/capability change.
     // No assignment is ever installed in the privileged broker environment.
     if (!vibepollo_stream_environment_is_safe(stream_environment_count, stream_environment)) return 126;
@@ -1523,6 +1531,12 @@ static int execute_request(int argc, char **argv,
     fprintf(stderr, "vibepollo-session-broker: rejected request '%s' (argc=%d, role=%s)\n",
             argv[1], argc, identity->role);
     return 126;
+  }
+
+  // Saved elevation flags predate Linux broker elevation. An exact root
+  // approval opts into root execution. Otherwise keep the desktop route.
+  if (prefer_elevated && elevated_command_is_authorized(argv[2], argv[3])) {
+    return exec_elevated_service(identity, argv[2][0] ? argv[2] : "/", argv[3]);
   }
 
   if (hyprland_kms_identity(identity) &&

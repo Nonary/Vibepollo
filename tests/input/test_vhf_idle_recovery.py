@@ -264,7 +264,7 @@ methods = '\n'.join(block(source, marker) for marker in (
     'bool vhf_gamepad_t::keyboard_mouse_fallback(', 'void vhf_gamepad_t::keyboard_mouse_key(',
     'bool vhf_gamepad_t::keyboard_mouse_consumer_supported() const', 'void vhf_gamepad_t::keyboard_mouse_consumer(',
     'void vhf_gamepad_t::keyboard_mouse_button(', 'void vhf_gamepad_t::keyboard_mouse_relative(',
-    'void vhf_gamepad_t::keyboard_mouse_absolute('))
+    'bool vhf_gamepad_t::keyboard_mouse_absolute('))
 inputs = '\n'.join(block(routing.input_source, marker) for marker in (
     'input_t input()', 'static bool use_vhf_keyboard_mouse(', 'void move_mouse(', 'void button_mouse(', 'void keyboard_update('))
 with tempfile.TemporaryDirectory(prefix='vhf-idle-recovery-') as directory:

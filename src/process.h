@@ -47,9 +47,10 @@ namespace VDISPLAY {
 #include "legacy_generated_app_identities.h"
 
 namespace bp = boost_process_shim;
-#define DEFAULT_APP_IMAGE_PATH SUNSHINE_ASSETS_DIR "/box.png"
 
 namespace proc {
+  const std::string &default_app_image_path();
+
   using file_t = util::safe_ptr_v2<FILE, int, fclose>;
 
 #ifdef _WIN32
