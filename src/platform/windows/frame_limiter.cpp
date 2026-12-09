@@ -131,7 +131,7 @@ namespace platf {
     }
 
     bool refresh_nvcp_availability() {
-      const auto request = g_deferred_nvcp;
+      auto request = g_deferred_nvcp;
       if (request == nvcp_request::none) {
         return frame_limiter_nvcp::is_available();
       }
@@ -145,15 +145,15 @@ namespace platf {
         return available;
       }
 
-      auto attempt = request;
       if (suppress_cap) {
         if (frame_limit == frame_limit_state::disabled) {
           if (!g_nvcp_force_vsync_off && !g_nvcp_apply_smooth_motion) {
             g_deferred_nvcp = nvcp_request::none;
             return available;
           }
-          // Overrides can proceed without changing either provider's cap.
-          attempt = nvcp_request::overrides;
+          // Cap suppression is resolved even if the other overrides need retries.
+          request = nvcp_request::overrides;
+          g_deferred_nvcp = request;
         } else if (g_rtss_limit_unconfirmed || frame_limit == frame_limit_state::unknown) {
           return available;
         }
@@ -165,16 +165,16 @@ namespace platf {
         }
       }
 
-      const auto result = start_nvcp(attempt, g_nvcp_force_vsync_off);
+      const auto result = start_nvcp(request, g_nvcp_force_vsync_off);
       if (result.recovery_pending) {
         return available;
       }
 
       bool complete = !result.save_failed;
-      if (attempt == nvcp_request::overrides && g_nvcp_force_vsync_off) {
+      if (request == nvcp_request::overrides && g_nvcp_force_vsync_off) {
         complete = complete && result.vsync_applied;
       }
-      if (suppress_cap) {
+      if (request == nvcp_request::suppress_cap) {
         available = frame_limiter_nvcp::is_available(&frame_limit);
         complete = complete && frame_limit == frame_limit_state::disabled;
       } else if (request == nvcp_request::apply_cap) {

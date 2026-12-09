@@ -663,13 +663,24 @@ int main() {
   nvcp_frame_limit_disabled = restored_cap_disabled;
   nvcp_save_success = false;
   retry_pool::run_retry();
-  assert(frame_limiter_active_provider() == frame_limiter_provider::none);
+  const auto expected_provider = restored_cap_disabled ? frame_limiter_provider::rtss : frame_limiter_provider::none;
+  assert(frame_limiter_active_provider() == expected_provider);
   assert(calls.size() == 2 && calls.back().vsync && calls.back().smooth_motion);
+  assert(retry_pool::pending_retry);
 
   nvcp_save_success = true;
+  if (restored_cap_disabled) {
+   nvcp_vsync_success = false;
+   const auto status = frame_limiter_get_status();
+   assert(status.active_provider == frame_limiter_provider::rtss && !status.rtss_limit_unconfirmed);
+   assert(calls.size() == 3 && calls.back().vsync && !calls.back().disable_limit && !calls.back().limit);
+   assert(retry_pool::pending_retry);
+   nvcp_vsync_success = true;
+  }
+  const auto calls_before_success = calls.size();
   retry_pool::run_retry();
   assert(frame_limiter_active_provider() == frame_limiter_provider::rtss);
-  assert(calls.size() == 3 && calls.back().disable_limit == !restored_cap_disabled);
+  assert(calls.size() == calls_before_success + 1 && calls.back().disable_limit == !restored_cap_disabled);
   assert(calls.back().vsync && calls.back().smooth_motion);
   assert(nvcp_frame_limit_disabled && !retry_pool::pending_retry);
   frame_limiter_streaming_stop(owner);
