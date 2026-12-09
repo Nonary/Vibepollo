@@ -741,39 +741,30 @@ namespace platf::frame_limiter_nvcp {
       }
     }
 
-    enum class recovery_status {
-      clear,
-      settings_pending,
-      frame_limit_pending,
-    };
-
-    // Preserve pending snapshots when the owner is alive or restoration fails.
-    recovery_status maybe_restore_from_overrides_file() {
+    // Return whether it is safe to take a new snapshot.
+    bool maybe_restore_from_overrides_file() {
       if (g_recovery_file_owned) {
-        return recovery_status::clear;
+        return true;
       }
       auto info_opt = read_overrides_file();
       if (!info_opt) {
-        return recovery_status::clear;
+        return true;
       }
-      const auto pending_status = info_opt->frame_limit_applied ?
-                                    recovery_status::frame_limit_pending :
-                                    recovery_status::settings_pending;
       if (info_opt->owner_pid.has_value()) {
         const auto owner_pid = *info_opt->owner_pid;
         const auto current_pid = static_cast<std::uint32_t>(GetCurrentProcessId());
         if (owner_pid != current_pid && frame_limiter_nvcp_recovery_policy::owner_is_alive(info_opt->owner_start_time, probe_process(owner_pid))) {
           BOOST_LOG(warning) << "NVIDIA Control Panel overrides: recovery file owned by active process " << owner_pid << "; skipping restore";
-          return pending_status;
+          return false;
         }
       }
 
       BOOST_LOG(info) << "NVIDIA Control Panel overrides: pending recovery file detected; attempting restore";
       if (restore_with_fresh_session(*info_opt)) {
         delete_overrides_file();
-        return recovery_status::clear;
+        return true;
       }
-      return pending_status;
+      return false;
     }
 
     bool restore_with_fresh_session(const restore_info_t &restore_data) {
@@ -1077,9 +1068,12 @@ namespace platf::frame_limiter_nvcp {
     maybe_restore_from_overrides_file();
   }
 
-  bool is_available(frame_limit_state *frame_limit) {
+  bool is_available(frame_limit_state *frame_limit, bool *recovery_pending) {
     std::scoped_lock lock(g_mutex);
-    const auto recovery = maybe_restore_from_overrides_file();
+    const bool recovery_clear = maybe_restore_from_overrides_file();
+    if (recovery_pending) {
+      *recovery_pending = !recovery_clear;
+    }
 
     if (frame_limit) {
       *frame_limit = frame_limit_state::unknown;
@@ -1100,7 +1094,7 @@ namespace platf::frame_limiter_nvcp {
     }
 
     status = NvAPI_DRS_LoadSettings(session);
-    if (status == NVAPI_OK && frame_limit && recovery == recovery_status::clear) {
+    if (status == NVAPI_OK && frame_limit && recovery_clear) {
       if (auto profile = resolve_profile(session, nullptr)) {
         NVDRS_SETTING setting = {};
         setting.version = NVDRS_SETTING_VER;
@@ -1119,7 +1113,7 @@ namespace platf::frame_limiter_nvcp {
 
   start_result streaming_start(int fps, bool apply_frame_limit, bool force_frame_limit_off, bool force_vsync_off, bool force_low_latency_off, bool apply_smooth_motion) {
     std::scoped_lock lock(g_mutex);
-    const auto recovery = maybe_restore_from_overrides_file();
+    const bool recovery_clear = maybe_restore_from_overrides_file();
 
     g_state.frame_limit_applied = false;
     g_state.vsync_applied = false;
@@ -1144,10 +1138,6 @@ namespace platf::frame_limiter_nvcp {
     g_state.original_smooth_motion_override = false;
     g_state.original_smooth_motion_mask_override = false;
 
-    if (!apply_frame_limit && !force_frame_limit_off && !force_vsync_off && !force_low_latency_off && !apply_smooth_motion) {
-      return {};
-    }
-
     if (apply_frame_limit && force_frame_limit_off) {
       force_frame_limit_off = false;
     }
@@ -1157,12 +1147,16 @@ namespace platf::frame_limiter_nvcp {
       apply_frame_limit = false;
     }
 
-    if (recovery != recovery_status::clear) {
+    if (!apply_frame_limit && !force_frame_limit_off && !force_vsync_off && !force_low_latency_off && !apply_smooth_motion) {
+      return {};
+    }
+
+    if (!recovery_clear) {
       // The pending file holds the user's values from before an earlier stream.
       // A snapshot now would read that stream's overrides as the originals and
-      // overwrite the file, so leave the driver profile alone for this stream.
-      BOOST_LOG(warning) << "NVIDIA Control Panel overrides: an earlier recovery file is still pending; not applying overrides for this stream";
-      return {.frame_limit_recovery_pending = force_frame_limit_off || recovery == recovery_status::frame_limit_pending};
+      // overwrite the file, so wait until recovery clears.
+      BOOST_LOG(warning) << "NVIDIA Control Panel overrides: waiting for an earlier recovery file before applying overrides";
+      return {.recovery_pending = true};
     }
 
     if (!ensure_initialized()) {
@@ -1418,7 +1412,7 @@ namespace platf::frame_limiter_nvcp {
         // Changes staged in this DRS session were not committed. Drop them
         // instead of scheduling a restore that would overwrite later edits.
         cleanup();
-        return {.settings_applied = smooth_motion_already_enabled};
+        return {.settings_applied = smooth_motion_already_enabled, .save_failed = true};
       } else {
         saved = true;
         log_streaming_readback();

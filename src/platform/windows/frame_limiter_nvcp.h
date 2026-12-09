@@ -11,7 +11,8 @@ namespace platf::frame_limiter_nvcp {
   struct start_result {
     bool frame_limit_applied = false;
     bool settings_applied = false;
-    bool frame_limit_recovery_pending = false;
+    bool recovery_pending = false;
+    bool save_failed = false;
   };
 
   enum class frame_limit_state {
@@ -21,7 +22,8 @@ namespace platf::frame_limiter_nvcp {
   };
 
   // Report the driver cap state only when recovery is clear and DRS can read it.
-  bool is_available(frame_limit_state *frame_limit = nullptr);
+  // Report pending recovery even if DRS is unavailable.
+  bool is_available(frame_limit_state *frame_limit = nullptr, bool *recovery_pending = nullptr);
   start_result streaming_start(int fps, bool apply_frame_limit, bool force_frame_limit_off, bool force_vsync_off, bool force_low_latency_off, bool apply_smooth_motion);
   void streaming_stop();
   void restore_pending_overrides();
