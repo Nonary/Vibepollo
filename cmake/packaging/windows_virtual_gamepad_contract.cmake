@@ -102,12 +102,11 @@ option(SUNSHINE_ALLOW_LOCAL_VHF_GAMEPAD_TEST_PACKAGE
        "Allow an explicitly supplied local self-signed VHF gamepad package for development packaging."
        OFF)
 
-# Legacy immutable pins intentionally remain gamepad-only. A candidate advertised
-# as fixing ordered mouse delivery requires this default-on gate and the actual
-# published mapper release/pins, or an explicit local test package.
+# Kernel signing for the mapper is independent of consumer MSI signing.
+# Keep gamepad-only releases eligible and let mapper candidates opt in.
 option(SUNSHINE_REQUIRE_VHF_MOUSE_MAPPER_PACKAGE
        "Require an explicit mapper feature and complete unsigned mapper payload in the bundled candidate."
-       ON)
+       OFF)
 set(SUNSHINE_VHF_MOUSE_MAPPER_FILES
     mouse_mapper/VibeshineVhfMouseMapper.inf
     mouse_mapper/VibeshineVhfMouseMapper.sys

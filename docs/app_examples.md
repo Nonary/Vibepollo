@@ -362,9 +362,9 @@ administrative privileges. Simply enable the elevated option in the WEB UI, or a
 This is an option for both prep-cmd and regular commands.
 
 - **Windows:** launches the process with the current user's administrator token, without a UAC prompt.
-- **Linux (machine service):** runs the command as root, like `sudo`. Commands without the option run as the
-  streaming desktop user. Elevated commands do not get the desktop's display or audio; `SUDO_USER` names the
-  streaming user.
+- **Linux (machine service):** an administrator must approve each elevated command in the
+  [machine-service policy](linux/install.md#application-and-preparation-commands). Approved commands run as
+  root without access to the desktop's display or audio. `SUDO_USER` names the streaming user.
 
 **Example**
 ```json

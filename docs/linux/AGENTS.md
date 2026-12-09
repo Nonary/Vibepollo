@@ -100,14 +100,12 @@ namespace cannot start Steam, write the session baseline, or see the user's
 games.
 
 Custom commands use the `app`, `app-wayland-hdr` and `app-elevated` verbs, each
-carrying `<working-directory> <command>`. There is no command allowlist: the
-Web UI credentials are the trust boundary, matching Windows. `app` and
-`app-wayland-hdr` run through the desktop user's manager and the app supervisor.
-`app-elevated` ("Run elevated") skips the identity drop and runs `/bin/sh -c`
-as a root transient system unit, without the supervisor (it would drop every
-capability), with stdin on `/dev/null` and cleanup through the exact unit stop.
-Upgrades delete the retired `/etc/vibeshine/session-commands` allowlist, and
-`vibeshine authorize-commands` only prints that approval is no longer needed.
+carrying `<working-directory> <command>`. The first two run through the desktop
+user's manager and the app supervisor. Before dispatching `app-elevated`, the
+broker requires an exact directory and command match in the root-owned
+`/etc/vibepollo/elevated-commands` policy. Approved commands run as a root
+transient system unit with stdin on `/dev/null` and cleanup through the exact
+unit stop. An approved empty directory selects `/`.
 
 ## Legacy profile migration
 

@@ -163,7 +163,35 @@ static int check_display_request_limits(void) {
   return 0;
 }
 
+static int check_elevated_command_policy(void) {
+  char policy[] = "# Administrator approved commands\n/opt/game\t/usr/bin/true --flag\n\t/usr/bin/false\n";
+  FILE *input = fmemopen(policy, sizeof(policy) - 1, "r");
+  CHECK(input);
+  CHECK(elevated_command_matches_policy(input, "/opt/game", "/usr/bin/true --flag"));
+  rewind(input);
+  CHECK(!elevated_command_matches_policy(input, "/opt/other", "/usr/bin/true --flag"));
+  rewind(input);
+  CHECK(!elevated_command_matches_policy(input, "/opt/game", "/usr/bin/true --other"));
+  rewind(input);
+  CHECK(elevated_command_matches_policy(input, "", "/usr/bin/false"));
+  fclose(input);
+
+  char malformed[] = "/opt/game\t/usr/bin/true\nrelative\t/usr/bin/false\n";
+  input = fmemopen(malformed, sizeof(malformed) - 1, "r");
+  CHECK(input);
+  CHECK(!elevated_command_matches_policy(input, "/opt/game", "/usr/bin/true"));
+  fclose(input);
+
+  char empty[] = "# No approvals\n";
+  input = fmemopen(empty, sizeof(empty) - 1, "r");
+  CHECK(input);
+  CHECK(!elevated_command_matches_policy(input, "/opt/game", "/usr/bin/true"));
+  fclose(input);
+  return 0;
+}
+
 int main(void) {
+  CHECK(check_elevated_command_policy() == 0);
   char *stream_environment[] = {
     "SUNSHINE_APP_ID=42", "SUNSHINE_APP_NAME=Literal $HOME; $(false) name=ok",
     "SUNSHINE_CLIENT_WIDTH=3840", "SUNSHINE_CLIENT_HEIGHT=2160",
@@ -350,7 +378,7 @@ int main(void) {
   char *hdr_big_picture_request[] = {"broker", "app-wayland-hdr", "", "setsid steam steam://open/bigpicture", NULL};
   CHECK(execute_request(4, hdr_big_picture_request, &greeter_identity, getgid()) == 126);
 
-  // Application requests carry <working-directory> <command>; no allowlist.
+  // Application requests carry <working-directory> <command>.
   char *app_request[] = {"broker", "app", "/opt/Game Folder", "/opt/Game Folder/run.sh --flag", NULL};
   CHECK(application_request_is_safe(4, app_request));
   app_request[2] = "";

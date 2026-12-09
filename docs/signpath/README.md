@@ -291,8 +291,8 @@ all mapper bytes unchanged in the consumer MSI request; only the existing UMDF
 CAT and setup EXE are signing exceptions. Mapper CAT/SYS are explicitly listed
 as unsigned payloads, not downstream signing targets.
 
-Publishing or packaging those bytes does not grant kernel trust. Final
-production MSI qualification and installation retain `/kp`/Windows kernel
+Release CI accepts the pinned gamepad-only package while the mapper signing
+path is pending. Final production MSI qualification and installation retain `/kp`/Windows kernel
 policy and exact catalog membership checks; an unsigned mapper cannot pass
 those checks merely because the MSI container or UMDF catalog was signed.
 Separate kernel signing for future native deployment is outside the current

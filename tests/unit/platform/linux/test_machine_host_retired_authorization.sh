@@ -1,8 +1,8 @@
 #!/usr/bin/bash
 
 # `vibeshine authorize-commands` used to approve every custom command before
-# the session broker would run it. Commands now follow their own "Run
-# elevated" setting, so the subcommand only explains that and succeeds.
+# the session broker would run it. The subcommand now points administrators
+# to the dedicated elevated-command policy.
 
 set -uo pipefail
 
@@ -19,7 +19,7 @@ output=$(/usr/bin/bash "$host" authorize-commands 2>&1) ||
   fail_test 'authorize-commands no longer exits successfully'
 [[ "$output" == *'no longer required'* ]] ||
   fail_test "authorize-commands did not explain the change: $output"
-[[ "$output" == *'Run elevated'* ]] ||
+[[ "$output" == *'Run elevated'* && "$output" == *'/etc/vibepollo/elevated-commands'* ]] ||
   fail_test "authorize-commands did not point to the elevation setting: $output"
 
 if /usr/bin/bash "$host" authorize-commands extra >/dev/null 2>&1; then

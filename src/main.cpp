@@ -378,6 +378,7 @@ int main(int argc, char *argv[]) {
 
   mail::man = std::make_shared<safe::mail_raw_t>();
 
+  std::filesystem::path config_directory;
 #ifdef __APPLE__
   // Bundle assets are referenced relative to the executable
   // (e.g. ../Resources/assets), so anchor cwd to Contents/MacOS.
@@ -387,6 +388,9 @@ int main(int argc, char *argv[]) {
     if (_NSGetExecutablePath(executable, &size) == 0) {
       std::error_code ec;
       auto exec_dir = std::filesystem::weakly_canonical(std::filesystem::path {executable}, ec).parent_path();
+      if (!ec) {
+        config_directory = std::filesystem::current_path(ec);
+      }
       if (!ec) {
         std::filesystem::current_path(exec_dir, ec);
       }
@@ -398,7 +402,7 @@ int main(int argc, char *argv[]) {
 #endif
 
   // parse config file
-  if (config::parse(argc, argv)) {
+  if (config::parse(argc, argv, config_directory)) {
     return 0;
   }
 

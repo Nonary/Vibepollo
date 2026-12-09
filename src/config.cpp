@@ -2464,7 +2464,7 @@ namespace config {
 #endif
   }
 
-  int parse(int argc, char *argv[]) {
+  int parse(int argc, char *argv[], const std::filesystem::path &config_directory) {
     std::unordered_map<std::string, std::string> cmd_vars;
 #ifdef _WIN32
     bool shortcut_launch = false;
@@ -2502,7 +2502,11 @@ namespace config {
 
         auto pos = std::find(line, line_end, '=');
         if (pos == line_end) {
-          sunshine.config_file = line;
+          // Keep a positional profile anchored to the caller's directory even
+          // when bundle resources require a different working directory.
+          sunshine.config_file = config_directory.empty() || !*line
+            ? std::string {line}
+            : (config_directory / fs::path {line}).string();
         } else {
           TUPLE_EL(var, 1, parse_option(line, line_end));
           if (!var) {

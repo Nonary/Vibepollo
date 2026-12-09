@@ -91,7 +91,9 @@ internal static class LegacyDispatch {
             Products = new List<InstallerRunner.InstalledProductInfo> { new InstallerRunner.InstalledProductInfo {
               Kind = kind, IsPerUser = perUser, IsWindowsInstaller = false, RegistryPath = kind.ToString(), UninstallString = "legacy.exe /S" } };
             Calls = 0; ExitCode = code; Elevated = false;
-            var result = (InstallerResult)method.Invoke(null, new object[] { phase, true, true });
+            var arguments = new object[] { phase, true, true, null };
+            var result = (InstallerResult)method.Invoke(null, arguments);
+            Check(arguments[3] == null, "legacy non-MSI dispatch must not create MSI recovery state");
             Check(Calls == 1, kind + " must reach its uninstaller during " + phase);
             Check(result.ExitCode == code, "preserve success, reboot, and failure outcomes");
             Check(Elevated == !perUser, "preserve HKCU command elevation restriction");
@@ -100,6 +102,13 @@ internal static class LegacyDispatch {
       }
     }
     Console.WriteLine("24 production Sunshine/Apollo uninstall dispatch scenarios passed (launch boundary stubbed).");
+    var sourceFailure = new InstallerResult { Operation = InstallerOperation.Uninstall, ExitCode = 1612,
+      ProductKind = InstallerRunner.InstalledProductKind.Vibepollo,
+      ProductCode = "{11111111-1111-1111-1111-111111111111}" };
+    var recovery = typeof(InstallerRunner).GetMethod("TryRepairBustedMsiRegistration", BindingFlags.Static | BindingFlags.NonPublic);
+    var recoveryArgs = new object[] { sourceFailure, new[] { InstallerRunner.InstalledProductKind.Vibepollo }, "test missing source", null };
+    Check(!(bool)recovery.Invoke(null, recoveryArgs) && sourceFailure.ExitCode == 1612,
+      "a concrete missing-source failure never authorizes registration cleanup or replacement");
     var root = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "original 2.0.0 host");
     OwnProduct = new InstallerRunner.InstalledProductInfo { InstallLocation = root };
     var preserve = typeof(InstallerRunner).GetMethod("PreserveCliInstallDirectory", BindingFlags.Static | BindingFlags.NonPublic);

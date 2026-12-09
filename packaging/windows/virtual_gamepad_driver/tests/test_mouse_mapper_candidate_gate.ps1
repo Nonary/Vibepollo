@@ -20,7 +20,7 @@ Set-ReleasePayloadContract -Metadata $legacy
 $RequireMouseMapper = $true
 $rejected = $false
 try { Set-ReleasePayloadContract -Metadata $legacy } catch { $rejected = $_.Exception.Message -match 'requires the ordered mouse mapper' }
-if (-not $rejected) { throw 'Production candidate gate accepted legacy producer metadata.' }
+if (-not $rejected) { throw 'Explicit mapper candidate gate accepted legacy producer metadata.' }
 $modern = [pscustomobject]@{ features=[pscustomobject]@{mouse_mapper=1}; mouse_mapper=[pscustomobject]@{transport_version=1;vendor_id=0;product_id=0;kernel_signing='unsigned-producer'} }
 Set-ReleasePayloadContract -Metadata $modern
 $otherSidecar = $modern | ConvertTo-Json -Depth 5 | ConvertFrom-Json
@@ -46,16 +46,19 @@ try {
     $cmakeFile = Join-Path $root 'gate.cmake'
     @"
 include("$contract")
-if(NOT SUNSHINE_REQUIRE_VHF_MOUSE_MAPPER_PACKAGE)
-  message(FATAL_ERROR "Bundled candidate mapper requirement must default ON.")
+if(SUNSHINE_REQUIRE_VHF_MOUSE_MAPPER_PACKAGE)
+  message(FATAL_ERROR "The default bundle must accept a gamepad-only producer pin.")
 endif()
 "@ | Set-Content -LiteralPath $cmakeFile
     & cmake -P $cmakeFile
     if ($LASTEXITCODE -ne 0) { throw 'Candidate CMake default is not enforced.' }
     $workflow = Get-Content -LiteralPath (Join-Path $repositoryRoot '.github/workflows/ci-windows.yml') -Raw
-    if ($workflow -notmatch '-DSUNSHINE_REQUIRE_VHF_MOUSE_MAPPER_PACKAGE=ON') { throw 'Host CI does not explicitly require the mapper.' }
-    foreach ($call in [regex]::Matches($workflow, '(?m)^\s+\.\\scripts\\download_libvirtualgamepad_release\.ps1 `\r?\n(?:[^\r\n]*`\r?\n)*[^\r\n]*')) {
-        if ($call.Value -notmatch '-RequireMouseMapper') { throw 'A host producer download/revalidation call omitted the candidate gate.' }
+    if ($workflow -notmatch '-DSUNSHINE_REQUIRE_VHF_MOUSE_MAPPER_PACKAGE=OFF' -or
+        $workflow -match '-RequireMouseMapper|-DSUNSHINE_REQUIRE_VHF_MOUSE_MAPPER_PACKAGE=ON') {
+        throw 'Host CI must accept the pinned gamepad-only package through every packaging stage.'
     }
-    Write-Output 'Mapper candidate gate passed: default ON, explicit CI requirement, legacy metadata rejected for candidates and retained for verification utilities.'
+    if ($workflow -notmatch "verify '/v' '/kp' '/c'.*VibeshineVhfMouseMapper.cat") {
+        throw 'Final MSI qualification must still verify kernel trust for any included mapper.'
+    }
+    Write-Output 'Mapper candidate gate passed: explicit opt-in, gamepad-only release path, and final kernel-policy check.'
 } finally { Remove-Item -LiteralPath $root -Recurse -Force }

@@ -270,7 +270,6 @@ jobs:
 
           $packageRoot = Join-Path $env:RUNNER_TEMP 'vhf-gamepad-producer-release'
           .\scripts\download_libvirtualgamepad_release.ps1 `
-            -RequireMouseMapper `
             -Repository $env:VHF_REPOSITORY `
             -Tag $env:VHF_TAG `
             -ExpectedArchiveSha256 $env:VHF_ARCHIVE_SHA256 `
@@ -463,7 +462,6 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $packageRoot = Join-Path $env:RUNNER_TEMP 'vhf-gamepad-producer-release'
           .\scripts\download_libvirtualgamepad_release.ps1 `
-            -RequireMouseMapper `
             -ValidateOnly `
             -Repository $env:VHF_REPOSITORY `
             -Tag $env:VHF_TAG `
@@ -734,7 +732,7 @@ jobs:
           fi
           vhf_gamepad_package_arg=(
             -DSUNSHINE_BUNDLE_VHF_GAMEPAD_DRIVER=ON
-            -DSUNSHINE_REQUIRE_VHF_MOUSE_MAPPER_PACKAGE=ON
+            -DSUNSHINE_REQUIRE_VHF_MOUSE_MAPPER_PACKAGE=OFF
             -DSUNSHINE_LIBVIRTUALGAMEPAD_PREBUILT_DIR="$(cygpath -u "${VHF_PACKAGE_ROOT}")"
             -DSUNSHINE_VHF_GAMEPAD_RELEASE_TAG="${VHF_TAG}"
             -DSUNSHINE_VHF_GAMEPAD_RELEASE_ASSET_SHA256="${VHF_ARCHIVE_SHA256}"
@@ -1041,7 +1039,6 @@ jobs:
           }
           $packageDir = Join-Path $extractRoot 'Apollo\drivers\vhf-gamepad'
           .\packaging\windows\virtual_gamepad_driver\refresh_driver_package.ps1 `
-            -RequireMouseMapper `
             -AllowLocalTestPackage:($env:DAILY_UNSIGNED -eq 'true') `
             -ValidateOnly `
             -PrebuiltPackageDir $env:VHF_PACKAGE_ROOT `

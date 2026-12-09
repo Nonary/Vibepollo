@@ -31,6 +31,8 @@
 #include "vibepollo-display-borrow.h"
 
 static const char session_path[] = "/run/vibepollo/session.env";
+static const char elevated_policy_directory[] = "/etc/vibepollo";
+static const char elevated_policy_file[] = "elevated-commands";
 static const char service_name[] = "vibepollo";
 static const char fixed_path[] = "/usr/local/bin:/usr/bin:/bin";
 static const char elevated_path[] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -547,6 +549,51 @@ static bool application_request_is_safe(int argc, char **argv) {
   }
   return safe_text(argv[2], PATH_MAX - 1, true) &&
          (!argv[2][0] || argv[2][0] == '/') && safe_text(argv[3], 65535, false);
+}
+
+static bool elevated_command_matches_policy(FILE *input, const char *directory, const char *command) {
+  bool matched = false;
+  char *line = NULL;
+  size_t capacity = 0;
+  ssize_t length;
+  while ((length = getline(&line, &capacity, input)) >= 0) {
+    if (memchr(line, '\0', (size_t) length)) break;
+    if (length && line[length - 1] == '\n') line[--length] = '\0';
+    if (!length || line[0] == '#') continue;
+    char *separator = strchr(line, '\t');
+    if (!separator) break;
+    *separator++ = '\0';
+    if (!safe_text(line, PATH_MAX - 1, true) || (line[0] && line[0] != '/') ||
+        !safe_text(separator, 65535, false)) break;
+    if (!strcmp(line, directory) && !strcmp(separator, command)) matched = true;
+  }
+  free(line);
+  return matched && length == -1 && feof(input) && !ferror(input);
+}
+
+static bool elevated_command_is_authorized(const char *directory, const char *command) {
+  const int policy_directory = open(elevated_policy_directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+  if (policy_directory < 0) return false;
+  struct stat attributes;
+  int fd = -1;
+  if (!fstat(policy_directory, &attributes) && attributes.st_uid == 0 && !(attributes.st_mode & 0022)) {
+    fd = openat(policy_directory, elevated_policy_file, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+  }
+  close(policy_directory);
+  if (fd < 0) return false;
+  if (fstat(fd, &attributes) || !S_ISREG(attributes.st_mode) || attributes.st_uid != 0 ||
+      attributes.st_gid != 0 || (attributes.st_mode & 0777) != 0600 || attributes.st_size > 1048576) {
+    close(fd);
+    return false;
+  }
+  FILE *input = fdopen(fd, "r");
+  if (!input) {
+    close(fd);
+    return false;
+  }
+  const bool authorized = elevated_command_matches_policy(input, directory, command);
+  fclose(input);
+  return authorized;
 }
 
 static void resolve_application_directory(const char *requested, const char *command,
@@ -1485,14 +1532,18 @@ static int execute_request(int argc, char **argv,
     return 126;
   }
 
-  if (operation == APP || operation == APP_WAYLAND_HDR || operation == APP_ELEVATED) {
+  if (operation == APP_ELEVATED) {
+    if (!elevated_command_is_authorized(argv[2], argv[3])) {
+      fprintf(stderr, "vibepollo-session-broker: elevated command is not approved in /etc/vibepollo/elevated-commands\n");
+      return 126;
+    }
+    return exec_elevated_service(identity, argv[2][0] ? argv[2] : "/", argv[3]);
+  }
+  if (operation == APP || operation == APP_WAYLAND_HDR) {
     // Resolve before dropping privileges: ProtectHome=read-only still lets
     // the broker find the executable for a command with no working directory.
     resolve_application_directory(argv[2], argv[3], application_directory,
                                   sizeof(application_directory));
-  }
-  if (operation == APP_ELEVATED) {
-    return exec_elevated_service(identity, application_directory, argv[3]);
   }
 
   if (!drop_to_session(identity) || !validate_session_endpoints(identity) ||

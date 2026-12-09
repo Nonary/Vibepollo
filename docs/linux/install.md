@@ -167,23 +167,20 @@ sudo systemctl enable --now vibepollo-session-controller.service
 
 ### Application and preparation commands
 
-Commands you save in the Web UI run as soon as they are needed. No separate approval step is
-required.
+Normal application and preparation commands run as the streaming desktop user with access to the
+session's display, audio and D-Bus.
 
-- **Normal commands** run as the streaming desktop user, in that user's desktop session, with
-  its display, audio and D-Bus.
-- **Commands with "Run elevated" turned on** run as root, as if you had run them with `sudo`.
-  They do not get the desktop's display or audio. `SUDO_USER`, `SUDO_UID` and `SUDO_GID` name
-  the streaming user, so a script can hand work back to that account, for example with
-  `runuser -u "$SUDO_USER" -- ...`.
+For a command marked **Run elevated**, an administrator must add the exact working directory and
+command to `/etc/vibepollo/elevated-commands`. The file must be owned by `root:root` with mode
+`0600`. Each entry is the working directory, a literal tab, and the exact command on one line.
+Leave the directory field empty when the command has no configured working directory. Approved
+commands with an empty directory run from `/`. Blank lines and lines starting with `#` are allowed.
+Use trusted executable paths and scripts with administrator-controlled files and directories.
 
 This applies to application launch, detached, preparation and global preparation commands.
-Anyone who can sign in to the Web UI can add a command that runs as root, so protect the
-Web UI credentials like an administrator password.
-
-Earlier releases required `sudo vibepollo authorize-commands` after every change. That step
-is gone. The command still exists but only prints a notice, and upgrading removes the old
-`/etc/vibepollo/session-commands` allowlist.
+Elevated commands run as root with no desktop display or audio. `SUDO_USER`, `SUDO_UID` and
+`SUDO_GID` identify the streaming user. The broker reads the approval file on each request.
+Approvals from the retired `/etc/vibepollo/session-commands` allowlist do not grant elevation.
 
 Managed Steam and Lutris launches use fixed numeric-ID operations. The exact reserved helper
 syntax, such as `/usr/libexec/vibeshine/vibeshine-session-exec lutris 16`, selects that fixed

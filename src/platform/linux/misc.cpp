@@ -435,11 +435,9 @@ namespace platf {
       const bool wayland_hdr_compatibility =
         environment_value("SUNSHINE_CLIENT_HDR") == "true" &&
         environment_value("ENABLE_HDR_WSI") == "1";
-      // The broker resolves an empty directory from the command's executable.
       const std::string directory = working_dir.is_absolute() ? working_dir.string() : std::string {};
       if (elevated) {
-        // "Run elevated" runs the exact command as root through the
-        // system manager, like sudo. Everything else runs as the desktop user.
+        // The broker checks the exact command and directory against root policy.
         args = {"app-elevated", directory, cmd};
       } else if (const auto semantic_steam = platf::steam::session_launch_arguments(cmd)) {
         // Direct Steam launch is deliberately semantic: the capability-free

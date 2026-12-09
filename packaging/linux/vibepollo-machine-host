@@ -13,6 +13,7 @@ readonly profile_marker=$machine_profile/.machine-profile
 readonly session_file=/run/vibepollo/session.env
 # Removed in favor of per-command elevation; deleted on upgrade and reset.
 readonly legacy_command_manifest=/etc/vibepollo/session-commands
+readonly elevated_policy=/etc/vibepollo/elevated-commands
 readonly session_controller=/usr/libexec/vibeshine/vibepollo-session-controller
 readonly profile_importer=/usr/libexec/vibeshine/vibepollo-profile-import
 readonly machine_host=/usr/libexec/vibeshine/vibepollo-machine-host
@@ -373,8 +374,8 @@ prepare_upgrade_profile() {
 
 remove_legacy_command_manifest() {
   # Older releases required `vibeshine authorize-commands` before any custom
-  # command could run. Commands now follow their own elevation setting, so the
-  # allowlist has no reader; remove it so it cannot mislead an administrator.
+  # command could run. Elevated commands have a separate policy and never
+  # inherit the approvals in the retired manifest.
   [[ -e "$legacy_command_manifest" || -L "$legacy_command_manifest" ]] || return 0
   /usr/bin/rm -f -- "$legacy_command_manifest" ||
     fail "could not remove the retired command allowlist $legacy_command_manifest"
@@ -382,8 +383,8 @@ remove_legacy_command_manifest() {
 
 authorize_commands_retired() {
   /usr/bin/printf '%s\n' \
-    'vibeshine: command approval is no longer required.' \
-    'Commands run as the desktop user. Turn on "Run elevated" for a command to run it as root.'
+    'vibepollo: command approval is no longer required for desktop-user commands.' \
+    'Commands marked "Run elevated" require root approval in /etc/vibepollo/elevated-commands.'
 }
 
 user_exec() (
@@ -938,12 +939,13 @@ reset_machine() {
   RESET_CONTROLLER_WAS_ACTIVE=0
   quiesce_machine_for_reset
   remove_machine_profile || fail 'could not remove the machine profile'
-  /usr/bin/rm -f -- "$settings_file" "$legacy_settings_file" "$legacy_command_manifest"
+  /usr/bin/rm -f -- "$settings_file" "$legacy_settings_file" "$legacy_command_manifest" "$elevated_policy"
   /usr/bin/rmdir -- /etc/vibepollo 2>/dev/null || :
   [[ ! -e "$machine_profile" && ! -L "$machine_profile" &&
      ! -e "$settings_file" && ! -L "$settings_file" &&
      ! -e "$legacy_settings_file" && ! -L "$legacy_settings_file" &&
-     ! -e "$legacy_command_manifest" && ! -L "$legacy_command_manifest" ]] ||
+     ! -e "$legacy_command_manifest" && ! -L "$legacy_command_manifest" &&
+     ! -e "$elevated_policy" && ! -L "$elevated_policy" ]] ||
     fail 'persistent machine state was not completely removed'
   restore_reset_unit_admission "$RESET_CONTROLLER_WAS_ACTIVE" ||
     fail 'machine state was removed but temporary reset unit masks could not be restored'
