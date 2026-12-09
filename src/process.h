@@ -246,7 +246,7 @@ namespace proc {
   };
 
   boost::filesystem::path
-    find_working_directory(const std::string &cmd, const bp::environment &env);
+    find_working_directory(const std::string &cmd, const bp::environment &env, bool elevated);
 
   /**
    * @brief Calculate a stable id based on UUID when present, otherwise legacy name and image data.

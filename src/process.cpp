@@ -1340,7 +1340,14 @@ namespace proc {
     }
   }
 
-  boost::filesystem::path find_working_directory(const std::string &cmd, const bp::environment &env [[maybe_unused]]) {
+  boost::filesystem::path find_working_directory(const std::string &cmd, const bp::environment &env [[maybe_unused]], bool elevated [[maybe_unused]]) {
+#ifdef __linux__
+    // The broker matches the configured directory literally. An omitted directory
+    // uses the empty approval field and runs from /.
+    if (elevated && std::getenv("VIBEPOLLO_MACHINE_HOST") != nullptr) {
+      return {};
+    }
+#endif
     // Parse the raw command string into parts to get the actual command portion
 #ifdef _WIN32
     auto parts = boost::program_options::split_winmain(cmd);
@@ -2460,7 +2467,7 @@ namespace proc {
 
     if (!command_lifetime::prepare(_app_prep_it, _app.prep_cmds.cend(), [&](const auto &cmd) {
           boost::filesystem::path working_dir = _app.working_dir.empty() ?
-                                                  find_working_directory(cmd.do_cmd, _env) :
+                                                  find_working_directory(cmd.do_cmd, _env, cmd.elevated) :
                                                   boost::filesystem::path(_app.working_dir);
           BOOST_LOG(info) << "Executing Do Cmd: ["sv << cmd.do_cmd << "] elevated: " << cmd.elevated;
           auto child = platf::run_command(cmd.elevated, true, cmd.do_cmd, working_dir, _env, _pipe.get(), ec, nullptr);
@@ -2494,7 +2501,7 @@ namespace proc {
 
     for (auto &cmd : _app.detached) {
       boost::filesystem::path working_dir = _app.working_dir.empty() ?
-                                              find_working_directory(cmd, _env) :
+                                              find_working_directory(cmd, _env, _app.elevated) :
                                               boost::filesystem::path(_app.working_dir);
 #ifdef _WIN32
       if (_lossless_should_start_support && !lossless_monitor_started && lossless_baseline_pids.empty()) {
@@ -2689,7 +2696,7 @@ namespace proc {
       placebo = true;
     } else {
       boost::filesystem::path working_dir = _app.working_dir.empty() ?
-                                              find_working_directory(_app.cmd, _env) :
+                                              find_working_directory(_app.cmd, _env, _app.elevated) :
                                               boost::filesystem::path(_app.working_dir);
 #ifdef _WIN32
       if (_lossless_should_start_support && !lossless_monitor_started && lossless_baseline_pids.empty()) {
@@ -3005,7 +3012,7 @@ namespace proc {
           }
 
           boost::filesystem::path working_dir = app_working_dir.empty() ?
-                                                  find_working_directory(cmd.do_cmd, _env) :
+                                                  find_working_directory(cmd.do_cmd, _env, cmd.elevated) :
                                                   boost::filesystem::path(app_working_dir);
           BOOST_LOG(info) << "Executing Resume Cmd: ["sv << cmd.do_cmd << "] elevated: " << cmd.elevated;
           auto child = platf::run_command(cmd.elevated, true, cmd.do_cmd, working_dir, _env, nullptr, ec, nullptr);
@@ -3078,7 +3085,7 @@ namespace proc {
           }
 
           boost::filesystem::path working_dir = app_working_dir.empty() ?
-                                                  find_working_directory(cmd.undo_cmd, _env) :
+                                                  find_working_directory(cmd.undo_cmd, _env, cmd.elevated) :
                                                   boost::filesystem::path(app_working_dir);
           BOOST_LOG(info) << "Executing Pause Cmd: ["sv << cmd.undo_cmd << "] elevated: " << cmd.elevated;
           auto child = platf::run_command(cmd.elevated, true, cmd.undo_cmd, working_dir, _env, nullptr, ec, nullptr);
@@ -3326,7 +3333,7 @@ namespace proc {
 
     command_lifetime::undo(_app_prep_it, _app_prep_begin, [&](const auto &cmd) {
       boost::filesystem::path working_dir = _app.working_dir.empty() ?
-                                              find_working_directory(cmd.undo_cmd, _env) :
+                                              find_working_directory(cmd.undo_cmd, _env, cmd.elevated) :
                                               boost::filesystem::path(_app.working_dir);
       BOOST_LOG(info) << "Executing Undo Cmd: ["sv << cmd.undo_cmd << ']';
       auto child = platf::run_command(cmd.elevated, true, cmd.undo_cmd, working_dir, _env, _pipe.get(), ec, nullptr);

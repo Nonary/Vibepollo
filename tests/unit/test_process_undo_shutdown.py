@@ -107,7 +107,7 @@ namespace platf {
     return {command, fake_clock::elapsed};
   }
 }
-std::string find_working_directory(const std::string &, int) { return {}; }
+std::string find_working_directory(const std::string &, int, bool) { return {}; }
 void run_undo(std::chrono::seconds timeout = 0s) {
   struct { std::chrono::seconds exit_timeout; std::string working_dir; } _app {timeout, {}};
   auto _app_prep_begin = commands.begin(), _app_prep_it = commands.end();

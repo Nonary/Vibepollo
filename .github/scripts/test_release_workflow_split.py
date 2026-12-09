@@ -239,6 +239,60 @@ class ReleaseWorkflowSplitTest(unittest.TestCase):
         self.assertIn("test_daily_version_contract.cmake", daily["run"])
         self.assertIn("test_daily_gamepad_signing.ps1", daily["run"])
 
+    def test_tag_push_selects_only_the_pushed_numeric_tag_at_head(self) -> None:
+        steps = load_workflow("ci.yml")["jobs"]["release-candidate"]["steps"]
+        step = next(step for step in steps if step.get("id") == "release-candidate")
+        script = step["run"].split("python <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+        tags = {"2.1.0": "a" * 40, "2.1.1": "b" * 40}
+
+        def mock_run(args, **kwargs):
+            if args[:2] == ("gh", "api"):
+                stdout = "2.0.0"
+            elif args[:2] == ("git", "fetch"):
+                stdout = ""
+            elif args == ("git", "tag", "--list"):
+                stdout = "\n".join(tags)
+            elif args == ("git", "rev-parse", "HEAD"):
+                stdout = tags["2.1.0"]
+            elif args[:3] == ("git", "rev-parse", "--verify"):
+                stdout = tags[args[3].removeprefix("refs/tags/").removesuffix("^{commit}")]
+            elif args[:3] == ("git", "rev-list", "-n"):
+                stdout = tags[args[-1]]
+            elif args[:2] == ("git", "for-each-ref"):
+                stdout = "Vibepollo release channel: stable\nSource branch: master"
+            elif args[1:] == ["scripts/numeric_release.py", "validate-tag"]:
+                Path(kwargs["env"]["GITHUB_OUTPUT"]).write_text(
+                    "stable_anchor_tag=2.0.0\nstable_anchor_commit=" + "c" * 40 + "\n"
+                )
+                stdout = ""
+            else:
+                self.fail(f"Unexpected command: {args}")
+            return subprocess.CompletedProcess(args, 0, stdout=stdout)
+
+        for pushed_tag, expected in (("2.1.0", "true"), ("2.1.1", "false")):
+            with self.subTest(pushed_tag=pushed_tag), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / "outputs"
+                environment = {
+                    "EVENT_NAME": "push",
+                    "GITHUB_REF_TYPE": "tag",
+                    "GITHUB_REF_NAME": pushed_tag,
+                    "GITHUB_REPOSITORY": "Nonary/test",
+                    "GITHUB_OUTPUT": str(output),
+                    "RUNNER_TEMP": directory,
+                    "PRIMARY_BRANCH": "master",
+                }
+                with patch.dict(os.environ, environment, clear=True), patch(
+                    "subprocess.run", side_effect=mock_run
+                ), patch("sys.stdout", new=io.StringIO()):
+                    try:
+                        exec(compile(script, "ci-release-selection", "exec"), {})
+                    except SystemExit as stopped:
+                        self.assertEqual(stopped.code, 0)
+                outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                self.assertEqual(outputs["should_release"], expected)
+                self.assertEqual(outputs["tag_name"], pushed_tag if expected == "true" else "")
+                self.assertEqual(outputs["release_commit"], tags[pushed_tag] if expected == "true" else "")
+
     def test_nonrelease_selection_skips_without_git_or_release_api_calls(self) -> None:
         workflow = load_workflow("ci.yml")
         steps = workflow["jobs"]["release-candidate"]["steps"]

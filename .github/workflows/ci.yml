@@ -191,7 +191,7 @@ jobs:
               skip("Manual release dispatch requires the release_tag input.")
             candidate_tags = [release_tag_input]
           else:
-            candidate_tags = run("git", "tag", "--list").splitlines()
+            candidate_tags = [os.environ["GITHUB_REF_NAME"]]
 
           valid_candidates = []
           for tag in candidate_tags:
@@ -217,7 +217,10 @@ jobs:
             if current_release_version is not None and key <= current_release_version:
               print(f"Skipping {tag}: not newer than the current release.")
               continue
-            release_commit = run("git", "rev-list", "-n", "1", tag)
+            release_commit = run("git", "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}")
+            if event_name == "push" and release_commit != run("git", "rev-parse", "HEAD"):
+              print(f"Skipping {tag}: tag commit {release_commit} is not the pushed HEAD.")
+              continue
             if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", tag):
               tag_message = run("git", "for-each-ref", "--format=%(contents)", f"refs/tags/{tag}")
               channel_match = re.match(r"^Vibepollo release channel: (stable|prerelease|nightly)$", tag_message.splitlines()[0] if tag_message else "")
@@ -233,11 +236,6 @@ jobs:
               valid_candidates.append((key, tag, "generated from published source range", release_commit,
                                        channel_match[1], metadata["stable_anchor_tag"], metadata["stable_anchor_commit"]))
               continue
-            if event_name == "push":
-              head_commit = run("git", "rev-parse", "HEAD")
-              if release_commit != head_commit:
-                print(f"Skipping {tag}: tag commit {release_commit} is not the pushed HEAD.")
-                continue
             if subprocess.run(
               ["git", "merge-base", "--is-ancestor", release_commit, "HEAD"],
               text=True,

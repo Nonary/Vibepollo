@@ -435,10 +435,9 @@ namespace platf {
       const bool wayland_hdr_compatibility =
         environment_value("SUNSHINE_CLIENT_HDR") == "true" &&
         environment_value("ENABLE_HDR_WSI") == "1";
-      const std::string directory = working_dir.is_absolute() ? working_dir.string() : std::string {};
       if (elevated) {
         // The broker checks the exact command and directory against root policy.
-        args = {"app-elevated", directory, cmd};
+        args = {"app-elevated", working_dir.string(), cmd};
       } else if (const auto semantic_steam = platf::steam::session_launch_arguments(cmd)) {
         // Direct Steam launch is deliberately semantic: the capability-free
         // client sends only validated policy values, and the broker resolves
@@ -449,6 +448,7 @@ namespace platf {
         // the URI after entering the desktop identity.
         args = *semantic_lutris;
       } else {
+        const std::string directory = working_dir.is_absolute() ? working_dir.string() : std::string {};
         args = {wayland_hdr_compatibility ? "app-wayland-hdr" : "app", directory, cmd};
         // The broker clears the network host's environment. Send only the
         // supported stream metadata as literal assignments; user/session and

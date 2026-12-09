@@ -140,15 +140,9 @@
   </Fragment>
 
   <Fragment>
-    <!-- Post-install chores (ACL reset, config migration, installer migrations) run
-         AFTER InstallFiles. They are best-effort housekeeping, not prerequisites for
-         the app to boot: a failure here must NOT roll back / brick an otherwise complete
-         upgrade. Use Return="ignore" like the driver/Vulkan-layer actions below; Vibepollo
-         re-repairs config ACLs AND re-hardens the private credentials directory at startup
-         (statefile::repair_config_permissions / secure_private_directory, and create_creds
-         hardens it before writing the key), and the legacy config-key migrations are
-         idempotent on the next successful install. -->
-    <CustomAction Id="ResetAcls" BinaryKey="WixCA" DllEntry="WixQuietExec" Execute="deferred" Return="ignore" Impersonate="no" />
+    <!-- Config and installer migrations run after InstallFiles. Keep them best-effort
+         so a migration failure does not roll back an otherwise complete upgrade.
+         Vibepollo repairs config permissions and secures its credentials at startup. -->
     <CustomAction Id="MigrateConfig" BinaryKey="WixCA" DllEntry="WixQuietExec" Execute="deferred" Return="ignore" Impersonate="no" />
     <CustomAction Id="RunInstallerMigrations" BinaryKey="WixCA" DllEntry="WixQuietExec" Execute="deferred" Return="ignore" Impersonate="no" />
     <!-- Driver and Vulkan-layer installs stay Return="ignore" in Vibepollo: a failed
@@ -184,10 +178,6 @@
     <CustomAction Id="CleanupEmptyInstallRoot" BinaryKey="WixCA" DllEntry="WixQuietExec" Execute="deferred" Return="ignore" Impersonate="no" />
 
     <!-- Immediate property setters to pass commands to deferred QuietExec actions -->
-    <CustomAction Id="SetResetAcls"
-                 Property="ResetAcls"
-                 Value="&quot;[SystemFolder]icacls.exe&quot; &quot;[INSTALL_ROOT].&quot; /reset"/>
-
     <CustomAction Id="SetMigrateConfig"
                  Property="MigrateConfig"
                  Value="&quot;[SystemFolder]cmd.exe&quot; /C &quot;&quot;[INSTALL_ROOT]scripts\migrate-config.bat&quot;&quot;"/>

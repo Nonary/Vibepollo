@@ -295,6 +295,11 @@ namespace nvhttp {
 
   namespace {
 #ifdef __APPLE__
+    bool macos_virtual_display_requested(const rtsp_stream::launch_session_t &session) {
+      const auto mode = session.virtual_display_mode_override.value_or(config::video.virtual_display_mode);
+      return session.client_virtual_display_override.value_or(mode != config::video_t::virtual_display_mode_e::disabled);
+    }
+
     // The display a launching client asked for, for bringing its virtual display up early.
     video::config_t requested_display_config(const rtsp_stream::launch_session_t &session) {
       const auto millihz = session.client_display_refresh_millihz > 0 ?
@@ -311,6 +316,20 @@ namespace nvhttp {
       // An HDR stream needs the display to be HDR from the start.
       config.dynamicRange = rtsp_stream::effective_hdr_requested(session) ? 1 : 0;
       return config;
+    }
+
+    void prepare_macos_launch_display(const rtsp_stream::launch_session_t &session) {
+      if (session.role == remote_session::role_e::input ||
+          (session.secondary_game_client && platf::macos_virtual_display::active_display_id())) {
+        return;
+      }
+      if (session.macos_virtual_display_requested) {
+        platf::macos_virtual_display::hold_for_launch(requested_display_config(session));
+      } else {
+        // Restore the physical displays before probing encoders for this launch.
+        platf::macos_virtual_display::end_launch_hold();
+        platf::macos_virtual_display::end_pause_hold();
+      }
     }
 #endif
 
@@ -5701,6 +5720,7 @@ launch_session->exact_target_hold.reset();
 #endif
       }
 #ifdef __APPLE__
+      launch_session->macos_virtual_display_requested = macos_virtual_display_requested(*launch_session);
       // A launch that fails before its stream starts removes the display it brought up.
       auto launch_display_guard = util::fail_guard([]() {
         platf::macos_virtual_display::end_launch_hold();
@@ -5886,10 +5906,7 @@ launch_session->exact_target_hold.reset();
       }
 #endif
 #ifdef __APPLE__
-      // Bring the client's virtual display up before the encoder probe.
-      if (launch_session->role != remote_session::role_e::input) {
-        platf::macos_virtual_display::hold_for_launch(requested_display_config(*launch_session));
-      }
+      prepare_macos_launch_display(*launch_session);
 #endif
 
         // Probe encoders again before streaming to ensure our chosen
@@ -6414,6 +6431,9 @@ launch_session->exact_target_hold.reset();
 
     // Resume may have populated the app policy after initial session construction.
     finalize_display_preparation(*launch_session, verified_client);
+#ifdef __APPLE__
+    launch_session->macos_virtual_display_requested = macos_virtual_display_requested(*launch_session);
+#endif
 
 #ifdef _WIN32
     VDISPLAY::policy::retained_resume_recovery_rearm_t retained_resume_recovery_rearm;
@@ -6753,10 +6773,7 @@ launch_session->exact_target_hold.reset();
 #endif
       }
 #ifdef __APPLE__
-      // Bring the client's virtual display up before the encoder probe.
-      if (launch_session->role != remote_session::role_e::input) {
-        platf::macos_virtual_display::hold_for_launch(requested_display_config(*launch_session));
-      }
+      prepare_macos_launch_display(*launch_session);
 #endif
 
       // Probe encoders again before streaming to ensure our chosen

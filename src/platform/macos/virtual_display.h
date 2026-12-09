@@ -31,10 +31,11 @@ namespace platf::macos_virtual_display {
    * @brief Create (or share) the virtual display for a stream and apply the configured layout.
    * @details While several streams are active they share one display, sized for the first of them.
    * @param config The stream's video configuration (client resolution and refresh rate).
-   * @return A handle that keeps the display alive, or nullptr when the virtual display is disabled
-   *         or couldn't be created, in which case the stream uses the physical display.
+   * @param create_if_missing Whether the stream may create a display. A joining stream can retain
+   *        an existing display without changing its mode.
+   * @return A handle that keeps the display alive, or nullptr when no display could be acquired.
    */
-  std::shared_ptr<void> acquire(const video::config_t &config);
+  std::shared_ptr<void> acquire(const video::config_t &config, bool create_if_missing);
 
   /**
    * @brief Bring up the virtual display when a client launches a stream, before the encoder probe.

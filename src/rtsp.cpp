@@ -240,6 +240,9 @@ namespace rtsp_stream {
     snapshot->client_do_cmds = client_do_cmds;
     snapshot->client_undo_cmds = client_undo_cmds;
     snapshot->virtual_display = virtual_display;
+#ifdef __APPLE__
+    snapshot->macos_virtual_display_requested = macos_virtual_display_requested;
+#endif
     snapshot->normal_vdd_identity_token = normal_vdd_identity_token;
     snapshot->normal_vdd_owner_uuid = normal_vdd_owner_uuid;
     snapshot->virtual_display_guid_bytes = virtual_display_guid_bytes;

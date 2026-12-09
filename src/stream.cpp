@@ -667,6 +667,7 @@ namespace stream {
     std::shared_ptr<input::input_t> input;
 
 #ifdef __APPLE__
+    bool macos_virtual_display_requested = false;
     std::shared_ptr<void> macos_virtual_display;  ///< Keeps this stream's virtual display alive.
 #endif
 
@@ -1916,7 +1917,7 @@ namespace stream {
         auto exec_thread = std::thread([&cmd] {
           std::error_code ec;
           auto env = proc::proc.get_env();
-          boost::filesystem::path working_dir = proc::find_working_directory(cmd.cmd_val, env);
+          boost::filesystem::path working_dir = proc::find_working_directory(cmd.cmd_val, env, cmd.elevated);
           auto child = platf::run_command(cmd.elevated, true, cmd.cmd_val, working_dir, env, nullptr, ec, nullptr);
 
           if (ec) {
@@ -4120,7 +4121,7 @@ namespace stream {
         auto exec_thread = std::thread([cmd_list = session.undo_cmds, env = proc::proc.get_env()]() mutable {
           for (auto &cmd : cmd_list) {
             std::error_code ec;
-            boost::filesystem::path working_dir = proc::find_working_directory(cmd.cmd, env);
+            boost::filesystem::path working_dir = proc::find_working_directory(cmd.cmd, env, cmd.elevated);
             auto child = platf::run_command(cmd.elevated, true, cmd.cmd, working_dir, env, nullptr, ec, nullptr);
             BOOST_LOG(info) << "Spawning client undo command ["sv << cmd.cmd << "] in ["sv << working_dir << ']';
             if (ec) {
@@ -4263,8 +4264,17 @@ namespace stream {
       // must exist before input and capture pick their display. Released in join(). Remote Monitor
       // and Remote Input streams have capture targets of their own.
       if (session.config.monitor.capture_source == video::capture_source_e::active_output) {
-        session.macos_virtual_display = platf::macos_virtual_display::acquire(session.config.monitor);
-        // The display launch brought up is the session's now.
+        const auto peers = rtsp_stream::get_sessions_snapshot();
+        const bool sharing_capture = std::any_of(peers.begin(), peers.end(), [](const auto &peer) {
+          return peer && peer->config.monitor.capture_source == video::capture_source_e::active_output &&
+                 peer->state.load(std::memory_order_acquire) != state_e::STOPPED;
+        });
+        const bool retain_existing = sharing_capture ||
+                                     (session.secondary_game_client && platf::macos_virtual_display::active_display_id());
+        if (retain_existing || session.macos_virtual_display_requested) {
+          session.macos_virtual_display = platf::macos_virtual_display::acquire(session.config.monitor, !retain_existing);
+        }
+        // The display launch brought up is the session's now, if it requested one.
         platf::macos_virtual_display::end_launch_hold();
         platf::macos_virtual_display::end_pause_hold();
       } else {
@@ -4492,7 +4502,7 @@ namespace stream {
         auto exec_thread = std::thread([cmd_list = session.do_cmds, env = proc::proc.get_env()]() mutable {
           for (auto &cmd : cmd_list) {
             std::error_code ec;
-            boost::filesystem::path working_dir = proc::find_working_directory(cmd.cmd, env);
+            boost::filesystem::path working_dir = proc::find_working_directory(cmd.cmd, env, cmd.elevated);
             auto child = platf::run_command(cmd.elevated, true, cmd.cmd, working_dir, env, nullptr, ec, nullptr);
             BOOST_LOG(info) << "Spawning client do command ["sv << cmd.cmd << "] in ["sv << working_dir << ']';
             if (ec) {
@@ -4546,6 +4556,9 @@ namespace stream {
       session->undo_cmds = std::move(launch_session.client_undo_cmds);
 
       session->config = config;
+#ifdef __APPLE__
+      session->macos_virtual_display_requested = launch_session.macos_virtual_display_requested;
+#endif
       session->config.gcpersist = launch_session.gcpersist;
       session->config.guide_button = launch_session.guide_button;
       session->stream_fps = session->config.monitor.framerate;

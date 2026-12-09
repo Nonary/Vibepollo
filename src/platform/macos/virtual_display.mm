@@ -808,17 +808,16 @@ namespace platf::macos_virtual_display {
     }
   }
 
-  std::shared_ptr<void> acquire(const video::config_t &config) {
-    if (config::video.virtual_display_mode == config::video_t::virtual_display_mode_e::disabled) {
-      return nullptr;
-    }
-
-    if (pause_hold_is_stale(config)) {
+  std::shared_ptr<void> acquire(const video::config_t &config, bool create_if_missing) {
+    if (create_if_missing && pause_hold_is_stale(config)) {
       end_pause_hold();
     }
 
     std::lock_guard lock {state_mutex};
     if (!current) {
+      if (!create_if_missing) {
+        return nullptr;
+      }
       current = create(config);
       if (!current) {
         return nullptr;
@@ -841,7 +840,7 @@ namespace platf::macos_virtual_display {
   }  // namespace
 
   void hold_for_launch(const video::config_t &config) {
-    auto held = acquire(config);
+    auto held = acquire(config, true);
     if (!held) {
       return;
     }
