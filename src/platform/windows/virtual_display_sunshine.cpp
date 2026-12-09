@@ -7879,12 +7879,14 @@ namespace VDISPLAY_SUNSHINE {
     constexpr int kMaxInitializationAttempts = 3;
     const auto requested_uuid = guid_to_uuid(guid);
 
+    bool retry_owned_replacement = false;
     for (int attempt = 1; attempt <= kMaxInitializationAttempts; ++attempt) {
       if (stop_token.stop_requested()) {
         return std::nullopt;
       }
+      const bool transport_only = requested_resolution_only || (preserve_peer_displays && retry_owned_replacement);
       if (!ensure_control_transport_responsive("Sunshine virtual display creation", stop_token,
-            requested_resolution_only ? OpenRecoveryBehavior::transport_only : OpenRecoveryBehavior::recover_driver)) {
+            transport_only ? OpenRecoveryBehavior::transport_only : OpenRecoveryBehavior::recover_driver)) {
         BOOST_LOG(warning) << "Unable to open Sunshine virtual display driver transport for virtual display creation.";
         return std::nullopt;
       }
@@ -7904,7 +7906,7 @@ namespace VDISPLAY_SUNSHINE {
       // displays and violate their independent ownership.
       bool allow_driver_recovery =
         VDISPLAY::policy::may_restart_adapter_after_create_failure(preserve_peer_displays);
-      bool retry_owned_replacement = false;
+      retry_owned_replacement = false;
       auto result = create_virtual_display_once(
         s_hdr_profile,
         s_client_uid,
