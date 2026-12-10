@@ -563,8 +563,11 @@ namespace platf {
       const auto result = start_nvcp(request, want_nv_vsync_override);
       nvcp_already_invoked = true;
       if (result.recovery_pending) {
-        g_deferred_nvcp = request;
-        if (want_disable_nv_frame_limit) {
+        // When RTSS retains ownership, replay the other overrides without
+        // suppressing the recovered NVIDIA cap.
+        const bool replay_overrides_only = g_rtss_limit_unconfirmed && (g_nvcp_force_vsync_off || g_nvcp_apply_smooth_motion);
+        g_deferred_nvcp = replay_overrides_only ? nvcp_request::overrides : request;
+        if (g_deferred_nvcp == nvcp_request::suppress_cap) {
           BOOST_LOG(warning) << "RTSS frame limit is unconfirmed because pending NVIDIA recovery blocked frame limit suppression";
         }
       }

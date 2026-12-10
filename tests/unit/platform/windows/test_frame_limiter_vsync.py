@@ -687,28 +687,37 @@ int main() {
   assert(nvcp_frame_limit_disabled == restored_cap_disabled);
  }
 
- // RTSS can retain exclusive ownership while a recovered, disabled NVIDIA
- // cap lets us replay VSync without a limiter change.
+ // Replay independent NVIDIA overrides while RTSS retains ownership.
  rtss_result = rtss_apply_result::retained_exclusive;
  rtss_refresh_result = rtss_apply_result::retained_exclusive;
- policy.smooth_motion = false;
- calls.clear();
- nvcp_recovery_pending = true;
- frame_limiter_streaming_start(owner, policy);
- frame_limiter_streaming_refresh();
- nvcp_recovery_pending = false;
- nvcp_frame_limit_disabled = false;
- retry_pool::run_retry();
- assert(calls.size() == 1 && retry_pool::pending_retry);
+ for (bool restored_cap_disabled : {false, true}) {
+  for (bool want_vsync : {false, true}) {
+   config::frame_limiter.disable_vsync = want_vsync;
+   policy.smooth_motion = !want_vsync;
+   calls.clear();
+   nvcp_recovery_pending = true;
+   frame_limiter_streaming_start(owner, policy);
+   assert(calls.size() == 1 && calls.back().disable_limit);
+   frame_limiter_streaming_refresh();
+   retry_pool::run_retry();
+   assert(calls.size() == 1 && retry_pool::pending_retry);
 
- nvcp_frame_limit_disabled = true;
- retry_pool::run_retry();
- assert(calls.size() == 2 && calls.back().vsync && !calls.back().disable_limit && !calls.back().limit);
- assert(!retry_pool::pending_retry && frame_limiter_active_provider() == frame_limiter_provider::none);
- assert(frame_limiter_get_status().rtss_limit_unconfirmed);
- frame_limiter_streaming_stop(owner);
+   nvcp_recovery_pending = false;
+   nvcp_frame_limit_disabled = restored_cap_disabled;
+   retry_pool::run_retry();
+   assert(calls.size() == 2 && calls.back().vsync == want_vsync && calls.back().smooth_motion == !want_vsync);
+   assert(!calls.back().disable_limit && !calls.back().limit);
+   assert(!retry_pool::pending_retry && frame_limiter_active_provider() == frame_limiter_provider::none);
+   assert(frame_limiter_get_status().rtss_limit_unconfirmed);
+   const int previous_stops = stops;
+   frame_limiter_streaming_stop(owner);
+   assert(stops == previous_stops + 1 && nvcp_frame_limit_disabled == restored_cap_disabled);
+  }
+ }
  rtss_result = rtss_apply_result::applied;
  rtss_refresh_result = rtss_apply_result::applied;
+ config::frame_limiter.disable_vsync = true;
+ policy.smooth_motion = false;
 
  // A successful availability probe cannot confirm a VSync write.
  config::frame_limiter.provider = "none";
