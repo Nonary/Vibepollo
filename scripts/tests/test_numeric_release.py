@@ -201,6 +201,34 @@ class NumericReleaseTests(unittest.TestCase):
         self.assertEqual(result["should_release"], "false")
         self.assertNotIn("version", result)
 
+    def test_stable_can_promote_an_exact_published_numeric_nightly(self):
+        nightly = dict(STABLE, tag_name="2.0.8", prerelease=True, published_at="2026-11-02T00:00:00Z")
+        releases = [[STABLE, nightly]]
+        refs = {**REFS, "2.0.8": SOURCE, "2.0.9": "c" * 40}
+        channels = {"2.0.8": "nightly"}
+        with patch.object(release, "run", side_effect=self.fake_git(refs=refs)) as commands:
+            result = release.resolve(releases, refs, SOURCE, "master", "stable", channels)
+            self.assertEqual(result["tag"], "2.0.10")
+            self.assertEqual(result["tag_exists"], "false")
+            self.assertEqual(result["promoted_nightly"], "true")
+            self.assertFalse(any(call.args[:2] == ("git", "log") for call in commands.call_args_list))
+            self.assertEqual(release.resolve(releases, refs, SOURCE, "canary", "nightly",
+                                             channels)["should_release"], "false")
+
+        refs[result["tag"]] = SOURCE
+        channels[result["tag"]] = "stable"
+        with patch.dict(os.environ, GITHUB_REPOSITORY="Nonary/Vibepollo"), \
+             patch.object(release, "run", side_effect=self.fake_git(refs=refs)):
+            validated = release.validate_tag(releases, refs, channels, result["tag"], SOURCE,
+                                             "master", "master", "Nonary/Vibepollo:master",
+                                             "stable", source_branch_commit=SOURCE)
+            self.assertEqual(validated["tag_exists"], "true")
+            self.assertEqual(validated["stable_anchor_tag"], STABLE["tag_name"])
+            self.assertEqual(validated["promoted_nightly"], "true")
+            stable_promotion = dict(STABLE, tag_name=result["tag"], published_at="2026-11-03T00:00:00Z")
+            self.assertEqual(release.resolve([[STABLE, nightly, stable_promotion]], refs,
+                                             SOURCE, "master", "stable", channels)["should_release"], "false")
+
     def test_existing_tag_is_reused_only_for_same_source_and_channel(self):
         refs = {**REFS, "2.0.7": SOURCE}
         with patch.object(release, "run", side_effect=self.fake_git("fix: one\n", refs)):

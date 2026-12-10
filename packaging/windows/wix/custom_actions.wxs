@@ -140,6 +140,8 @@
   </Fragment>
 
   <Fragment>
+    <CustomAction Id="BlockPercentInstallRoot" Error="Choose an install folder without percent signs." />
+
     <!-- Config and installer migrations run after InstallFiles. Keep them best-effort
          so a migration failure does not roll back an otherwise complete upgrade.
          Vibepollo repairs config permissions and secures its credentials at startup. -->

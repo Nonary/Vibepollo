@@ -142,17 +142,22 @@ void expect_batch(Packet destination, Packet source, const Packet &expected,
   check(bytes(source) == before_source, name + ": unchanged source");
 }
 void arithmetic_tests() {
-  struct safe_case_t { short first, second, sum; const char *name; };
+  struct safe_case_t { short first, second, sum; const char *name; bool reverses = false; };
   for (const auto &test : {
          safe_case_t {120, 30, 150, "positive"},
          safe_case_t {-120, -30, -150, "negative"},
-         safe_case_t {120, -120, 0, "cancellation"},
+         safe_case_t {120, -120, 0, "cancellation", true},
          safe_case_t {0, 0, 0, "zero"},
          safe_case_t {32760, 7, 32767, "upper boundary"},
          safe_case_t {-32760, -8, -32768, "lower boundary"},
-         safe_case_t {32767, -32768, -1, "opposite extremes"}}) {
-    expect_batch(move(test.first, test.second), move(test.second, test.first),
-                 move(test.sum, test.sum), batch_result_e::batched, std::string("relative ") + test.name);
+         safe_case_t {32767, -32768, -1, "opposite extremes", true}}) {
+    const auto first = move(test.first, test.second);
+    const auto second = move(test.second, test.first);
+    if (test.reverses) {
+      expect_batch(first, second, first, batch_result_e::terminate_batch, std::string("relative reversal ") + test.name);
+    } else {
+      expect_batch(first, second, move(test.sum, test.sum), batch_result_e::batched, std::string("relative ") + test.name);
+    }
     expect_batch(vertical(test.first), vertical(test.second), vertical(test.sum),
                  batch_result_e::batched, std::string("vertical ") + test.name);
     expect_batch(horizontal(test.first), horizontal(test.second), horizontal(test.sum),
@@ -185,8 +190,12 @@ void expect_queue(std::initializer_list<bytes_t> queued, std::initializer_list<b
   check(task_pool.tasks.empty(), name + ": no duplicate worker tasks");
 }
 void queue_tests() {
-  expect_queue({bytes(move(120, -4)), bytes(move(30, 2)), bytes(move(-10, 3))},
-               {bytes(move(140, 1))}, "adjacent relative");
+  expect_queue({bytes(move(120, -4)), bytes(move(30, -2)), bytes(move(0, -3))},
+               {bytes(move(150, -9))}, "adjacent relative");
+  expect_queue({bytes(move(10, 0)), bytes(move(-10, 0)), bytes(move(-5, 0))},
+               {bytes(move(10, 0)), bytes(move(-15, 0))}, "X reversal after outward movement");
+  expect_queue({bytes(move(1, -10)), bytes(move(1, 10))},
+               {bytes(move(1, -10)), bytes(move(1, 10))}, "Y reversal after outward movement");
   expect_queue({bytes(vertical(120)), bytes(vertical(-30)), bytes(vertical(10))},
                {bytes(vertical(100))}, "adjacent vertical");
   expect_queue({bytes(horizontal(-120)), bytes(horizontal(30)), bytes(horizontal(-10))},

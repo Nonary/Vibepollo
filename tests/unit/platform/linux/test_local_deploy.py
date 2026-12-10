@@ -124,6 +124,21 @@ class ArchiveTests(unittest.TestCase):
         self.assertIn('usr/libexec/vibeshine/vibepollo-display-observer', members)
         self.assertIn('usr/libexec/vibeshine/vibepollo-touch-map', members)
 
+    def test_tray_artifacts_are_optional_as_a_group(self):
+        paths = (
+            'usr/bin/vibepollo-tray',
+            'usr/share/applications/vibepollo-tray.desktop',
+            'etc/xdg/autostart/vibepollo-tray.desktop',
+        )
+        entries = [tarfile.TarInfo(path) for path in paths]
+        with package() as archive:
+            self.assertTrue(set(paths).isdisjoint(deploy.inspect_archive(archive, VERSION)))
+        with package(extra=entries) as archive:
+            self.assertTrue(set(paths) <= deploy.inspect_archive(archive, VERSION).keys())
+        with package(extra=entries[:-1]) as archive:
+            with self.assertRaisesRegex(deploy.DeployError, 'Missing artifacts'):
+                deploy.inspect_archive(archive, VERSION)
+
     def test_optional_truehdr_downloader_is_accepted_without_breaking_older_packages(self):
         helper = 'usr/libexec/vibeshine/vibepollo-truehdr-runtime'
         entry = tarfile.TarInfo(helper)

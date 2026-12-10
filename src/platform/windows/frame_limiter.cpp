@@ -79,6 +79,7 @@ namespace platf {
     std::mutex g_lifecycle_mutex;
     std::uint8_t g_stream_owner_mask = 0;
     bool g_rtsp_resume_pending = false;
+    bool g_webrtc_resume_pending = false;
     bool g_nvcp_started = false;
     bool g_rtss_cleanup_needed = false;
     bool g_nvcp_force_vsync_off = false;
@@ -110,7 +111,7 @@ namespace platf {
       return make_frame_limit(effective_limit_millihz);
     }
 
-    void update_resumed_rtsp_limit(const framegen::stream_start_policy_t &policy) {
+    void update_resumed_limit(const framegen::stream_start_policy_t &policy) {
       const auto limit = effective_stream_limit(policy);
       if (limit.millihz == 0 || limit.millihz == g_last_effective_limit.millihz) {
         return;
@@ -128,7 +129,7 @@ namespace platf {
       if (applied) {
         g_last_effective_limit = limit;
       } else {
-        BOOST_LOG(warning) << "Could not update the frame limit on RTSP resume";
+        BOOST_LOG(warning) << "Could not update the frame limit on stream resume";
       }
     }
 
@@ -263,7 +264,12 @@ namespace platf {
     if (owner == frame_limiter_owner::rtsp && g_rtsp_resume_pending) {
       g_rtsp_resume_pending = false;
       if ((g_stream_owner_mask & static_cast<std::uint8_t>(frame_limiter_owner::webrtc)) == 0) {
-        update_resumed_rtsp_limit(policy);
+        update_resumed_limit(policy);
+      }
+    } else if (owner == frame_limiter_owner::webrtc && g_webrtc_resume_pending) {
+      g_webrtc_resume_pending = false;
+      if (g_stream_owner_mask == static_cast<std::uint8_t>(frame_limiter_owner::application)) {
+        update_resumed_limit(policy);
       }
     }
     if ((g_stream_owner_mask & owner_bit) != 0) {
@@ -573,6 +579,8 @@ namespace platf {
     g_stream_owner_mask &= static_cast<std::uint8_t>(~owner_bit);
     if (owner == frame_limiter_owner::rtsp) {
       g_rtsp_resume_pending = true;
+    } else if (owner == frame_limiter_owner::webrtc) {
+      g_webrtc_resume_pending = true;
     }
     BOOST_LOG(debug) << "Frame limiter overrides retained for the resumable application after "
                      << frame_limiter_owner_to_string(owner) << " suspended.";
@@ -630,6 +638,7 @@ namespace platf {
     g_nvcp_apply_smooth_motion = false;
     g_last_effective_limit = {};
     g_rtsp_resume_pending = false;
+    g_webrtc_resume_pending = false;
   }
 
   void frame_limiter_streaming_refresh() {

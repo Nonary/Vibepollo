@@ -48,6 +48,8 @@
       <ComponentRef Id="InstallerDriverSelectionPreferences"/>
     </Feature>
     <InstallExecuteSequence>
+      <!-- The PATH batch action receives this resolved path through cmd.exe. -->
+      <Custom Action="BlockPercentInstallRoot" After="CostFinalize">NOT REMOVE AND INSTALL_ROOT &gt;&lt; "%"</Custom>
       <Custom Action="RestoreSavedDisplayDriverSelection" After="AppSearch">INSTALL_DISPLAY_DRIVERS="" AND (SAVED_DISPLAY_DRIVER_SELECTION="0" OR SAVED_DISPLAY_DRIVER_SELECTION="1")</Custom>
       <Custom Action="DefaultDisplayDriverSelection" After="RestoreSavedDisplayDriverSelection">INSTALL_DISPLAY_DRIVERS=""</Custom>
       <Custom Action="RestoreSavedGamepadDriverSelection" After="DefaultDisplayDriverSelection">INSTALL_VIRTUAL_GAMEPAD_DRIVER="" AND (SAVED_GAMEPAD_DRIVER_SELECTION="0" OR SAVED_GAMEPAD_DRIVER_SELECTION="1")</Custom>

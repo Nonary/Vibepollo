@@ -1792,14 +1792,23 @@ namespace input {
    * @return The status of the batching operation.
    */
   batch_result_e batch(PNV_REL_MOUSE_MOVE_PACKET dest, PNV_REL_MOUSE_MOVE_PACKET src) {
-    short deltaX;
-    short deltaY;
+    const auto dest_x = util::endian::big(dest->deltaX);
+    const auto dest_y = util::endian::big(dest->deltaY);
+    const auto src_x = util::endian::big(src->deltaX);
+    const auto src_y = util::endian::big(src->deltaY);
+    const auto reverses_direction = [](short first, short second) {
+      return (first < 0 && second > 0) || (first > 0 && second < 0);
+    };
 
-    // Batching is safe as long as the result doesn't overflow a 16-bit integer
-    if (__builtin_add_overflow(util::endian::big(dest->deltaX), util::endian::big(src->deltaX), &deltaX)) {
+    // The platform can clip the first move before applying a reversal.
+    if (reverses_direction(dest_x, src_x) || reverses_direction(dest_y, src_y)) {
       return batch_result_e::terminate_batch;
     }
-    if (__builtin_add_overflow(util::endian::big(dest->deltaY), util::endian::big(src->deltaY), &deltaY)) {
+
+    short deltaX;
+    short deltaY;
+    if (__builtin_add_overflow(dest_x, src_x, &deltaX) ||
+        __builtin_add_overflow(dest_y, src_y, &deltaY)) {
       return batch_result_e::terminate_batch;
     }
 

@@ -152,6 +152,13 @@ $ns.AddNamespace('w', 'http://schemas.microsoft.com/wix/2006/wi')
 foreach ($action in @('AskUninstallLegacySunshine','WaitForLegacyUninstall','BlockUserCancelledLegacy','BlockLegacySunshineStillPresent','MigrateConfig','SetMigrateConfig','RunInstallerMigrations','SetRunInstallerMigrations','RemoveConflictingProducts')) {
     if ($patch.SelectNodes("//Custom[@Action='$action']").Count -ne 1 -or $custom.SelectNodes("//w:CustomAction[@Id='$action']", $ns).Count -ne 1) { throw "Existing MSI action must remain authored and scheduled: $action" }
 }
+$percentGuard = $patch.SelectSingleNode('//InstallExecuteSequence/Custom[@Action="BlockPercentInstallRoot"]')
+if ($null -eq $percentGuard -or $percentGuard.After -ne 'CostFinalize' -or $percentGuard.InnerText -ne 'NOT REMOVE AND INSTALL_ROOT >< "%"') {
+    throw 'The MSI must reject percent signs in the resolved install path before installing files'
+}
+if ($null -eq $custom.SelectSingleNode('//w:CustomAction[@Id="BlockPercentInstallRoot" and @Error]', $ns)) {
+    throw 'The MSI install-path guard must be an error action'
+}
 foreach ($script in @('ask_uninstall_legacy_sunshine.vbs','wait_for_legacy_uninstall.vbs','remove_conflicting_products.vbs')) {
     if (!(Test-Path -LiteralPath (Join-Path $repo "packaging/windows/wix/$script"))) { throw "Missing legacy script: $script" }
 }

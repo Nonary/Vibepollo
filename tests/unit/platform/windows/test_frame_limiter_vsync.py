@@ -389,6 +389,37 @@ int main() {
   assert(rtss_stops==1 && stops<=1);
  }
 
+ // A sole WebRTC reconnect can update the same provider while the app stays alive.
+ for (const auto *provider : {"rtss", "nvidia-control-panel"}) {
+  config::frame_limiter={}; config::rtss={}; config::video={};
+  config::frame_limiter.enable=true;
+  config::frame_limiter.provider=provider;
+  calls.clear(); nvcp_updates.clear(); rtss_updates.clear();
+  stops=0; rtss_starts=0; rtss_stops=0;
+  const auto webrtc=frame_limiter_owner::webrtc;
+  const auto rtsp=frame_limiter_owner::rtsp;
+  frame_limiter_streaming_start(webrtc,framegen::make_stream_start_policy({.fps=30}));
+  release_transport(webrtc,true);
+  frame_limiter_streaming_join(rtsp);
+  const auto resumed=framegen::make_stream_start_policy({.fps=60});
+  frame_limiter_streaming_start(webrtc,resumed);
+  assert(nvcp_updates.empty() && rtss_updates.empty());
+  release_transport(webrtc,true);
+  frame_limiter_streaming_stop(rtsp);
+  frame_limiter_streaming_start(webrtc,resumed);
+  frame_limiter_streaming_start(webrtc,resumed);
+  assert(stops==0 && rtss_stops==0);
+  if (std::string(provider)=="rtss") {
+   assert(rtss_starts==1 && rtss_updates==std::vector<int>{60} && nvcp_updates.empty());
+  } else {
+   assert(calls.size()==1 && calls.front().fps==30);
+   assert(nvcp_updates==std::vector<int>{60} && rtss_updates.empty());
+  }
+  release_transport(webrtc,true);
+  end_application();
+  assert(rtss_stops==1 && stops<=1);
+ }
+
  // An intentionally uncapped session also owns its policy. Joining clients
  // cannot turn limiting on, either during capture or after a retained pause.
  config::frame_limiter={}; config::rtss={};

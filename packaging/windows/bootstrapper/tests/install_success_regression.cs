@@ -65,6 +65,17 @@ internal static class InstallSuccessRegression {
       var fresh = Path.Combine(root, "fresh");
       Check(InstallerRunner.ValidateInstallRootDestination(fresh, _ => false) == fresh, "Allow a new destination");
       Check(InstallerRunner.ValidateInstallRootDestination(root, _ => false) == root, "Allow an empty destination");
+      var percentPath = Path.Combine(root, "%VIBEPOLLO_INSTALL_ROOT%");
+      foreach (var exists in new[] { false, true }) {
+        if (exists) Directory.CreateDirectory(percentPath);
+        bool rejectedPercentPath = false;
+        try {
+          InstallerRunner.ValidateInstallRootDestination(percentPath, _ => false);
+        } catch (InvalidOperationException ex) {
+          rejectedPercentPath = ex.Message.Contains("percent signs");
+        }
+        Check(rejectedPercentPath, "Reject percent signs in empty and nonexistent destinations");
+      }
       File.WriteAllText(Path.Combine(root, "unrelated.txt"), "fixture");
       bool rejected = false;
       try {

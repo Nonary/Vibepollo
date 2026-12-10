@@ -46,9 +46,7 @@ UNITS = (HOST, CONTROLLER, SOCKET, 'vibepollo-session-exec@.service',
          'vibeshine-drm-setup.service', 'vibeshine-vkms.service',
          'vibeshine-vkms-control.socket', 'vibeshine-vkms-control@.service')
 FIXED = {
-    'usr/bin/vibepollo', 'usr/bin/vibepollo-mangohud', 'usr/bin/vibepollo-tray',
-    'usr/share/applications/vibepollo-tray.desktop',
-    'etc/xdg/autostart/vibepollo-tray.desktop',
+    'usr/bin/vibepollo', 'usr/bin/vibepollo-mangohud',
     'usr/libexec/vibeshine/vibepollo-package-preflight',
     'usr/lib/libvibeshine-kwin-gpu.so',
     'usr/lib/modules-load.d/60-sunshine.conf',
@@ -71,6 +69,11 @@ FIXED.update(f'usr/lib/systemd/system/{name}' for name in UNITS)
 FIXED.update(f'usr/share/applications/io.github.Nonary.vibepollo{suffix}.desktop'
              for suffix in ('', '.kwin', '.terminal'))
 FIXED.add('usr/share/icons/hicolor/scalable/apps/apollo.svg')
+TRAY_ARTIFACTS = {
+    'usr/bin/vibepollo-tray',
+    'usr/share/applications/vibepollo-tray.desktop',
+    'etc/xdg/autostart/vibepollo-tray.desktop',
+}
 # Optional downloader remains compatible with older rollback packages.
 OPTIONAL_FIXED = {'usr/libexec/vibeshine/vibepollo-truehdr-runtime'}
 OPTIONAL = {f'usr/share/icons/hicolor/scalable/status/apollo-{state}.svg'
@@ -127,8 +130,9 @@ def safe_name(name):
 
 def allowed(name):
     return safe_name(name) and (
-        name in FIXED or name in OPTIONAL or name in OPTIONAL_FIXED or (name.startswith('usr/bin/vibepollo-') and
-                         VERSION.fullmatch(name.removeprefix('usr/bin/vibepollo-')) is not None) or
+        name in FIXED or name in OPTIONAL or name in OPTIONAL_FIXED or name in TRAY_ARTIFACTS or
+        (name.startswith('usr/bin/vibepollo-') and
+         VERSION.fullmatch(name.removeprefix('usr/bin/vibepollo-')) is not None) or
         name.startswith(('usr/share/vibepollo/', 'usr/lib/vibepollo/')) or
         re.fullmatch(r'usr/src/vibeshine-(?:drm|ds5)-[1-9][0-9]*\.[0-9]+\.[0-9]+/[^/]+', name) is not None
     )
@@ -156,6 +160,8 @@ def inspect_archive(archive, version):
     required = FIXED | {f'usr/bin/vibepollo-{version}',
                         'usr/share/vibepollo/web/index.html',
                         'usr/share/vibepollo/web/v2/index.html'}
+    if TRAY_ARTIFACTS & members.keys():
+        required.update(TRAY_ARTIFACTS)
     required.update(f'usr/src/vibeshine-drm-{version.split("-")[0]}/{name}' for name in
                     ('Makefile', 'build-module', 'dkms.conf', 'vkms_drv.c',
                      'vibeshine_drm_uapi.h', 'vibeshine_drm_version.h', 'vibeshine_drm_vrr.h'))

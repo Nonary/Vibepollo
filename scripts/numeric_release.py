@@ -203,8 +203,8 @@ def resolve(releases, refs, source_commit, source_branch, channel, tag_channels=
     source branch that has not merged the latest stable still numbers above it.
     Git ancestry never blocks allocation: the feat/fix count excludes commits
     reachable from every published release source whether or not they are
-    merged. A number already claimed by another tag (for example an unpublished
-    reservation from a failed build) is skipped rather than treated as fatal.
+    merged. An exact numeric nightly source can also be promoted to stable
+    with a new patch version. Versions claimed by other tags are skipped.
     """
     tag_channels = tag_channels or {}
     if channel not in {"stable", "prerelease", "nightly"}:
@@ -224,12 +224,22 @@ def resolve(releases, refs, source_commit, source_branch, channel, tag_channels=
               "previous_tag": prior_tag, "previous_source_commit": prior_commit}
     commits = published_tag_commits(releases, refs)
 
-    # Existing releases at this exact source are immutable identities. They
-    # cannot be republished or reclassified as another channel.
+    # Keep each published tag immutable. Stable promotion gets a distinct tag
+    # even when the source is identical to the published nightly.
+    promote_nightly = False
     for release in published(releases):
-        if released(release) and commits.get(release["tag_name"]) == source_commit:
-            return {**common, "should_release": "false", "skip_reason":
-                    f"Source already has published release {release['tag_name']} at {source_commit}"}
+        tag = release["tag_name"]
+        if not released(release) or commits.get(tag) != source_commit:
+            continue
+        if (channel == "stable" and release.get("prerelease") is True
+                and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", tag)
+                and tag_channels.get(tag) == "nightly"):
+            promote_nightly = True
+            continue
+        return {**common, "should_release": "false", "skip_reason":
+                f"Source already has published release {tag} at {source_commit}"}
+    if promote_nightly:
+        common["promoted_nightly"] = "true"
 
     try:
         stable = latest_stable_release(releases)
@@ -255,24 +265,27 @@ def resolve(releases, refs, source_commit, source_branch, channel, tag_channels=
             return {**common, "tag": tag, "version": tag, "should_release": "true",
                     "tag_exists": "true"}
 
-    sources = sorted({commit for commit in commits.values() if commit})
-    missing = sorted(tag for tag, commit in commits.items() if not commit)
-    if missing:
-        warn(f"Published releases without fetched tags: {', '.join(missing)}; their commits may be counted again")
-    messages = run("git", "log", "--format=%s", source_commit, "--not", *sources).splitlines()
-    try:
-        candidate = next_version(".".join(map(str, base)), messages)
-    except ValueError as error:
-        if "No feat or fix commits" not in str(error):
-            raise
-        return {**common, "should_release": "false", "skip_reason": str(error)}
-    key = version_key(candidate)
+    if promote_nightly:
+        # The nightly already advanced the version for these commits.
+        key = (base[0], base[1], base[2] + 1)
+    else:
+        sources = sorted({commit for commit in commits.values() if commit})
+        missing = sorted(tag for tag, commit in commits.items() if not commit)
+        if missing:
+            warn(f"Published releases without fetched tags: {', '.join(missing)}; their commits may be counted again")
+        messages = run("git", "log", "--format=%s", source_commit, "--not", *sources).splitlines()
+        try:
+            key = version_key(next_version(".".join(map(str, base)), messages))
+        except ValueError as error:
+            if "No feat or fix commits" not in str(error):
+                raise
+            return {**common, "should_release": "false", "skip_reason": str(error)}
     while key in claims:
         warn(f"Version {'.'.join(map(str, key))} is already tagged ({', '.join(sorted(claims[key]))}); "
              "taking the next patch")
         key = (key[0], key[1], key[2] + 1)
-        if key[2] > 654:
-            raise ValueError("Resolved version exceeds the Windows installer version range")
+    if key[2] > 654:
+        raise ValueError("Resolved version exceeds the Windows installer version range")
     candidate = ".".join(map(str, key))
     return {**common, "tag": candidate, "version": candidate, "should_release": "true",
             "tag_exists": "false"}
@@ -339,7 +352,7 @@ def generate_notes(version, source_commit, channel, previous_sources, output_pat
         commits.append((sha, subject, body))
     product = "Vibepollo"
     lines = [f"# {product} {version}", "", f"Channel: {channel}.", "",
-             "These notes list commits reachable from the released source that are not reachable from any previously published release source.", "",
+             "These notes list the commits in the qualified release range.", "",
              "## Changes", ""]
     if not commits:
         lines.append("- No new commits were found in the qualified release range.")
@@ -434,6 +447,9 @@ if __name__ == "__main__":
             prior_releases = [[release for release in page
                                if release.get("tag_name") != os.environ["RELEASE_TAG"]]
                               for page in releases]
+            if result.get("promoted_nightly") == "true":
+                prior_releases = [[release for release in page if release.get("prerelease") is False]
+                                  for page in prior_releases]
             generate_notes(os.environ["RELEASE_TAG"], os.environ["RELEASE_SOURCE_COMMIT"],
                            os.environ["RELEASE_CHANNEL"],
                            published_source_commits(prior_releases, refs),

@@ -2627,6 +2627,9 @@ namespace VibepolloInstaller {
 
     internal static string ValidateInstallRootDestination(string installPath, Func<string, bool> isRegisteredRoot) {
       var fullPath = Path.GetFullPath(installPath);
+      if (fullPath.IndexOf('%') >= 0) {
+        throw new InvalidOperationException("Choose an install folder without percent signs.");
+      }
       if (string.Equals(fullPath, Path.GetPathRoot(fullPath), StringComparison.OrdinalIgnoreCase)) {
         throw new InvalidOperationException("Choose a folder below the filesystem root.");
       }
