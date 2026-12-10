@@ -517,9 +517,10 @@ for (const includeGames of [true, false]) {
     ? 'Integrations loads Steam status and games in one request'
     : 'Integrations accepts a Steam status-only response';
   test(title, async ({ page }) => {
-    await host(page, 'windows');
+    const patches = await host(page, 'windows');
     const requests: string[] = [];
     const games = [{ appid: 400, name: 'Portal', filtered: false }];
+    const historyExclusion = { id: '620', name: 'Portal 2' };
     await localRoute(page, '**/api/steam/**', async (route) => {
       const url = new URL(route.request().url());
       requests.push(url.pathname + url.search);
@@ -530,11 +531,13 @@ for (const includeGames of [true, false]) {
             available: true,
             game_count: 1,
             importable_game_count: 1,
+            exclude_games: [historyExclusion],
             ...(includeGames && url.searchParams.get('include_games') === '1' ? { games } : {}),
           },
         });
       } else {
-        await route.fulfill({ json: { games } });
+        const historyGame = { appid: 620, name: historyExclusion.name, installed: false };
+        await route.fulfill({ json: { games: [...games, historyGame] } });
       }
     });
 
@@ -543,6 +546,13 @@ for (const includeGames of [true, false]) {
     await expect(steam.getByText('1 selected for synchronization', { exact: true })).toBeVisible();
     await steam.getByText('Choose synchronized games', { exact: true }).click();
     await expect(steam.getByText('Portal', { exact: true })).toBeVisible();
+    await expect(steam.getByText('Portal 2', { exact: true })).toHaveCount(0);
+
+    await steam.getByRole('button', { name: 'Exclude', exact: true }).click();
+    await steam.getByRole('button', { name: 'Apply', exact: true }).click();
+    await expect.poll(() => patches[0]).toEqual({
+      steam_exclude_games: [{ id: '400', name: 'Portal' }, historyExclusion],
+    });
 
     expect(requests).toEqual([
       '/api/steam/status?include_games=1',

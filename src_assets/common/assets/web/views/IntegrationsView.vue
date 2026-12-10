@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { providerSupported } from '@/utils/providerCapabilities';
+import { buildSteamExclusions } from '@/utils/steamExclusions';
 import GameLibrarySetup from '../../web-legacy/components/GameLibrarySetup.vue';
 import { useUnsavedChanges } from '@/composables/useUnsavedChanges';
 import { computed, nextTick, onMounted, ref, watch } from 'vue';
@@ -273,7 +274,7 @@ function exclusionEntries(): Array<{ id: string; name: string }> {
     return entries
       .map((entry) => {
         if (typeof entry === 'string') return { id: entry, name: '' };
-        return { id: String(entry?.id ?? '').trim(), name: String(entry?.name ?? '').trim() };
+        return { id: String(entry?.id ?? '').trim(), name: String(entry?.name ?? '') };
       })
       .filter((entry) => entry.id || entry.name);
   }
@@ -1228,11 +1229,10 @@ async function saveSteamExclusions(): Promise<void> {
   steamExclusionsSaving.value = true;
   try {
     const gamesById = new Map(steamGames.value.map((game) => [steamGameId(game), game]));
-    const next = [...steamExclusionDraft.value]
-      .map((id) => ({ id, name: gamesById.has(id) ? steamGameName(gamesById.get(id)!) : '' }))
-      .sort(
-        (left, right) => left.name.localeCompare(right.name) || left.id.localeCompare(right.id),
-      );
+    const next = buildSteamExclusions(steamExclusionDraft.value, exclusionEntries(), (id) => {
+      const game = gamesById.get(id);
+      return game ? steamGameName(game) : undefined;
+    });
     await apiPatch('/api/config', { steam_exclude_games: next });
     if (steam.value) steam.value.exclude_games = next;
     steamExclusionOriginal.value = new Set(steamExclusionDraft.value);
