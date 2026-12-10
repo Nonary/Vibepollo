@@ -158,15 +158,21 @@ namespace platf {
           return available;
         }
       } else if (request == nvcp_request::apply_cap) {
-        // Recheck RTSS ownership before taking the limiter slot after a delay.
-        g_rtss_limit_unconfirmed = rtss_audit_pending_recovery() == rtss_recovery_audit_result::retained_exclusive;
+        // A previous audit may have restored a live cap and removed its snapshot.
+        g_rtss_limit_unconfirmed = rtss_audit_pending_recovery(g_rtss_limit_unconfirmed) == rtss_recovery_audit_result::retained_exclusive;
         if (g_rtss_limit_unconfirmed) {
           return available;
         }
       }
 
-      const auto result = start_nvcp(request, g_nvcp_force_vsync_off);
-      if (result.recovery_pending) {
+      const bool continuing_cap = request == nvcp_request::apply_cap && g_nvcp_started;
+      frame_limiter_nvcp::start_result result;
+      if (continuing_cap) {
+        result.frame_limit_applied = frame_limiter_nvcp::retry_frame_limit(g_last_effective_limit.nvcp_fps);
+      } else {
+        result = start_nvcp(request, g_nvcp_force_vsync_off);
+      }
+      if (result.recovery_pending || result.initialization_failed) {
         return available;
       }
 
@@ -185,7 +191,8 @@ namespace platf {
         }
       }
 
-      g_nvcp_started = complete && result.settings_applied;
+      const bool keep_vsync = request == nvcp_request::apply_cap && result.vsync_applied;
+      g_nvcp_started = continuing_cap || keep_vsync || (complete && result.settings_applied);
       if (!g_nvcp_started) {
         // Discard the DRS session and restore any partial changes before retrying.
         frame_limiter_nvcp::streaming_stop();

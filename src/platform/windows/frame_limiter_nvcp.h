@@ -14,6 +14,7 @@ namespace platf::frame_limiter_nvcp {
     bool recovery_pending = false;
     bool save_failed = false;
     bool vsync_applied = false;
+    bool initialization_failed = false;
   };
 
   enum class frame_limit_state {
@@ -26,6 +27,8 @@ namespace platf::frame_limiter_nvcp {
   // Report pending recovery even if DRS is unavailable.
   bool is_available(frame_limit_state *frame_limit = nullptr, bool *recovery_pending = nullptr);
   start_result streaming_start(int fps, bool apply_frame_limit, bool force_frame_limit_off, bool force_vsync_off, bool force_low_latency_off, bool apply_smooth_motion);
+  // Apply a deferred cap while preserving overrides already saved for this stream.
+  bool retry_frame_limit(int fps);
   void streaming_stop();
   void restore_pending_overrides();
 

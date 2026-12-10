@@ -179,16 +179,24 @@ namespace {
  bool nvcp_recovery_pending = false;
  bool nvcp_init_success = true;
  bool nvcp_vsync_success = true;
+ bool nvcp_vsync_off = false;
+ int nvcp_cap_retries = 0;
  bool nvcp_frame_limit_disabled = true;
  bool nvcp_restore_frame_limit = false;
  auto rtss_refresh_result = platf::rtss_apply_result::safe_to_fallback;
  auto recovery_result=platf::rtss_recovery_audit_result::clear;
+ int rtss_live_limit = 0;
  std::string applied_sync;
  auto rtss_result=platf::rtss_apply_result::applied;
 }
 namespace platf {
  bool rtss_is_configured() { return true; }
- rtss_recovery_audit_result rtss_audit_pending_recovery() { return recovery_result; }
+ rtss_recovery_audit_result rtss_audit_pending_recovery(bool verify_live_limit) {
+  if (verify_live_limit && rtss_live_limit > 0) {
+   return rtss_recovery_audit_result::retained_exclusive;
+  }
+  return recovery_result;
+ }
  rtss_apply_result rtss_streaming_start(int numerator, int denominator) {
   ++rtss_starts; applied_rate=numerator/denominator;
   applied_sync=config::rtss.frame_limit_type;
@@ -218,7 +226,7 @@ namespace platf {
     return {.recovery_pending = true};
    }
    if (!nvcp_init_success) {
-    return {};
+    return {.initialization_failed = true};
    }
    const bool suppress_cap = disable_limit && !nvcp_frame_limit_disabled && nvcp_cap_success;
    if (suppress_cap && nvcp_save_success) {
@@ -226,6 +234,9 @@ namespace platf {
     nvcp_restore_frame_limit = true;
    }
    const bool set_vsync = vsync && nvcp_vsync_success;
+   if (set_vsync && nvcp_save_success) {
+    nvcp_vsync_off = true;
+   }
    const bool dirty = (limit && nvcp_cap_success) || suppress_cap || set_vsync || smooth_motion;
    return {
     .frame_limit_applied = limit && nvcp_cap_success && nvcp_save_success,
@@ -234,8 +245,14 @@ namespace platf {
     .vsync_applied = set_vsync && nvcp_save_success,
    };
   }
+  bool retry_frame_limit(int fps) {
+   assert(fps == 60 && nvcp_vsync_off);
+   ++nvcp_cap_retries;
+   return nvcp_cap_success && nvcp_save_success;
+  }
   void streaming_stop() {
    ++stops;
+   nvcp_vsync_off = false;
    if (nvcp_restore_frame_limit) {
     nvcp_frame_limit_disabled = false;
     nvcp_restore_frame_limit = false;
@@ -742,7 +759,23 @@ int main() {
  frame_limiter_streaming_stop(owner);
  assert(stops == previous_vsync_stops + 1);
 
+ // Smooth Motion alone must survive a failed startup after a successful probe.
+ config::frame_limiter.disable_vsync = false;
  policy.smooth_motion = true;
+ calls.clear();
+ nvcp_recovery_pending = true;
+ frame_limiter_streaming_start(owner, policy);
+ assert(calls.size() == 1 && calls.back().smooth_motion && !calls.back().vsync);
+ nvcp_recovery_pending = false;
+ nvcp_init_success = false;
+ retry_pool::run_retry();
+ assert(calls.size() == 2 && retry_pool::pending_retry);
+ nvcp_init_success = true;
+ retry_pool::run_retry();
+ assert(calls.size() == 3 && calls.back().smooth_motion && !retry_pool::pending_retry);
+ frame_limiter_streaming_stop(owner);
+
+ config::frame_limiter.disable_vsync = true;
  // Explicit NVIDIA selection keeps its cap request through unavailable DRS
  // and rechecks RTSS ownership before claiming the limiter slot.
  config::frame_limiter.provider = "nvidia-control-panel";
@@ -763,12 +796,42 @@ int main() {
  retry_pool::run_retry();
  assert(calls.size() == 1);
  assert(frame_limiter_active_provider() == frame_limiter_provider::none);
+ // The restore removed the file, but RTSS is still enforcing its restored cap.
  recovery_result = rtss_recovery_audit_result::clear;
+ rtss_live_limit = 30;
+ retry_pool::run_retry();
+ assert(frame_limiter_active_provider() == frame_limiter_provider::none);
+ assert(calls.size() == 1 && retry_pool::pending_retry);
+ rtss_live_limit = 0;
  retry_pool::run_retry();
  assert(frame_limiter_active_provider() == frame_limiter_provider::nvidia_control_panel);
  assert(calls.size() == 2 && calls.back().limit && calls.back().fps == 60);
  assert(calls.back().vsync && calls.back().smooth_motion && !retry_pool::pending_retry);
  frame_limiter_streaming_stop(frame_limiter_owner::webrtc);
+
+ // Keep a committed VSync override while the cap write and then its save fail.
+ calls.clear();
+ policy.smooth_motion = false;
+ nvcp_recovery_pending = true;
+ frame_limiter_streaming_start(owner, policy);
+ nvcp_recovery_pending = false;
+ nvcp_cap_success = false;
+ const int stops_before_cap_retry = stops;
+ retry_pool::run_retry();
+ assert(calls.size() == 2 && nvcp_vsync_off && stops == stops_before_cap_retry);
+ assert(frame_limiter_active_provider() == frame_limiter_provider::none);
+ retry_pool::run_retry();
+ assert(nvcp_cap_retries == 1 && calls.size() == 2 && nvcp_vsync_off && retry_pool::pending_retry);
+ nvcp_cap_success = true;
+ nvcp_save_success = false;
+ retry_pool::run_retry();
+ assert(nvcp_cap_retries == 2 && nvcp_vsync_off && stops == stops_before_cap_retry);
+ nvcp_save_success = true;
+ retry_pool::run_retry();
+ assert(frame_limiter_active_provider() == frame_limiter_provider::nvidia_control_panel);
+ assert(nvcp_cap_retries == 3 && calls.size() == 2 && nvcp_vsync_off && !retry_pool::pending_retry);
+ frame_limiter_streaming_stop(owner);
+ assert(!nvcp_vsync_off && stops == stops_before_cap_retry + 1);
 
  // A safe RTSS refresh fallback also retains its NVIDIA request if blocked.
  config::frame_limiter.provider = "rtss";
