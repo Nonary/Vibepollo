@@ -210,7 +210,7 @@ namespace display_helper::v2 {
       // an error, so this is the precise point at which rollback/recovery is
       // no longer optional.
       outcome.display_may_have_changed = true;
-      const auto apply_status = display_.apply_topology(topology);
+      const auto apply_status = display_.apply_topology(topology, [&token] { return token.is_cancelled(); });
       if (apply_status == ApplyStatus::Fatal || apply_status == ApplyStatus::HelperUnavailable ||
           apply_status == ApplyStatus::InvalidRequest) {
         outcome.status = apply_status;
@@ -895,7 +895,7 @@ namespace display_helper::v2 {
       if (token.is_cancelled()) {
         return false;
       }
-      if (!display_.apply_snapshot_settings(base)) {
+      if (!display_.apply_snapshot_settings(base, [&token] { return token.is_cancelled(); })) {
         BOOST_LOG(warning) << "Restore (" << label << "): post-topology settings stage failed.";
         return false;
       }

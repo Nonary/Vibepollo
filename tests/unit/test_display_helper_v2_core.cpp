@@ -64,7 +64,7 @@ namespace {
     std::function<void()> blank_behavior;
     bool blank_result = true;
 
-    display_helper::v2::ApplyStatus apply_topology(const display_device::ActiveTopology &requested) override {
+    display_helper::v2::ApplyStatus apply_topology(const display_device::ActiveTopology &requested, const std::function<bool()> &) override {
       events.emplace_back("topology");
       ++apply_topology_calls;
       if (apply_topology_status == display_helper::v2::ApplyStatus::Ok) {

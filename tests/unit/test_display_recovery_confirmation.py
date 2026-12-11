@@ -74,7 +74,7 @@ public:
     return current;
   }
   ApplyStatus apply(const SingleDisplayConfiguration &) override { return ApplyStatus::Fatal; }
-  ApplyStatus apply_topology(const ActiveTopology &) override { return ApplyStatus::Fatal; }
+  ApplyStatus apply_topology(const ActiveTopology &, const std::function<bool()> &) override { return ApplyStatus::Fatal; }
   EnumeratedDeviceList enumerate(display_device::DeviceEnumerationDetail) override { return {}; }
   ActiveTopology capture_topology() override { return current.m_topology; }
   bool validate_topology(const ActiveTopology &) override { return false; }

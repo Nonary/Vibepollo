@@ -32,7 +32,7 @@ namespace display_helper::v2 {
     virtual bool blank_hdr_states(std::chrono::milliseconds, const std::function<bool()> &) {
       return true;
     }
-    virtual ApplyStatus apply_topology(const ActiveTopology &topology) = 0;
+    virtual ApplyStatus apply_topology(const ActiveTopology &topology, const std::function<bool()> &cancelled = {}) = 0;
     virtual EnumeratedDeviceList enumerate(display_device::DeviceEnumerationDetail detail) = 0;
     /// Return nullopt when an enumeration observation could not be obtained.
     /// A successful empty list remains distinguishable from an unavailable
@@ -53,8 +53,8 @@ namespace display_helper::v2 {
 
     /// Apply snapshot settings after its topology has been activated and
     /// settled. The default preserves compatibility with simple test fakes.
-    virtual bool apply_snapshot_settings(const Snapshot &snapshot) {
-      return apply_snapshot(snapshot);
+    virtual bool apply_snapshot_settings(const Snapshot &snapshot, const std::function<bool()> &cancelled = {}) {
+      return (!cancelled || !cancelled()) && apply_snapshot(snapshot);
     }
 
     /// Restore and verify known saved HDR states after all layout mode-sets.

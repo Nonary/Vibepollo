@@ -27,8 +27,12 @@ def function(source, signature):
 def program(root):
     v2 = (root / "src/platform/windows/display_helper_v2/win_display_settings.cpp").read_text()
     legacy = (root / "tools/display_settings_helper.cpp").read_text()
-    adapters = "\n".join(function(v2, signature) for signature in [
-        "bool WinDisplaySettings::apply_snapshot_settings(const Snapshot &snapshot)",
+    access_wait = function(v2, "void WinDisplaySettings::wait_for_display_api_access(")
+    access_wait = access_wait.replace("std::chrono::steady_clock::now()", "display_device_->now")
+    access_wait = access_wait.replace("std::this_thread::sleep_for", "display_device_->sleep_for")
+    adapters = access_wait + "\n" + "\n".join(function(v2, signature) for signature in [
+        "ApplyStatus WinDisplaySettings::apply_topology(const ActiveTopology &topology,",
+        "bool WinDisplaySettings::apply_snapshot_settings(const Snapshot &snapshot,",
         "bool WinDisplaySettings::apply_snapshot_hdr_states(const Snapshot &snapshot)",
         "bool WinDisplaySettings::apply_snapshot_with_layouts(const Snapshot &snapshot, const codec::layout_rotation_map_t *layout_rotations)",
     ])
@@ -38,6 +42,7 @@ def program(root):
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -78,19 +83,26 @@ namespace display_device {
 using Snapshot = display_device::DisplaySettingsSnapshot;
 using HdrMap = decltype(Snapshot::m_hdr_states);
 using Topology = decltype(Snapshot::m_topology);
+using ActiveTopology = Topology;
 using layout_rotation_map_t = std::map<std::string, int>;
 namespace codec { using layout_rotation_map_t = ::layout_rotation_map_t; }
 struct Log { template<class T> Log &operator<<(const T &) { return *this; } };
 #define BOOST_LOG(level) Log{}
 template<class T> std::string format_map_keys(const T &) { return {}; }
 std::string format_topology(const Topology &) { return {}; }
-enum class ApplyStatus { Ok, VerificationFailed };
+enum class ApplyStatus { Ok, VerificationFailed, HelperUnavailable, Fatal };
+bool screensaver_running() { return false; }
+void dismiss_screensaver() {}
 struct Device {
   std::vector<std::string> calls;
   std::string failed, thrown;
   HdrMap hdr;
   Topology topology;
   bool ignore_hdr = false;
+  std::chrono::steady_clock::time_point now {};
+  std::function<bool()> api_access = [] { return true; };
+  bool isApiAccessAvailable() { return api_access(); }
+  void sleep_for(std::chrono::milliseconds duration) { now += duration; }
   bool call(const std::string &stage) {
     calls.push_back(stage);
     if (thrown == stage) throw std::runtime_error(stage);
@@ -120,11 +132,11 @@ struct WinDisplaySettings {
   std::shared_ptr<Device> display_device_ = std::make_shared<Device>();
   bool initialized = true;
   bool ensure_initialized() { return initialized; }
-  ApplyStatus apply_topology(const Topology &topology) {
-    return display_device_->setTopology(topology) ? ApplyStatus::Ok : ApplyStatus::VerificationFailed;
-  }
+  static constexpr auto kDisplayApiAccessWait = 3000ms;
+  void wait_for_display_api_access(const std::function<bool()> &) const;
+  ApplyStatus apply_topology(const ActiveTopology &, const std::function<bool()> & = {});
   bool apply_layout_rotations(const layout_rotation_map_t &) { return display_device_->rotate(); }
-  bool apply_snapshot_settings(const Snapshot &);
+  bool apply_snapshot_settings(const Snapshot &, const std::function<bool()> & = {});
   bool apply_snapshot_hdr_states(const Snapshot &);
   bool apply_snapshot_with_layouts(const Snapshot &, const layout_rotation_map_t *);
 };
@@ -187,6 +199,40 @@ int main() {
     Device no_color;
     assert(apply(no_color, unknown));
     assert(no_color.calls.back() == "rotation");
+    ++cases;
+  }
+  for (const bool cancel_on_access : {false, true}) {
+    for (const bool topology : {true, false}) {
+      WinDisplaySettings adapter;
+      auto &device = *adapter.display_device_;
+      const Snapshot snapshot;
+      bool cancelled = false;
+      int access_probes = 0;
+      device.api_access = [&] {
+        if (++access_probes == 1) return false;
+        cancelled = cancel_on_access;
+        return true;
+      };
+      const auto is_cancelled = [&] { return cancelled; };
+      if (topology) {
+        const auto status = adapter.apply_topology(snapshot.m_topology, is_cancelled);
+        assert(status == (cancel_on_access ? ApplyStatus::Fatal : ApplyStatus::Ok));
+      } else {
+        assert(adapter.apply_snapshot_settings(snapshot, is_cancelled) == !cancel_on_access);
+      }
+      assert(access_probes == 2);
+      assert(device.calls.empty() == cancel_on_access);
+      ++cases;
+    }
+  }
+  {
+    WinDisplaySettings adapter;
+    auto &device = *adapter.display_device_;
+    device.api_access = [] { return false; };
+    device.failed = "topology";
+    assert(adapter.apply_topology(Snapshot {}.m_topology) == ApplyStatus::VerificationFailed);
+    assert(device.now == std::chrono::steady_clock::time_point {} + 3000ms);
+    assert(device.calls == std::vector<std::string> {"topology"});
     ++cases;
   }
   std::cout << cases << " recording-controller adapter cases passed\n";

@@ -56,7 +56,7 @@ namespace {
       return apply_status;
     }
 
-    display_helper::v2::ApplyStatus apply_topology(const display_device::ActiveTopology &) override {
+    display_helper::v2::ApplyStatus apply_topology(const display_device::ActiveTopology &, const std::function<bool()> &) override {
       return display_helper::v2::ApplyStatus::Ok;
     }
 

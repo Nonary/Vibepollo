@@ -223,7 +223,7 @@ namespace {
       return apply_status;
     }
 
-    display_helper::v2::ApplyStatus apply_topology(const display_device::ActiveTopology &requested) override {
+    display_helper::v2::ApplyStatus apply_topology(const display_device::ActiveTopology &requested, const std::function<bool()> &) override {
       if (enact_restore && topology_status == display_helper::v2::ApplyStatus::Ok) {
         topology = requested;
         for (auto &device : devices) {
