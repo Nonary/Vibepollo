@@ -57,6 +57,48 @@ namespace {
 #endif
   }
 
+  bool path_components_are_within(const std::filesystem::path &candidate,
+                                  const std::filesystem::path &root) {
+    if (candidate.empty() || root.empty()) {
+      return false;
+    }
+    auto candidate_it = candidate.begin();
+    auto root_it = root.begin();
+    for (; root_it != root.end(); ++root_it, ++candidate_it) {
+      if (candidate_it == candidate.end()) {
+        return false;
+      }
+#if defined(_WIN32)
+      if (lower(candidate_it->generic_string()) != lower(root_it->generic_string())) {
+#else
+      if (candidate_it->generic_string() != root_it->generic_string()) {
+#endif
+        return false;
+      }
+    }
+    return true;
+  }
+
+  std::filesystem::path without_trailing_separator(const std::filesystem::path &path) {
+    return path.has_relative_path() && !path.has_filename() ? path.parent_path() : path;
+  }
+
+  bool lexical_install_evidence(const process_info &process,
+                                const std::filesystem::path &install_dir,
+                                const std::filesystem::path &resolved_install_dir) {
+    const auto within_install = [&](const std::filesystem::path &path) {
+      if (!path.has_root_directory()) {
+        return false;
+      }
+      const auto candidate = path.lexically_normal();
+      return path_components_are_within(candidate, install_dir) ||
+             (install_dir != resolved_install_dir &&
+              path_components_are_within(candidate, resolved_install_dir));
+    };
+    return within_install(process.executable) || within_install(process.cwd) ||
+           std::any_of(process.command_line.begin(), process.command_line.end(), within_install);
+  }
+
   std::string basename(const std::filesystem::path &value) {
     return lower(value.filename().string());
   }
@@ -116,6 +158,12 @@ namespace {
   bool reused_baseline_pid(const process_info &before, const process_info &after) {
     return before.start_time_ticks != 0 && after.start_time_ticks != 0 &&
            before.start_time_ticks != after.start_time_ticks;
+  }
+
+  bool could_be_child_of(const process_info &child, const process_info &parent) {
+    // A reused PID can still be reported as the creator of an older process.
+    return child.start_time_ticks == 0 || parent.start_time_ticks == 0 ||
+           child.start_time_ticks >= parent.start_time_ticks;
   }
 
   // Up to a few processes, as "pid=N exe=PATH", for a failed association's detail.
@@ -363,24 +411,7 @@ bool path_is_within(const std::filesystem::path &path,
   }
   const auto candidate = normalize(path);
   const auto root = normalize(directory);
-  if (candidate.empty() || root.empty()) {
-    return false;
-  }
-  auto candidate_it = candidate.begin();
-  auto root_it = root.begin();
-  for (; root_it != root.end(); ++root_it, ++candidate_it) {
-    if (candidate_it == candidate.end()) {
-      return false;
-    }
-#if defined(_WIN32)
-    if (lower(candidate_it->generic_string()) != lower(root_it->generic_string())) {
-#else
-    if (candidate_it->generic_string() != root_it->generic_string()) {
-#endif
-      return false;
-    }
-  }
-  return true;
+  return path_components_are_within(candidate, root);
 }
 
 bool is_protected_steam_process(const process_info &process,
@@ -410,9 +441,6 @@ association_result associate(const process_snapshot &baseline,
   }
 
   std::map<process_id_t, process_info> fresh;
-  // Install-directory processes kept out as baseline processes. They explain
-  // an association that never succeeds, such as a game that was already open.
-  std::vector<const process_info *> preexisting_install_processes;
   // Baseline PIDs that now belong to a new process, logged when they join a tree.
   std::set<process_id_t> reused_pids;
   for (const auto &[pid, process] : after.processes) {
@@ -424,12 +452,20 @@ association_result associate(const process_snapshot &baseline,
     } else if (reused_baseline_pid(before->second, process)) {
       fresh.emplace(pid, process);
       reused_pids.insert(pid);
-    } else if (!is_protected_steam_process(process, options) &&
-               direct_install_evidence(process, result.tree.install_dir)) {
-      preexisting_install_processes.push_back(&process);
     }
   }
   const auto add_preexisting_detail = [&] {
+    // Compare the recorded paths lexically for diagnostics. Resolving them
+    // could stall the tracking poll on an unrelated process's mount.
+    const auto reported_dir = without_trailing_separator(install_dir.lexically_normal());
+    const auto resolved_dir = without_trailing_separator(result.tree.install_dir);
+    std::vector<const process_info *> preexisting_install_processes;
+    for (const auto &[pid, process] : after.processes) {
+      if (!fresh.contains(pid) && !is_protected_steam_process(process, options) &&
+          lexical_install_evidence(process, reported_dir, resolved_dir)) {
+        preexisting_install_processes.push_back(&process);
+      }
+    }
     if (!preexisting_install_processes.empty()) {
       result.detail = "install-directory processes from before the launch: " +
                       describe_processes(preexisting_install_processes);
@@ -464,7 +500,8 @@ association_result associate(const process_snapshot &baseline,
       if (selected.contains(pid) || is_protected_steam_process(process, options)) {
         continue;
       }
-      if (selected.contains(process.parent_pid)) {
+      if (selected.contains(process.parent_pid) &&
+          could_be_child_of(process, fresh.at(process.parent_pid))) {
         selected.insert(pid);
         expanded = true;
       }
@@ -653,7 +690,8 @@ association_result tracker::finish(const process_snapshot &after) {
         if (tree_.processes.contains(pid) || is_protected_steam_process(process, options_)) {
           continue;
         }
-        if (tree_.processes.contains(process.parent_pid)) {
+        const auto parent = tree_.processes.find(process.parent_pid);
+        if (parent != tree_.processes.end() && could_be_child_of(process, parent->second.info)) {
           tree_.processes.emplace(pid, tracked_process {process, false});
         }
       }

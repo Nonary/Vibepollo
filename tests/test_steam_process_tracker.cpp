@@ -44,6 +44,15 @@ namespace {
     return result;
   }
 
+  struct fake_snapshot_provider final : lifecycle::process_snapshot_provider {
+    std::vector<std::optional<lifecycle::process_snapshot>> snapshots;
+    std::optional<lifecycle::process_snapshot> snapshot() override {
+      auto next = snapshots.front();
+      snapshots.erase(snapshots.begin());
+      return next;
+    }
+  };
+
   class fake_controller final : public lifecycle::process_controller {
   public:
     std::map<lifecycle::process_id_t, bool> living;
@@ -252,6 +261,37 @@ TEST(SteamProcessTracker, GameGivenAReusedBaselinePidIsAssociated) {
   EXPECT_EQ(lifecycle::describe_tree(result.tree), "root pid=92400; pid=92400 exe=/games/Example/game");
 }
 
+TEST(SteamProcessTracker, ReusedBaselinePidDoesNotClaimAnOlderChild) {
+  const auto root = std::filesystem::path("/games/Example");
+  auto exited_helper = process(92400, 1, "/usr/bin/helper");
+  exited_helper.start_time_ticks = 100;
+  auto game = process(92400, 1, "/games/Example/game");
+  game.start_time_ticks = 200;
+  auto older_child = process(92401, 92400, "/usr/bin/old-child");
+  older_child.start_time_ticks = 150;
+  auto renderer = process(92402, 92400, "/usr/bin/renderer");
+  renderer.start_time_ticks = 200;  // A child can start in the same tick.
+
+  const auto after = snapshot({game, older_child, renderer});
+  auto provider = std::make_shared<fake_snapshot_provider>();
+  provider->snapshots = {snapshot({exited_helper}), after, after};
+  lifecycle::tracker tracker {provider};
+  ASSERT_TRUE(tracker.begin(root));
+  const auto first = tracker.finish();
+  ASSERT_TRUE(first.associated());
+  EXPECT_FALSE(first.tree.processes.contains(92401));
+  EXPECT_TRUE(first.tree.processes.contains(92402));
+  const auto second = tracker.finish();
+  ASSERT_TRUE(second.associated());
+  EXPECT_FALSE(second.tree.processes.contains(92401));
+
+  fake_controller controller;
+  controller.living = {{92400, true}, {92401, true}, {92402, true}};
+  controller.exits_on_term = true;
+  EXPECT_EQ(lifecycle::stop_tree(tracker.tree(), controller).terminate_sent, 2U);
+  EXPECT_TRUE(controller.living.at(92401));
+}
+
 TEST(SteamProcessTracker, BaselinePidWithoutProofOfReuseStaysExcludedAndIsReported) {
   const auto root = std::filesystem::path("/games/Example");
   auto already_open = process(60, 1, "/games/Example/game", root.string().c_str());
@@ -279,16 +319,8 @@ TEST(SteamProcessTracker, UntrackableDetailNamesNewProcessesWithoutAReadablePath
 }
 
 TEST(SteamProcessTracker, TrackerKeepsTheLastReasonForLogging) {
-  struct provider_t final : lifecycle::process_snapshot_provider {
-    std::vector<std::optional<lifecycle::process_snapshot>> snapshots;
-    std::optional<lifecycle::process_snapshot> snapshot() override {
-      auto next = snapshots.front();
-      snapshots.erase(snapshots.begin());
-      return next;
-    }
-  };
   const auto root = std::filesystem::path("/games/Example");
-  auto provider = std::make_shared<provider_t>();
+  auto provider = std::make_shared<fake_snapshot_provider>();
   const auto unreadable = snapshot({process(1, 0, "/sbin/init"), process(70, 1, "WellDweller.exe")});
   provider->snapshots = {snapshot({process(1, 0, "/sbin/init")}), unreadable, unreadable, std::nullopt};
   lifecycle::tracker tracker {provider};
@@ -367,6 +399,16 @@ TEST(SteamProcessTracker, WindowsSnapshotIncludesCurrentProcessIdentity) {
 #endif
 
 #ifdef __linux__
+TEST(SteamProcessTracker, BaselineDiagnosticsDoNotResolveProcessArgumentSymlinks) {
+  const auto root = std::filesystem::path("/games/Example");
+  const auto via_alias = process(60, 1, "helper", "", {"/proc/self/root/games/Example/game"});
+  const auto direct = process(61, 1, "wrapper", "", {"/games/Example/game"});
+  const auto baseline = snapshot({via_alias, direct});
+  const auto result = lifecycle::associate(baseline, baseline, root);
+  EXPECT_EQ(result.outcome, lifecycle::association_outcome::baseline_only);
+  EXPECT_EQ(result.detail, "install-directory processes from before the launch: pid=61 exe=wrapper");
+}
+
 TEST(SteamProcessTracker, LinuxSnapshotIncludesCurrentUserProcess) {
   const auto processes = lifecycle::snapshot_processes();
   ASSERT_TRUE(processes.has_value());
