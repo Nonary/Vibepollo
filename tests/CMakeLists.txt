@@ -872,7 +872,7 @@ sunshine_register_component(NAME test_component_audio_policy TEST_SOURCE unit/te
     PRODUCT_SOURCES
         "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/audio_policy.cpp"
         "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/crypto.cpp"
-    LINK_LIBRARIES OpenSSL::Crypto)
+    LINK_LIBRARIES OpenSSL::Crypto nlohmann_json::nlohmann_json)
 sunshine_register_component(NAME test_component_mouse_policy TEST_SOURCE unit/test_mouse.cpp
     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/mouse_input.cpp")
 sunshine_register_component(NAME test_component_platform_common TEST_SOURCE unit/platform/test_common.cpp
