@@ -1029,7 +1029,8 @@ function Grant-RegistryKeyAccess {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
         [Parameter(Mandatory = $true)][string]$Identity,
-        [switch]$InheritToChildKeys
+        [switch]$InheritToChildKeys,
+        [switch]$SkipIfGranted
     )
 
     $identityReference = if ($Identity -match '^S-\d-\d+(-\d+)+$') {
@@ -1050,6 +1051,19 @@ function Grant-RegistryKeyAccess {
         [System.Security.AccessControl.PropagationFlags]::None,
         [System.Security.AccessControl.AccessControlType]::Allow
     )
+
+    if ($SkipIfGranted) {
+        $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+        foreach ($existing in $acl.GetAccessRules($true, $false, $identityReference.GetType())) {
+            if ($existing.IdentityReference -eq $identityReference -and
+                $existing.AccessControlType -eq $rule.AccessControlType -and
+                ($existing.RegistryRights -band $rights) -eq $rights -and
+                $existing.InheritanceFlags -eq $rule.InheritanceFlags -and
+                $existing.PropagationFlags -eq $rule.PropagationFlags) {
+                return
+            }
+        }
+    }
 
     if ($Path.StartsWith('HKLM:\', [System.StringComparison]::OrdinalIgnoreCase)) {
         $subPath = $Path.Substring('HKLM:\'.Length)
@@ -1077,14 +1091,19 @@ function Grant-RegistryKeyAccess {
 }
 
 function Initialize-DriverStateRegistryAccess {
+    param([string]$DeviceInstanceId)
+
     $enumRoot = 'HKLM:\SYSTEM\CurrentControlSet\Enum\ROOT\DISPLAY'
-    if (-not (Test-Path -LiteralPath $enumRoot -PathType Container)) {
+    if (-not $DeviceInstanceId -and -not (Test-Path -LiteralPath $enumRoot -PathType Container)) {
         return
     }
 
     for ($attempt = 0; $attempt -lt 20; $attempt++) {
         $applied = $false
         foreach ($deviceKey in @(Get-ChildItem -LiteralPath $enumRoot -ErrorAction SilentlyContinue)) {
+            if ($DeviceInstanceId -and $DeviceInstanceId -ine ('ROOT\DISPLAY\' + $deviceKey.PSChildName)) {
+                continue
+            }
             $properties = Get-ItemProperty -LiteralPath $deviceKey.PSPath -ErrorAction SilentlyContinue
             if (-not $properties -or -not ($properties.HardwareID -contains $hardwareId)) {
                 continue
@@ -1099,7 +1118,7 @@ function Initialize-DriverStateRegistryAccess {
                 continue
             }
 
-            Grant-RegistryKeyAccess -Path $parametersPath -Identity $userModeDriversSid -InheritToChildKeys
+            Grant-RegistryKeyAccess -Path $parametersPath -Identity $userModeDriversSid -InheritToChildKeys -SkipIfGranted:([bool]$DeviceInstanceId)
             Write-Host "[SunshineVirtualDisplay] Driver state registry access is ready at $parametersPath."
             $applied = $true
         }
@@ -1114,26 +1133,11 @@ function Initialize-DriverStateRegistryAccess {
     throw '[SunshineVirtualDisplay] Unable to prepare driver state registry access.'
 }
 
-function Test-DeviceNodePresent {
-    $enumRoot = 'HKLM:\SYSTEM\CurrentControlSet\Enum\ROOT\DISPLAY'
-    if (-not (Test-Path -LiteralPath $enumRoot -PathType Container)) {
-        return $false
-    }
-
-    foreach ($deviceKey in @(Get-ChildItem -LiteralPath $enumRoot -ErrorAction SilentlyContinue)) {
-        $properties = Get-ItemProperty -LiteralPath $deviceKey.PSPath -ErrorAction SilentlyContinue
-        if ($properties -and ($properties.HardwareID -contains $hardwareId)) {
-            return $true
-        }
-    }
-
-    return $false
-}
-
 function Get-RetainedSunshineInventory {
     param(
         [ValidateSet('Health', 'Packages')][string]$Kind,
-        [int]$TimeoutSeconds = 15
+        [int]$TimeoutSeconds = 15,
+        [switch]$RetryOnTimeout
     )
     if (Get-Command Get-SharedDriverInventory -ErrorAction SilentlyContinue) {
         $inventory = Get-SharedDriverInventory -InfName 'SunshineVirtualDisplayDriver.inf' -HardwareId $hardwareId
@@ -1175,8 +1179,16 @@ try {
     exit 1
 }
 '@
+    $query = $query.Replace('__REQUEST__', $encodedRequest)
     try {
-        $output = Invoke-DriverInstallSafetyQuery -ScriptText $query.Replace('__REQUEST__', $encodedRequest) -TimeoutSeconds $TimeoutSeconds
+        try {
+            $output = Invoke-DriverInstallSafetyQuery -ScriptText $query -TimeoutSeconds $TimeoutSeconds
+        } catch [TimeoutException] {
+            if (-not $RetryOnTimeout) { throw }
+            # Retry the complete read-only snapshot once PnP has had more time.
+            Write-Host '[SunshineVirtualDisplay] Post-scan inventory exceeded its initial deadline; retrying once with a 60-second budget.'
+            $output = Invoke-DriverInstallSafetyQuery -ScriptText $query -TimeoutSeconds 60
+        }
     } catch {
         # The same query also runs after repair. Do not reuse the safety gate's
         # pre-mutation claim that the driver is unchanged at that point.
@@ -1201,9 +1213,10 @@ try {
 }
 
 function Get-SunshineDeviceHealth {
+    param([switch]$RetryOnTimeout)
     # A signed/staged package is not evidence that a present device can start.
     # Use numeric PnP properties, not localized pnputil labels or registry ghosts.
-    $inventory = Get-RetainedSunshineInventory -Kind Health
+    $inventory = Get-RetainedSunshineInventory -Kind Health -RetryOnTimeout:$RetryOnTimeout
     $nodes = @($inventory.Nodes)
     foreach ($node in $nodes) {
         if ($null -eq $node.Present -or $null -eq $node.ConfigManagerErrorCode) {
@@ -1263,7 +1276,11 @@ function Repair-RetainedSunshineDevice {
     $target = Get-InfComponentVersion $infPath
     $health = Get-SunshineDeviceHealth
     if ($health.Node -and $health.Node.ConfigManagerErrorCode -eq 0 -and $health.Version -and $health.Version -ge $target) {
-        Write-Host '[SunshineVirtualDisplay] Present equal/newer device reports healthy; no device changes required.'
+        if ($health.Version -eq $target) {
+            # A previous install can bind the device before preparing its state key.
+            Initialize-DriverStateRegistryAccess -DeviceInstanceId $health.Node.DeviceID
+        }
+        Write-Host '[SunshineVirtualDisplay] Present equal/newer device reports healthy; no driver replacement required.'
         return
     }
     if ($health.Node -and $health.Node.ConfigManagerErrorCode -eq 22) {
@@ -1522,35 +1539,6 @@ function Write-DriverStorePayloadDiagnostics {
     }
 }
 
-function Test-DriverPackageRefreshNeeded {
-    $publishedNames = @(Get-SunshineDriverPublishedNames)
-    if ($publishedNames.Count -eq 0) {
-        Write-Host '[SunshineVirtualDisplay] No installed Sunshine virtual display driver package was found; driver install is required.'
-        return $true
-    }
-
-    $currentDllPaths = @(Get-CurrentDriverStoreDllPaths)
-    if ($currentDllPaths.Count -eq 0) {
-        Write-Host '[SunshineVirtualDisplay] No DriverStore Sunshine virtual display DLL was found; driver install is required.'
-        return $true
-    }
-
-    $packagedHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $dllPath).Hash
-    $currentHashes = @(
-        $currentDllPaths |
-            ForEach-Object { (Get-FileHash -Algorithm SHA256 -LiteralPath $_).Hash } |
-            Select-Object -Unique
-    )
-
-    if ($currentHashes.Count -eq 1 -and [string]::Equals($currentHashes[0], $packagedHash, [System.StringComparison]::OrdinalIgnoreCase)) {
-        Write-Host '[SunshineVirtualDisplay] Installed driver package already matches packaged driver payload; skipping driver replacement.'
-        return $false
-    }
-
-    Write-Host '[SunshineVirtualDisplay] Packaged driver payload differs from the installed driver package; driver replacement is required.'
-    return $true
-}
-
 function Remove-DriverPackage {
     if ((-not $Uninstall) -and $script:rebootRequired) { return }
     $publishedNames = @(Get-SunshineDriverPublishedNames)
@@ -1767,46 +1755,42 @@ function Install-SunshineVirtualDisplayDriver {
     # Once Windows requests a reboot, only the common completion/service restore
     # path may run. Do not diagnose an old active payload as a failed replacement.
     if ($script:rebootRequired) { return }
-    $driverPackageRefreshNeeded = Test-DriverPackageRefreshNeeded
-    $deviceNodePresent = Test-DeviceNodePresent
     Stop-ApolloForDriverInstall
     Stop-VirtualDisplayBrokerForDriverInstall
-
-    if ((-not $driverPackageRefreshNeeded) -and $deviceNodePresent) {
-        Initialize-DriverStateRegistryAccess
-        Invoke-InstallerHealthCheck
-        return
-    }
 
     Install-DriverPackage
     if ($script:rebootRequired) { return }
 
-    if (-not (Wait-DriverStoreMatchesPackagedPayload)) {
-        Write-Warning '[SunshineVirtualDisplay] Windows retained stale or mixed Sunshine DriverStore payloads; removing Sunshine driver packages before restaging.'
-        Write-DriverStorePayloadDiagnostics
-        Remove-DeviceNode
-        if ($script:rebootRequired) { return }
-        Remove-DriverPackage
-        if ($script:rebootRequired) { return }
-        Install-DriverPackage
-        if ($script:rebootRequired) { return }
-        if (-not (Wait-DriverStoreMatchesPackagedPayload -TimeoutSeconds 10)) {
-            Write-DriverStorePayloadDiagnostics
-            throw '[SunshineVirtualDisplay] DriverStore payload still does not match the packaged driver after clean restaging.'
-        }
-        Write-Host '[SunshineVirtualDisplay] Clean DriverStore restaging replaced the stale driver payload.'
-    }
+    Invoke-DriverProcess -FilePath $pnputil -ArgumentList @('/scan-devices')
+    if ($script:rebootRequired) { return }
 
-    if (-not (Test-DeviceNodePresent)) {
+    # A registry entry can outlive the device node. Check PnP presence after scanning.
+    $health = Get-SunshineDeviceHealth -RetryOnTimeout
+    if (-not $health.Node) {
         Write-Host '[SunshineVirtualDisplay] Creating device node.'
         Invoke-DriverProcess -FilePath $nefConc -ArgumentList @('--create-device-node', '--class-name', 'Display', '--class-guid', $classGuid, '--hardware-id', $hardwareId)
         if ($script:rebootRequired) { return }
         Install-DriverPackage
         if ($script:rebootRequired) { return }
+        Invoke-DriverProcess -FilePath $pnputil -ArgumentList @('/scan-devices')
+        if ($script:rebootRequired) { return }
+        $health = Get-SunshineDeviceHealth -RetryOnTimeout
     }
 
-    Invoke-DriverProcess -FilePath $pnputil -ArgumentList @('/scan-devices')
-    if ($script:rebootRequired) { return }
+    # Old Driver Store packages can coexist with the newly staged package.
+    # Verify the device binding before probing or attempting runtime recovery.
+    if ($health.Node -and $health.Node.ConfigManagerErrorCode -eq 14) {
+        $script:rebootRequired = $true
+        return
+    }
+    if ($health.Node -and $health.Node.ConfigManagerErrorCode -eq 22) {
+        throw '[SunshineVirtualDisplay] The virtual display device is disabled. Enable it explicitly in Device Manager before retrying.'
+    }
+    $target = Get-InfComponentVersion $infPath
+    if (-not $health.Node -or $health.Version -ne $target) {
+        throw "[SunshineVirtualDisplay] Windows did not report a present device bound to component $target. Automatic recovery deferred."
+    }
+
     Restart-SunshineVirtualDisplayRuntime
     if ($script:rebootRequired) { return }
     Initialize-DriverStateRegistryAccess

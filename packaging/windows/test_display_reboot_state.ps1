@@ -16,7 +16,8 @@ $names = @(
     'Stop-SunshineVirtualDisplayDriverHost', 'Restart-SunshineVirtualDisplayRuntime',
     'Install-DriverPackage', 'Remove-DriverPackage', 'Remove-DeviceNodeForHardwareId', 'Remove-DeviceNode',
     'Test-TemporaryVirtualDisplay', 'Reset-SunshineVirtualDisplayDeviceNode', 'Invoke-InstallerHealthCheck',
-    'Install-SunshineVirtualDisplayDriver'
+    'Install-SunshineVirtualDisplayDriver', 'Get-SunshineDeviceHealth',
+    'Get-RetainedSunshineInventory', 'ConvertTo-DriverComponentVersion'
 )
 $functions = @($ast.EndBlock.Statements | Where-Object {
     $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -in $names
@@ -34,11 +35,12 @@ $boundaryNames = @(
     'Start-Process', 'Get-Service', 'Start-Service', 'Stop-Service', 'Get-Process',
     'Stop-Process', 'Get-CimInstance', 'Test-Path', 'Start-Sleep', 'Invoke-DriverHealthProcess',
     'Install-ExpectedDisplayTrust', 'Undo-DisplayTrustProvisioning', 'Register-VulkanLayer',
-    'Test-DriverPackageRefreshNeeded', 'Test-DeviceNodePresent', 'Wait-DriverStoreMatchesPackagedPayload',
+    'Invoke-DriverInstallSafetyQuery', 'Get-InfComponentVersion',
+    'Wait-DriverStoreMatchesPackagedPayload',
     'Write-DriverStorePayloadDiagnostics', 'Initialize-DriverStateRegistryAccess',
     'Get-SunshineDeviceInstanceId', 'Get-SunshineDriverPublishedNames'
 )
-$allowed = $names + $boundaryNames + @('Write-Host', 'Write-Warning', 'Where-Object')
+$allowed = $names + $boundaryNames + @('Write-Host', 'Write-Warning', 'Where-Object', 'ForEach-Object', 'ConvertTo-Json', 'ConvertFrom-Json')
 $parsed = [Management.Automation.Language.Parser]::ParseInput($production, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw "Extracted control flow parse failed: $($errors.Message -join '; ')" }
 foreach ($command in $parsed.FindAll({ param($node) $node -is [Management.Automation.Language.CommandAst] }, $true)) {
@@ -67,7 +69,7 @@ function Start-Process {
         default { throw "Unexpected native command: $ArgumentList" }
     }
     $code = Code $kind
-    $process = [pscustomobject]@{ ExitCode = $code; TimedOut = ($kind + ':' + $script:counts[$kind]) -eq $config.TimeoutAt }
+    $process = [pscustomobject]@{ ExitCode = $code; TimedOut = $config.TimeoutAt -contains ($kind + ':' + $script:counts[$kind]) }
     $process | Add-Member ScriptMethod WaitForExit { param($Milliseconds) return !$this.TimedOut }
     $process | Add-Member ScriptMethod Kill { Record 'kill-timeout' }
     $process | Add-Member ScriptMethod Dispose {}
@@ -107,8 +109,29 @@ function Start-Sleep { param($Milliseconds) Record 'settle' }
 function Install-ExpectedDisplayTrust { Record 'trust' }
 function Undo-DisplayTrustProvisioning { Record 'undo-trust' }
 function Register-VulkanLayer { Record 'vulkan' }
-function Test-DriverPackageRefreshNeeded { Record 'refresh-query'; return $config.Refresh }
-function Test-DeviceNodePresent { Record 'node-query'; return $config.Node }
+function Get-InfComponentVersion { param($Path) return [version]'1.6.5.0' }
+function Invoke-DriverInstallSafetyQuery {
+    param($ScriptText, $TimeoutSeconds)
+    $script:bindingQueries++
+    Record "binding-query:$TimeoutSeconds"
+    $attempt = 'binding-query:' + $script:bindingQueries
+    if ($config.TimeoutAt -contains $attempt) {
+        throw [TimeoutException]::new("Mock inventory timed out after $TimeoutSeconds seconds; driver unchanged.")
+    }
+    if ($config.FaultAt -eq $attempt) { throw 'Mock PnP provider failed with exit code 1: provider timed out.' }
+    $present = $config.NodePresent -or ($config.CreatedNodePresent -and $script:counts.create -eq 1 -and $script:counts.scan -ge 2)
+    $inventory = [pscustomobject]@{
+        Nodes = @(if ($present) {
+            [pscustomobject]@{ DeviceID = 'ROOT\MOCK\0000'; Present = $true; ConfigManagerErrorCode = $config.ProblemCode }
+        })
+        SignedDrivers = @(if ($present -and $config.ActiveVersion) {
+            [pscustomobject]@{ DeviceID = 'ROOT\MOCK\0000'; DriverVersion = $config.ActiveVersion }
+        })
+        Packages = @()
+    }
+    $json = ConvertTo-Json -InputObject $inventory -Compress -Depth 5
+    return 'RETAINED_DISPLAY_INVENTORY:' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($json))
+}
 function Wait-DriverStoreMatchesPackagedPayload {
     param($TimeoutSeconds)
     [void](Code 'payload-query')
@@ -125,6 +148,7 @@ $ErrorActionPreference = 'Stop'
 $config = Get-Content -LiteralPath $args[0] -Raw | ConvertFrom-Json
 $script:events = New-Object 'System.Collections.Generic.List[string]'
 $script:counts = @{}
+$script:bindingQueries = 0
 $script:services = @{}
 foreach ($name in @('SunshineService', 'ApolloService', 'SunshineVirtualDisplayBroker')) {
     $service = [pscustomobject]@{ Status = 'Running' }
@@ -171,7 +195,8 @@ switch ($config.Entry) {
         param([string]$Name, [hashtable]$Options = @{})
         $config = @{
             RebootAt = ''; FaultAt = ''; TimeoutAt = ''; Pending = $false; BestEffort = $false; Uninstall = $false; Entry = 'install'
-            Probes = @($true); Refresh = $true; Node = $true; StaleQueries = 0; Instance = 'ROOT\MOCK\0000'; Brand = $serviceBrand
+            Probes = @($true); StaleQueries = 0; Instance = 'ROOT\MOCK\0000'; Brand = $serviceBrand
+            NodePresent = $true; CreatedNodePresent = $true; ActiveVersion = '1.6.5.0'; ProblemCode = 0
         }
         foreach ($key in $Options.Keys) { $config[$key] = $Options[$key] }
         $configPath = Join-Path $scratch 'case.json'; $resultPath = Join-Path $scratch 'result.json'
@@ -205,42 +230,81 @@ switch ($config.Entry) {
     Check $normal ([Array]::IndexOf($normal.Events, 'stage:1') -lt [Array]::IndexOf($normal.Events, ('stop/' + $serviceBrand + 'Service'))) 'Services stopped before package staging'
     Check $normal ($normal.HostStatus -eq 'Running' -and $normal.BrokerStatus -eq 'Running') 'Normal install did not restore services'
     Check $normal (!$normal.Output.Contains('VIRTUAL_DISPLAY_RESTART_REQUIRED')) 'Healthy install produced a reboot marker'
+    $mixed = Run-Case 'mixed Driver Store with the bundled version bound' @{ StaleQueries = 1 }
+    Check $mixed ($mixed.Code -eq 0 -and $mixed.Events -contains 'binding-query:15' -and $mixed.Events -contains 'probe:1') 'A mixed store with the expected binding must reach the probe'
+    Check $mixed (!($mixed.Events -match '^(remove|delete|create):')) 'A mixed store triggered device or package replacement'
+    $missing = Run-Case 'missing present device with stale Driver Store entries' @{ NodePresent = $false; StaleQueries = 1 }
+    $deviceEvents = $missing.Events -match '^(install|create|scan|probe|binding-query):'
+    Check $missing ($missing.Code -eq 0 -and !$missing.Reboot) 'Missing device recovery must complete without a reboot'
+    Check $missing (($deviceEvents -join ' ') -eq 'install:1 scan:1 binding-query:15 create:1 install:2 scan:2 binding-query:15 scan:3 probe:1') 'A missing device must be created and its binding verified before probing'
+    Check $missing (!($missing.Events -match '^(remove|delete|payload-query):')) 'Missing device recovery must preserve packages'
+    $slowBinding = Run-Case 'transient inventory timeouts on both scans' @{
+        NodePresent = $false; BestEffort = $true; TimeoutAt = @('binding-query:1', 'binding-query:3')
+    }
+    $deviceEvents = $slowBinding.Events -match '^(install|create|scan|probe|binding-query):|^registry$|^stop/umdf$'
+    Check $slowBinding (($deviceEvents -join ' ') -eq 'install:1 scan:1 binding-query:15 binding-query:60 create:1 install:2 scan:2 binding-query:15 binding-query:60 stop/umdf scan:3 registry probe:1') 'Retry each post-scan inventory before creating or probing the device'
+    Check $slowBinding ($slowBinding.Code -eq 0 -and !$slowBinding.Reboot -and !$slowBinding.Output.Contains('VIRTUAL_DISPLAY_DRIVER_WARNING')) 'Transient inventory timeouts must allow setup to complete'
+    $inventoryTimeout = Run-Case 'post-scan inventory exhausts its retry' @{
+        NodePresent = $false; BestEffort = $true; TimeoutAt = @('binding-query:1', 'binding-query:2')
+    }
+    $inventoryError = Run-Case 'post-scan provider error with timeout text' @{
+        NodePresent = $false; BestEffort = $true; FaultAt = 'binding-query:1'
+    }
+    Check $inventoryTimeout ((($inventoryTimeout.Events -match '^binding-query:') -join ' ') -eq 'binding-query:15 binding-query:60' -and $inventoryTimeout.Output.Contains('timed out after 60 seconds')) 'Inventory must stop after one retry and report the final deadline'
+    Check $inventoryError ((($inventoryError.Events -match '^binding-query:') -join ' ') -eq 'binding-query:15') 'A provider error must not retry based on its message'
+    foreach ($failedInventory in @($inventoryTimeout, $inventoryError)) {
+        Check $failedInventory ($failedInventory.Code -eq 0 -and !$failedInventory.Reboot -and $failedInventory.Output.Contains('VIRTUAL_DISPLAY_DRIVER_WARNING')) 'Unverified inventory must report optional setup failure'
+        Check $failedInventory (!($failedInventory.Events -match '^(create|probe|remove|delete):|^registry$|^stop/umdf$')) 'Unverified inventory must defer device changes and runtime recovery'
+        Check $failedInventory ($failedInventory.HostStatus -eq 'Running' -and $failedInventory.BrokerStatus -eq 'Running') 'Inventory failure must restore services'
+    }
+    $postCreateTimeout = Run-Case 'post-creation inventory exhausts its retry' @{
+        NodePresent = $false; BestEffort = $true; TimeoutAt = @('binding-query:2', 'binding-query:3')
+    }
+    $deviceEvents = $postCreateTimeout.Events -match '^(install|create|scan|binding-query|probe|remove|delete):|^registry$|^stop/umdf$'
+    Check $postCreateTimeout (($deviceEvents -join ' ') -eq 'install:1 scan:1 binding-query:15 create:1 install:2 scan:2 binding-query:15 binding-query:60') 'Post-creation timeout must leave the bound device for a later attempt'
+    Check $postCreateTimeout ($postCreateTimeout.Code -eq 0 -and !$postCreateTimeout.Reboot -and $postCreateTimeout.Output.Contains('VIRTUAL_DISPLAY_DRIVER_WARNING')) 'Post-creation timeout must report optional setup failure'
+    Check $postCreateTimeout ($postCreateTimeout.HostStatus -eq 'Running' -and $postCreateTimeout.BrokerStatus -eq 'Running') 'Post-creation timeout must restore services'
+    $stillMissing = Run-Case 'device still missing after creation' @{ NodePresent = $false; CreatedNodePresent = $false; BestEffort = $true }
+    Check $stillMissing ($stillMissing.Code -eq 0 -and !$stillMissing.Reboot -and $stillMissing.Output.Contains('VIRTUAL_DISPLAY_DRIVER_WARNING')) 'A device still missing after creation must report optional setup failure'
+    Check $stillMissing (@($stillMissing.Events -match '^create:').Count -eq 1 -and !($stillMissing.Events -match '^(probe|remove|delete):|^stop/umdf$')) 'Missing device recovery must stop after one creation attempt'
+    Check $stillMissing ($stillMissing.HostStatus -eq 'Running' -and $stillMissing.BrokerStatus -eq 'Running') 'Missing device failure must restore services'
+    foreach ($activeVersion in @('', '1.6.4.0', '1.6.6.0')) {
+        $unverified = Run-Case "unverified binding/$activeVersion" @{ ActiveVersion = $activeVersion; BestEffort = $true; StaleQueries = 1 }
+        Check $unverified ($unverified.Code -eq 0 -and !$unverified.Reboot -and $unverified.Output.Contains('VIRTUAL_DISPLAY_DRIVER_WARNING')) 'An unverified binding must report optional setup failure'
+        Check $unverified (!($unverified.Events -match '^(probe|remove|delete|create):|^stop/umdf$')) 'An unverified binding triggered runtime recovery'
+        Check $unverified ($unverified.HostStatus -eq 'Running' -and $unverified.BrokerStatus -eq 'Running') 'An unverified binding must restore services'
+    }
+    $disabled = Run-Case 'bound device is disabled' @{ ProblemCode = 22; BestEffort = $true }
+    Check $disabled ($disabled.Output.Contains('VIRTUAL_DISPLAY_DRIVER_WARNING') -and !($disabled.Events -match '^(probe|create|enable|remove|delete):')) 'A disabled device must be reported and preserved'
+    Check-Reboot (Run-Case 'bound device requires reboot' @{ ProblemCode = 14 }) 'scan:1'
     foreach ($entry in @('health', 'reset', 'runtime', 'packages')) {
         $pending = Run-Case "sticky entry/$entry" @{ Entry = $entry; Pending = $true }
         Check $pending ($pending.Code -eq 0 -and $pending.Reboot -and $pending.Events.Count -eq 0) 'A pending reboot allowed repair or was cleared by an old-driver probe'
     }
     $uninstall = Run-Case 'explicit uninstall package removal preserved' @{ Entry = 'packages'; Pending = $true; Uninstall = $true }
     Check $uninstall (@($uninstall.Events | Where-Object { $_ -match '^delete:' }).Count -eq 4) 'Install deferral changed explicit uninstall package cleanup'
-    # A stage-only 3010 and an install 3010 both take precedence over a healthy
-    # old driver and over an unchanged/mixed on-disk DriverStore observation.
-    foreach ($refresh in @($false, $true)) {
-        foreach ($point in @('stage:1', 'install:1')) {
-            if (!$refresh -and $point -eq 'install:1') { continue }
-            Check-Reboot (Run-Case "old-driver/$refresh/$point" @{ RebootAt = $point; Refresh = $refresh; StaleQueries = 9 }) $point
-        }
+    foreach ($point in @('stage:1', 'install:1', 'scan:1', 'scan:2')) {
+        Check-Reboot (Run-Case "bundled install/$point" @{ RebootAt = $point }) $point
     }
-    Check-Reboot (Run-Case 'create requires reboot' @{ Node = $false; RebootAt = 'create:1' }) 'create:1'
-    Check-Reboot (Run-Case 'bind new node requires reboot' @{ Node = $false; RebootAt = 'install:2' }) 'install:2'
-    foreach ($point in @('remove:1', 'delete:1', 'delete:2', 'delete:3', 'install:2', 'scan:1', 'scan:2')) {
-        Check-Reboot (Run-Case "restage/$point" @{ RebootAt = $point; StaleQueries = 1 }) $point
+    foreach ($point in @('scan:1', 'create:1', 'install:2', 'scan:2')) {
+        Check-Reboot (Run-Case "missing device/$point" @{ NodePresent = $false; RebootAt = $point }) $point
     }
-    $restage = Run-Case 'non-reboot removal retry' @{ StaleQueries = 1 }
+    foreach ($point in @('restart:1', 'scan:3', 'disable:1', 'enable:1', 'scan:4', 'scan:5', 'remove:1', 'delete:1', 'delete:2', 'delete:3', 'create:1', 'install:2', 'install:3', 'scan:6')) {
+        Check-Reboot (Run-Case "health/$point" @{ RebootAt = $point; Probes = @($false) }) $point
+    }
+    $restage = Run-Case 'non-reboot removal retry' @{ Probes = @($false, $false, $false, $false, $true) }
     Check $restage ($restage.Code -eq 0 -and !$restage.Reboot -and @($restage.Events | Where-Object { $_ -match '^delete:' }).Count -eq 4) 'Non-reboot package removal retry changed'
-    # The equal payload/device route reaches the real health recovery sequence.
-    foreach ($point in @('restart:1', 'scan:1', 'disable:1', 'enable:1', 'scan:2', 'scan:3', 'remove:1', 'delete:1', 'create:1', 'install:1', 'install:2', 'scan:4')) {
-        Check-Reboot (Run-Case "health/$point" @{ Refresh = $false; RebootAt = $point; Probes = @($false) }) $point
-    }
     foreach ($probes in @(@($false, $true), @($false, $false, $true), @($false, $false, $false, $true), @($false, $false, $false, $false, $true))) {
-        $result = Run-Case "recovery stage $($probes.Count)" @{ Refresh = $false; Probes = $probes }
+        $result = Run-Case "recovery stage $($probes.Count)" @{ Probes = $probes }
         Check $result ($result.Code -eq 0 -and !$result.Reboot) 'Non-reboot recovery should still succeed'
     }
-    $unknown = Run-Case 'missing instance recovery' @{ Refresh = $false; Instance = ''; Probes = @($false, $true) }
+    $unknown = Run-Case 'missing instance recovery' @{ Instance = ''; Probes = @($false, $true) }
     Check $unknown ($unknown.Code -eq 0 -and !$unknown.Reboot -and $unknown.Events -contains 'create:1') 'Missing instance should still allow non-reboot clean restaging'
-    foreach ($point in @('restart:1', 'scan:1')) {
-        $recovered = Run-Case "recoverable boundary failure/$point" @{ Refresh = $false; FaultAt = $point; Probes = @($false, $true) }
+    foreach ($point in @('restart:1', 'scan:3')) {
+        $recovered = Run-Case "recoverable boundary failure/$point" @{ FaultAt = $point; Probes = @($false, $true) }
         Check $recovered ($recovered.Code -eq 0 -and !$recovered.Reboot) 'A failed revive step incorrectly blocked a later successful non-reboot probe'
     }
-    $failedRecovery = Run-Case 'exhausted recovery' @{ Refresh = $false; Probes = @($false) }
+    $failedRecovery = Run-Case 'exhausted recovery' @{ Probes = @($false) }
     Check $failedRecovery ($failedRecovery.Code -eq 0 -and $failedRecovery.Reboot -and $failedRecovery.Output.Contains('VIRTUAL_DISPLAY_RESTART_REQUIRED')) 'Failed recovery must report restart required'
     foreach ($bestEffort in @($false, $true)) {
         foreach ($point in @('stage:1', 'install:1')) {
