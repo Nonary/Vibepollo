@@ -9,6 +9,7 @@ using System.ComponentModel;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 using Microsoft.Win32;
 public static class VibeshineDriverInventory {
     public sealed class Package {
@@ -49,6 +50,8 @@ public static class VibeshineDriverInventory {
     [DllImport("cfgmgr32.dll")] static extern uint CM_Get_DevNode_Status(out uint status, out uint problem, uint instance, uint flags);
     static readonly object Gate = new object();
     static Snapshot cached;
+    static Task<Snapshot> pending;
+    static int pendingGeneration;
     public static int PackageQueries, DeviceQueries, DeviceSets, Hits, Invalidations;
     public static long PackageMilliseconds, DeviceMilliseconds;
     static readonly string[] Infs = { "SunshineVirtualDisplayDriver.inf", "SudoVDA.inf", "VibeshineVhfGamepad.inf", "VibeshineVhfMouseMapper.inf" };
@@ -137,15 +140,45 @@ public static class VibeshineDriverInventory {
         return result.ToArray();
     }
     static IEnumerable<string> Combine(string[] first,string[] second) { foreach(string v in first) yield return v; foreach(string v in second) yield return v; }
-    public static Snapshot Get() {
-        lock(Gate) {
-            if(cached!=null) { Hits++; return cached; }
-            // Publish only a complete snapshot. Errors never become a missing-driver result.
-            var query=System.Threading.Tasks.Task.Factory.StartNew(delegate {
-                return new Snapshot { Packages=ReadPackages(), Devices=ReadDevices() };
-            });
-            if(!query.Wait(15000)) throw new TimeoutException("Native driver inventory exceeded 15 seconds; incomplete results discarded. Driver unchanged.");
-            cached=query.Result; return cached;
+    public static Snapshot Get() { return Get(15); }
+    public static Snapshot Get(int timeoutSeconds) {
+        if (timeoutSeconds < 1 || timeoutSeconds > 60) throw new ArgumentOutOfRangeException("timeoutSeconds");
+        var clock=Stopwatch.StartNew();
+        int timeoutMilliseconds=timeoutSeconds*1000;
+        string timeoutMessage="Native driver inventory timed out after "+timeoutSeconds+" seconds; incomplete results discarded. Driver unchanged.";
+        while (true) {
+            Task<Snapshot> query;
+            int generation;
+            lock (Gate) {
+                if (cached!=null) { Hits++; return cached; }
+                if (clock.ElapsedMilliseconds>=timeoutMilliseconds)
+                    throw new TimeoutException(timeoutMessage);
+                if (pending==null) {
+                    pendingGeneration=Invalidations;
+                    pending=Task.Factory.StartNew(delegate {
+                        return new Snapshot { Packages=ReadPackages(), Devices=ReadDevices() };
+                    });
+                }
+                query=pending;
+                generation=pendingGeneration;
+            }
+            // Native enumeration cannot be cancelled. Keep one task in flight;
+            // a later caller can wait longer without duplicating native work.
+            try {
+                if (!query.Wait((int)Math.Max(0,timeoutMilliseconds-clock.ElapsedMilliseconds)))
+                    throw new TimeoutException(timeoutMessage);
+            } catch (AggregateException) {
+                lock (Gate) {
+                    if (pending==query) pending=null;
+                    if (generation==Invalidations) throw;
+                }
+                continue;
+            }
+            lock (Gate) {
+                if (pending==query) pending=null;
+                // A mutation invalidates both cached and in-flight results.
+                if (generation==Invalidations) { cached=query.Result; return cached; }
+            }
         }
     }
     public static void Invalidate() { lock(Gate) { cached=null; Invalidations++; } }
@@ -177,8 +210,12 @@ public static class VibeshineDriverInventory {
 }
 
 function Get-SharedDriverInventory {
-    param([Parameter(Mandatory=$true)][string]$InfName, [Parameter(Mandatory=$true)][string]$HardwareId)
-    $snapshot = [VibeshineDriverInventory]::Get()
+    param(
+        [Parameter(Mandatory=$true)][string]$InfName,
+        [Parameter(Mandatory=$true)][string]$HardwareId,
+        [ValidateRange(1, 60)][int]$TimeoutSeconds = 15
+    )
+    $snapshot = [VibeshineDriverInventory]::Get($TimeoutSeconds)
     # The published OEM name is authoritative; retrieve its original identity
     # once in the native provider and retain that name separately for filtering.
     [pscustomobject]@{

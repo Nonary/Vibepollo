@@ -1140,7 +1140,18 @@ function Get-RetainedSunshineInventory {
         [switch]$RetryOnTimeout
     )
     if (Get-Command Get-SharedDriverInventory -ErrorAction SilentlyContinue) {
-        $inventory = Get-SharedDriverInventory -InfName 'SunshineVirtualDisplayDriver.inf' -HardwareId $hardwareId
+        try {
+            try {
+                $inventory = Get-SharedDriverInventory -InfName 'SunshineVirtualDisplayDriver.inf' -HardwareId $hardwareId -TimeoutSeconds $TimeoutSeconds
+            } catch [TimeoutException] {
+                if (-not $RetryOnTimeout) { throw }
+                Write-Host '[SunshineVirtualDisplay] Post-scan inventory exceeded its initial deadline; retrying once with a 60-second budget.'
+                $inventory = Get-SharedDriverInventory -InfName 'SunshineVirtualDisplayDriver.inf' -HardwareId $hardwareId -TimeoutSeconds 60
+            }
+        } catch {
+            $detail = $_.Exception.Message -replace '(?i)driver unchanged[.]', 'further driver changes deferred.'
+            throw "Retained display $Kind inventory failed; automatic repair deferred. $detail"
+        }
         return [pscustomobject]@{ Nodes=@($inventory.Devices); SignedDrivers=@($inventory.Devices); Packages=@($inventory.Packages) }
     }
     # Retained-device checks run after the initial safety gate, including after

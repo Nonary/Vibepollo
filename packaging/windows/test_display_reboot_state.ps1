@@ -38,12 +38,14 @@ $boundaryNames = @(
     'Invoke-DriverInstallSafetyQuery', 'Get-InfComponentVersion',
     'Wait-DriverStoreMatchesPackagedPayload',
     'Write-DriverStorePayloadDiagnostics', 'Initialize-DriverStateRegistryAccess',
-    'Get-SunshineDeviceInstanceId', 'Get-SunshineDriverPublishedNames'
+    'Get-SunshineDeviceInstanceId', 'Get-SunshineDriverPublishedNames', 'Get-SharedDriverInventory'
 )
 $allowed = $names + $boundaryNames + @('Write-Host', 'Write-Warning', 'Where-Object', 'ForEach-Object', 'ConvertTo-Json', 'ConvertFrom-Json')
 $parsed = [Management.Automation.Language.Parser]::ParseInput($production, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw "Extracted control flow parse failed: $($errors.Message -join '; ')" }
 foreach ($command in $parsed.FindAll({ param($node) $node -is [Management.Automation.Language.CommandAst] }, $true)) {
+    # Keep the production fallback active and do not allow arbitrary command discovery.
+    if ($command.Extent.Text -eq 'Get-Command Get-SharedDriverInventory -ErrorAction SilentlyContinue') { continue }
     if ($command.GetCommandName() -notin $allowed) { throw "Unmocked production command: $($command.Extent.Text)" }
 }
 
@@ -109,28 +111,47 @@ function Start-Sleep { param($Milliseconds) Record 'settle' }
 function Install-ExpectedDisplayTrust { Record 'trust' }
 function Undo-DisplayTrustProvisioning { Record 'undo-trust' }
 function Register-VulkanLayer { Record 'vulkan' }
+function Get-Command {
+    param($Name, $ErrorAction)
+    if ($Name -ne 'Get-SharedDriverInventory' -or $ErrorAction -ne 'SilentlyContinue') {
+        throw "Unexpected command lookup: $Name"
+    }
+    return $config.SharedInventory
+}
+function Get-SharedDriverInventory {
+    param($InfName, $HardwareId, $TimeoutSeconds)
+    if (!$config.SharedInventory -or $InfName -ne 'SunshineVirtualDisplayDriver.inf' -or $HardwareId -ne 'ROOT\MOCK') {
+        throw 'Unexpected shared inventory invocation'
+    }
+    $inventory = Get-FixtureInventory -Boundary 'shared-query' -TimeoutSeconds $TimeoutSeconds
+    return [pscustomobject]@{ Devices = $inventory.Nodes; Packages = $inventory.Packages }
+}
 function Get-InfComponentVersion { param($Path) return [version]'1.6.5.0' }
 function Invoke-DriverInstallSafetyQuery {
     param($ScriptText, $TimeoutSeconds)
+    $inventory = Get-FixtureInventory -Boundary 'binding-query' -TimeoutSeconds $TimeoutSeconds
+    $json = ConvertTo-Json -InputObject $inventory -Compress -Depth 5
+    return 'RETAINED_DISPLAY_INVENTORY:' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($json))
+}
+function Get-FixtureInventory {
+    param($Boundary, $TimeoutSeconds)
     $script:bindingQueries++
-    Record "binding-query:$TimeoutSeconds"
-    $attempt = 'binding-query:' + $script:bindingQueries
+    Record "${Boundary}:$TimeoutSeconds"
+    $attempt = "${Boundary}:" + $script:bindingQueries
     if ($config.TimeoutAt -contains $attempt) {
         throw [TimeoutException]::new("Mock inventory timed out after $TimeoutSeconds seconds; driver unchanged.")
     }
     if ($config.FaultAt -eq $attempt) { throw 'Mock PnP provider failed with exit code 1: provider timed out.' }
     $present = $config.NodePresent -or ($config.CreatedNodePresent -and $script:counts.create -eq 1 -and $script:counts.scan -ge 2)
-    $inventory = [pscustomobject]@{
+    return [pscustomobject]@{
         Nodes = @(if ($present) {
-            [pscustomobject]@{ DeviceID = 'ROOT\MOCK\0000'; Present = $true; ConfigManagerErrorCode = $config.ProblemCode }
+            [pscustomobject]@{ DeviceID = 'ROOT\MOCK\0000'; Present = $true; ConfigManagerErrorCode = $config.ProblemCode; DriverVersion = $config.ActiveVersion }
         })
         SignedDrivers = @(if ($present -and $config.ActiveVersion) {
             [pscustomobject]@{ DeviceID = 'ROOT\MOCK\0000'; DriverVersion = $config.ActiveVersion }
         })
         Packages = @()
     }
-    $json = ConvertTo-Json -InputObject $inventory -Compress -Depth 5
-    return 'RETAINED_DISPLAY_INVENTORY:' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($json))
 }
 function Wait-DriverStoreMatchesPackagedPayload {
     param($TimeoutSeconds)
@@ -175,6 +196,7 @@ try {
 
 switch ($config.Entry) {
     'health' { Invoke-InstallerHealthCheck; return }
+    'snapshot' { $null = Get-SunshineDeviceHealth; return }
     'reset' { $null = Reset-SunshineVirtualDisplayDeviceNode; return }
     'runtime' { Restart-SunshineVirtualDisplayRuntime; return }
     'packages' { Remove-DriverPackage; return }
@@ -196,7 +218,7 @@ switch ($config.Entry) {
         $config = @{
             RebootAt = ''; FaultAt = ''; TimeoutAt = ''; Pending = $false; BestEffort = $false; Uninstall = $false; Entry = 'install'
             Probes = @($true); StaleQueries = 0; Instance = 'ROOT\MOCK\0000'; Brand = $serviceBrand
-            NodePresent = $true; CreatedNodePresent = $true; ActiveVersion = '1.6.5.0'; ProblemCode = 0
+            SharedInventory = $false; NodePresent = $true; CreatedNodePresent = $true; ActiveVersion = '1.6.5.0'; ProblemCode = 0
         }
         foreach ($key in $Options.Keys) { $config[$key] = $Options[$key] }
         $configPath = Join-Path $scratch 'case.json'; $resultPath = Join-Path $scratch 'result.json'
@@ -257,6 +279,29 @@ switch ($config.Entry) {
         Check $failedInventory (!($failedInventory.Events -match '^(create|probe|remove|delete):|^registry$|^stop/umdf$')) 'Unverified inventory must defer device changes and runtime recovery'
         Check $failedInventory ($failedInventory.HostStatus -eq 'Running' -and $failedInventory.BrokerStatus -eq 'Running') 'Inventory failure must restore services'
     }
+    $sharedSlow = Run-Case 'bundled shared inventory retries both post-scan timeouts' @{
+        SharedInventory = $true; NodePresent = $false; TimeoutAt = @('shared-query:1', 'shared-query:3')
+    }
+    $sharedEvents = $sharedSlow.Events -match '^(install|create|scan|probe|shared-query|binding-query):'
+    Check $sharedSlow (($sharedEvents -join ' ') -eq 'install:1 scan:1 shared-query:15 shared-query:60 create:1 install:2 scan:2 shared-query:15 shared-query:60 scan:3 probe:1') 'Bundled setup must retry both shared inventories before changing or probing the device'
+    Check $sharedSlow ($sharedSlow.Code -eq 0 -and !$sharedSlow.Reboot -and !$sharedSlow.Output.Contains('VIRTUAL_DISPLAY_DRIVER_WARNING')) 'Transient shared inventory timeouts must allow setup to complete'
+    $sharedTimeout = Run-Case 'bundled shared inventory exhausts retry' @{
+        SharedInventory = $true; BestEffort = $true; TimeoutAt = @('shared-query:1', 'shared-query:2')
+    }
+    $sharedProviderError = Run-Case 'bundled shared provider error mentioning timeout' @{
+        SharedInventory = $true; BestEffort = $true; FaultAt = 'shared-query:1'
+    }
+    Check $sharedTimeout ((($sharedTimeout.Events -match '^(shared-query|binding-query):') -join ' ') -eq 'shared-query:15 shared-query:60' -and $sharedTimeout.Output.Contains('timed out after 60 seconds')) 'Bundled setup must stop after the shared inventory retry and report the deadline'
+    Check $sharedProviderError ((($sharedProviderError.Events -match '^(shared-query|binding-query):') -join ' ') -eq 'shared-query:15') 'Bundled setup must not retry a non-timeout shared provider failure'
+    foreach ($failedShared in @($sharedTimeout, $sharedProviderError)) {
+        Check $failedShared ($failedShared.Code -eq 0 -and !$failedShared.Reboot -and $failedShared.Output.Contains('VIRTUAL_DISPLAY_DRIVER_WARNING')) 'Unverified shared inventory must report optional setup failure'
+        Check $failedShared (!($failedShared.Events -match '^(create|probe|remove|delete):|^registry$|^stop/umdf$')) 'Unverified shared inventory must defer device changes and runtime recovery'
+        Check $failedShared ($failedShared.HostStatus -eq 'Running' -and $failedShared.BrokerStatus -eq 'Running') 'Shared inventory failure must restore services'
+    }
+    $sharedOrdinary = Run-Case 'ordinary shared inventory timeout without opt-in' @{
+        Entry = 'snapshot'; SharedInventory = $true; BestEffort = $true; TimeoutAt = 'shared-query:1'
+    }
+    Check $sharedOrdinary ($sharedOrdinary.Code -eq 0 -and ($sharedOrdinary.Events -join ' ') -eq 'shared-query:15' -and $sharedOrdinary.Output.Contains('VIRTUAL_DISPLAY_DRIVER_WARNING') -and $sharedOrdinary.Output.Contains('timed out after 15 seconds')) 'Ordinary shared inventory must keep its single 15-second deadline'
     $postCreateTimeout = Run-Case 'post-creation inventory exhausts its retry' @{
         NodePresent = $false; BestEffort = $true; TimeoutAt = @('binding-query:2', 'binding-query:3')
     }
