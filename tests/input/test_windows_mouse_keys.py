@@ -59,6 +59,8 @@ MOUSEKEYS desktop;
 // mouse_present is SM_MOUSEPRESENT, which goes stale when Windows misses a
 // mouse arrival; raw_mice is what raw input lists.
 bool mouse_present = false, fail_get = false, fail_set = false;
+bool reconnect_on_mouse_keys_off = false;
+unsigned raw_mice = 0;
 unsigned get_calls = 0, sets = 0;
 int last_error = 5;
 int GetSystemMetrics(unsigned) { return mouse_present; }
@@ -86,6 +88,11 @@ int SystemParametersInfoW(unsigned action, unsigned, void *data, unsigned) {
   } else {
     ++sets;
     if (fail_set) return 0;
+    if (reconnect_on_mouse_keys_off && (desktop.dwFlags & MKF_MOUSEKEYSON) && !(state->dwFlags & MKF_MOUSEKEYSON)) {
+      // The first mouse arrives before the off write takes effect, so SM_MOUSEPRESENT stays stale.
+      ++raw_mice;
+      reconnect_on_mouse_keys_off = false;
+    }
     desktop = *state;
   }
   return 1;
@@ -96,7 +103,6 @@ struct RAWINPUTDEVICELIST {
   void *hDevice;
   DWORD dwType;
 };
-unsigned raw_mice = 0;
 bool raw_fail = false;
 UINT GetRawInputDeviceList(RAWINPUTDEVICELIST *devices, UINT *count, UINT) {
   if (raw_fail) {
@@ -185,7 +191,7 @@ void restart_host(bool writer_alive = false) {
 void reset(MOUSEKEYS initial = original) {
   desktop = initial;
   get_calls = sets = 0;
-  mouse_present = fail_get = fail_set = raw_fail = false;
+  mouse_present = fail_get = fail_set = raw_fail = reconnect_on_mouse_keys_off = false;
   raw_mice = 0;
   current_session = 1;
   current_logon = 1000;
@@ -284,6 +290,14 @@ int main(int argc, char **argv) {
   raw_mice = 0; run_polls();
   check(released(original), "poll restores once no mouse is listed");
 
+  defer_restore(); raw_mice = 0; reconnect_on_mouse_keys_off = true; sets = 0;
+  run_polls();
+  check(deferred_on() && sets == 2, "mouse reconnecting during the poll restore keeps Mouse Keys on and recorded");
+  run_polls();
+  check(deferred_on() && sets == 2, "poll waits while the newly reconnected mouse is listed");
+  raw_mice = 0; run_polls();
+  check(released(original) && sets == 3, "poll restores the original settings after the reconnected mouse is removed");
+
   defer_restore(); start_mouse_keys_stream(); raw_mice = 0; sets = 0;
   run_polls();
   check(deferred_on() && sets == 0, "a later stream holds Mouse Keys after the mouse disconnects");
@@ -309,6 +323,24 @@ int main(int argc, char **argv) {
   check(deferred_on(), "enumeration error at stream end defers instead of restoring");
   raw_fail = false; run_polls();
   check(released(original), "deferral after an enumeration error restores once no mouse is listed");
+
+  const auto appdata_directory = record_directory;
+  for (const bool enumeration_fails : {false, true}) {
+    reset();
+    record_directory = appdata_directory / "missing";
+    start_mouse_keys_stream();
+    check(enabled_mouse_keys && desktop == streaming && !record_exists(),
+          "record write failure still allows the in-stream cursor workaround");
+    raw_mice = 1;
+    raw_fail = enumeration_fails;
+    restore_mouse_keys();
+    check(released(original) && sets == 2,
+          enumeration_fails ? "without a record, stream end restores when enumeration fails" :
+                              "without a record, stream end restores when a mouse is listed");
+    restart_host(); recover_mouse_keys();
+    check(released(original) && sets == 2, "same-logon restart leaves the original settings in place without a record");
+    record_directory = appdata_directory;
+  }
 
   // Host restart.
   defer_restore(); restart_host();

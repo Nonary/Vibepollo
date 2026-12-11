@@ -2001,6 +2001,23 @@ namespace platf {
       kept_on,  ///< Restoring would or might hide the cursor, so Mouse Keys was turned back on.
     };
 
+    /// @pre `mouse_keys_mutex` is held and the restore write succeeded.
+    bool keep_mouse_keys_on_after_restore_locked(MOUSEKEYS &current, const MOUSEKEYS &target) {
+      // The original settings must be recoverable after exit before we defer them.
+      if (!mouse_keys_record_owner || !turns_mouse_keys_off(current, target) ||
+          GetSystemMetrics(SM_MOUSEPRESENT) || raw_input_mouse_present() == false) {
+        return false;
+      }
+
+      if (!SystemParametersInfoW(SPI_SETMOUSEKEYS, 0, &current, 0)) {
+        auto winerr = GetLastError();
+        BOOST_LOG(warning) << "Windows may have lost track of the connected mouse and hidden its cursor; unable to turn Mouse Keys back on: "sv << winerr;
+        return false;
+      }
+      mouse_keys_restore_failing = false;
+      return true;
+    }
+
     /**
      * @brief Restore the user's Mouse Keys settings, unless that would hide the cursor.
      *
@@ -2009,8 +2026,8 @@ namespace platf {
      * reconnecting during a stream, or a Bluetooth mouse waking up), Windows misses
      * it: turning Mouse Keys off leaves `SM_MOUSEPRESENT` at 0 and the cursor hidden
      * while the mouse still moves it, until every mouse is removed and reconnected.
-     * Detect that, or a failed check for it, and turn Mouse Keys back on so the
-     * cursor stays visible.
+     * With a recovery record, turn Mouse Keys back on if that happens or
+     * Raw Input cannot tell whether a mouse is connected.
      *
      * Only the settings Sunshine still holds are restored, so if the current
      * settings cannot be read, nothing is written: Sunshine keeps ownership and
@@ -2037,19 +2054,11 @@ namespace platf {
         return mouse_keys_restore_e::failed;
       }
 
-      if (!turns_mouse_keys_off(current, target) || GetSystemMetrics(SM_MOUSEPRESENT) || raw_input_mouse_present() == false) {
-        release_mouse_keys_locked();
-        return mouse_keys_restore_e::restored;
+      if (keep_mouse_keys_on_after_restore_locked(current, target)) {
+        return mouse_keys_restore_e::kept_on;
       }
-
-      if (!SystemParametersInfoW(SPI_SETMOUSEKEYS, 0, &current, 0)) {
-        auto winerr = GetLastError();
-        BOOST_LOG(warning) << "Windows may have lost track of the connected mouse and hidden its cursor; unable to turn Mouse Keys back on: "sv << winerr;
-        release_mouse_keys_locked();
-        return mouse_keys_restore_e::restored;
-      }
-      mouse_keys_restore_failing = false;
-      return mouse_keys_restore_e::kept_on;
+      release_mouse_keys_locked();
+      return mouse_keys_restore_e::restored;
     }
 
     void poll_mouse_keys_restore();
@@ -2148,7 +2157,8 @@ namespace platf {
         }
 
         if ((!turns_mouse_keys_off(current, target) || raw_input_mouse_present() == false) &&
-            SystemParametersInfoW(SPI_SETMOUSEKEYS, 0, &target, 0)) {
+            SystemParametersInfoW(SPI_SETMOUSEKEYS, 0, &target, 0) &&
+            !keep_mouse_keys_on_after_restore_locked(current, target)) {
           BOOST_LOG(info) << "Restored Mouse Keys settings after deferral."sv;
           release_mouse_keys_locked();
           return;
