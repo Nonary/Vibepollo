@@ -445,6 +445,55 @@ namespace {
             "the fallback was written although DP was available");
   }
 
+  void standby_preference_ignores_alias() {
+    fixture_t f;
+    f.os.monitor_standby();
+    f.preferred = {L"dp", L"dp", L""};
+    f.os.aliases.emplace(L"dp", L"headset");
+    device_control_t control(f);
+    control.sink_info();
+    require(control.set_sink("stream") == 0, "assignment failed");
+    f.os.events.clear();
+    require(control.restore_sink("") == 0, "restore reported a failure");
+    require(f.os.read() == ids_t {L"fallback", L"fallback", L"headset"}, "restore selected a different endpoint that matched DP by name");
+    const std::vector<std::string> expected {"write:fallback", "prefer:dp", "write:fallback", "prefer:dp", "write:headset"};
+    require(f.os.events == expected, "restore failed to rank the exact DP endpoint above the fallback");
+  }
+
+  void standby_preference_write_failure() {
+    fixture_t f;
+    f.os.monitor_standby();
+    f.preferred = {L"dp", L"dp", L""};
+    device_control_t control(f);
+    control.sink_info();
+    require(control.set_sink("next") == 0, "non-Steam sink assignment failed");
+    f.os.monitor_wakes();
+    f.os.failures[role_e::console] = 1;
+    const auto failures = control.restore_sink("");
+    control.reset_default_device("");
+    require(f.os.read() == ids_t {L"fallback", L"dp", L"headset"}, "failed preferred write left the console role on the virtual sink");
+    require(failures == 0, "restore reported a failure after restoring the fallback");
+    require(f.jobs.empty(), "restore queued Steam recovery for a non-Steam sink");
+  }
+
+  void standby_preference_failed_write_user_choice() {
+    fixture_t f;
+    f.os.monitor_standby();
+    f.preferred = {L"dp", L"dp", L""};
+    device_control_t control(f);
+    control.sink_info();
+    require(control.set_sink("stream") == 0, "assignment failed");
+    f.os.monitor_wakes();
+    f.os.failures[role_e::console] = 1;
+    f.os.before_write = [&](role_e role, const std::wstring &id) {
+      if (role == role_e::console && id == L"dp") {
+        f.os.user(role);
+      }
+    };
+    control.restore_sink("");
+    require(f.os.read() == ids_t {L"user", L"dp", L"headset"}, "fallback overwrote a user choice made during the failed write");
+  }
+
   void standby_preference_user_choice() {
     fixture_t f;
     f.os.monitor_standby();
@@ -1443,6 +1492,9 @@ int main(int argc, char **argv) {
     {"roles.delayed_arrival", delayed_arrival},
     {"roles.standby_preference", standby_preference},
     {"roles.standby_preference_woke", standby_preference_woke},
+    {"roles.standby_preference_ignores_alias", standby_preference_ignores_alias},
+    {"roles.standby_preference_write_failure", standby_preference_write_failure},
+    {"roles.standby_preference_failed_write_user_choice", standby_preference_failed_write_user_choice},
     {"roles.standby_preference_user_choice", standby_preference_user_choice},
     {"roles.endpoint_preference", endpoint_preference},
     {"roles.retry_user_choice", retry_user_choice},

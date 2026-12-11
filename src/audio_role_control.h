@@ -232,22 +232,33 @@ namespace audio {
           continue;
         }
         const auto role = static_cast<Role>(n);
+        const auto &preferred = preferred_[n];
+        const bool has_preferred = !preferred.empty() && preferred != captured_[n];
+        // A match by name can resolve to a different active endpoint.
+        const bool preferred_active = has_preferred && devices_.resolve(preferred) == preferred;
         // Best effort: preserve choices observed by this final check. MMDevice
         // has no atomic default-role compare-and-set; a change during the
         // subsequent endpoint write can still be overwritten.
-        const auto latest = devices_.defaults()[n];
+        auto latest = devices_.defaults()[n];
+        if (latest == assigned_ && preferred_active) {
+          const auto result = write(epoch, role, preferred);
+          if (!result) {
+            break;
+          }
+          if (*result >= 0) {
+            continue;
+          }
+          report(role, *result);
+          // Fall back only if the failed write left the stream sink in place.
+          latest = devices_.defaults()[n];
+        }
         if (latest != assigned_) {
           if (!registry_.publish(epoch, role, latest)) {
             break;
           }
           continue;
         }
-        // If the endpoint the captured default stood in for is back, restore it.
-        std::optional<std::wstring> preferred;
-        if (!preferred_[n].empty() && preferred_[n] != captured_[n]) {
-          preferred = devices_.resolve(preferred_[n]);
-        }
-        auto result = write(epoch, role, preferred ? *preferred : captured_[n]);
+        const auto result = write(epoch, role, captured_[n]);
         if (!result) {
           break;
         }
@@ -256,8 +267,8 @@ namespace audio {
           ++failures;
           continue;
         }
-        if (!preferred && !preferred_[n].empty() && preferred_[n] != captured_[n]) {
-          rerank_preferred(epoch, role, preferred_[n]);
+        if (has_preferred && !preferred_active) {
+          rerank_preferred(epoch, role, preferred);
         }
       }
       return failures;
