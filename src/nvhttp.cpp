@@ -5521,8 +5521,12 @@ namespace nvhttp {
         }
 
         const bool is_remote_input = synthetic_control == remote_session::control_e::input;
+        const bool remote_input_audio = is_remote_input && config::input.remote_input_enable_audio;
+        request_input_only = is_remote_input && !remote_input_audio;
+        const bool synthetic_host_audio =
+          remote_input_audio && util::from_view(get_arg(args, "localAudioPlayMode"));
         auto launch_session = make_launch_session_from_snapshot(
-          false,
+          synthetic_host_audio,
           is_remote_input,
           args,
           verified_client,
@@ -5531,6 +5535,9 @@ namespace nvhttp {
           false,
           dispatch::include_request_identity_log_fields(trace_id)
         );
+        if (remote_input_audio) {
+          request_audio_hold.attach(launch_session->audio_context_guard);
+        }
         if (launch_session->requested_resolution_only) {
           tree.put("root.<xmlattr>.status_code", 409);
           tree.put("root.<xmlattr>.status_message", "Requested-resolution catalog is supported only for a private Windows game session.");
@@ -5542,7 +5549,9 @@ namespace nvhttp {
                                  remote_session::role_e::monitor;
         launch_session->new_monitor_display = new_monitor_display;
         if (monitor_profile) launch_session->monitor_profile_uuid = monitor_profile->uuid;
-        launch_session->host_audio = remote_session::uses_host_audio(launch_session->role);
+        launch_session->host_audio = remote_input_audio ?
+                                       synthetic_host_audio :
+                                       remote_session::uses_host_audio(launch_session->role);
         launch_session->continuous_audio = false;
         if (launch_session->role == remote_session::role_e::monitor) {
 #ifdef __linux__
@@ -5762,7 +5771,7 @@ namespace nvhttp {
         }
       }
 
-      request_input_only = is_input_only;
+      request_input_only = is_input_only && !config::input.remote_input_enable_audio;
       host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
 
       bool no_active_sessions =
@@ -6316,7 +6325,11 @@ namespace nvhttp {
     stream::session::cleanup_reservation_t cleanup_reservation;
 #endif
     audio::display_change_hold_t request_audio_hold {[current_appid] {
-      return audio::capture_before_display_change(config::input.enable_input_only_mode && current_appid == proc::input_only_app_id);
+      const bool input_only_without_audio =
+        config::input.enable_input_only_mode &&
+        current_appid == proc::input_only_app_id &&
+        !config::input.remote_input_enable_audio;
+      return audio::capture_before_display_change(input_only_without_audio);
     }};
     pt::ptree tree;
     bool revert_display_configuration {false};

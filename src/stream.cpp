@@ -4785,10 +4785,10 @@ namespace stream {
       session->input_only =
         launch_session.input_only || launch_session.role == remote_session::role_e::input;
       session->audio_disabled =
-        session->input_only ||
         !remote_session::uses_audio(
-          launch_session.role,
-          config::video.remote_monitor_mute_audio
+          session->input_only ? remote_session::role_e::input : launch_session.role,
+          config::video.remote_monitor_mute_audio,
+          config::input.remote_input_enable_audio
         );
       session->config.monitor.input_only = session->input_only;
       const auto capture_plan = remote_session::capture_plan(

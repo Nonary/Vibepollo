@@ -256,7 +256,7 @@ namespace remote_session {
   [[nodiscard]] std::string_view stream_start_response_key(bool launched_from_applist);
   [[nodiscard]] std::optional<control_completion_t> successful_control_completion(control_e control);
   [[nodiscard]] bool input_uses_display_or_audio(role_e role);
-  [[nodiscard]] bool uses_audio(role_e role, bool mute_remote_monitor);
+  [[nodiscard]] bool uses_audio(role_e role, bool mute_remote_monitor, bool enable_remote_input_audio = false);
   // Remote Monitor keeps host playback enabled independently of the client's
   // localAudioPlayMode request. remote_monitor_mute_audio separately controls
   // whether the monitor receives an audio stream at all.

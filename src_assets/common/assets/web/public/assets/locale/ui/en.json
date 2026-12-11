@@ -1692,6 +1692,10 @@
           "label": "Virtual screen limit",
           "description": "Allow 1 to 8 managed virtual screens (default 4). Each additional Remote Monitor screen uses a slot. Linux also limits the number to its provisioned private outputs. Lowering the limit keeps existing displays until their owners release them."
         },
+        "remote_input_enable_audio": {
+          "description": "Capture and stream host audio during Remote Input sessions while keeping video capture disabled.",
+          "label": "Stream audio on Remote Input"
+        },
         "remote_monitor_mute_audio": {
           "description": "Send picture and input without sending game or desktop audio to the Remote Monitor client.",
           "label": "Mute audio on Remote Monitor"

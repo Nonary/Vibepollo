@@ -396,6 +396,8 @@
     "output_name_default": "Affichage principal (par défaut)"
   },
   "config": {
+    "remote_input_enable_audio": "Diffuser le son en mode Remote Input",
+    "remote_input_enable_audio_desc": "Capture et diffuse le son de l'hôte pendant les sessions Remote Input tout en gardant la capture vidéo désactivée.",
     "remote_monitor_options_title": "Options du moniteur distant",
     "remote_monitor_options_desc": "Choisissez ce que transmet le moniteur distant et quand son écran Windows supplémentaire est supprimé.",
     "remote_monitor_mute_audio": "Couper le son du moniteur distant",

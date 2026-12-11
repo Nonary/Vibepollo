@@ -891,6 +891,10 @@ export const settingsCategories: SettingsCategory[] = [
           ),
           boolean('controller'),
           boolean('enable_input_only_mode'),
+          boolean('remote_input_enable_audio', {
+            labelKey: 'ui.settings.fields.remote_input_enable_audio.label',
+            descriptionKey: 'ui.settings.fields.remote_input_enable_audio.description',
+          }),
           boolean('forward_rumble'),
           boolean('legacy_ordering'),
           select('gamepad', gamepadOptions, { platform: ['windows', 'linux'] }),
@@ -1246,6 +1250,7 @@ export const settingsDefaults: Record<string, unknown> = {
   enable_discovery: true,
   hide_tray_controls: false,
   enable_input_only_mode: false,
+  remote_input_enable_audio: false,
   forward_rumble: true,
   keep_sink_default: true,
   auto_capture_sink: true,
