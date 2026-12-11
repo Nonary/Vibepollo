@@ -3164,7 +3164,7 @@ namespace confighttp {
       if (config_overrides.has_value() || hdr_profile.has_value() || input_tree.contains("requested_resolution_only")) {
         updated = nvhttp::update_device_info(
           uuid,
-          name,
+          input_tree.contains("name") ? std::optional<std::string> {name} : std::nullopt,
           display_mode,
           output_name_override,
           always_use_virtual_display,
