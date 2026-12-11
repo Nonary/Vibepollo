@@ -143,8 +143,8 @@ namespace display_helper_integration {
   // the teardown REVERT. DISARMing that REVERT mid-flight leaves the retained
   // virtual display active, so admission recreates it (depart + immediate
   // arrive of the same connector, the Windows enumeration wedge from #397).
-  // When a REVERT was dispatched very recently, wait a bounded time for the
-  // helper to report it restored so the inactive in-place reuse path applies.
+  // After a recently dispatched REVERT has had time to leave its grace period,
+  // wait briefly for the helper to confirm the restore for inactive in-place reuse.
   // Returns true only if the helper confirmed the restore finished.
   bool wait_for_recent_restore_to_settle(
     const std::function<bool()> &cancellation_predicate = {},

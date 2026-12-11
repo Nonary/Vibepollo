@@ -44,6 +44,7 @@
   #include "src/logging.h"
   #include "src/platform/windows/display_helper_coordinator.h"
   #include "src/platform/windows/display_helper_request_helpers.h"
+  #include "src/platform/windows/display_helper_v2/timing.h"
   #include "src/platform/windows/frame_limiter_nvcp.h"
   #include "src/platform/windows/impersonating_display_device.h"
   #include "src/platform/windows/ipc/display_settings_client.h"
@@ -2949,19 +2950,12 @@ namespace display_helper_integration {
     const std::function<bool()> &cancellation_predicate,
     const std::chrono::steady_clock::time_point operation_deadline
   ) {
-    // Only a REVERT dispatched moments ago can still be mid-flight when a
-    // client resumes; older restores have long since settled or failed.
-    constexpr std::chrono::milliseconds kRecentRevertWindow {5000};
+    constexpr std::chrono::seconds kPostGraceWindow {5};
     constexpr std::chrono::milliseconds kSettleBudget {4000};
     constexpr std::chrono::milliseconds kStatusQueryTimeout {250};
     constexpr std::chrono::milliseconds kPollInterval {100};
 
     if (!g_restore_expected.load(std::memory_order_acquire)) {
-      return false;
-    }
-    const auto last_revert_us = g_last_revert_us.load(std::memory_order_relaxed);
-    if (last_revert_us == 0 ||
-        (now_steady_us() - last_revert_us) > kRecentRevertWindow.count() * 1000) {
       return false;
     }
     const RecoveryTicket ticket {
@@ -2971,17 +2965,27 @@ namespace display_helper_integration {
     if (ticket.id == 0 || ticket.connection_generation == 0) {
       return false;
     }
+    const auto last_revert_us = g_last_revert_us.load(std::memory_order_relaxed);
+    const auto revert_age = std::chrono::microseconds(now_steady_us() - last_revert_us);
+    const auto grace = display_helper::v2::timing::kRevertGrace;
+    // A ticket can report Active throughout the helper's grace period.
+    // Give DISARM priority during that interval, then allow a short window
+    // for joining a restore that may already be touching the display stack.
+    if (last_revert_us == 0 || revert_age < grace || revert_age > grace + kPostGraceWindow) {
+      return false;
+    }
 
     const auto wait_deadline = std::min(
       operation_deadline,
       std::chrono::steady_clock::now() + kSettleBudget
     );
-    BOOST_LOG(info) << "Display helper: stream start follows a REVERT dispatched moments ago;"
-                    << " waiting for it to settle before DISARM.";
-    while (!shutdown_requested() &&
-           !cancellation_requested(cancellation_predicate) &&
-           std::chrono::steady_clock::now() < wait_deadline) {
-      const auto status = query_recovery_status(ticket, false, kStatusQueryTimeout);
+    while (!shutdown_requested() && !cancellation_requested(cancellation_predicate)) {
+      const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+        wait_deadline - std::chrono::steady_clock::now());
+      if (remaining <= std::chrono::milliseconds::zero()) {
+        break;
+      }
+      const auto status = query_recovery_status(ticket, false, std::min(remaining, kStatusQueryTimeout));
       if (!status) {
         // The ticket was superseded or the helper connection changed; there is
         // no longer a single restore to wait for.
@@ -2996,10 +3000,10 @@ namespace display_helper_integration {
         BOOST_LOG(warning) << "Display helper: recent REVERT reported failure; continuing stream start.";
         return false;
       }
-      std::this_thread::sleep_for(kPollInterval);
+      const auto next_poll = std::chrono::steady_clock::now() + kPollInterval;
+      std::this_thread::sleep_until(std::min(wait_deadline, next_poll));
     }
-    BOOST_LOG(warning) << "Display helper: recent REVERT did not settle within "
-                       << kSettleBudget.count() << " ms; continuing stream start.";
+    BOOST_LOG(debug) << "Display helper: stopped waiting for recent REVERT before stream start.";
     return false;
   }
 

@@ -41,7 +41,8 @@ namespace display_helper::v2 {
     TopologyTransitionOutcome run(
       const ActiveTopology &topology,
       const CancellationToken &token,
-      const MutationBoundary &mutation_boundary = {}
+      const MutationBoundary &mutation_boundary = {},
+      std::optional<std::chrono::steady_clock::time_point> event_window = std::nullopt
     );
 
   private:
@@ -50,7 +51,9 @@ namespace display_helper::v2 {
     std::optional<ActiveTopology> wait_until_ready(
       const ActiveTopology &requested_topology,
       const CancellationToken &token);
-    bool recover_and_settle(const CancellationToken &token);
+    bool recover_and_settle(
+      const CancellationToken &token,
+      std::optional<std::chrono::steady_clock::time_point> event_window);
     bool wait_with_cancel(std::chrono::milliseconds duration, const CancellationToken &token);
 
     IDisplaySettings &display_;
@@ -65,6 +68,7 @@ namespace display_helper::v2 {
     // MODE_CHANGE_IN_PROGRESS. Each recovery that is not followed by a
     // successful transition doubles the cooldown before the next one.
     std::optional<std::chrono::steady_clock::time_point> last_stack_recovery_;
+    std::optional<std::chrono::steady_clock::time_point> last_stack_recovery_event_window_;
     int unproductive_stack_recoveries_ {0};
 
     static constexpr int kMaxTopologyAttempts = 2;
@@ -231,7 +235,9 @@ namespace display_helper::v2 {
       RestoreState &state,
       IClock &clock);
 
-    RecoveryOutcome run(const CancellationToken &token);
+    RecoveryOutcome run(
+      const CancellationToken &token,
+      std::optional<std::chrono::steady_clock::time_point> event_window = std::nullopt);
 
   private:
     std::optional<codec::ParsedSnapshot> load_filtered(SnapshotTier tier, const char *label);
@@ -240,7 +246,11 @@ namespace display_helper::v2 {
     bool quiet_period(std::chrono::milliseconds duration, std::chrono::milliseconds interval, const CancellationToken &token);
     bool wait_with_cancel(std::chrono::milliseconds duration, const CancellationToken &token);
     bool confirm_matches(const codec::ParsedSnapshot &loaded, const char *label, const CancellationToken &token);
-    bool apply_and_confirm(const codec::ParsedSnapshot &loaded, const char *label, const CancellationToken &token);
+    bool apply_and_confirm(
+      const codec::ParsedSnapshot &loaded,
+      const char *label,
+      const CancellationToken &token,
+      std::optional<std::chrono::steady_clock::time_point> event_window);
     bool should_skip_golden(const Snapshot &golden);
     bool golden_restore_is_pending();
     std::set<std::string> known_present_devices();

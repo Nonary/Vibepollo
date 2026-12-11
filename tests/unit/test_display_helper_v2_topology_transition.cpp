@@ -180,6 +180,36 @@ TEST(DisplayHelperV2TopologyTransition, RepeatedFailedRestoresBackOffDisplayStac
   EXPECT_EQ(display.recover_calls, 3);
 }
 
+TEST(DisplayHelperV2TopologyTransition, ReopenedEventWindowAllowsOneStackRecoveryDuringCooldown) {
+  FakeClock clock;
+  FakeDisplaySettings display;
+  display.current_topology = display.topology_after_apply = {{"PHYSICAL"}};
+  TopologyTransition transition(display, clock);
+  CancellationSource cancellation;
+  const ActiveTopology requested {{"RESTORED"}};
+
+  ASSERT_EQ(transition.run(requested, cancellation.token()).status, ApplyStatus::Retryable);
+  ASSERT_EQ(display.recover_calls, 1);
+  clock.sleep_for(std::chrono::seconds(60));
+  ASSERT_EQ(transition.run(requested, cancellation.token()).status, ApplyStatus::Retryable);
+  ASSERT_EQ(display.recover_calls, 2);
+
+  const auto event_window = clock.now() + std::chrono::seconds(30);
+  clock.sleep_for(std::chrono::seconds(29));
+  EXPECT_EQ(transition.run(requested, cancellation.token(), {}, event_window).status, ApplyStatus::Retryable);
+  EXPECT_GT(clock.now(), event_window);
+  EXPECT_EQ(display.recover_calls, 3);
+
+  // Another snapshot in the same worker and an ordinary retry share the cooldown.
+  EXPECT_EQ(transition.run(requested, cancellation.token(), {}, event_window).status, ApplyStatus::Retryable);
+  EXPECT_EQ(transition.run(requested, cancellation.token()).status, ApplyStatus::Retryable);
+  EXPECT_EQ(display.recover_calls, 3);
+
+  const auto next_event_window = clock.now() + std::chrono::seconds(30);
+  EXPECT_EQ(transition.run(requested, cancellation.token(), {}, next_event_window).status, ApplyStatus::Retryable);
+  EXPECT_EQ(display.recover_calls, 4);
+}
+
 TEST(DisplayHelperV2TopologyTransition, SuccessfulTransitionResetsDisplayStackRecoveryBackoff) {
   FakeClock clock;
   FakeDisplaySettings display;

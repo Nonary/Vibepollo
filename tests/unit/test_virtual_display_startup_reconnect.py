@@ -107,6 +107,13 @@ def admission(preflight=False):
     public_functions = '\n'.join(function(integration, signature) for signature in [
         'bool disarm_pending_restore(', 'bool restore_in_progress(',
     ])
+    settle_signature = 'bool wait_for_recent_restore_to_settle('
+    settle_wait = (function(integration, settle_signature)
+                   .replace('std::this_thread::sleep_for(kPollInterval)', 'advance(kPollInterval.count())')
+                   .replace('std::this_thread::sleep_until(std::min(wait_deadline, next_poll))',
+                            'fake_now = std::min(wait_deadline, next_poll)')
+                   if settle_signature in integration else '')
+    timing_header = (root / 'src/platform/windows/display_helper_v2/timing.h').as_posix()
     factory_signature = 'std::function<void()> make_stream_start_restore_disarm('
     if factory_signature in nvhttp:
         disarm_factory = function(nvhttp, factory_signature)
@@ -210,10 +217,44 @@ def admission(preflight=False):
   }
   std::cout << "16 ordered launch/resume recovery cases plus 12 interruption/budget/generation cases passed\n";
 '''
-    return common + r'''
+    settle_tests = r'''
+  reset(); first_send_ok = true;
+  g_last_revert_us = now_steady_us();
+  g_last_revert_ticket_id = g_last_revert_connection_generation = 1;
+  restore_settles_at = fake_now + 6s;
+  advance(500);
+  const auto fast_resume = fake_now;
+  make_stream_start_restore_disarm({}, fake_now + 8s)();
+  require(status_queries == 0 && fast_calls == 1 && fake_now == fast_resume + 1ms,
+          "resume during REVERT grace delayed DISARM");
+
+  reset(); first_send_ok = true;
+  g_last_revert_us = now_steady_us();
+  g_last_revert_ticket_id = g_last_revert_connection_generation = 1;
+  restore_settles_at = fake_now + 5300ms;
+  advance(5100);
+  make_stream_start_restore_disarm({}, fake_now + 8s)();
+  require(status_queries == 3 && fast_calls == 1 && fake_now == restore_settles_at + 1ms,
+          "resume after grace failed to wait for the active restore before DISARM");
+
+  reset(); first_send_ok = true;
+  g_last_revert_us = now_steady_us();
+  g_last_revert_ticket_id = g_last_revert_connection_generation = 1;
+  restore_settles_at = fake_now + 6s;
+  advance(5100);
+  const auto settle_deadline = fake_now + 25ms;
+  make_stream_start_restore_disarm({}, settle_deadline)();
+  require(status_queries == 1 && status_timeout == 25ms && fake_now == settle_deadline,
+          "recent REVERT polling exceeded the shared startup deadline");
+''' if settle_wait else ''
+    return common + f'\n#include "{timing_header}"\n' + r'''
 std::atomic<bool> g_restore_expected {true};
 std::atomic<long long> g_last_revert_us {0}, g_last_disarm_attempt_us {0}, g_last_disarm_success_us {0};
 std::atomic<unsigned long long> g_restore_generation {1}, g_disarm_generation_sent {0}, g_last_apply_generation {0};
+std::atomic<std::uint64_t> g_last_revert_ticket_id {0}, g_last_revert_connection_generation {0};
+int status_queries = 0;
+std::chrono::milliseconds status_timeout {};
+Time restore_settles_at {};
 constexpr auto kDisarmRestoreBudget = 150ms;
 constexpr auto kDisarmRetryThrottle = 150ms;
 constexpr auto kStreamStartDisarmReconnectBudget = 750ms;
@@ -285,7 +326,18 @@ namespace platf::display_helper_client {
 namespace display_helper_integration {
   bool disarm_pending_restore(std::function<bool()> = {}, Time = Time::max(), bool = false);
   bool restore_in_progress(std::function<bool()> = {}, Time = Time::max());
-''' + public_functions + r'''
+  struct RecoveryTicket { std::uint64_t id, connection_generation; };
+  enum class RecoveryStatus { Active, Failed, Restored };
+  struct RecoveryStatusSnapshot { RecoveryStatus status; };
+  std::optional<RecoveryStatusSnapshot> query_recovery_status(
+    const RecoveryTicket &ticket, bool park, std::chrono::milliseconds timeout) {
+    require(ticket.id == g_restore_generation && ticket.connection_generation == 1 && !park,
+            "startup poll lost the restore ticket or attempted to park it");
+    ++status_queries;
+    status_timeout = timeout;
+    return RecoveryStatusSnapshot {fake_now < restore_settles_at ? RecoveryStatus::Active : RecoveryStatus::Restored};
+  }
+''' + public_functions + '\n' + settle_wait + r'''
 }
 ''' + disarm_factory + '\n' + (root / 'src/audio_display_transition.h').read_text().replace('#pragma once', '') + '\n' + ordered_wrappers + '\n' + function((root / 'src/platform/windows/display_helper_request_policy.cpp').read_text(), 'bool virtual_display_mutation_allowed(') + '\n' + function((root / 'src/platform/windows/display_helper_request_policy.cpp').read_text(), 'bool supersede_restore_for_virtual_display(') + r'''
 namespace display_helper_integration::request_policy {
@@ -324,6 +376,10 @@ bool first_launch_tv_off(Time deadline) {
 void reset() {
   fake_now = Time{} + 100s; g_restore_expected = true; g_restore_generation = 1;
   g_last_revert_us = 0; g_last_disarm_attempt_us = 0; g_last_disarm_success_us = 0;
+  g_last_revert_ticket_id = g_last_revert_connection_generation = 0;
+  status_queries = 0;
+  status_timeout = {};
+  restore_settles_at = {};
   g_disarm_generation_sent = 0; g_last_apply_generation = 0; fast_calls = reset_calls = ping_calls = killed = 0;
   fast_delay = 1; reset_delay = ping_delay = 10; probe_delay = 0;
   first_send_ok = false; second_send_ok = reset_ok = ping_ok = helper_live = true;
@@ -331,7 +387,7 @@ void reset() {
   helper_probe_calls = interrupt_on_probe = 0; interrupted_probe_live = false;
 }
 int main() {
-''' + (ordered_tests if preflight else '') + r'''
+''' + (ordered_tests + settle_tests if preflight else '') + r'''
   {
     reset();
     require(first_launch_tv_off(fake_now + 2s), "TV-off first launch did not recover its stale pipe");

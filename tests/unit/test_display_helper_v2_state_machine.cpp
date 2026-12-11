@@ -83,8 +83,10 @@ namespace {
     void dispatch_recovery(
       const display_helper::v2::CancellationToken &,
       std::chrono::milliseconds delay,
+      std::optional<std::chrono::steady_clock::time_point> event_window,
       std::function<void(const display_helper::v2::RecoveryOutcome &)> completion) override {
       recovery_delay = delay;
+      recovery_event_window = event_window;
       recovery_completion = std::move(completion);
       recovery_dispatch_count += 1;
     }
@@ -132,6 +134,7 @@ namespace {
 
     int recovery_dispatch_count = 0;
     std::chrono::milliseconds recovery_delay {0};
+    std::optional<std::chrono::steady_clock::time_point> recovery_event_window;
     std::function<void(const display_helper::v2::RecoveryOutcome &)> recovery_completion;
 
     display_helper::v2::Snapshot recovery_validation_snapshot;
@@ -4085,6 +4088,7 @@ TEST(DisplayHelperV2StateMachine, EventLoopUsesGenericTopologyEvidenceOnlyAfterR
   // existing recovery window is still active.
   EXPECT_EQ(harness.state_machine.state(), display_helper::v2::State::EventLoop);
   EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 1);
+  EXPECT_FALSE(harness.dispatcher.recovery_event_window);
 
   harness.clock.advance(std::chrono::minutes(2));
   harness.state_machine.handle_message(display_helper::v2::DisplayEventMessage {
@@ -4096,6 +4100,16 @@ TEST(DisplayHelperV2StateMachine, EventLoopUsesGenericTopologyEvidenceOnlyAfterR
   // DeviceArrival or PowerResume notification.
   EXPECT_EQ(harness.state_machine.state(), display_helper::v2::State::Recovery);
   EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 2);
+  const auto event_window = harness.dispatcher.recovery_event_window;
+  ASSERT_TRUE(event_window);
+  EXPECT_EQ(*event_window, harness.clock.now() + std::chrono::seconds(30));
+
+  harness.dispatcher.recovery_completion(recovery_fail);
+  harness.drain_messages();
+  harness.clock.advance(std::chrono::seconds(1));
+  harness.state_machine.handle_tick();
+  EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 3);
+  EXPECT_EQ(harness.dispatcher.recovery_event_window, event_window);
 }
 
 TEST(DisplayHelperV2StateMachine, HeartbeatTimeoutTriggersRecovery) {
@@ -5266,6 +5280,8 @@ TEST(DisplayHelperV2StateMachine, DeferredReturnSurvivesBackoffPastOwnedWindowDe
     harness.clock.advance(std::chrono::milliseconds(return_after_quiet ? 501 : 1001));
     harness.state_machine.handle_tick();
     EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 4);
+    ASSERT_TRUE(harness.dispatcher.recovery_event_window);
+    EXPECT_EQ(*harness.dispatcher.recovery_event_window, harness.clock.now() + std::chrono::seconds(30));
   }
 }
 

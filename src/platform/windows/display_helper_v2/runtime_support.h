@@ -330,6 +330,7 @@ namespace display_helper::v2 {
     void arm_primary(std::chrono::steady_clock::time_point now, std::chrono::milliseconds grace = std::chrono::milliseconds(0)) {
       armed_ = true;
       window_until_ = now + kRestoreWindowPrimary;
+      event_window_ = false;
       next_allowed_ = now + grace;
       backoff_index_ = 0;
       window_exhausted_reported_ = false;
@@ -344,6 +345,7 @@ namespace display_helper::v2 {
       const auto desired = now + kRestoreWindowEvent;
       if (desired > window_until_) {
         window_until_ = desired;
+        event_window_ = true;
       }
       window_exhausted_reported_ = false;
     }
@@ -369,6 +371,14 @@ namespace display_helper::v2 {
       return armed_ && now <= window_until_;
     }
 
+    // The deadline identifies one reopened window across all its retries.
+    std::optional<std::chrono::steady_clock::time_point> event_window() const {
+      if (armed_ && event_window_) {
+        return window_until_;
+      }
+      return std::nullopt;
+    }
+
     /// True exactly once when the active window has just expired (pauses attempts
     /// until the next display event re-opens an event window).
     bool window_just_expired(std::chrono::steady_clock::time_point now) {
@@ -388,6 +398,7 @@ namespace display_helper::v2 {
 
   private:
     bool armed_ = false;
+    bool event_window_ = false;
     bool window_exhausted_reported_ = false;
     std::chrono::steady_clock::time_point window_until_ {};
     std::chrono::steady_clock::time_point next_allowed_ {};
