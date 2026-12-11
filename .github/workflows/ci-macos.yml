@@ -105,15 +105,22 @@ jobs:
 
       - name: Install dependencies
         timeout-minutes: 5
+        env:
+          HOMEBREW_NO_INSTALL_UPGRADE: "1"
         run: |
-          brew install --force \
-            cmake \
-            pkgconf \
-            miniupnpc \
-            opus
-          # Runner images ship icu4c@78 unlinked, and installing it again only warns about that.
-          # Configure finds it through brew --prefix, linked or not.
-          brew list --versions icu4c@78 > /dev/null || brew install icu4c@78
+          # The runner supplies compatible tools. Intel bottles can be
+          # unavailable for newer versions, which would trigger source builds.
+          missing=()
+          for formula in cmake pkgconf miniupnpc opus icu4c@78; do
+            if ! brew list --versions "$formula" > /dev/null; then
+              missing+=("$formula")
+            fi
+          done
+          if (( ${#missing[@]} > 0 )); then
+            brew install "${missing[@]}"
+          fi
+          cmake --version
+          pkg-config --version
 
       - name: Cache OpenSSL
         id: openssl_cache
