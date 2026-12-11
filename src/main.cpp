@@ -465,9 +465,9 @@ int main(int argc, char *argv[]) {
   }
 
 #ifdef __APPLE__
-  // With Open at Login on, only launchd's copy runs, so launchd can restart it if it crashes.
-  // Handing over to or from it starts the new copy before the old one has quit.
-  if (platf::defer_to_login_agent()) {
+  // The login agent runs with its fixed arguments. Keep an explicit profile,
+  // override, or flag in this process and still enforce the instance lock.
+  if (argc == 1 && platf::defer_to_login_agent()) {
     return 0;
   }
   if (!platf::acquire_instance_lock(std::chrono::seconds {30})) {

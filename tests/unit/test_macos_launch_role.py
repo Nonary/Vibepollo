@@ -14,6 +14,9 @@ startup = (root / 'src/main.cpp').read_text()
 assert 'config::parse(argc, argv)' in startup
 startup_without_steamos = re.sub(r'#ifdef SUNSHINE_BUILD_STEAMOS\n.*?\n#endif', '', startup, flags=re.S)
 assert 'std::filesystem::current_path(' not in startup_without_steamos
+handoff = re.search(r'  if \([^\n]*platf::defer_to_login_agent\(\)[^\n]*\) \{\n    return 0;\n  \}', startup).group()
+assert startup.index('config::parse(argc, argv)') < startup.index(handoff)
+assert startup.index(handoff) < startup.index('platf::acquire_instance_lock(')
 macos_platform = (root / 'src/platform/macos/misc.mm').read_text()
 assert 'NSBundle.mainBundle.resourceURL.fileSystemRepresentation' in macos_platform
 
@@ -58,7 +61,22 @@ std::optional<unsigned> active_display_id() { return active ? std::optional<unsi
 }
 @RESOLVE@
 @PREPARE@
+int agent_attempts = 0;
+namespace platf {
+bool defer_to_login_agent() { ++agent_attempts; return true; }
+}
+int launch_host(int argc, const char *const *) {
+@HANDOFF@
+  return 1;
+}
 int main() {
+  const char *default_launch[] = {"Vibepollo", nullptr};
+  const char *profile_launch[] = {"Vibepollo", "profile.conf", nullptr};
+  const char *override_launch[] = {"Vibepollo", "port=48000", nullptr};
+  assert(launch_host(1, default_launch) == 0 && agent_attempts == 1);
+  assert(launch_host(2, profile_launch) == 1 && agent_attempts == 1);
+  assert(launch_host(2, override_launch) == 1 && agent_attempts == 1);
+
   rtsp_stream::launch_session_t session;
   assert(macos_virtual_display_requested(session));
   session.virtual_display_mode_override = mode::disabled;
@@ -86,7 +104,7 @@ int main() {
   prepare_macos_launch_display(session);
   assert(holds == 2 && releases == 2);
 }
-""".replace('@ROLE@', role).replace('@RESOLVE@', resolve).replace('@PREPARE@', prepare)
+""".replace('@ROLE@', role).replace('@RESOLVE@', resolve).replace('@PREPARE@', prepare).replace('@HANDOFF@', handoff)
 with tempfile.TemporaryDirectory(prefix='macos-launch-role-') as directory:
     harness = Path(directory) / 'role.cpp'
     harness.write_text(base)

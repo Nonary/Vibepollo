@@ -2019,6 +2019,13 @@ if(Python3_Interpreter_FOUND AND SUNSHINE_TEST_GXX)
     add_test(NAME regression_playnite_duplicate_migration
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/platform/windows/test_playnite_duplicate_migration.py")
     find_program(SUNSHINE_TEST_DOTNET NAMES dotnet dotnet.exe)
+    if(SUNSHINE_TEST_DOTNET)
+        add_test(NAME regression_msi_payload_selection
+            COMMAND "${Python3_EXECUTABLE}"
+                "${SUNSHINE_TEST_REPOSITORY_ROOT}/packaging/windows/bootstrapper/tests/test_msi_payload_selection.py"
+                "${SUNSHINE_TEST_DOTNET}")
+        set_tests_properties(regression_msi_payload_selection PROPERTIES LABELS "installer;component" TIMEOUT 120)
+    endif()
     add_test(NAME regression_playnite_connector_lifecycle
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/playnite_connector/test_lifecycle.py"
             --dotnet "${SUNSHINE_TEST_DOTNET}")
@@ -2063,6 +2070,10 @@ if(Python3_Interpreter_FOUND AND SUNSHINE_TEST_GXX)
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/platform/windows/test_frame_limiter_vsync.py"
                 "${SUNSHINE_TEST_REPOSITORY_ROOT}")
         set_tests_properties(regression_windows_frame_limiter_lifecycle PROPERTIES LABELS "component" TIMEOUT 60)
+        add_test(NAME regression_install_root_guard
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_install_root_guard.py"
+                --compiler "${CMAKE_CXX_COMPILER}")
+        set_tests_properties(regression_install_root_guard PROPERTIES LABELS "installer;component" TIMEOUT 60)
     endif()
     add_test(NAME regression_display_policy_adapter
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_display_policy_adapter.py")

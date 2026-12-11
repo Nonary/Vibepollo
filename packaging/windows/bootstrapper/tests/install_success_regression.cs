@@ -59,18 +59,30 @@ internal static class InstallSuccessRegression {
     Console.WriteLine(name + ": " + title + ", exit " + exitCode + ", " + result.ComponentFailures.Count + " component diagnostics");
   }
   static void CheckInstallDestination(string directory) {
-    var root = Path.GetFullPath(Path.Combine(directory, "install-root-" + Guid.NewGuid().ToString("N")));
+    var fixture = Path.GetFullPath(Path.Combine(directory, "install-root-" + Guid.NewGuid().ToString("N")));
+    var programFiles = Path.Combine(fixture, "Program Files");
+    var allowedRoots = new[] {programFiles};
+    var root = Path.Combine(programFiles, "Vibepollo");
+    var outside = Path.Combine(fixture, "Program Files Elsewhere");
     Directory.CreateDirectory(root);
+    Directory.CreateDirectory(outside);
     try {
       var fresh = Path.Combine(root, "fresh");
-      Check(InstallerRunner.ValidateInstallRootDestination(fresh, _ => false) == fresh, "Allow a new destination");
-      Check(InstallerRunner.ValidateInstallRootDestination(root, _ => false) == root, "Allow an empty destination");
+      Check(InstallerRunner.ValidateInstallRootDestination(fresh, _ => false, allowedRoots) == fresh, "Allow a new destination");
+      Check(InstallerRunner.ValidateInstallRootDestination(root, _ => false, allowedRoots) == root, "Allow an empty destination");
+      bool rejectedOutside = false;
+      try {
+        InstallerRunner.ValidateInstallRootDestination(outside, _ => false, allowedRoots);
+      } catch (InvalidOperationException ex) {
+        rejectedOutside = ex.Message.Contains("beneath Program Files");
+      }
+      Check(rejectedOutside, "Reject an empty destination outside Program Files");
       var percentPath = Path.Combine(root, "%VIBEPOLLO_INSTALL_ROOT%");
       foreach (var exists in new[] { false, true }) {
         if (exists) Directory.CreateDirectory(percentPath);
         bool rejectedPercentPath = false;
         try {
-          InstallerRunner.ValidateInstallRootDestination(percentPath, _ => false);
+          InstallerRunner.ValidateInstallRootDestination(percentPath, _ => false, allowedRoots);
         } catch (InvalidOperationException ex) {
           rejectedPercentPath = ex.Message.Contains("percent signs");
         }
@@ -79,15 +91,15 @@ internal static class InstallSuccessRegression {
       File.WriteAllText(Path.Combine(root, "unrelated.txt"), "fixture");
       bool rejected = false;
       try {
-        InstallerRunner.ValidateInstallRootDestination(root, _ => false);
+        InstallerRunner.ValidateInstallRootDestination(root, _ => false, allowedRoots);
       } catch (InvalidOperationException) {
         rejected = true;
       }
       Check(rejected, "Reject an unrelated nonempty destination");
-      Check(InstallerRunner.ValidateInstallRootDestination(root, candidate => candidate == root) == root,
+      Check(InstallerRunner.ValidateInstallRootDestination(root, candidate => candidate == root, allowedRoots) == root,
         "Allow a nonempty destination owned by an existing installation");
     } finally {
-      Directory.Delete(root, true);
+      Directory.Delete(fixture, true);
     }
   }
   [STAThread]

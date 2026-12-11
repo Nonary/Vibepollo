@@ -652,10 +652,11 @@ require(private_display, "manager.retained_screen_hold.reset()", "restore releas
 require(host, "readonly machine_profile=/var/lib/vibepollo", "machine host")
 require(host, '"HOME=$machine_profile"', "machine host HOME isolation")
 require(host, '"XDG_CONFIG_HOME=/var/lib"', "machine host configuration isolation")
-# Commands follow their own "Run elevated" setting; the retired allowlist is
-# removed on upgrade and its subcommand only explains the change.
-require(host, "readonly legacy_command_manifest=/etc/vibepollo/session-commands", "retired allowlist path")
-require(host, "remove_legacy_command_manifest", "retired allowlist cleanup")
+# The existing desktop allowlist remains authoritative when present.
+require(host, "readonly legacy_command_manifest=/etc/vibepollo/session-commands", "desktop manifest path")
+forbid(host, "remove_legacy_command_manifest", "desktop manifest must survive upgrades")
+require(broker, "operation == APP || operation == APP_WAYLAND_HDR) &&", "both desktop command types use the manifest")
+require(broker, "!desktop_application_directory(argv[2], argv[3], service_gid", "desktop command authorization")
 require(host, "authorize-commands) [[ $# == 1 ]] || exit 2; authorize_commands_retired ;;", "retired authorize-commands notice")
 for retired in ("extract_desktop_authorizations", "install_command_manifest", "migrate_legacy_command_manifest", "ensure_command_manifest"):
     forbid(host, retired, "retired command allowlist")

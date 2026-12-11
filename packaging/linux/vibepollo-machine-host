@@ -369,21 +369,11 @@ prepare_upgrade_profile() {
   repair_profile_tree || return 1
   migrate_profile || return 1
   user_exec "$service_user" "$machine_host" prepare-profile || return 1
-  remove_legacy_command_manifest
-}
-
-remove_legacy_command_manifest() {
-  # Older releases required `vibeshine authorize-commands` before any custom
-  # command could run. Elevated commands have a separate policy and never
-  # inherit the approvals in the retired manifest.
-  [[ -e "$legacy_command_manifest" || -L "$legacy_command_manifest" ]] || return 0
-  /usr/bin/rm -f -- "$legacy_command_manifest" ||
-    fail "could not remove the retired command allowlist $legacy_command_manifest"
 }
 
 authorize_commands_retired() {
   /usr/bin/printf '%s\n' \
-    'vibepollo: command approval is no longer required for desktop-user commands.' \
+    'vibepollo: existing desktop command approvals are read from /etc/vibepollo/session-commands.' \
     'Commands marked "Run elevated" require root approval in /etc/vibepollo/elevated-commands.'
 }
 

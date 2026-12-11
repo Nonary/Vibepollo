@@ -2625,7 +2625,8 @@ namespace VibepolloInstaller {
       }
     }
 
-    internal static string ValidateInstallRootDestination(string installPath, Func<string, bool> isRegisteredRoot) {
+    internal static string ValidateInstallRootDestination(
+      string installPath, Func<string, bool> isRegisteredRoot, IEnumerable<string> programFilesRoots = null) {
       var fullPath = Path.GetFullPath(installPath);
       if (fullPath.IndexOf('%') >= 0) {
         throw new InvalidOperationException("Choose an install folder without percent signs.");
@@ -2634,6 +2635,16 @@ namespace VibepolloInstaller {
         throw new InvalidOperationException("Choose a folder below the filesystem root.");
       }
       fullPath = fullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+      var allowedRoots = programFilesRoots ?? new[] {
+        Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+        Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+        Environment.GetEnvironmentVariable("ProgramW6432")
+      };
+      if (!allowedRoots.Select(NormalizePath).Any(root =>
+          !string.Equals(fullPath, root, StringComparison.OrdinalIgnoreCase) && PathIsUnderDirectory(fullPath, root))) {
+        throw new InvalidOperationException("The Vibepollo install folder must be beneath Program Files.");
+      }
+
       bool nonempty;
       try {
         nonempty = Directory.EnumerateFileSystemEntries(fullPath).Any();
@@ -3632,6 +3643,15 @@ namespace VibepolloInstaller {
     private static extern uint MsiGetProperty(IntPtr hInstall, string szName, StringBuilder szValueBuf, ref uint pchValueBuf);
 
     [DllImport("msi.dll", CharSet = CharSet.Unicode)]
+    private static extern uint MsiSetProperty(IntPtr handle, string name, string value);
+
+    [DllImport("msi.dll", CharSet = CharSet.Unicode)]
+    private static extern uint MsiDoAction(IntPtr handle, string action);
+
+    [DllImport("msi.dll")]
+    private static extern uint MsiSetInternalUI(uint level, IntPtr window);
+
+    [DllImport("msi.dll", CharSet = CharSet.Unicode)]
     private static extern int MsiQueryProductState(string szProduct);
 
     [DllImport("msi.dll")]
@@ -3708,6 +3728,46 @@ namespace VibepolloInstaller {
       }
     }
 
+    private static InstallerResult CheckEmbeddedMsiInstallRoot(string msiPath, string installDirectory) {
+      string embeddedHash;
+      if (string.IsNullOrWhiteSpace(msiPath) || !ResolvedMsiPayloadHashes.TryGetValue(msiPath, out embeddedHash)
+          || embeddedHash.Length == 0) {
+        return null;
+      }
+
+      // Preview the bundled guard before removing existing products. Costing
+      // resolves the target without running the InstallExecuteSequence.
+      IntPtr package = IntPtr.Zero;
+      uint previousUiLevel = 0;
+      try {
+        RevalidateResolvedMsiPayload(new[] {"/i", msiPath});
+        previousUiLevel = MsiSetInternalUI(2, IntPtr.Zero); // INSTALLUILEVEL_NONE
+        var status = MsiOpenPackageEx(msiPath, 0, out package);
+        if (status != MsiErrorSuccess || package == IntPtr.Zero) {
+          throw new InvalidOperationException("Opening the embedded MSI failed (Windows Installer " + status + ").");
+        }
+        if (!string.IsNullOrWhiteSpace(installDirectory)) {
+          status = MsiSetProperty(package, "INSTALL_ROOT", installDirectory);
+          if (status != MsiErrorSuccess) {
+            throw new InvalidOperationException("Setting the install folder failed (Windows Installer " + status + ").");
+          }
+        }
+        foreach (var action in new[] {"CostInitialize", "FileCost", "CostFinalize", "ValidateInstallRootPreview"}) {
+          status = MsiDoAction(package, action);
+          if (status != MsiErrorSuccess) {
+            throw new InvalidOperationException(action + " failed (Windows Installer " + status + "). "
+              + ReadMsiProperty(package, "VIBESHINE_INSTALL_ROOT_ERROR"));
+          }
+        }
+        return null;
+      } catch (Exception ex) {
+        return InstallRootValidationFailure(installDirectory, ex);
+      } finally {
+        if (package != IntPtr.Zero) MsiCloseHandle(package);
+        if (previousUiLevel != 0) MsiSetInternalUI(previousUiLevel, IntPtr.Zero);
+      }
+    }
+
     public static InstallerResult RunInteractiveInstall(
       InstallerArguments arguments,
       string installDirectory,
@@ -3744,6 +3804,9 @@ namespace VibepolloInstaller {
           Message = "The installer could not resolve a valid MSI payload: " + ex.Message
         };
       }
+      var rootFailure = CheckEmbeddedMsiInstallRoot(msiPath, installDirectory);
+      if (rootFailure != null) return rootFailure;
+
       var recoveryDetails = new List<string>();
       StashedVibeshinePayload stashedPreviousPayload = null;
       StashedVibeshinePayload competingSourceStash;
@@ -6315,6 +6378,8 @@ namespace VibepolloInstaller {
         } catch (Exception ex) {
           return InstallRootValidationFailure(installRoot, ex);
         }
+        var rootFailure = CheckEmbeddedMsiInstallRoot(installMsiPath, installRoot);
+        if (rootFailure != null) return rootFailure;
       }
       PreserveCliVirtualDisplayDriverSelection(cliArgs);
 
@@ -7912,6 +7977,23 @@ namespace VibepolloInstaller {
       return message;
     }
 
+    private static readonly Lazy<bool> RequireSignedMsiPayload = new Lazy<bool>(() => {
+      // Check whether the bootstrapper was signed even if its chain cannot
+      // currently be validated. The MSI must independently pass WinVerifyTrust.
+      try {
+        using (var certificate = System.Security.Cryptography.X509Certificates.X509Certificate.CreateFromSignedFile(
+            Assembly.GetExecutingAssembly().Location)) {
+          return certificate.GetRawCertData().Length > 0;
+        }
+      } catch (CryptographicException) {
+        return false;
+      }
+    });
+    private static readonly Lazy<string> SecureEmbeddedMsiDirectory =
+      new Lazy<string>(CreateSecureEmbeddedMsiDirectory);
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> ResolvedMsiPayloadHashes =
+      new System.Collections.Concurrent.ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
     private static string ResolveMsiPath(string overridePath, bool forceFreshExtract = false) {
       if (!string.IsNullOrWhiteSpace(overridePath)) {
         var explicitPath = Path.GetFullPath(overridePath);
@@ -7921,26 +8003,56 @@ namespace VibepolloInstaller {
         return ValidateResolvedMsiPayload(explicitPath);
       }
 
-      // Prefer the embedded payload to avoid stale sidecar MSI files overriding the
-      // version and install target unexpectedly. Sidecar remains a fallback.
-      try {
+      // A failed extraction or validation of an embedded MSI ends resolution.
+      // Sidecars are used only by builds that have no embedded MSI.
+      if (Assembly.GetExecutingAssembly().GetManifestResourceNames().Contains("Payload.msi", StringComparer.Ordinal)) {
         return ValidateResolvedMsiPayload(ExtractEmbeddedMsi(forceFreshExtract));
-      } catch {
-        var sidecarMsi = FindSidecarMsi();
-        if (!string.IsNullOrWhiteSpace(sidecarMsi)) {
-          return ValidateResolvedMsiPayload(sidecarMsi);
-        }
-        throw;
+      }
+
+      var sidecarMsi = FindSidecarMsi();
+      if (string.IsNullOrWhiteSpace(sidecarMsi)) {
+        throw new InvalidOperationException("No embedded or sidecar MSI payload was found.");
+      }
+      if (RequireSignedMsiPayload.Value && IsProcessElevated()) {
+        // Verify the protected copy that Windows Installer will read.
+        var stagingDirectory = Path.Combine(SecureEmbeddedMsiDirectory.Value, "sidecar_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(stagingDirectory);
+        var stagedPath = Path.Combine(stagingDirectory, Path.GetFileName(sidecarMsi));
+        File.Copy(sidecarMsi, stagedPath);
+        sidecarMsi = stagedPath;
+      }
+      return ValidateResolvedMsiPayload(sidecarMsi);
+    }
+
+    private static void VerifyMsiPayloadTrust(string msiPath) {
+      if (RequireSignedMsiPayload.Value && !VerifyAuthenticodeSignature(msiPath)) {
+        throw new InvalidDataException("The MSI payload is not signed by a publisher trusted by Windows: " + msiPath);
       }
     }
 
     private static string ValidateResolvedMsiPayload(string msiPath) {
+      VerifyMsiPayloadTrust(msiPath);
       var payloadInfo = TryGetPayloadMsiInfo(msiPath);
       if (payloadInfo == null || !LooksLikeProductCode(payloadInfo.ProductCode)) {
         throw new InvalidDataException(
           "The MSI payload could not be opened or did not contain a valid ProductCode: " + msiPath);
       }
+      if (RequireSignedMsiPayload.Value) {
+        ResolvedMsiPayloadHashes.TryAdd(msiPath, string.Empty);
+      }
       return msiPath;
+    }
+
+    private static void RevalidateResolvedMsiPayload(IReadOnlyList<string> arguments) {
+      var msiPath = GetMsiPathArgument(arguments == null ? null : arguments.ToList());
+      string expectedHash;
+      if (string.IsNullOrWhiteSpace(msiPath) || !ResolvedMsiPayloadHashes.TryGetValue(msiPath, out expectedHash)) {
+        return;
+      }
+      if (expectedHash.Length != 0 && !FileHashMatches(msiPath, expectedHash)) {
+        throw new InvalidDataException("The embedded MSI payload changed before Windows Installer could start.");
+      }
+      VerifyMsiPayloadTrust(msiPath);
     }
 
     private static string FindSidecarMsi() {
@@ -7987,6 +8099,10 @@ namespace VibepolloInstaller {
             + "but Windows still could not open it.");
         }
 
+        if (!FileHashMatches(msiPath, versionToken)) {
+          throw new InvalidDataException("The extracted MSI does not match the embedded payload.");
+        }
+        ResolvedMsiPayloadHashes[msiPath] = versionToken;
         return msiPath;
       }
     }
@@ -8000,22 +8116,39 @@ namespace VibepolloInstaller {
       return Path.Combine(root, "recovery_" + Guid.NewGuid().ToString("N"));
     }
 
-    private static string GetEmbeddedMsiExtractRoot() {
-      // Windows Installer may run in the service context and fail to read per-user temp payloads.
-      if (IsProcessElevated()) {
-        var programData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
-        if (!string.IsNullOrWhiteSpace(programData)) {
-          return Path.Combine(programData, "Vibepollo", "InstallerCache");
-        }
+    private static string CreateSecureEmbeddedMsiDirectory() {
+      var windowsDirectory = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+      if (string.IsNullOrWhiteSpace(windowsDirectory)) {
+        throw new IOException("The Windows directory could not be resolved for secure MSI extraction.");
       }
+      var parent = new DirectoryInfo(Path.Combine(windowsDirectory, "Temp"));
+      if (!parent.Exists || (parent.Attributes & FileAttributes.ReparsePoint) != 0) {
+        throw new IOException("The Windows Temp payload parent is missing or is a reparse point.");
+      }
+      string directory;
+      string error;
+      if (!TryCreateSecureInstallerRecoveryDirectory(out directory, out error)) {
+        throw new IOException("Could not create the protected MSI extraction directory: " + error);
+      }
+      return directory;
+    }
 
-      return Path.Combine(Path.GetTempPath(), "VibepolloInstaller");
+    private static string GetEmbeddedMsiExtractRoot() {
+      // Windows Installer's service can read this directory, and an unprivileged
+      // process cannot replace a validated MSI between resolution and use.
+      return IsProcessElevated()
+        ? SecureEmbeddedMsiDirectory.Value
+        : Path.Combine(Path.GetTempPath(), "VibepolloInstaller");
     }
 
     private static IEnumerable<string> GetEmbeddedMsiExtractRoots() {
       var roots = new List<string> {
         Path.Combine(Path.GetTempPath(), "VibepolloInstaller")
       };
+
+      if (SecureEmbeddedMsiDirectory.IsValueCreated) {
+        roots.Add(SecureEmbeddedMsiDirectory.Value);
+      }
 
       var programData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
       if (!string.IsNullOrWhiteSpace(programData)) {
@@ -8975,6 +9108,13 @@ namespace VibepolloInstaller {
     }
 
     private static int RunMsiexec(IReadOnlyList<string> arguments, bool hiddenWindow, bool requestElevationIfNeeded) {
+      var logPath = TryGetMsiLogPath(arguments == null ? new List<string>() : arguments.ToList());
+      try {
+        RevalidateResolvedMsiPayload(arguments);
+      } catch (Exception ex) {
+        AppendInstallerLogMessage(logPath, "Refusing to execute an untrusted MSI payload: " + ex.Message);
+        return 1603;
+      }
       return RunProcess(
         ResolveMsiexecPath(),
         BuildCommandLine(arguments),
@@ -8982,7 +9122,7 @@ namespace VibepolloInstaller {
         requestElevationIfNeeded,
         MsiExecTimeoutMilliseconds,
         MsiExecTimeoutExitCode,
-        TryGetMsiLogPath(arguments == null ? new List<string>() : arguments.ToList()));
+        logPath);
     }
 
     private static int RunProcess(string executablePath, string arguments, bool hiddenWindow, bool requestElevationIfNeeded) {

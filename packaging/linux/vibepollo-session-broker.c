@@ -31,7 +31,9 @@
 #include "vibepollo-display-borrow.h"
 
 static const char session_path[] = "/run/vibepollo/session.env";
-static const char elevated_policy_directory[] = "/etc/vibepollo";
+static const char command_policy_directory[] = "/etc/vibepollo";
+static const char desktop_manifest_file[] = "session-commands";
+static const char desktop_manifest_header[] = "# vibepollo-session-commands-v2";
 static const char elevated_policy_file[] = "elevated-commands";
 static const char service_name[] = "vibepollo";
 static const char fixed_path[] = "/usr/local/bin:/usr/bin:/bin";
@@ -577,7 +579,7 @@ static bool elevated_command_matches_policy(FILE *input, const char *directory, 
 }
 
 static bool elevated_command_is_authorized(const char *directory, const char *command) {
-  const int policy_directory = open(elevated_policy_directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+  const int policy_directory = open(command_policy_directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
   if (policy_directory < 0) return false;
   struct stat attributes;
   int fd = -1;
@@ -609,6 +611,75 @@ static void resolve_application_directory(const char *requested, const char *com
     return;
   }
   (void) executable_parent_directory(command, directory, directory_size);
+}
+
+static bool desktop_command_matches_manifest(FILE *input, const char *command,
+                                             char *directory, size_t directory_size) {
+  char *line = NULL;
+  size_t capacity = 0;
+  ssize_t length = getline(&line, &capacity, input);
+  bool matched = false;
+  if (length < 0 || memchr(line, '\0', (size_t) length)) goto complete;
+  line[strcspn(line, "\r\n")] = '\0';
+  if (strcmp(line, desktop_manifest_header)) goto complete;
+
+  while ((length = getline(&line, &capacity, input)) >= 0) {
+    if (memchr(line, '\0', (size_t) length)) break;
+    line[strcspn(line, "\r\n")] = '\0';
+    if (!line[0]) continue;
+    char *working_dir = strchr(line, '\t');
+    char *approved_command = working_dir ? strchr(working_dir + 1, '\t') : NULL;
+    if (!working_dir || !approved_command) break;
+    *working_dir++ = '\0';
+    *approved_command++ = '\0';
+    if (strcmp(line, "desktop") || !safe_text(working_dir, PATH_MAX - 1, true) ||
+        (working_dir[0] && working_dir[0] != '/') ||
+        !safe_text(approved_command, 65535, false)) break;
+    if (strcmp(approved_command, command)) continue;
+    if (matched || !copy_field(directory, directory_size, working_dir, true)) break;
+    matched = true;
+  }
+complete:
+  free(line);
+  return matched && length == -1 && feof(input) && !ferror(input);
+}
+
+static bool desktop_application_directory(const char *requested, const char *command,
+                                          gid_t service_gid, char *directory, size_t directory_size) {
+  const int policy_directory = open(command_policy_directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+  int fd = -1;
+  bool missing = false;
+  struct stat attributes;
+  if (policy_directory < 0) {
+    missing = errno == ENOENT;
+  } else {
+    if (!fstat(policy_directory, &attributes) && attributes.st_uid == 0 && !(attributes.st_mode & 0022)) {
+      fd = openat(policy_directory, desktop_manifest_file, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+      missing = fd < 0 && errno == ENOENT;
+    }
+    close(policy_directory);
+  }
+  if (missing) {
+    resolve_application_directory(requested, command, directory, directory_size);
+    return true;
+  }
+  if (fd < 0) return false;
+  if (fstat(fd, &attributes) || !S_ISREG(attributes.st_mode) || attributes.st_uid != 0 ||
+      attributes.st_gid != service_gid || (attributes.st_mode & 0777) != 0640 || attributes.st_size > 1048576) {
+    close(fd);
+    return false;
+  }
+  FILE *input = fdopen(fd, "r");
+  if (!input) {
+    close(fd);
+    return false;
+  }
+  const bool authorized = desktop_command_matches_manifest(input, command, directory, directory_size);
+  fclose(input);
+  if (authorized && !directory[0]) {
+    (void) executable_parent_directory(command, directory, directory_size);
+  }
+  return authorized;
 }
 
 static bool install_session_environment(const struct session_identity *identity) {
@@ -1446,7 +1517,6 @@ static bool hyprland_request_supported(const struct session_identity *identity, 
 static int execute_request(int argc, char **argv,
                            const struct session_identity *identity,
                            gid_t service_gid) {
-  (void) service_gid;
   if (argc < 2) return 2;
   enum operation {
     DISPLAY_QUERY, DISPLAY_APPLY, DISPLAY_OBSERVE, DISPLAY_POWER, DISPLAY_WAKE, DISPLAY_INHIBIT, DISPLAY_RETAIN, TOUCH_MAP, AUDIO_GET_DEFAULT, AUDIO_LIST_SINKS, AUDIO_SET_DEFAULT,
@@ -1553,11 +1623,11 @@ static int execute_request(int argc, char **argv,
     }
     return exec_elevated_service(identity, argv[2][0] ? argv[2] : "/", argv[3]);
   }
-  if (operation == APP || operation == APP_WAYLAND_HDR) {
-    // Resolve before dropping privileges: ProtectHome=read-only still lets
-    // the broker find the executable for a command with no working directory.
-    resolve_application_directory(argv[2], argv[3], application_directory,
-                                  sizeof(application_directory));
+  if ((operation == APP || operation == APP_WAYLAND_HDR) &&
+      !desktop_application_directory(argv[2], argv[3], service_gid, application_directory,
+                                     sizeof(application_directory))) {
+    fprintf(stderr, "vibepollo-session-broker: desktop command is not approved in /etc/vibepollo/session-commands\n");
+    return 126;
   }
 
   if (!drop_to_session(identity) || !validate_session_endpoints(identity) ||

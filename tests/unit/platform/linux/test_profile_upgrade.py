@@ -56,7 +56,9 @@ user_exec() {
   printf 'prepare\n' >>trace
   [[ "$fail_at" != prepare ]]
 }
-remove_legacy_command_manifest() { printf 'manifest\n' >>trace; [[ "$fail_at" != manifest ]]; }
+legacy_command_manifest=$PWD/session-commands
+printf '# vibepollo-session-commands-v2\n' >"$legacy_command_manifest"
+cp "$legacy_command_manifest" expected-manifest
 publish_migrated_profile() {
   printf 'import\n' >>trace
   [[ "$fail_at" != import ]] || return 1
@@ -72,7 +74,8 @@ printf 'applications\n' >legacy/apps.json
 fail_at=''
 : >trace
 configure_automatically || exit 82
-assert_trace $'repair\nimport\nprepare\nmanifest'
+assert_trace $'repair\nimport\nprepare'
+cmp expected-manifest "$legacy_command_manifest" || exit 93
 diff legacy/sunshine_state.json "$machine_profile/sunshine_state.json" || exit 83
 diff legacy/vibepollo.conf "$machine_profile/vibepollo.conf" || exit 84
 diff legacy/apps.json "$machine_profile/apps.json" || exit 85
@@ -81,19 +84,19 @@ printf 'new-pairing\n' >"$machine_profile/sunshine_state.json"
 for pass in 1 2; do
   : >trace
   if configure_automatically; then :; else exit 86; fi
-  assert_trace $'repair\nprepare\nmanifest'
+  assert_trace $'repair\nprepare'
+  cmp expected-manifest "$legacy_command_manifest" || exit 93
   [[ "$(cat "$machine_profile/sunshine_state.json")" == new-pairing ]] || exit 87
 done
 # Failure checks deliberately call the function in an if, disabling Bash's
 # implicit errexit. Every failed stage must still stop all subsequent stages.
-for fail_at in policy settings repair validate prepare manifest; do
+for fail_at in policy settings repair validate prepare; do
   : >trace
   if configure_automatically; then echo "unexpected success: $fail_at"; exit 88; fi
   case "$fail_at" in
     policy|settings) assert_trace '' ;;
     repair|validate) assert_trace repair ;;
     prepare) assert_trace $'repair\nprepare' ;;
-    manifest) assert_trace $'repair\nprepare\nmanifest' ;;
   esac
 done
 # Malformed administrator policy must not continue to a profile import/repair.

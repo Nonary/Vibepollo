@@ -2,7 +2,7 @@
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
   <!--
     Custom actions to implement the Windows installer behavior:
-    - Reset ACLs on install dir
+    - Validate the install directory and its permissions
     - Update PATH (add/remove)
     - Migrate config files
     - Add/remove firewall rules
@@ -141,6 +141,12 @@
 
   <Fragment>
     <CustomAction Id="BlockPercentInstallRoot" Error="Choose an install folder without percent signs." />
+    <!-- Validate ownership, permissions, and reparse points from the MSI Binary table. -->
+    <Binary Id="InstallRootGuard" SourceFile="$(var.BinDir)\sunshine_install_guard.dll" />
+    <CustomAction Id="ValidateInstallRootPreview" BinaryKey="InstallRootGuard" DllEntry="ValidateInstallRootPreview" Execute="immediate" Return="check" />
+    <CustomAction Id="ValidateInstallRoot" BinaryKey="InstallRootGuard" DllEntry="ValidateInstallRoot" Execute="immediate" Return="check" />
+    <CustomAction Id="BlockUnsafeInstallRoot"
+                  Error="Vibepollo must be installed in a folder beneath Program Files." />
 
     <!-- Config and installer migrations run after InstallFiles. Keep them best-effort
          so a migration failure does not roll back an otherwise complete upgrade.

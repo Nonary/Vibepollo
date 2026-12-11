@@ -79,7 +79,6 @@ namespace platf {
     std::mutex g_lifecycle_mutex;
     std::uint8_t g_stream_owner_mask = 0;
     bool g_rtsp_resume_pending = false;
-    bool g_webrtc_resume_pending = false;
     bool g_nvcp_started = false;
     bool g_rtss_cleanup_needed = false;
     bool g_nvcp_force_vsync_off = false;
@@ -259,18 +258,18 @@ namespace platf {
   ) {
     std::scoped_lock lock {g_lifecycle_mutex};
     const auto owner_bit = static_cast<std::uint8_t>(owner);
-    // A secondary RTSP client may already hold the transport bit. The first
-    // primary start can update the cap once shared capture has no WebRTC owner.
-    if (owner == frame_limiter_owner::rtsp && g_rtsp_resume_pending) {
+    const auto application_bit = static_cast<std::uint8_t>(frame_limiter_owner::application);
+    const auto webrtc_bit = static_cast<std::uint8_t>(frame_limiter_owner::webrtc);
+    // The first capture after an app-only pause supplies the new rate, even
+    // when it uses another transport. A primary RTSP start can also take over
+    // from a secondary RTSP join after an RTSP suspension.
+    const bool rtsp_primary_resume = owner == frame_limiter_owner::rtsp &&
+                                     g_rtsp_resume_pending && (g_stream_owner_mask & webrtc_bit) == 0;
+    if (g_stream_owner_mask == application_bit || rtsp_primary_resume) {
+      update_resumed_limit(policy);
       g_rtsp_resume_pending = false;
-      if ((g_stream_owner_mask & static_cast<std::uint8_t>(frame_limiter_owner::webrtc)) == 0) {
-        update_resumed_limit(policy);
-      }
-    } else if (owner == frame_limiter_owner::webrtc && g_webrtc_resume_pending) {
-      g_webrtc_resume_pending = false;
-      if (g_stream_owner_mask == static_cast<std::uint8_t>(frame_limiter_owner::application)) {
-        update_resumed_limit(policy);
-      }
+    } else if (owner == frame_limiter_owner::rtsp) {
+      g_rtsp_resume_pending = false;
     }
     if ((g_stream_owner_mask & owner_bit) != 0) {
       BOOST_LOG(debug) << "Frame limiter start ignored for existing " << frame_limiter_owner_to_string(owner) << " owner.";
@@ -579,8 +578,6 @@ namespace platf {
     g_stream_owner_mask &= static_cast<std::uint8_t>(~owner_bit);
     if (owner == frame_limiter_owner::rtsp) {
       g_rtsp_resume_pending = true;
-    } else if (owner == frame_limiter_owner::webrtc) {
-      g_webrtc_resume_pending = true;
     }
     BOOST_LOG(debug) << "Frame limiter overrides retained for the resumable application after "
                      << frame_limiter_owner_to_string(owner) << " suspended.";
@@ -638,7 +635,6 @@ namespace platf {
     g_nvcp_apply_smooth_motion = false;
     g_last_effective_limit = {};
     g_rtsp_resume_pending = false;
-    g_webrtc_resume_pending = false;
   }
 
   void frame_limiter_streaming_refresh() {

@@ -50,6 +50,8 @@
     <InstallExecuteSequence>
       <!-- The PATH batch action receives this resolved path through cmd.exe. -->
       <Custom Action="BlockPercentInstallRoot" After="CostFinalize">NOT REMOVE AND INSTALL_ROOT &gt;&lt; "%"</Custom>
+      <Custom Action="BlockUnsafeInstallRoot" After="BlockPercentInstallRoot">NOT REMOVE AND ((INSTALL_ROOT ~= ProgramFilesFolder) OR (INSTALL_ROOT ~= ProgramFiles64Folder) OR NOT ((INSTALL_ROOT ~&lt;&lt; ProgramFilesFolder) OR (INSTALL_ROOT ~&lt;&lt; ProgramFiles64Folder)))</Custom>
+      <Custom Action="ValidateInstallRootPreview" After="BlockUnsafeInstallRoot">1</Custom>
       <Custom Action="RestoreSavedDisplayDriverSelection" After="AppSearch">INSTALL_DISPLAY_DRIVERS="" AND (SAVED_DISPLAY_DRIVER_SELECTION="0" OR SAVED_DISPLAY_DRIVER_SELECTION="1")</Custom>
       <Custom Action="DefaultDisplayDriverSelection" After="RestoreSavedDisplayDriverSelection">INSTALL_DISPLAY_DRIVERS=""</Custom>
       <Custom Action="RestoreSavedGamepadDriverSelection" After="DefaultDisplayDriverSelection">INSTALL_VIRTUAL_GAMEPAD_DRIVER="" AND (SAVED_GAMEPAD_DRIVER_SELECTION="0" OR SAVED_GAMEPAD_DRIVER_SELECTION="1")</Custom>
@@ -59,16 +61,16 @@
       <Custom Action="EnsureDriverSelectionsRepair" After="DefaultGamepadDriverSelection">Installed AND NOT REMOVE AND REINSTALL=""</Custom>
       <Custom Action="ExtendDriverSelectionsRepair" After="EnsureDriverSelectionsRepair">Installed AND NOT REMOVE AND REINSTALL&lt;&gt;"" AND REINSTALL&lt;&gt;"ALL" AND NOT (REINSTALL &gt;&lt; "InstallerDriverSelections")</Custom>
       <Custom Action="DefaultDriverSelectionsRepairMode" After="ExtendDriverSelectionsRepair">Installed AND NOT REMOVE AND REINSTALLMODE=""</Custom>
-      <!-- Remove conflicting products before installation starts. -->
-      <Custom Action="RemoveConflictingProducts" Before="InstallValidate">NOT Installed AND NOT REMOVE AND SKIP_REMOVE_CONFLICTING_PRODUCTS &lt;&gt; "1"</Custom>
-
       <!-- Pre-validate stop/kill when UI can't prompt.  Major upgrades are
            not "Installed" from the incoming package's perspective, but they
            still need the same early quiesce before MSI StopServices waits. -->
-      <Custom Action="SetKillProcsQuietImmediate" Before="InstallValidate">((Installed OR WIX_UPGRADE_DETECTED) AND NOT REMOVE AND UILevel &lt; 5) OR (REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE)</Custom>
+      <Custom Action="SetKillProcsQuietImmediate" After="ValidateInstallRootPreview">((Installed OR WIX_UPGRADE_DETECTED) AND NOT REMOVE AND UILevel &lt; 5) OR (REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE)</Custom>
       <Custom Action="KillProcsQuietImmediate" After="SetKillProcsQuietImmediate">((Installed OR WIX_UPGRADE_DETECTED) AND NOT REMOVE AND UILevel &lt; 5) OR (REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE)</Custom>
       <Custom Action="SetStopSvcQuietImmediate" After="KillProcsQuietImmediate">((Installed OR WIX_UPGRADE_DETECTED) AND NOT REMOVE AND UILevel &lt; 5) OR (REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE)</Custom>
       <Custom Action="StopSvcQuietImmediate" After="SetStopSvcQuietImmediate">((Installed OR WIX_UPGRADE_DETECTED) AND NOT REMOVE AND UILevel &lt; 5) OR (REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE)</Custom>
+
+      <Custom Action="ValidateInstallRoot" After="StopSvcQuietImmediate">1</Custom>
+      <Custom Action="RemoveConflictingProducts" After="ValidateInstallRoot">NOT Installed AND NOT REMOVE AND SKIP_REMOVE_CONFLICTING_PRODUCTS &lt;&gt; "1"</Custom>
 
       <!-- Stop service proactively on repair or uninstall -->
       <Custom Action="SetStopSvcQuiet" After="InstallInitialize">((Installed OR WIX_UPGRADE_DETECTED) AND NOT REMOVE AND UILevel &lt; 5) OR (REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE)</Custom>

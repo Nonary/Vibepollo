@@ -307,8 +307,8 @@ int main() {
      release_transport(first,true);
      release_transport(first,true); // duplicate/late disconnect
      unchanged();
-     // A failed resume drops only its transport reservation.
-     frame_limiter_streaming_start(peer,joining);
+     // A join without a new capture policy drops only its own reservation.
+     frame_limiter_streaming_join(peer);
      frame_limiter_streaming_stop(peer);
      unchanged();
      auto resuming=joining;
@@ -418,6 +418,39 @@ int main() {
   release_transport(webrtc,true);
   end_application();
   assert(rtss_stops==1 && stops<=1);
+ }
+
+ // A fresh capture on another transport can update an app-only hold.
+ for (const auto *provider : {"rtss", "nvidia-control-panel"}) {
+  for (const auto first : {frame_limiter_owner::rtsp, frame_limiter_owner::webrtc}) {
+   const auto next = first == frame_limiter_owner::rtsp ?
+     frame_limiter_owner::webrtc : frame_limiter_owner::rtsp;
+   config::frame_limiter={}; config::rtss={}; config::video={};
+   config::frame_limiter.enable=true;
+   config::frame_limiter.provider=provider;
+   calls.clear(); nvcp_updates.clear(); rtss_updates.clear();
+   stops=0; rtss_starts=0; rtss_stops=0;
+   const auto original=framegen::make_stream_start_policy({.fps=60});
+   const auto resumed=framegen::make_stream_start_policy({.fps=120});
+   frame_limiter_streaming_start(first,original);
+   const auto active_provider=frame_limiter_active_provider();
+   release_transport(first,true);
+   frame_limiter_streaming_start(next,resumed);
+   // Returning as a peer of an active capture cannot put its old cap back.
+   frame_limiter_streaming_start(first,original);
+   assert(frame_limiter_active_provider()==active_provider);
+   assert(stops==0 && rtss_stops==0);
+   if (std::string(provider)=="rtss") {
+    assert(rtss_starts==1 && rtss_updates==std::vector<int>{120} && nvcp_updates.empty());
+   } else {
+    assert(calls.size()==1 && calls.front().fps==60);
+    assert(nvcp_updates==std::vector<int>{120} && rtss_updates.empty());
+   }
+   release_transport(first,false);
+   release_transport(next,true);
+   end_application();
+   assert(rtss_stops==1 && stops==1);
+  }
  }
 
  // An intentionally uncapped session also owns its policy. Joining clients

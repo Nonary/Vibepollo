@@ -168,10 +168,15 @@ sudo systemctl enable --now vibepollo-session-controller.service
 ### Application and preparation commands
 
 Normal application and preparation commands run as the streaming desktop user with access to the
-session's display, audio and D-Bus.
+session's display, audio and D-Bus. If an existing `/etc/vibepollo/session-commands` file
+is present, the broker uses its approved command and working directory for desktop execution.
+An administrator can maintain the root-owned file (group `vibepollo`, mode `0640`).
+Keep the `# vibepollo-session-commands-v2` header and use tab-separated lines with
+the role `desktop`, the working directory (or an empty field), and the exact command.
 
 Commands marked **Run elevated** continue to run as the streaming desktop user until an
 administrator adds the exact working directory and command to `/etc/vibepollo/elevated-commands`.
+Any desktop manifest applies to the fallback desktop execution.
 The file must be owned by `root:root` with mode `0600`. Each entry is the working directory, a literal tab, and the exact command on one line.
 Leave the directory field empty when the command has no configured working directory. Approved
 commands with an empty directory run from `/`. Blank lines and lines starting with `#` are allowed.
@@ -180,7 +185,7 @@ Use trusted executable paths and scripts with administrator-controlled files and
 This applies to application launch, detached, preparation and global preparation commands.
 Elevated commands run as root with no desktop display or audio. `SUDO_USER`, `SUDO_UID` and
 `SUDO_GID` identify the streaming user. The broker reads the approval file on each request.
-Approvals from the retired `/etc/vibepollo/session-commands` allowlist do not grant elevation.
+The desktop manifest grants access to the desktop account only.
 
 Managed Steam and Lutris launches use fixed numeric-ID operations. The exact reserved helper
 syntax, such as `/usr/libexec/vibeshine/vibeshine-session-exec lutris 16`, selects that fixed

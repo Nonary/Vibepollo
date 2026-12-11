@@ -190,8 +190,28 @@ static int check_elevated_command_policy(void) {
   return 0;
 }
 
+static int check_desktop_command_manifest(void) {
+  char manifest[] = "# vibepollo-session-commands-v2\ndesktop\t/opt/game\t/usr/bin/true --approved\n";
+  char directory[PATH_MAX] = {0};
+  FILE *input = fmemopen(manifest, sizeof(manifest) - 1, "r");
+  CHECK(input);
+  CHECK(desktop_command_matches_manifest(input, "/usr/bin/true --approved", directory, sizeof(directory)));
+  CHECK(!strcmp(directory, "/opt/game"));
+  rewind(input);
+  CHECK(!desktop_command_matches_manifest(input, "/usr/bin/true --other", directory, sizeof(directory)));
+  fclose(input);
+
+  char restrictive[] = "# vibepollo-session-commands-v2\n";
+  input = fmemopen(restrictive, sizeof(restrictive) - 1, "r");
+  CHECK(input);
+  CHECK(!desktop_command_matches_manifest(input, "/usr/bin/true --approved", directory, sizeof(directory)));
+  fclose(input);
+  return 0;
+}
+
 int main(void) {
   CHECK(check_elevated_command_policy() == 0);
+  CHECK(check_desktop_command_manifest() == 0);
   char *stream_environment[] = {
     "SUNSHINE_APP_ID=42", "SUNSHINE_APP_NAME=Literal $HOME; $(false) name=ok",
     "SUNSHINE_CLIENT_WIDTH=3840", "SUNSHINE_CLIENT_HEIGHT=2160",

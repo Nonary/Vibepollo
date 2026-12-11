@@ -2,7 +2,7 @@
 
 # `vibeshine authorize-commands` used to approve every custom command before
 # the session broker would run it. The subcommand now points administrators
-# to the dedicated elevated-command policy.
+# to the desktop manifest and the dedicated elevated-command policy.
 
 set -uo pipefail
 
@@ -17,8 +17,8 @@ fail_test() {
 # without root and must not touch any allowlist.
 output=$(/usr/bin/bash "$host" authorize-commands 2>&1) ||
   fail_test 'authorize-commands no longer exits successfully'
-[[ "$output" == *'no longer required'* ]] ||
-  fail_test "authorize-commands did not explain the change: $output"
+[[ "$output" == *'desktop command approvals'* && "$output" == *'/etc/vibepollo/session-commands'* ]] ||
+  fail_test "authorize-commands did not identify the desktop policy: $output"
 [[ "$output" == *'Run elevated'* && "$output" == *'/etc/vibepollo/elevated-commands'* ]] ||
   fail_test "authorize-commands did not point to the elevation setting: $output"
 
