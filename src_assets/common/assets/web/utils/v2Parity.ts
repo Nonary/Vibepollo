@@ -46,9 +46,14 @@ export function platformSupportsCommandElevation(platform: unknown): boolean {
   return name.includes('windows') || name.includes('linux');
 }
 
+export function commandElevationKey(platform: unknown): 'elevated' | 'linux-run-as-root' {
+  return String(platform ?? '').toLocaleLowerCase().includes('linux') ? 'linux-run-as-root' : 'elevated';
+}
+
 export function normalizeCommandRows(value: unknown, platform: string): CommandRow[] {
   const entries = arrayValue(value);
   const elevation = platformSupportsCommandElevation(platform);
+  const key = commandElevationKey(platform);
   return entries.map((entry) => {
     const source =
       entry && typeof entry === 'object' && !Array.isArray(entry)
@@ -59,8 +64,9 @@ export function normalizeCommandRows(value: unknown, platform: string): CommandR
       do: typeof source.do === 'string' ? source.do : String(source.do ?? ''),
       undo: typeof source.undo === 'string' ? source.undo : String(source.undo ?? ''),
     };
-    if (elevation) row.elevated = source.elevated === true;
-    else delete row.elevated;
+    delete row.elevated;
+    delete row['linux-run-as-root'];
+    if (elevation) row[key] = source[key] === true;
     return row;
   });
 }
@@ -85,16 +91,7 @@ export function normalizeServerCommandRows(value: unknown, platform: string): Se
 }
 
 export function serializeCommandRows(value: unknown, platform: string): CommandRow[] {
-  return normalizeCommandRows(value, platform).map((row) => {
-    const serialized: CommandRow = {
-      ...row,
-      do: row.do,
-      undo: row.undo,
-    };
-    if (platformSupportsCommandElevation(platform)) serialized.elevated = row.elevated === true;
-    else delete serialized.elevated;
-    return serialized;
-  });
+  return normalizeCommandRows(value, platform);
 }
 
 export function serializeServerCommandRows(value: unknown, platform: string): ServerCommandRow[] {

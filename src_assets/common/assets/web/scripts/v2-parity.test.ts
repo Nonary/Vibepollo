@@ -375,8 +375,13 @@ test('global command rows preserve order, verbatim text, and elevation', () => {
   ];
   const rows = normalizeCommandRows(source, 'windows');
   assert.deepEqual(serializeCommandRows(rows, 'windows'), source);
-  // The Linux machine service runs elevated commands as root.
-  assert.deepEqual(serializeCommandRows(source, 'linux'), source);
+  const linux = [
+    { do: '  set-mode "A"  ', undo: 'restore A', 'linux-run-as-root': false, custom: 'keep' },
+    { do: 'second', undo: '', 'linux-run-as-root': false },
+  ];
+  assert.deepEqual(normalizeCommandRows(JSON.stringify(source), 'linux'), linux);
+  linux[0]['linux-run-as-root'] = true;
+  assert.deepEqual(serializeCommandRows(linux, 'linux'), linux);
   assert.deepEqual(serializeCommandRows(source, 'macos'), [
     { do: '  set-mode "A"  ', undo: 'restore A', custom: 'keep' },
     { do: 'second', undo: '' },

@@ -34,6 +34,19 @@ namespace {
 #undef X509_sign
 
 int main() {
+#ifdef __linux__
+  for (const auto &legacy : {nlohmann::json(true), nlohmann::json("true")}) {
+    assert(!util::command_elevation_requested({{"elevated", legacy}}));
+  }
+  assert(!util::command_elevation_requested({{"elevated", true}, {"linux-run-as-root", false}}));
+  assert(!util::command_elevation_requested({{"linux-run-as-root", "true"}}));
+  const auto explicitly_elevated = crypto::command_entry_t::serialize({"example", true});
+  assert(explicitly_elevated.contains("linux-run-as-root"));
+  assert(util::command_elevation_requested(explicitly_elevated));
+#else
+  assert(util::command_elevation_requested({{"elevated", true}}));
+#endif
+
   auto creds = crypto::gen_creds("Sunshine Gamestream Host", 1024);
   assert(!creds.x509.empty() && !creds.pkey.empty());
   auto cert = crypto::x509(creds.x509);

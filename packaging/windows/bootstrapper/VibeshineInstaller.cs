@@ -3678,23 +3678,25 @@ namespace VibepolloInstaller {
       var uninstallCompetingProductsResult = UninstallCompetingProducts(
         "install_remove_competing",
         true,
-        false);
+        false,
+        out stashedPreviousPayload);
       var competingProductsRequireRestart = uninstallCompetingProductsResult.ExitCode == 3010;
       if (!uninstallCompetingProductsResult.Succeeded) {
         string recoveryDetail;
-        if (TryRepairBustedMsiRegistration(
-          uninstallCompetingProductsResult,
-          new[] { InstalledProductKind.Vibepollo },
-          "competing product pre-uninstall",
-          out recoveryDetail)) {
+        if (!IsKnownVibepolloRollbackProduct(uninstallCompetingProductsResult.ProductCode)
+            && TryRepairBustedMsiRegistration(
+              uninstallCompetingProductsResult,
+              new[] { InstalledProductKind.Vibepollo },
+              "competing product pre-uninstall",
+              out recoveryDetail)) {
           recoveryDetails.Add(recoveryDetail);
         } else {
-          return new InstallerResult {
+          return ApplyStashedPayloadRecovery(new InstallerResult {
             Operation = InstallerOperation.Install,
             ExitCode = uninstallCompetingProductsResult.ExitCode,
             Message = BuildCompetingProductUninstallFailureMessage(uninstallCompetingProductsResult.Message),
             LogPath = uninstallCompetingProductsResult.LogPath
-          };
+          }, stashedPreviousPayload, "install_restore_previous");
         }
       }
 
@@ -5876,25 +5878,27 @@ namespace VibepolloInstaller {
         var uninstallCompetingProductsResult = UninstallCompetingProducts(
           "cli_remove_competing",
           arguments.IsCliQuietMode(),
-          true);
+          true,
+          out stashedPreviousPayload);
         if (!uninstallCompetingProductsResult.Succeeded) {
-          if (ShouldRerunCliElevatedForMsiRecovery(uninstallCompetingProductsResult, new[] { InstalledProductKind.Vibepollo })) {
+          var knownSourceFailure = IsKnownVibepolloRollbackProduct(uninstallCompetingProductsResult.ProductCode);
+          if (!knownSourceFailure && ShouldRerunCliElevatedForMsiRecovery(uninstallCompetingProductsResult, new[] { InstalledProductKind.Vibepollo })) {
             return RunElevatedBootstrapperCli(arguments);
           }
           string recoveryDetail;
-          if (TryRepairBustedMsiRegistration(
+          if (!knownSourceFailure && TryRepairBustedMsiRegistration(
             uninstallCompetingProductsResult,
             new[] { InstalledProductKind.Vibepollo },
             "CLI competing product pre-uninstall",
             out recoveryDetail)) {
             recoveryDetails.Add(recoveryDetail);
           } else {
-            return new InstallerResult {
+            return ApplyStashedPayloadRecovery(new InstallerResult {
               Operation = InstallerOperation.Install,
               ExitCode = uninstallCompetingProductsResult.ExitCode,
               Message = BuildCompetingProductUninstallFailureMessage(uninstallCompetingProductsResult.Message),
               LogPath = uninstallCompetingProductsResult.LogPath
-            };
+            }, stashedPreviousPayload, "cli_restore_previous");
           }
         }
         competingProductsRequireRestart = uninstallCompetingProductsResult.ExitCode == 3010;
@@ -6699,6 +6703,179 @@ namespace VibepolloInstaller {
       return string.IsNullOrWhiteSpace(localPackage) ? null : localPackage;
     }
 
+    // Full source for the catalogued Vibepollo 1.18.3-stable.2 MSI.
+    private const string KnownVibepolloRollbackProductCode = "{019FC6A8-2C50-7295-848A-B2A5FCEBA3EB}";
+    private const string KnownVibepolloMsiHash = "f6a8cd00df978ae31503cbaac3c813832b280ee11368dadb06149c0faecfeb33";
+    private const string KnownVibepolloBundleHash = "376956537e9056bb71697d5e97bc454cc34cdc5129d28d07c5a301b9afa4fdab";
+    private const long KnownVibepolloBundleSize = 41170216;
+    private const long KnownVibepolloMsiOffset = 115892;
+    private const long KnownVibepolloMsiSize = 40857600;
+
+    private static bool IsKnownVibepolloRollbackProduct(string productCode) {
+      return string.Equals(NormalizeProductCode(productCode), KnownVibepolloRollbackProductCode, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool CommandNamesKnownVibepolloProduct(string command) {
+      return Environment.ExpandEnvironmentVariables(command ?? string.Empty).IndexOf(
+        KnownVibepolloRollbackProductCode.Trim('{', '}'), StringComparison.OrdinalIgnoreCase) >= 0;
+    }
+
+    private static bool HasKnownVibepolloMsiIdentity() {
+      var code = KnownVibepolloRollbackProductCode;
+      var version = ReadMachineMsiProperty(code, "VersionString");
+      return (version == "1.18.390" || version == "1.18.390.0")
+        && string.Equals(ReadMachineMsiProperty(code, "PackageCode"), "{542ACEE3-6668-459B-A98B-831D5FA5980B}", StringComparison.OrdinalIgnoreCase)
+        && ReadMachineMsiProperty(code, "ProductState") == "5"
+        && ReadMachineMsiProperty(code, "Language") == "1033"
+        && ReadMachineMsiProperty(code, "InstalledProductName") == "Vibepollo"
+        && ReadMachineMsiProperty(code, "Transforms") == string.Empty;
+    }
+
+    private static bool IsFullVibepolloRollbackMsi(string path) {
+      return FileHashMatches(path, KnownVibepolloMsiHash) && new FileInfo(path).Length == KnownVibepolloMsiSize;
+    }
+
+    private static bool TryPreserveKnownMsiSourceBeforeReplacement(InstalledProductInfo product, string logPath,
+      out StashedVibeshinePayload stash) {
+      stash = null;
+      string sourceDirectory = null;
+      string rollbackDirectory = null;
+      bool sourceRegistered = false;
+      var code = KnownVibepolloRollbackProductCode;
+      try {
+        if (product.IsPerUser || !IsProcessElevated() || !HasKnownVibepolloMsiIdentity()) return false;
+        if (GetInstalledProductRegistrations(false).Any(other => !other.IsPerUser
+            && IsRecoveryKindAllowed(other.Kind, MsiRegistrationRecoveryKinds)
+            && LooksLikeProductCode(NormalizeProductCode(other.ProductCode))
+            && !IsKnownVibepolloRollbackProduct(other.ProductCode)
+            && (IsInstalledProductCode(other.ProductCode)
+              || MsiQueryProductState(NormalizeProductCode(other.ProductCode)) != -1))) return false;
+
+        sourceDirectory = CreateMsiSourceRecoveryDirectory();
+        var source = Path.Combine(sourceDirectory, "Vibepollo.msi");
+        var installSource = ReadMachineMsiProperty(code, "InstallSource");
+        var programData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+        var candidates = new List<string>();
+        if (!string.IsNullOrWhiteSpace(installSource)) candidates.Add(Path.Combine(installSource, "Vibepollo.msi"));
+        if (!string.IsNullOrWhiteSpace(programData))
+          candidates.Add(Path.Combine(programData, "Vibepollo", "InstallerCache", KnownVibepolloMsiHash, "Vibepollo.msi"));
+        var local = candidates.FirstOrDefault(IsFullVibepolloRollbackMsi);
+        if (local != null) {
+          File.Copy(local, source, false);
+        } else {
+          var bundle = Path.Combine(sourceDirectory, "source.exe");
+          DownloadRecoveryBundle(bundle);
+          ExtractVerifiedRecoveryBundle(bundle, source);
+          File.Delete(bundle);
+        }
+        if (!IsFullVibepolloRollbackMsi(source)) return false;
+        var root = ReadCachedMsiInstallRoot(source, code, ReadRegisteredMsiComponentPath);
+        if (string.IsNullOrWhiteSpace(root)) return false;
+
+        string error;
+        if (!TryCreateSecureInstallerRecoveryDirectory(out rollbackDirectory, out error)) throw new IOException(error);
+        var rollbackPath = Path.Combine(rollbackDirectory, "previous_source.msi");
+        File.Copy(source, rollbackPath, false);
+        if (!IsFullVibepolloRollbackMsi(rollbackPath) || !HasKnownVibepolloMsiIdentity()) return false;
+
+        // The uninstall may also need the complete source. Keep the registered
+        // source in its own directory so rollback-stash cleanup cannot remove it.
+        if (MsiSourceListAddSourceEx(code, null, 4, 1, sourceDirectory + Path.DirectorySeparatorChar, 0) != 0) return false;
+        sourceRegistered = true;
+        stash = new StashedVibeshinePayload {
+          MsiPath = rollbackPath, ProductCode = code, InstallLocation = root, RecoveryDirectory = rollbackDirectory
+        };
+        return true;
+      } catch (Exception ex) {
+        AppendInstallerLogMessage(logPath, "Could not save the full MSI for rollback: " + ex.Message);
+        return false;
+      } finally {
+        if (stash == null && rollbackDirectory != null) TryDeleteInstallerRecoveryDirectory(rollbackDirectory);
+        if (!sourceRegistered && sourceDirectory != null) {
+          try { Directory.Delete(sourceDirectory, true); } catch { }
+        }
+      }
+    }
+
+    private static string ReadMachineMsiProperty(string productCode, string property) {
+      uint size = 1024;
+      var value = new StringBuilder((int)size);
+      var code = MsiGetProductInfoEx(productCode, null, 4, property, value, ref size);
+      if (code == MsiErrorMoreData && size < 32768) {
+        value = new StringBuilder((int)++size);
+        code = MsiGetProductInfoEx(productCode, null, 4, property, value, ref size);
+      }
+      return code == 0 ? value.ToString() : null;
+    }
+
+    private static string CreateMsiSourceRecoveryDirectory() {
+      // This is a retained original source, not a temporary rollback stash.
+      // Keep it out of the one-hour rollback-directory sweeper. Never write
+      // Windows Installer's LocalPackage or delete another package's cache.
+      var windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+      if (string.IsNullOrWhiteSpace(windows)) throw new IOException("The Windows directory is unavailable.");
+      var directory = new DirectoryInfo(Path.Combine(windows, "Temp", "NonaryInstallerSource_" + Guid.NewGuid().ToString("N")));
+      directory.Create(BuildInstallerRecoveryDirectorySecurity());
+      directory.Refresh();
+      if ((directory.Attributes & FileAttributes.ReparsePoint) != 0) throw new IOException("The source directory is a reparse point.");
+      directory.SetAccessControl(BuildInstallerRecoveryDirectorySecurity());
+      return directory.FullName;
+    }
+
+    private static void DownloadRecoveryBundle(string destination) {
+      var request = (System.Net.HttpWebRequest)System.Net.WebRequest.Create("https://github.com/Nonary/Vibepollo/releases/download/v1.18.3-stable.2/VibepolloSetup-v1.18.3-stable.2.exe");
+      request.Timeout = 30000;
+      request.ReadWriteTimeout = 15000;
+      var elapsed = Stopwatch.StartNew();
+      using (var response = (System.Net.HttpWebResponse)request.GetResponse()) {
+        if (!string.Equals(response.ResponseUri.Scheme, "https", StringComparison.OrdinalIgnoreCase)) throw new IOException("Recovery transport did not remain HTTPS.");
+        if (response.ContentLength != KnownVibepolloBundleSize) throw new IOException("Unexpected recovery bundle length.");
+        using (var input = response.GetResponseStream())
+        using (var output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None)) {
+          var buffer = new byte[65536];
+          long remaining = KnownVibepolloBundleSize;
+          while (remaining > 0) {
+            if (elapsed.Elapsed.TotalSeconds > 60) throw new IOException("Recovery download exceeded its time limit.");
+            var count = input.Read(buffer, 0, (int)Math.Min(buffer.Length, remaining));
+            if (count == 0) throw new EndOfStreamException("Incomplete recovery bundle.");
+            output.Write(buffer, 0, count);
+            remaining -= count;
+          }
+          if (input.ReadByte() != -1) throw new IOException("Oversized recovery bundle.");
+          output.Flush();
+        }
+      }
+    }
+
+    private static void ExtractVerifiedRecoveryBundle(string bundle, string destination) {
+      // The offset belongs to this exact hash-pinned signed release. Read its
+      // bytes as data; never execute or load the downloaded assembly.
+      using (var input = new FileStream(bundle, FileMode.Open, FileAccess.Read, FileShare.Read)) {
+        if (input.Length != KnownVibepolloBundleSize || !FileHashMatches(bundle, KnownVibepolloBundleHash)) throw new IOException("Recovery bundle authenticity verification failed.");
+        input.Position = KnownVibepolloMsiOffset - 4;
+        using (var reader = new BinaryReader(input, Encoding.UTF8, true)) {
+          if (reader.ReadUInt32() != KnownVibepolloMsiSize) throw new IOException("Invalid recovery resource length.");
+        }
+        using (var output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None)) {
+          var buffer = new byte[65536];
+          long remaining = KnownVibepolloMsiSize;
+          while (remaining > 0) {
+            var count = input.Read(buffer, 0, (int)Math.Min(buffer.Length, remaining));
+            if (count == 0) throw new EndOfStreamException("Incomplete recovery MSI.");
+            output.Write(buffer, 0, count);
+            remaining -= count;
+          }
+          output.Flush();
+        }
+      }
+    }
+
+    [DllImport("msi.dll", CharSet = CharSet.Unicode)]
+    private static extern uint MsiGetProductInfoEx(string product, string sid, uint context, string property, StringBuilder value, ref uint size);
+
+    [DllImport("msi.dll", CharSet = CharSet.Unicode)]
+    private static extern uint MsiSourceListAddSourceEx(string product, string sid, uint context, uint options, string source, uint index);
+
     private static StashedVibeshinePayload TryStashInstalledProductPayload(
       InstalledProductInfo installedProduct,
       string logPhase) {
@@ -6788,6 +6965,10 @@ namespace VibepolloInstaller {
         return null;
       }
 
+      var sourceNote = IsKnownVibepolloRollbackProduct(stashedPayload.ProductCode)
+          && Path.GetFileName(stashedPayload.MsiPath) == "previous_source.msi"
+        ? "."
+        : ", but Windows Installer's cached package is not a complete standalone installer, so restoring the prior version may require the original installer source.";
       try {
         if (GetInstalledVibepolloProduct() != null || GetInstalledVibeshineProduct() != null) {
           // A product is still (or again) registered; leave it alone.
@@ -6818,12 +6999,12 @@ namespace VibepolloInstaller {
 
         return "Automatic restore of the previously installed version failed (exit code " + exitCode
           + "). The previous package was saved to: " + stashedPayload.MsiPath
-          + " and can be run manually, but Windows Installer's cached package is not a complete standalone installer, so restoring the prior version may require the original installer source. Restore log: "
+          + " and can be run manually" + sourceNote + " Restore log: "
           + logPath;
       } catch (Exception ex) {
         return "Automatic restore of the previously installed version failed: " + ex.Message
           + " The previous package was saved to: " + stashedPayload.MsiPath
-          + " and can be run manually, but Windows Installer's cached package is not a complete standalone installer, so restoring the prior version may require the original installer source.";
+          + " and can be run manually" + sourceNote;
       }
     }
 
@@ -6945,12 +7126,17 @@ namespace VibepolloInstaller {
     private static InstallerResult UninstallCompetingProducts(
       string logPhase,
       bool hiddenWindow,
-      bool requestElevationIfNeeded) {
+      bool requestElevationIfNeeded,
+      out StashedVibeshinePayload stashedSource) {
+      stashedSource = null;
       var installedProducts = GetInstalledProductRegistrations(true)
         .Where(product =>
           product.Kind == InstalledProductKind.Apollo
           || product.Kind == InstalledProductKind.Vibepollo
-          || product.Kind == InstalledProductKind.Sunshine)
+          || product.Kind == InstalledProductKind.Sunshine
+          || IsKnownVibepolloRollbackProduct(product.ProductCode)
+          || CommandNamesKnownVibepolloProduct(product.UninstallString)
+          || CommandNamesKnownVibepolloProduct(product.QuietUninstallString))
         .GroupBy(BuildProductRegistrationIdentity, StringComparer.OrdinalIgnoreCase)
         .Select(MergeInstalledProductGroup)
         .ToList();
@@ -6960,6 +7146,25 @@ namespace VibepolloInstaller {
           ExitCode = 0,
           Message = "No conflicting Apollo, Vibepollo, or Sunshine installation was found."
         };
+      }
+
+      // Preserve the catalogued product before dispatching any uninstaller.
+      foreach (var registration in installedProducts) {
+        if (!IsKnownVibepolloRollbackProduct(registration.ProductCode)) {
+          if (CommandNamesKnownVibepolloProduct(registration.QuietUninstallString)
+              || CommandNamesKnownVibepolloProduct(registration.UninstallString)) {
+            return BuildRollbackPreservationFailure(registration);
+          }
+          continue;
+        }
+        if (stashedSource != null || !TryPreserveKnownMsiSourceBeforeReplacement(
+            registration, BuildLogPath(logPhase + "_preserve"), out stashedSource)) {
+          return BuildRollbackPreservationFailure(registration);
+        }
+        registration.ProductCode = stashedSource.ProductCode;
+        registration.Kind = InstalledProductKind.Vibepollo;
+        registration.IsWindowsInstaller = true;
+        registration.InstallLocation = stashedSource.InstallLocation;
       }
 
       var finalCode = 0;

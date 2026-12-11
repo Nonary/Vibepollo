@@ -2507,7 +2507,7 @@ namespace nvhttp {
           for (const auto &item : j.at(key)) {
             try {
               std::string cmd = item.at("cmd").get<std::string>();
-              bool elevated = util::get_non_string_json_value<bool>(item, "elevated", false);
+              bool elevated = util::command_elevation_requested(item);
               commands.push_back({cmd, elevated});
             } catch (const std::exception &e) {
               BOOST_LOG(warning) << "Error parsing command entry: " << e.what();

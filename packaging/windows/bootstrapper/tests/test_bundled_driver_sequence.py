@@ -53,6 +53,16 @@ class BundledDriverSequence(unittest.TestCase):
                               "LOCAL_GAMEPAD_CERTIFICATE_THUMBPRINT"):
             self.assertIn("[" + property_name + "]", command)
 
+    def test_direct_msi_passes_virtual_display_default_and_explicit_opt_out(self):
+        properties = {node.get("Id"): node.get("Value") or "" for node in ET.parse(
+            ROOT / "packaging/windows/wix/patch_custom_actions.wxs").iter("Property")}
+        key = "INSTALL_VIRTUAL_DISPLAY_DRIVER"
+        command = self.actions["SetInstallBundledDrivers"].get("Value")
+        for overrides, expected in (({}, "1"), ({key: "0"}, "0")):
+            values = {**properties, **overrides}
+            args = command.replace("[" + key + "]", values[key]).split()
+            self.assertEqual(expected, args[args.index("-InstallVirtualDisplay") + 1])
+
     def test_payload_verification_uses_the_downstream_msi_root(self):
         workflow = (ROOT / ".github/workflows/ci-windows.yml").read_text()
         self.assertIn('Apollo/drivers/$scriptName', workflow)

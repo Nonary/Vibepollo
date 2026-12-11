@@ -4,6 +4,7 @@ import { useI18n } from 'vue-i18n';
 
 import { AppButton, SettingRow } from '@/components/ui';
 import {
+  commandElevationKey,
   normalizeCommandRows,
   platformSupportsCommandElevation,
   serializeCommandRows,
@@ -21,6 +22,7 @@ const props = withDefaults(
 const emit = defineEmits<{ 'update:modelValue': [value: CommandRow[]] }>();
 const { t } = useI18n();
 
+const elevationKey = computed(() => commandElevationKey(props.platform));
 const rows = computed(() => normalizeCommandRows(props.modelValue, props.platform));
 
 function update(next: CommandRow[]): void {
@@ -30,7 +32,7 @@ function update(next: CommandRow[]): void {
 function add(): void {
   update([
     ...rows.value,
-    { do: '', undo: '', ...(supportsElevation.value ? { elevated: false } : {}) },
+    { do: '', undo: '' },
   ]);
 }
 
@@ -38,7 +40,7 @@ function remove(index: number): void {
   update(rows.value.filter((_, rowIndex) => rowIndex !== index));
 }
 
-function updateRow(index: number, key: 'do' | 'undo' | 'elevated', value: unknown): void {
+function updateRow(index: number, key: 'do' | 'undo' | ReturnType<typeof commandElevationKey>, value: unknown): void {
   const next = rows.value.map((row, rowIndex) =>
     rowIndex === index ? { ...row, [key]: value } : row,
   );
@@ -58,8 +60,8 @@ const supportsElevation = computed(() => platformSupportsCommandElevation(props.
             <label v-if="supportsElevation" class="vs-switch-label">
               <input
                 type="checkbox"
-                :checked="row.elevated === true"
-                @change="updateRow(index, 'elevated', ($event.target as HTMLInputElement).checked)"
+                :checked="row[elevationKey] === true"
+                @change="updateRow(index, elevationKey, ($event.target as HTMLInputElement).checked)"
               />
               {{ t('_common.elevated') }}
             </label>

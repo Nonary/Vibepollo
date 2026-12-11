@@ -4685,7 +4685,11 @@ namespace proc {
             for (const auto &prep_node : prep_nodes) {
               std::string do_cmd = parse_env_val(this_env, prep_node.value("do", ""));
               std::string undo_cmd = parse_env_val(this_env, prep_node.value("undo", ""));
+#ifdef __linux__
+              bool elevated = util::command_elevation_requested(prep_node);
+#else
               bool elevated = prep_node.value("elevated", false);
+#endif
 
               prep_cmds.emplace_back(
                 std::move(do_cmd),
@@ -4714,7 +4718,11 @@ namespace proc {
             for (auto &prep_node : app_node["state-cmd"]) {
               std::string do_cmd = parse_env_val(this_env, prep_node.value("do", ""));
               std::string undo_cmd = parse_env_val(this_env, prep_node.value("undo", ""));
+#ifdef __linux__
+              bool elevated = util::command_elevation_requested(prep_node);
+#else
               bool elevated = prep_node.value("elevated", false);
+#endif
               state_cmds.emplace_back(
                 std::move(do_cmd),
                 std::move(undo_cmd),
@@ -4792,7 +4800,7 @@ namespace proc {
 
         ctx.dualsense_haptics = util::get_non_string_json_value<bool>(app_node, "dualsense-haptics", false);
         ctx.frame_gen_limiter_fix = util::get_non_string_json_value<bool>(app_node, "frame-gen-limiter-fix", util::get_non_string_json_value<bool>(app_node, "dlss-framegen-limiter-fix", false));
-        ctx.elevated = util::get_non_string_json_value<bool>(app_node, "elevated", false);
+        ctx.elevated = util::command_elevation_requested(app_node);
         ctx.virtual_screen = util::get_non_string_json_value<bool>(app_node, "virtual-screen", false);
         ctx.remote_monitor_profile = app_node.contains("remote-monitor-profile") &&
           app_node["remote-monitor-profile"].is_boolean() && app_node["remote-monitor-profile"].get<bool>();

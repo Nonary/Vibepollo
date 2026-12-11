@@ -94,7 +94,7 @@ namespace crypto {
     static inline nlohmann::json serialize(const command_entry_t &entry) {
       nlohmann::json node;
       node["cmd"] = entry.cmd;
-      node["elevated"] = entry.elevated;
+      node[util::command_elevation_key] = entry.elevated;
       return node;
     }
   };

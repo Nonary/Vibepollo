@@ -1,4 +1,4 @@
-"""Compile actual macOS launch/resume gates against the current role enum."""
+"""Exercise macOS launch/resume gates and positional config selection."""
 from pathlib import Path
 import argparse,re,subprocess,tempfile
 parser=argparse.ArgumentParser();parser.add_argument('--compiler',default='clang++');args=parser.parse_args()
@@ -33,3 +33,31 @@ with tempfile.TemporaryDirectory(prefix='macos-launch-role-') as directory:
   subprocess.run([args.compiler,'-std=c++23','-Wall','-Wextra','-Werror','-fsanitize=address,undefined',str(source),'-o',str(binary)],check=True)
   subprocess.run([str(binary)],check=True)
   print(f'PASS: actual macOS gate {index}: game/monitor acquire display, Remote Input skips it')
+
+main = (root / 'src/main.cpp').read_text()
+assert main.index('config_argument_directory = std::filesystem::current_path(ec)') < main.index(
+    'std::filesystem::current_path(exec_dir, ec)')
+assert 'config::parse(argc, argv, config_argument_directory)' in main
+config = (root / 'src/config.cpp').read_text().split('  int parse(int argc,', 1)[1]
+selection = re.search(r'if \(pos == line_end\) \{\n(.*?)\n        \} else \{', config, re.S)[1]
+path_harness = r"""
+#include <cassert>
+#include <filesystem>
+#include <string>
+std::string select_path(const char *line, const std::filesystem::path &argument_directory) {
+  struct { std::string config_file; } sunshine;
+@SELECTION@
+  return sunshine.config_file;
+}
+int main() {
+  assert(select_path("./profile.conf", "/caller") == "/caller/./profile.conf");
+  assert(select_path("/custom/profile.conf", "/caller") == "/custom/profile.conf");
+  assert(select_path("./profile.conf", {}) == "./profile.conf");
+}
+""".replace('@SELECTION@', selection)
+with tempfile.TemporaryDirectory(prefix='macos-config-path-') as directory:
+    source = Path(directory) / 'config-path.cpp'
+    source.write_text(path_harness)
+    binary = source.with_suffix('')
+    subprocess.run([args.compiler, '-std=c++23', str(source), '-o', str(binary)], check=True)
+    subprocess.run([str(binary)], check=True)

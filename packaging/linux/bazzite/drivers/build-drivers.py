@@ -17,10 +17,7 @@ from pathlib import Path
 KERNEL = '7.2.11-ogc4.1.fc44.x86_64'
 IMAGE = 'localhost/vibepollo-bazzite-builder:f44-gcc14-v1'
 NAMES = ('vibeshine_drm.ko', 'vibeshine_ds5.ko')
-PINNED = {
-    'third-party/libvirtualdisplay': 'b2946d02a09bc453d9e6d287623390ca1dedf964',
-    'third-party/libvirtualgamepad': '7b000a2b060b4daeb0b5c6aa7b77ae1d81857e7a',
-}
+DRIVER_SUBMODULES = ('third-party/libvirtualdisplay', 'third-party/libvirtualgamepad')
 
 
 def run(*args, **kwargs):
@@ -30,6 +27,15 @@ def run(*args, **kwargs):
 
 def capture(*args):
     return subprocess.check_output(list(map(str, args)), text=True).strip()
+
+
+def verify_driver_submodules(source, source_revision):
+    for relative in DRIVER_SUBMODULES:
+        revision = capture('git', '-C', source, 'rev-parse', f'{source_revision}:{relative}')
+        repo = source / relative
+        if capture('git', '-C', repo, 'rev-parse', 'HEAD') != revision:
+            raise RuntimeError(f'Unexpected submodule: {relative}')
+        run('git', '-C', repo, 'diff', '--exit-code', 'HEAD', '--', 'linux')
 
 
 def digest(path):
@@ -211,11 +217,7 @@ def main():
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     source_revision = capture('git', '-C', source, 'rev-parse', 'HEAD')
     run('git', '-C', source, 'diff', '--exit-code', 'HEAD', '--', 'packaging/linux/bazzite/drivers')
-    for relative, revision in PINNED.items():
-        repo = source / relative
-        if capture('git', '-C', repo, 'rev-parse', 'HEAD') != revision:
-            raise RuntimeError(f'Unexpected submodule: {relative}')
-        run('git', '-C', repo, 'diff', '--exit-code', 'HEAD', '--', 'linux')
+    verify_driver_submodules(source, source_revision)
     if target_image:
         metadata = probe_image(target_image)
         KERNEL = metadata['kernel']

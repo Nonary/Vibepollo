@@ -24,6 +24,7 @@ import ClientSettingsEditor, {
 import DisplayTopologyEditor from '@/components/devices/DisplayTopologyEditor.vue';
 import { settingsDefaults } from '@/configs/settingsSchema';
 import { formatRelativeTime } from '@/utils/format';
+import { commandElevationKey } from '@/utils/v2Parity';
 
 const { locale, t } = useI18n();
 
@@ -36,8 +37,8 @@ interface PairedDevice {
   perm?: number | string;
   enable_legacy_ordering?: boolean;
   allow_client_commands?: boolean;
-  do?: Array<{ cmd?: string; elevated?: boolean }>;
-  undo?: Array<{ cmd?: string; elevated?: boolean }>;
+  do?: Array<{ cmd?: string; elevated?: boolean; 'linux-run-as-root'?: boolean }>;
+  undo?: Array<{ cmd?: string; elevated?: boolean; 'linux-run-as-root'?: boolean }>;
   last_seen?: number | string | null;
   hdr_profile?: string | null;
   display_mode?: string;
@@ -339,9 +340,11 @@ function normalizeCommands(value: unknown): ClientCommandEntry[] {
   if (!Array.isArray(value)) return [];
   return value.flatMap((entry) => {
     if (!entry || typeof entry !== 'object') return [];
-    const command = String((entry as Record<string, unknown>).cmd ?? '').trim();
+    const row = entry as Record<string, unknown>;
+    const command = String(row.cmd ?? '').trim();
     if (!command) return [];
-    return [{ command, elevated: Boolean((entry as Record<string, unknown>).elevated) }];
+    const key = commandElevationKey(platform.value);
+    return [{ command, elevated: key === 'elevated' ? Boolean(row.elevated) : row[key] === true }];
   });
 }
 
@@ -635,6 +638,7 @@ function updatePayload(device: PairedDevice, draft: ClientDeviceDraft): Record<s
     draft.displayOverrideEnabled && draft.displaySelection === 'physical'
       ? (draft.physicalOutputOverride?.trim() ?? '')
       : '';
+  const elevationKey = commandElevationKey(platform.value);
   const payload: Record<string, unknown> = {
     uuid: device.uuid,
     name: draft.name.trim(),
@@ -642,10 +646,10 @@ function updatePayload(device: PairedDevice, draft: ClientDeviceDraft): Record<s
     perm: draft.permissions & PERMISSION_ALL,
     enable_legacy_ordering: draft.enableLegacyOrdering,
     allow_client_commands: draft.allowClientCommands,
-    do: draft.doCommands.map((entry) => ({ cmd: entry.command.trim(), elevated: entry.elevated })),
+    do: draft.doCommands.map((entry) => ({ cmd: entry.command.trim(), [elevationKey]: entry.elevated })),
     undo: draft.undoCommands.map((entry) => ({
       cmd: entry.command.trim(),
-      elevated: entry.elevated,
+      [elevationKey]: entry.elevated,
     })),
     display_mode: draft.displayMode.trim(),
     output_name_override: outputName,

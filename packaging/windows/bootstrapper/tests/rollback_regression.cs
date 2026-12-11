@@ -168,6 +168,25 @@ internal static class RollbackRegression {
           Check(File.Exists(retained.MsiPath) == (code != Code), "restore retains source stash when downstream identity differs");
         }
       }
+      if (typeof(InstallerRunner).GetMethod("IsKnownVibepolloRollbackProduct", BindingFlags.Static | BindingFlags.NonPublic) != null) {
+        Reset(); Installed = RestoredProduct = null;
+        const string previousCode = "{019FC6A8-2C50-7295-848A-B2A5FCEBA3EB}";
+        RestoredTarget = Product(previousCode);
+        RestoredTarget.Kind = InstallerRunner.InstalledProductKind.Vibepollo;
+        var recovery = Path.Combine(Root, "full-source");
+        Directory.CreateDirectory(recovery);
+        var previousPath = Path.Combine(recovery, "previous_source.msi");
+        File.WriteAllBytes(previousPath, new byte[] { 17, 83, 73 });
+        var known = new InstallerRunner.StashedVibeshinePayload {
+          ProductCode = previousCode, MsiPath = previousPath,
+          RecoveryDirectory = recovery, InstallLocation = RestoredTarget.InstallLocation
+        };
+        var result = Recover(known);
+        Check(result.Message.Contains("automatically restored") && RestoreArguments[1] == previousPath,
+          "failed Vibepollo replacement reinstalls the staged full MSI");
+        Check(RestoreArguments.Contains("INSTALL_ROOT=\"" + known.InstallLocation + "\"") && !File.Exists(previousPath),
+          "exact restore uses the prior root and then removes the stash");
+      }
       Console.WriteLine(Checks + " production rollback checks passed (external inventory/MSI/process/security boundaries stubbed; no product installed).");
     } finally { Directory.Delete(Root, true); }
   }

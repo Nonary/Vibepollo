@@ -31,6 +31,24 @@ FUTURE = '7.2.12-ogc5.1.fc44.x86_64'
 
 
 class UpdatePolicy(unittest.TestCase):
+    def test_driver_checkout_must_match_the_committed_gitlinks(self):
+        source = Path('/checkout')
+        links = {
+            'third-party/libvirtualdisplay': 'b6874684d82925d0d76f487d8e4ba3ec71c9721a',
+            'third-party/libvirtualgamepad': '5a3e4d222dd0b87556d4c564eb58b450ab579fb0',
+        }
+        replies = {(source, 'source-commit:' + name): commit for name, commit in links.items()}
+        replies.update({(source / name, 'HEAD'): commit for name, commit in links.items()})
+        with patch.object(builder, 'capture', side_effect=lambda git, flag, repo, action, ref: replies[repo, ref]), \
+             patch.object(builder, 'run') as run:
+            builder.verify_driver_submodules(source, 'source-commit')
+            self.assertEqual(run.call_count, 2)
+            for relative in links:
+                run.assert_any_call('git', '-C', source / relative, 'diff', '--exit-code', 'HEAD', '--', 'linux')
+            replies[source / 'third-party/libvirtualgamepad', 'HEAD'] = 'different-commit'
+            with self.assertRaisesRegex(RuntimeError, 'Unexpected submodule: third-party/libvirtualgamepad'):
+                builder.verify_driver_submodules(source, 'source-commit')
+
     def test_moving_tags_wrong_variants_and_nonregistry_inputs_rejected(self):
         for image in ('ghcr.io/ublue-os/bazzite-nvidia-open:stable',
                       IMAGE.replace('nvidia-open', 'deck'), IMAGE + ';id',

@@ -510,6 +510,22 @@ namespace util {
     return default_value;
   }
 
+  // Linux profiles previously treated "elevated" commands as desktop commands.
+#ifdef __linux__
+  inline constexpr char command_elevation_key[] = "linux-run-as-root";
+#else
+  inline constexpr char command_elevation_key[] = "elevated";
+#endif
+
+  inline bool command_elevation_requested(const nlohmann::json &command) {
+#ifdef __linux__
+    const auto value = command.find(command_elevation_key);
+    return value != command.end() && *value == true;
+#else
+    return get_non_string_json_value<bool>(command, command_elevation_key, false);
+#endif
+  }
+
   template<class T>
   class hash {
   public:

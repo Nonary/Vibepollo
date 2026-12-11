@@ -19,7 +19,7 @@
       <RegistrySearch Id="SavedDisplayDriverSelection" Root="HKLM" Key="SOFTWARE\Nonary\Vibepollo\Installer\DriverSelections" Name="DisplayEnabled" Type="raw" Win64="yes"/>
     </Property>
     <Property Id="INSTALL_SUDOVDA" Value="1" Secure="yes"/>
-    <Property Id="INSTALL_VIRTUAL_DISPLAY_DRIVER" Secure="yes"/>
+    <Property Id="INSTALL_VIRTUAL_DISPLAY_DRIVER" Value="1" Secure="yes"/>
     <Property Id="INSTALL_VIRTUAL_GAMEPAD_DRIVER" Secure="yes"/>
     <!-- Private, build-time capability: independent of saved/caller selection. -->
     <Property Id="VhfGamepadDriverBundled" Value="$(var.VhfGamepadDriverBundled)"/>

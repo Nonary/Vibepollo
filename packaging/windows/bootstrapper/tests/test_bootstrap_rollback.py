@@ -33,10 +33,28 @@ def extract(source, pattern, description):
 def run(source_path=None):
     source = (source_path or HERE.parent / "VibeshineInstaller.cs").read_text(encoding="utf-8")
     namespace = "VibepolloInstaller" if "namespace VibepolloInstaller" in source else "VibeshineInstaller"
+    if namespace == "VibepolloInstaller":
+        # Extracted recovery runs below. Check that both entry points connect it
+        # to the full source returned by the actual competing-product dispatcher.
+        for phase in ("install", "cli"):
+            call = extract(source, r"UninstallCompetingProducts\(\s+\"" + phase
+                           + r"_remove_competing\".*?\);", phase + " competing removal")
+            if "out stashedPreviousPayload" not in call:
+                raise AssertionError(phase + " drops the competing-product rollback source")
+        dispatch = extract(source, r"^    private static InstallerResult UninstallCompetingProducts\(.*?^    \}",
+                           "competing removal dispatcher")
+        if not (dispatch.index("TryPreserveKnownMsiSourceBeforeReplacement(")
+                < dispatch.index("out stashedSource))") < dispatch.index("code = RunMsiexec(")):
+            raise AssertionError("competing removal must return the full stash before uninstall")
     methods = [extract(source, r"^    (?:private|public|internal) static [^\r\n]+\b" + name + r"\(.*?^    \}", name)
                for name in PRODUCTION_METHODS]
     types = [extract(source, r"^    internal (?:sealed class|enum) " + name + r"[^\r\n]*\{.*?^    \}", name)
              for name in ("InstalledProductInfo", "PayloadMsiInfo", "StashedVibeshinePayload", "InstalledProductKind")]
+    if namespace == "VibepolloInstaller":
+        methods.append(extract(source, r"^    private const string KnownVibepolloRollbackProductCode = [^\r\n]+",
+                               "known MSI product code"))
+        methods.append(extract(source, r"^    private static bool IsKnownVibepolloRollbackProduct\(.*?^    \}",
+                               "known MSI product identity check"))
     result = extract(source, r"^  internal sealed class InstallerResult \{.*?^  \}", "InstallerResult")
     operation = extract(source, r"^  internal enum InstallerOperation \{.*?^  \}", "InstallerOperation")
     boundaries = (HERE / "rollback_boundary_methods.cs.in").read_text(encoding="utf-8")

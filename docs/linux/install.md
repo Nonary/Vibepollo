@@ -177,7 +177,9 @@ required.
   the streaming user, so a script can hand work back to that account, for example with
   `runuser -u "$SUDO_USER" -- ...`.
 
-This applies to application launch, detached, preparation and global preparation commands.
+On Linux, **Run elevated** saves a separate command setting, `"linux-run-as-root": true`.
+Commands saved with the older `elevated` field run as the desktop user. Select **Run elevated**
+again for each command you intend to run as root.
 Anyone who can sign in to the Web UI can add a command that runs as root, so protect the
 Web UI credentials like an administrator password.
 

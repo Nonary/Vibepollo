@@ -6,7 +6,7 @@ import { useI18n } from 'vue-i18n';
 import { useRoute, useRouter } from 'vue-router';
 
 import { groupLibraryGames, providerLabels } from '@/utils/libraryGames';
-import { platformSupportsCommandElevation } from '@/utils/v2Parity';
+import { commandElevationKey, platformSupportsCommandElevation } from '@/utils/v2Parity';
 import {
   isRemoteMonitorApplication,
   preserveRemoteMonitorRouting,
@@ -618,6 +618,7 @@ const isWindowsHost = computed(() =>
 const isLinuxHost = computed(() =>
   asString(overrideMetadata.value.platform).toLocaleLowerCase().includes('linux'),
 );
+const elevationKey = computed(() => commandElevationKey(overrideMetadata.value.platform));
 const supportsCommandElevation = computed(() =>
   platformSupportsCommandElevation(overrideMetadata.value.platform),
 );
@@ -1248,6 +1249,7 @@ const editableKeys = new Set([
   'lutris-service',
   'lutris-service-id',
   'elevated',
+  'linux-run-as-root',
   'dualsense-haptics',
   'auto-detach',
   'wait-all',
@@ -1717,12 +1719,12 @@ function prepEntry(value: unknown): PrepEntry {
       ? (value as Record<string, unknown>)
       : {};
   const extras = Object.fromEntries(
-    Object.entries(source).filter(([key]) => !['do', 'undo', 'elevated'].includes(key)),
+    Object.entries(source).filter(([key]) => !['do', 'undo', 'elevated', 'linux-run-as-root'].includes(key)),
   );
   return {
     do: asString(source.do),
     undo: asString(source.undo),
-    elevated: asBoolean(source.elevated),
+    elevated: elevationKey.value === 'elevated' ? asBoolean(source.elevated) : source[elevationKey.value] === true,
     extras,
   };
 }
@@ -1791,7 +1793,7 @@ function hydrate(app: AppRecord): void {
     lutrisDirectory: asString(app['lutris-directory']),
     lutrisService: asString(app['lutris-service']),
     lutrisServiceId: asString(app['lutris-service-id']),
-    elevated: asBoolean(app.elevated),
+    elevated: elevationKey.value === 'elevated' ? asBoolean(app.elevated) : app[elevationKey.value] === true,
     dualsenseHaptics: asBoolean(app['dualsense-haptics']),
     autoDetach: hasExplicitAutoDetach ? asBoolean(app['auto-detach']) : true,
     waitAll: hasExplicitWaitAll ? asBoolean(app['wait-all']) : true,
@@ -1989,7 +1991,7 @@ function buildPayload(): AppRecord {
     cmd: commandWasArray.value
       ? form.cmd.split(/\r?\n/).filter((line) => line.length > 0)
       : form.cmd,
-    elevated: form.elevated,
+    [elevationKey.value]: form.elevated,
     'dualsense-haptics': form.dualsenseHaptics,
     'auto-detach': form.autoDetach,
     'wait-all': form.waitAll,
@@ -2006,7 +2008,7 @@ function buildPayload(): AppRecord {
         ...entry.extras,
         do: entry.do,
         undo: entry.undo,
-        elevated: entry.elevated,
+        [elevationKey.value]: entry.elevated,
       })),
     detached: form.detachedText
       .split(/\r?\n/)

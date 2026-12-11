@@ -1627,7 +1627,7 @@ namespace config {
     for (auto &[_, prep_cmd] : jsonTree.get_child("prep_cmd"s)) {
       auto do_cmd = prep_cmd.get_optional<std::string>("do"s);
       auto undo_cmd = prep_cmd.get_optional<std::string>("undo"s);
-      auto elevated = prep_cmd.get_optional<bool>("elevated"s);
+      auto elevated = prep_cmd.get_optional<bool>(util::command_elevation_key);
 
       input.emplace_back(do_cmd.value_or(""), undo_cmd.value_or(""), elevated.value_or(false));
     }
@@ -1653,7 +1653,7 @@ namespace config {
     for (auto &[_, prep_cmd] : jsonTree.get_child("server_cmd"s)) {
       auto cmd_name = prep_cmd.get_optional<std::string>("name"s);
       auto cmd_val = prep_cmd.get_optional<std::string>("cmd"s);
-      auto elevated = prep_cmd.get_optional<bool>("elevated"s);
+      auto elevated = prep_cmd.get_optional<bool>(util::command_elevation_key);
 
       input.emplace_back(cmd_name.value_or(""), cmd_val.value_or(""), elevated.value_or(false));
     }
@@ -2474,7 +2474,7 @@ namespace config {
 #endif
   }
 
-  int parse(int argc, char *argv[]) {
+  int parse(int argc, char *argv[], const std::filesystem::path &argument_directory) {
     std::unordered_map<std::string, std::string> cmd_vars;
 #ifdef _WIN32
     bool shortcut_launch = false;
@@ -2513,6 +2513,9 @@ namespace config {
         auto pos = std::find(line, line_end, '=');
         if (pos == line_end) {
           sunshine.config_file = line;
+          if (!argument_directory.empty() && *line != '\0') {
+            sunshine.config_file = (argument_directory / std::filesystem::path {line}).string();
+          }
         } else {
           TUPLE_EL(var, 1, parse_option(line, line_end));
           if (!var) {
