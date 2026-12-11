@@ -191,8 +191,8 @@ namespace platf {
         }
       }
 
-      const bool keep_vsync = request == nvcp_request::apply_cap && result.vsync_applied;
-      g_nvcp_started = continuing_cap || keep_vsync || (complete && result.settings_applied);
+      const bool keep_overrides = request == nvcp_request::apply_cap && result.settings_saved;
+      g_nvcp_started = continuing_cap || keep_overrides || (complete && result.settings_applied);
       if (!g_nvcp_started) {
         // Discard the DRS session and restore any partial changes before retrying.
         frame_limiter_nvcp::streaming_stop();

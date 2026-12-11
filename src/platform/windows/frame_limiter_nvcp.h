@@ -15,6 +15,7 @@ namespace platf::frame_limiter_nvcp {
     bool save_failed = false;
     bool vsync_applied = false;
     bool initialization_failed = false;
+    bool settings_saved = false;  // DRS committed changes to the profile.
   };
 
   enum class frame_limit_state {

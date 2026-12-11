@@ -1466,12 +1466,13 @@ namespace platf::frame_limiter_nvcp {
       .frame_limit_applied = apply_frame_limit && g_state.frame_limit_applied && saved,
       .settings_applied = saved || smooth_motion_already_enabled,
       .vsync_applied = g_state.vsync_applied && saved,
+      .settings_saved = saved,
     };
   }
 
   bool retry_frame_limit(int fps) {
     std::scoped_lock lock(g_mutex);
-    if (!g_state.vsync_applied || fps <= 0) {
+    if (!g_state.initialized || !g_state.session || !g_state.profile || fps <= 0) {
       return false;
     }
 
@@ -1492,6 +1493,16 @@ namespace platf::frame_limiter_nvcp {
     if (!stage_frame_limit(fps, true, original_frame_limit)) {
       return false;
     }
+
+    // Record the original cap before the staged value can reach the live profile.
+    auto recovery = streaming_snapshot();
+    recovery.frame_limit_applied = true;
+    recovery.frame_limit_value = original_frame_limit;
+    if (!write_overrides_file(recovery)) {
+      return false;
+    }
+    g_recovery_file_owned = true;
+
     status = NvAPI_DRS_SaveSettings(g_state.session);
     if (status != NVAPI_OK) {
       log_nvapi_error(status, "DRS_SaveSettings(frame limiter retry)");
@@ -1500,7 +1511,7 @@ namespace platf::frame_limiter_nvcp {
 
     g_state.frame_limit_applied = true;
     g_state.original_frame_limit = original_frame_limit;
-    save_streaming_snapshot();
+    log_streaming_readback();
     return true;
   }
 
