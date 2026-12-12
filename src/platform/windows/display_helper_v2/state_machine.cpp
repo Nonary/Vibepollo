@@ -457,7 +457,7 @@ namespace display_helper::v2 {
     transition(State::Recovery, trigger);
     active_mutation_worker_ = ActiveMutationWorker {
       .kind = MutationWorkerKind::Recovery,
-      .generation = recovery_.dispatch_recovery(delay, scheduler_.event_window()),
+      .generation = recovery_.dispatch_recovery(delay, scheduler_.window_id()),
     };
     const auto ticket = recovery_status_policy_.ticket();
     if (ticket != 0) {

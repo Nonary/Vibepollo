@@ -173,16 +173,16 @@ namespace display_helper::v2 {
 
   bool TopologyTransition::recover_and_settle(
     const CancellationToken &token,
-    std::optional<std::chrono::steady_clock::time_point> event_window) {
+    std::optional<std::uint64_t> restore_window_id) {
     if (token.is_cancelled()) {
       return false;
     }
-    // A reopened window gets one opportunity even if its worker reaches this
-    // stage after the window expires. Later attempts share the same cooldown.
-    const bool first_recovery_in_event_window = event_window && event_window != last_stack_recovery_event_window_;
-    if (first_recovery_in_event_window || stack_recovery_allowed()) {
-      if (event_window) {
-        last_stack_recovery_event_window_ = event_window;
+    // Each restore window gets one recovery opportunity, even if the worker
+    // reaches this stage after the window expires. Retries use the cooldown.
+    const bool first_recovery_in_window = restore_window_id && restore_window_id != last_stack_recovery_window_id_;
+    if (first_recovery_in_window || stack_recovery_allowed()) {
+      if (restore_window_id) {
+        last_stack_recovery_window_id_ = restore_window_id;
       }
       last_stack_recovery_ = clock_.now();
       ++unproductive_stack_recoveries_;
@@ -197,7 +197,7 @@ namespace display_helper::v2 {
     const ActiveTopology &topology,
     const CancellationToken &token,
     const MutationBoundary &mutation_boundary,
-    std::optional<std::chrono::steady_clock::time_point> event_window) {
+    std::optional<std::uint64_t> restore_window_id) {
     TopologyTransitionOutcome outcome;
     if (token.is_cancelled()) {
       outcome.status = ApplyStatus::Fatal;
@@ -269,7 +269,7 @@ namespace display_helper::v2 {
       }
 
       BOOST_LOG(warning) << "Display helper v2: topology did not become ready on attempt #" << attempt << ".";
-      if (attempt < kMaxTopologyAttempts && !recover_and_settle(token, event_window)) {
+      if (attempt < kMaxTopologyAttempts && !recover_and_settle(token, restore_window_id)) {
         outcome.status = token.is_cancelled() ? ApplyStatus::Fatal : ApplyStatus::Retryable;
         return outcome;
       }
@@ -901,7 +901,7 @@ namespace display_helper::v2 {
     const codec::ParsedSnapshot &loaded,
     const char *label,
     const CancellationToken &token,
-    std::optional<std::chrono::steady_clock::time_point> event_window) {
+    std::optional<std::uint64_t> restore_window_id) {
     const auto &base = loaded.snapshot;
     const auto &layouts = loaded.layout_rotations;
     const bool require_layout_match = loaded.has_layout_data;
@@ -924,7 +924,7 @@ namespace display_helper::v2 {
         base.m_topology,
         token,
         {},
-        event_window);
+        restore_window_id);
       if (topology_outcome.status != ApplyStatus::Ok) {
         BOOST_LOG(warning) << "Restore (" << label << "): topology activation stage failed with status="
                            << static_cast<int>(topology_outcome.status);
@@ -1211,7 +1211,7 @@ namespace display_helper::v2 {
 
   RecoveryOutcome RecoveryOperation::run(
     const CancellationToken &token,
-    std::optional<std::chrono::steady_clock::time_point> event_window) {
+    std::optional<std::uint64_t> restore_window_id) {
     RecoveryOutcome outcome;
     if (token.is_cancelled()) {
       return outcome;
@@ -1246,7 +1246,7 @@ namespace display_helper::v2 {
         golden_health_.note_issue("invalid_topology");
         return false;
       }
-      if (apply_and_confirm(*golden, "golden", token, event_window)) {
+      if (apply_and_confirm(*golden, "golden", token, restore_window_id)) {
         if (token.is_cancelled()) {
           return false;
         }
@@ -1293,7 +1293,7 @@ namespace display_helper::v2 {
       }
       // Confirm the live desktop through the normal stable-read/quiet-period
       // gate. If it drifts, retry without applying a captured live topology.
-      if (preserve_live ? confirm_matches(*loaded, label, token) : apply_and_confirm(*loaded, label, token, event_window)) {
+      if (preserve_live ? confirm_matches(*loaded, label, token) : apply_and_confirm(*loaded, label, token, restore_window_id)) {
         if (token.is_cancelled()) {
           return false;
         }

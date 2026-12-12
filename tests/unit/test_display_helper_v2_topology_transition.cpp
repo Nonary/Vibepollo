@@ -21,6 +21,7 @@ namespace {
   using display_helper::v2::CancellationSource;
   using display_helper::v2::IDisplaySettings;
   using display_helper::v2::IClock;
+  using display_helper::v2::RestoreScheduler;
   using display_helper::v2::TopologyTransition;
 
   class FakeClock final : public IClock {
@@ -34,7 +35,7 @@ namespace {
     }
 
   private:
-    std::chrono::steady_clock::time_point now_ {std::chrono::steady_clock::now()};
+    std::chrono::steady_clock::time_point now_ {};
   };
 
   display_device::EnumeratedDevice make_active_device(const std::string &device_id) {
@@ -180,6 +181,40 @@ TEST(DisplayHelperV2TopologyTransition, RepeatedFailedRestoresBackOffDisplayStac
   EXPECT_EQ(display.recover_calls, 3);
 }
 
+TEST(DisplayHelperV2TopologyTransition, FreshPrimaryRestoreAllowsOneStackRecoveryDuringCooldown) {
+  FakeClock clock;
+  FakeDisplaySettings display;
+  display.current_topology = display.topology_after_apply = {{"PHYSICAL"}};
+  TopologyTransition transition(display, clock);
+  CancellationSource cancellation;
+  RestoreScheduler scheduler;
+
+  // Three unproductive recoveries leave a cooldown longer than the next
+  // primary restore window.
+  for (const auto delay : {std::chrono::seconds(0), std::chrono::seconds(60), std::chrono::seconds(120)}) {
+    clock.sleep_for(delay);
+    ASSERT_EQ(transition.run({{"OLD"}}, cancellation.token()).status, ApplyStatus::Retryable);
+  }
+  ASSERT_EQ(display.recover_calls, 3);
+
+  scheduler.arm_primary(clock.now());
+  const auto try_restore = [&](const ActiveTopology &requested) {
+    return transition.run(requested, cancellation.token(), {}, scheduler.window_id()).status;
+  };
+
+  EXPECT_EQ(try_restore({{"NEW"}}), ApplyStatus::Retryable);
+  ASSERT_EQ(display.recover_calls, 4);
+  EXPECT_EQ(try_restore({{"FALLBACK"}}), ApplyStatus::Retryable);
+  EXPECT_EQ(display.recover_calls, 4);
+
+  // The new window grants one exception and preserves the accumulated cooldown.
+  scheduler.on_attempt_failed(clock.now());
+  clock.sleep_for(std::chrono::seconds(61));
+  ASSERT_TRUE(scheduler.should_attempt(clock.now()));
+  EXPECT_EQ(try_restore({{"NEW"}}), ApplyStatus::Retryable);
+  EXPECT_EQ(display.recover_calls, 4);
+}
+
 TEST(DisplayHelperV2TopologyTransition, ReopenedEventWindowAllowsOneStackRecoveryDuringCooldown) {
   FakeClock clock;
   FakeDisplaySettings display;
@@ -187,6 +222,8 @@ TEST(DisplayHelperV2TopologyTransition, ReopenedEventWindowAllowsOneStackRecover
   TopologyTransition transition(display, clock);
   CancellationSource cancellation;
   const ActiveTopology requested {{"RESTORED"}};
+  RestoreScheduler scheduler;
+  scheduler.arm_primary(clock.now());
 
   ASSERT_EQ(transition.run(requested, cancellation.token()).status, ApplyStatus::Retryable);
   ASSERT_EQ(display.recover_calls, 1);
@@ -194,19 +231,26 @@ TEST(DisplayHelperV2TopologyTransition, ReopenedEventWindowAllowsOneStackRecover
   ASSERT_EQ(transition.run(requested, cancellation.token()).status, ApplyStatus::Retryable);
   ASSERT_EQ(display.recover_calls, 2);
 
-  const auto event_window = clock.now() + std::chrono::seconds(30);
+  clock.sleep_for(std::chrono::seconds(40));
+  ASSERT_FALSE(scheduler.window_active(clock.now()));
+  scheduler.on_display_event(clock.now());
+  const auto event_window_id = scheduler.window_id();
+  ASSERT_TRUE(event_window_id);
+  EXPECT_TRUE(scheduler.window_active(clock.now() + std::chrono::seconds(30)));
+  EXPECT_FALSE(scheduler.window_active(clock.now() + std::chrono::milliseconds(30001)));
+
   clock.sleep_for(std::chrono::seconds(29));
-  EXPECT_EQ(transition.run(requested, cancellation.token(), {}, event_window).status, ApplyStatus::Retryable);
-  EXPECT_GT(clock.now(), event_window);
+  EXPECT_EQ(transition.run(requested, cancellation.token(), {}, event_window_id).status, ApplyStatus::Retryable);
+  EXPECT_FALSE(scheduler.window_active(clock.now()));
   EXPECT_EQ(display.recover_calls, 3);
 
   // Another snapshot in the same worker and an ordinary retry share the cooldown.
-  EXPECT_EQ(transition.run(requested, cancellation.token(), {}, event_window).status, ApplyStatus::Retryable);
+  EXPECT_EQ(transition.run(requested, cancellation.token(), {}, event_window_id).status, ApplyStatus::Retryable);
   EXPECT_EQ(transition.run(requested, cancellation.token()).status, ApplyStatus::Retryable);
   EXPECT_EQ(display.recover_calls, 3);
 
-  const auto next_event_window = clock.now() + std::chrono::seconds(30);
-  EXPECT_EQ(transition.run(requested, cancellation.token(), {}, next_event_window).status, ApplyStatus::Retryable);
+  scheduler.on_display_event(clock.now());
+  EXPECT_EQ(transition.run(requested, cancellation.token(), {}, scheduler.window_id()).status, ApplyStatus::Retryable);
   EXPECT_EQ(display.recover_calls, 4);
 }
 

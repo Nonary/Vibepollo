@@ -241,14 +241,14 @@ namespace display_helper::v2 {
   void AsyncDispatcher::dispatch_recovery(
     const CancellationToken &token,
     std::chrono::milliseconds delay,
-    std::optional<std::chrono::steady_clock::time_point> event_window,
+    std::optional<std::uint64_t> restore_window_id,
     std::function<void(const RecoveryOutcome &)> completion) {
     const auto report_failure = completion;
     enqueue_operation([
       this,
       token,
       delay,
-      event_window,
+      restore_window_id,
       completion = std::move(completion)
     ]() mutable {
       // Sleep in slices so a DISARM/APPLY during the revert grace window can
@@ -265,7 +265,7 @@ namespace display_helper::v2 {
         remaining -= slice;
       }
 
-      completion(recovery_operation_.run(token, event_window));
+      completion(recovery_operation_.run(token, restore_window_id));
     }, [completion = report_failure] { completion(RecoveryOutcome {}); });
   }
 
