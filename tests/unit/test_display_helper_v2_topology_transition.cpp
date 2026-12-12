@@ -46,7 +46,7 @@ namespace {
 
   class FakeDisplaySettings final : public IDisplaySettings {
   public:
-    ApplyStatus apply(const display_device::SingleDisplayConfiguration &) override {
+    ApplyStatus apply(const display_device::SingleDisplayConfiguration &, const std::function<bool()> &) override {
       return ApplyStatus::Ok;
     }
 

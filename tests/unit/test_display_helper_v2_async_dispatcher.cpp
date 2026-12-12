@@ -51,7 +51,7 @@ namespace {
       devices.push_back(std::move(device));
     }
 
-    display_helper::v2::ApplyStatus apply(const display_device::SingleDisplayConfiguration &) override {
+    display_helper::v2::ApplyStatus apply(const display_device::SingleDisplayConfiguration &, const std::function<bool()> &) override {
       apply_calls += 1;
       return apply_status;
     }

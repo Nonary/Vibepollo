@@ -164,7 +164,7 @@ namespace display_helper::v2 {
     BOOST_LOG(warning) << "Display helper v2: display configuration API is still not accessible.";
   }
 
-  ApplyStatus WinDisplaySettings::apply(const SingleDisplayConfiguration &config) {
+  ApplyStatus WinDisplaySettings::apply(const SingleDisplayConfiguration &config, const std::function<bool()> &cancelled) {
     auto borrow_mutation = display_helper::borrow::native_mutation_scope_t::enter(
       display_helper::borrow::helper_process().load(std::memory_order_acquire));
     if (!borrow_mutation) return ApplyStatus::HelperUnavailable;
@@ -172,8 +172,11 @@ namespace display_helper::v2 {
       return ApplyStatus::HelperUnavailable;
     }
 
-    wait_for_display_api_access();
+    wait_for_display_api_access(cancelled);
     std::lock_guard lock(settings_mutex_);
+    if (cancelled && cancelled()) {
+      return ApplyStatus::Fatal;
+    }
     display_device::DisplayRecoveryBehaviorGuard recovery_guard(display_device::DisplayRecoveryBehavior::Skip);
     try {
       display_helper::clone_group::detach_before_apply(*display_device_, *win_api_, config.m_device_id);

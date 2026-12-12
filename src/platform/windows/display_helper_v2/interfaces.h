@@ -20,7 +20,8 @@ namespace display_helper::v2 {
     /// Apply one complete SettingsManager transaction. Ordinary APPLY callers
     /// may set their supplied base topology once immediately before this call;
     /// the backend must still receive the original device-preparation request.
-    virtual ApplyStatus apply(const SingleDisplayConfiguration &config) = 0;
+    /// Observe cancellation during access waits and before starting mutations.
+    virtual ApplyStatus apply(const SingleDisplayConfiguration &config, const std::function<bool()> &cancelled) = 0;
     /// Reactivate one verified virtual target in place, without replaying the
     /// session topology or resetting restore state. Other backends may decline.
     virtual ApplyStatus reactivate_virtual_target(

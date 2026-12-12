@@ -22,7 +22,7 @@
 namespace display_helper::v2 {
   class WinDisplaySettings final : public IDisplaySettings {
   public:
-    ApplyStatus apply(const SingleDisplayConfiguration &config) override;
+    ApplyStatus apply(const SingleDisplayConfiguration &config, const std::function<bool()> &cancelled) override;
     ApplyStatus reactivate_virtual_target(
       const SingleDisplayConfiguration &config,
       const std::function<bool()> &cancelled
@@ -77,7 +77,7 @@ namespace display_helper::v2 {
     };
 
     bool ensure_initialized() const;
-    void wait_for_display_api_access(const std::function<bool()> &cancelled = {}) const;
+    void wait_for_display_api_access(const std::function<bool()> &cancelled) const;
     static constexpr std::chrono::milliseconds kDisplayApiAccessWait {3000};
     ApplyStatus validate_topology_with_os(const ActiveTopology &topology) const;
 

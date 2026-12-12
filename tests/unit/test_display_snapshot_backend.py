@@ -31,6 +31,7 @@ def program(root):
     access_wait = access_wait.replace("std::chrono::steady_clock::now()", "display_device_->now")
     access_wait = access_wait.replace("std::this_thread::sleep_for", "display_device_->sleep_for")
     adapters = access_wait + "\n" + "\n".join(function(v2, signature) for signature in [
+        "ApplyStatus WinDisplaySettings::apply(const SingleDisplayConfiguration &config",
         "ApplyStatus WinDisplaySettings::apply_topology(const ActiveTopology &topology,",
         "bool WinDisplaySettings::apply_snapshot_settings(const Snapshot &snapshot,",
         "bool WinDisplaySettings::apply_snapshot_hdr_states(const Snapshot &snapshot)",
@@ -46,6 +47,7 @@ def program(root):
 #include <iostream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -80,6 +82,7 @@ namespace display_device {
     std::map<std::string, int> m_origins {{"A", 0}, {"B", 1920}};
   };
 }
+struct SingleDisplayConfiguration { std::string m_device_id; };
 using Snapshot = display_device::DisplaySettingsSnapshot;
 using HdrMap = decltype(Snapshot::m_hdr_states);
 using Topology = decltype(Snapshot::m_topology);
@@ -128,12 +131,51 @@ struct Device {
   }
   bool rotate() { hdr.clear(); return call("rotation"); }
 };
+namespace boost {
+  bool iequals(const std::string &a, const std::string &b) { return a == b; }
+}
+namespace display_device {
+  enum class QueryType { Active };
+  namespace win_utils {
+    std::optional<std::size_t> getSourceIndex(const auto &, const auto &) { return std::nullopt; }
+  }
+}
+struct WinApi {
+  struct Path {
+    struct { int refreshRate; } targetInfo;
+  };
+  struct Mode { int sourceMode; };
+  struct DisplayConfig {
+    std::vector<Path> m_paths;
+    std::vector<Mode> m_modes;
+  };
+
+  std::optional<DisplayConfig> queryDisplayConfig(display_device::QueryType) { return std::nullopt; }
+  std::string getDeviceId(const Path &) { return {}; }
+};
+namespace display_helper::clone_group {
+  void detach_before_apply(Device &device, WinApi &, const std::string &) { device.call("detach"); }
+}
+struct SettingsManager {
+  std::shared_ptr<Device> device;
+
+  ApplyStatus applySettings(const SingleDisplayConfiguration &) {
+    return device->call("settings") ? ApplyStatus::Ok : ApplyStatus::VerificationFailed;
+  }
+};
 struct WinDisplaySettings {
   std::shared_ptr<Device> display_device_ = std::make_shared<Device>();
   bool initialized = true;
+  std::shared_ptr<WinApi> win_api_ = std::make_shared<WinApi>();
+  std::unique_ptr<SettingsManager> settings_manager_ = std::make_unique<SettingsManager>(SettingsManager {display_device_});
+  std::mutex settings_mutex_ {};
+  std::map<std::string, int> verified_sources_ {}, verified_refreshes_ {};
+  std::map<std::string, bool> verified_hdr_states_ {};
   bool ensure_initialized() { return initialized; }
+  ApplyStatus map_apply_result(ApplyStatus status) { return status; }
   static constexpr auto kDisplayApiAccessWait = 3000ms;
   void wait_for_display_api_access(const std::function<bool()> &) const;
+  ApplyStatus apply(const SingleDisplayConfiguration &, const std::function<bool()> &);
   ApplyStatus apply_topology(const ActiveTopology &, const std::function<bool()> & = {});
   bool apply_layout_rotations(const layout_rotation_map_t &) { return display_device_->rotate(); }
   bool apply_snapshot_settings(const Snapshot &, const std::function<bool()> & = {});
@@ -233,6 +275,33 @@ int main() {
     assert(adapter.apply_topology(Snapshot {}.m_topology) == ApplyStatus::VerificationFailed);
     assert(device.now == std::chrono::steady_clock::time_point {} + 3000ms);
     assert(device.calls == std::vector<std::string> {"topology"});
+    ++cases;
+  }
+  for (const bool cancel_on_access : {false, true}) {
+    WinDisplaySettings adapter;
+    auto &device = *adapter.display_device_;
+    bool cancelled = false;
+    int access_probes = 0;
+    device.api_access = [&] {
+      if (++access_probes == 1) return false;
+      cancelled = cancel_on_access;
+      return true;
+    };
+    const auto status = adapter.apply(SingleDisplayConfiguration {}, [&] { return cancelled; });
+    const auto expected_calls = cancel_on_access ? std::vector<std::string> {} : std::vector<std::string> {"detach", "settings"};
+    assert(status == (cancel_on_access ? ApplyStatus::Fatal : ApplyStatus::Ok));
+    assert(device.calls == expected_calls);
+    assert(access_probes == 2);
+    ++cases;
+  }
+  {
+    WinDisplaySettings adapter;
+    auto &device = *adapter.display_device_;
+    device.api_access = [] { return false; };
+    const auto deadline = device.now + 100ms;
+    assert(adapter.apply(SingleDisplayConfiguration {}, [&] { return device.now >= deadline; }) == ApplyStatus::Fatal);
+    assert(device.now == deadline);
+    assert(device.calls.empty());
     ++cases;
   }
   std::cout << cases << " recording-controller adapter cases passed\n";

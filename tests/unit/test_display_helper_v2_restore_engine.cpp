@@ -438,7 +438,7 @@ namespace {
   public:
     using ApplyStatus = display_helper::v2::ApplyStatus;
 
-    ApplyStatus apply(const display_device::SingleDisplayConfiguration &) override {
+    ApplyStatus apply(const display_device::SingleDisplayConfiguration &, const std::function<bool()> &) override {
       return ApplyStatus::Ok;
     }
 

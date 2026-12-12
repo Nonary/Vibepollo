@@ -219,7 +219,7 @@ namespace {
 
   class FakeDisplaySettings final : public display_helper::v2::IDisplaySettings {
   public:
-    display_helper::v2::ApplyStatus apply(const display_device::SingleDisplayConfiguration &) override {
+    display_helper::v2::ApplyStatus apply(const display_device::SingleDisplayConfiguration &, const std::function<bool()> &) override {
       return apply_status;
     }
 

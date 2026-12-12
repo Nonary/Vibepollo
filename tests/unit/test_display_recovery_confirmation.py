@@ -73,7 +73,7 @@ public:
     if (throw_capture) throw std::runtime_error("capture unavailable");
     return current;
   }
-  ApplyStatus apply(const SingleDisplayConfiguration &) override { return ApplyStatus::Fatal; }
+  ApplyStatus apply(const SingleDisplayConfiguration &, const std::function<bool()> &) override { return ApplyStatus::Fatal; }
   ApplyStatus apply_topology(const ActiveTopology &, const std::function<bool()> &) override { return ApplyStatus::Fatal; }
   EnumeratedDeviceList enumerate(display_device::DeviceEnumerationDetail) override { return {}; }
   ActiveTopology capture_topology() override { return current.m_topology; }
