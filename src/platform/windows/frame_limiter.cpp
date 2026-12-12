@@ -111,7 +111,7 @@ namespace platf {
       return g_rtss_limit_unconfirmed || g_deferred_nvcp == nvcp_request::suppress_cap;
     }
 
-    frame_limiter_nvcp::start_result start_nvcp(nvcp_request request, bool force_vsync_off) {
+    frame_limiter_nvcp::start_result start_nvcp(nvcp_request request, bool force_vsync_off, bool retry_smooth_motion = false) {
       const bool apply_cap = request == nvcp_request::apply_cap;
       if (apply_cap) {
         log_nvcp_fractional_rounding(g_last_effective_limit);
@@ -122,7 +122,8 @@ namespace platf {
         request == nvcp_request::suppress_cap,
         force_vsync_off,
         false,
-        g_nvcp_apply_smooth_motion
+        g_nvcp_apply_smooth_motion,
+        retry_smooth_motion
       );
       if (g_nvcp_apply_smooth_motion && !result.recovery_pending && !result.settings_applied) {
         BOOST_LOG(warning) << "Requested NVIDIA Smooth Motion but NVIDIA Control Panel overrides failed";
@@ -170,9 +171,10 @@ namespace platf {
       if (continuing_cap) {
         result.frame_limit_applied = frame_limiter_nvcp::retry_frame_limit(g_last_effective_limit.nvcp_fps);
       } else {
-        result = start_nvcp(request, g_nvcp_force_vsync_off);
+        const bool smooth_motion_only = request == nvcp_request::overrides && !g_nvcp_force_vsync_off && g_nvcp_apply_smooth_motion;
+        result = start_nvcp(request, g_nvcp_force_vsync_off, smooth_motion_only);
       }
-      if (result.recovery_pending || result.initialization_failed) {
+      if (result.recovery_pending || result.initialization_failed || result.smooth_motion_retry_needed) {
         return available;
       }
 

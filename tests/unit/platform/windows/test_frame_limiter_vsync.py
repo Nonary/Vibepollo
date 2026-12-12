@@ -187,6 +187,8 @@ namespace {
  bool nvcp_init_success = true;
  bool nvcp_vsync_success = true;
  bool nvcp_vsync_off = false;
+ bool nvcp_smooth_motion_supported = true;
+ bool nvcp_smooth_motion_success = true;
  bool nvcp_smooth_motion_enabled = false;
  bool nvcp_restore_smooth_motion = false;
  int nvcp_cap_retries = 0;
@@ -229,13 +231,17 @@ namespace platf {
    }
    return nvcp_available;
   }
-  start_result streaming_start(int fps, bool limit, bool disable_limit, bool vsync, bool, bool smooth_motion) {
+  start_result streaming_start(int fps, bool limit, bool disable_limit, bool vsync, bool, bool smooth_motion, bool retry_smooth_motion) {
    calls.push_back({fps, limit, disable_limit, vsync, smooth_motion});
    if (nvcp_recovery_pending) {
     return {.recovery_pending = true};
    }
    if (!nvcp_init_success) {
     return {.initialization_failed = true};
+   }
+   const bool want_smooth_motion = smooth_motion && nvcp_smooth_motion_supported;
+   if (want_smooth_motion && retry_smooth_motion && !nvcp_smooth_motion_success) {
+    return {.smooth_motion_retry_needed = true};
    }
    const bool suppress_cap = disable_limit && !nvcp_frame_limit_disabled && nvcp_cap_success;
    if (suppress_cap && nvcp_save_success) {
@@ -246,8 +252,8 @@ namespace platf {
    if (set_vsync && nvcp_save_success) {
     nvcp_vsync_off = true;
    }
-   const bool smooth_motion_already_enabled = smooth_motion && nvcp_smooth_motion_enabled;
-   const bool set_smooth_motion = smooth_motion && !smooth_motion_already_enabled;
+   const bool smooth_motion_already_enabled = want_smooth_motion && nvcp_smooth_motion_enabled;
+   const bool set_smooth_motion = want_smooth_motion && nvcp_smooth_motion_success && !smooth_motion_already_enabled;
    if (set_smooth_motion && nvcp_save_success) {
     nvcp_smooth_motion_enabled = true;
     nvcp_restore_smooth_motion = true;
@@ -914,7 +920,7 @@ int main() {
  frame_limiter_streaming_stop(owner);
  assert(stops == previous_vsync_stops + 1);
 
- // Smooth Motion alone must survive a failed startup after a successful probe.
+ // A deferred Smooth Motion-only request retries both initialization and setting failures.
  config::frame_limiter.disable_vsync = false;
  policy.smooth_motion = true;
  calls.clear();
@@ -926,9 +932,28 @@ int main() {
  retry_pool::run_retry();
  assert(calls.size() == 2 && retry_pool::pending_retry);
  nvcp_init_success = true;
+ nvcp_smooth_motion_success = false;
  retry_pool::run_retry();
- assert(calls.size() == 3 && calls.back().smooth_motion && !retry_pool::pending_retry);
+ assert(calls.size() == 3 && calls.back().smooth_motion && retry_pool::pending_retry);
+ assert(!nvcp_smooth_motion_enabled);
+ nvcp_smooth_motion_success = true;
+ retry_pool::run_retry();
+ assert(calls.size() == 4 && calls.back().smooth_motion && !retry_pool::pending_retry);
+ assert(nvcp_smooth_motion_enabled);
  frame_limiter_streaming_stop(owner);
+ assert(!nvcp_smooth_motion_enabled);
+
+ // An unsupported driver resolves the request without scheduling another retry.
+ calls.clear();
+ nvcp_recovery_pending = true;
+ nvcp_smooth_motion_supported = false;
+ frame_limiter_streaming_start(owner, policy);
+ nvcp_recovery_pending = false;
+ retry_pool::run_retry();
+ assert(calls.size() == 2 && calls.back().smooth_motion && !retry_pool::pending_retry);
+ assert(!nvcp_smooth_motion_enabled);
+ frame_limiter_streaming_stop(owner);
+ nvcp_smooth_motion_supported = true;
 
  config::frame_limiter.disable_vsync = true;
  // Explicit NVIDIA selection keeps its cap request through unavailable DRS

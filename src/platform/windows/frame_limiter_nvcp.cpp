@@ -1213,7 +1213,7 @@ namespace platf::frame_limiter_nvcp {
     return status == NVAPI_OK;
   }
 
-  start_result streaming_start(int fps, bool apply_frame_limit, bool force_frame_limit_off, bool force_vsync_off, bool force_low_latency_off, bool apply_smooth_motion) {
+  start_result streaming_start(int fps, bool apply_frame_limit, bool force_frame_limit_off, bool force_vsync_off, bool force_low_latency_off, bool apply_smooth_motion, bool retry_smooth_motion) {
     std::scoped_lock lock(g_mutex);
     const bool recovery_clear = maybe_restore_from_overrides_file();
 
@@ -1387,6 +1387,7 @@ namespace platf::frame_limiter_nvcp {
           BOOST_LOG(info) << "NVIDIA Smooth Motion already enabled globally";
         }
 
+        bool ull_ready = false;
         if (mask_status == NVAPI_OK) {
           const bool mask_matches = effective_mask_value == SMOOTH_MOTION_API_MASK_VALUE;
           if (!mask_matches) {
@@ -1397,9 +1398,9 @@ namespace platf::frame_limiter_nvcp {
             mask_setting.settingLocation = NVDRS_CURRENT_PROFILE_LOCATION;
             mask_setting.u32CurrentValue = SMOOTH_MOTION_API_MASK_VALUE;
 
-            NvAPI_Status set_mask_status = drs_set_setting(g_state.session, g_state.profile, &mask_setting);
-            if (set_mask_status != NVAPI_OK) {
-              log_nvapi_error(set_mask_status, "DRS_SetSetting(SMOOTH_MOTION_MASK)");
+            mask_status = drs_set_setting(g_state.session, g_state.profile, &mask_setting);
+            if (mask_status != NVAPI_OK) {
+              log_nvapi_error(mask_status, "DRS_SetSetting(SMOOTH_MOTION_MASK)");
             } else {
               g_state.smooth_motion_mask_applied = true;
               dirty = true;
@@ -1428,9 +1429,9 @@ namespace platf::frame_limiter_nvcp {
               setting.settingLocation = NVDRS_CURRENT_PROFILE_LOCATION;
               setting.u32CurrentValue = ULTRA_LOW_LATENCY_CPL_STATE_ULTRA;
 
-              NvAPI_Status set_status = drs_set_setting(g_state.session, g_state.profile, &setting);
-              if (set_status != NVAPI_OK) {
-                log_nvapi_error(set_status, "DRS_SetSetting(ULL_CPL_STATE)");
+              ull_cpl_status = drs_set_setting(g_state.session, g_state.profile, &setting);
+              if (ull_cpl_status != NVAPI_OK) {
+                log_nvapi_error(ull_cpl_status, "DRS_SetSetting(ULL_CPL_STATE)");
               } else {
                 g_state.ull_cpl_applied = true;
                 dirty = true;
@@ -1459,9 +1460,9 @@ namespace platf::frame_limiter_nvcp {
               setting.settingLocation = NVDRS_CURRENT_PROFILE_LOCATION;
               setting.u32CurrentValue = ULTRA_LOW_LATENCY_ENABLED_ON;
 
-              NvAPI_Status set_status = drs_set_setting(g_state.session, g_state.profile, &setting);
-              if (set_status != NVAPI_OK) {
-                log_nvapi_error(set_status, "DRS_SetSetting(ULL_ENABLED)");
+              ull_enabled_status = drs_set_setting(g_state.session, g_state.profile, &setting);
+              if (ull_enabled_status != NVAPI_OK) {
+                log_nvapi_error(ull_enabled_status, "DRS_SetSetting(ULL_ENABLED)");
               } else {
                 g_state.ull_enabled_applied = true;
                 dirty = true;
@@ -1469,6 +1470,12 @@ namespace platf::frame_limiter_nvcp {
               }
             }
           }
+          ull_ready = ull_cpl_status == NVAPI_OK && ull_enabled_status == NVAPI_OK;
+        }
+        if (retry_smooth_motion && (status != NVAPI_OK || mask_status != NVAPI_OK || !ull_ready)) {
+          // Discard partial changes so the next attempt reads the original profile.
+          cleanup();
+          return {.smooth_motion_retry_needed = true};
         }
       }
     }

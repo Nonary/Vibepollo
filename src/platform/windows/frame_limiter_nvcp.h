@@ -16,6 +16,7 @@ namespace platf::frame_limiter_nvcp {
     bool vsync_applied = false;
     bool initialization_failed = false;
     bool settings_saved = false;  // DRS committed changes to the profile.
+    bool smooth_motion_retry_needed = false;
   };
 
   enum class frame_limit_state {
@@ -27,7 +28,8 @@ namespace platf::frame_limiter_nvcp {
   // Report the driver cap state only when recovery is clear and DRS can read it.
   // Report pending recovery even if DRS is unavailable.
   bool is_available(frame_limit_state *frame_limit = nullptr, bool *recovery_pending = nullptr);
-  start_result streaming_start(int fps, bool apply_frame_limit, bool force_frame_limit_off, bool force_vsync_off, bool force_low_latency_off, bool apply_smooth_motion);
+  // For a deferred Smooth Motion-only request, discard incomplete changes and signal a retry.
+  start_result streaming_start(int fps, bool apply_frame_limit, bool force_frame_limit_off, bool force_vsync_off, bool force_low_latency_off, bool apply_smooth_motion, bool retry_smooth_motion = false);
   // Apply a deferred cap while preserving overrides already saved for this stream.
   bool retry_frame_limit(int fps);
   void streaming_stop();
