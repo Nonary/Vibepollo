@@ -242,10 +242,39 @@ def admission(preflight=False):
   g_last_revert_ticket_id = g_last_revert_connection_generation = 1;
   restore_settles_at = fake_now + 6s;
   advance(5100);
-  const auto settle_deadline = fake_now + 25ms;
-  make_stream_start_restore_disarm({}, settle_deadline)();
-  require(status_queries == 1 && status_timeout == 25ms && fake_now == settle_deadline,
-          "recent REVERT polling exceeded the shared startup deadline");
+  const auto settle_cutoff = fake_now + 25ms;
+  make_stream_start_restore_disarm({}, settle_cutoff + 7s)();
+  require(status_queries == 1 && status_timeout == 25ms && fast_calls == 1 && fake_now == settle_cutoff + 1ms,
+          "recent REVERT poll did not respect the cutoff before DISARM");
+
+  reset(); first_send_ok = true;
+  g_last_revert_us = now_steady_us();
+  g_last_revert_ticket_id = g_last_revert_connection_generation = 1;
+  restore_settles_at = fake_now + 6s;
+  advance(5100);
+  const auto short_start = fake_now;
+  make_stream_start_restore_disarm({}, short_start + 25ms)();
+  require(status_queries == 0 && fast_calls == 1 && fake_now == short_start + 1ms,
+          "recent REVERT polling delayed DISARM with a short startup deadline");
+
+  for (int route : {0, 1}) {
+    reset(); fast_delay = 150; reset_delay = 300; ping_delay = 250;
+    g_last_revert_us = now_steady_us();
+    g_last_revert_ticket_id = g_last_revert_connection_generation = 1;
+    restore_settles_at = fake_now + 20s;
+    advance(5100);
+    const auto deadline = fake_now + display_helper::v2::timing::kStreamStartApplyBudget;
+    const auto cancelled = route == 0 ? production_startup_cancelled_0(deadline) : production_startup_cancelled_1(deadline);
+    const auto disarm = make_stream_start_restore_disarm(cancelled, deadline);
+    (route == 0 ? production_preflight_0 : production_preflight_1)(disarm, deadline, cancelled);
+    require(status_queries > 0 && fast_calls == 2 && reset_calls == 1 && !g_restore_expected,
+            "an active REVERT prevented the bounded DISARM reconnect");
+    // Stand in for display preparation and APPLY under the original deadline.
+    advance(6000);
+    (route == 0 ? production_preapply_0 : production_preapply_1)(disarm, deadline, cancelled);
+    require(!cancelled() && fast_calls == 2 && reset_calls == 1,
+            "REVERT settlement consumed the launch/resume display setup budget");
+  }
 ''' if settle_wait else ''
     return common + f'\n#include "{timing_header}"\n' + r'''
 std::atomic<bool> g_restore_expected {true};
