@@ -33,6 +33,7 @@
 // local includes
 #include "audio_continuous_buffer.h"
 #include "audio_visibility_recovery.h"
+#include "src/audio_endpoint_preference.h"
 #include "src/audio_role_control.h"
 #include "src/config.h"
 #include "src/globals.h"
@@ -1150,14 +1151,20 @@ namespace platf::audio {
       }
 
       sink.host = utf_utils::to_utf8(host_id.c_str());
+      auto preferred_device_ids = unavailable_preferred_device_ids(
+        default_device_ids,
+        matched_steam ? matched_steam->second : std::wstring {}
+      );
       // Pre-populate the restore-cache so we have property snapshots even if
       // the device disappears before reset_default_device runs.
-      for (const auto &device_id : default_device_ids) {
-        if (!device_id.empty()) {
-          (void) preferred_device_match_list(device_id);
+      for (std::size_t x = 0; x < default_device_ids.size(); ++x) {
+        for (const auto *device_id : {&default_device_ids[x], &preferred_device_ids[x]}) {
+          if (!device_id->empty()) {
+            (void) preferred_device_match_list(*device_id);
+          }
         }
       }
-      roles_.capture(std::move(default_device_ids));
+      roles_.capture(std::move(default_device_ids), std::move(preferred_device_ids));
 
       // Prepare to search for the device_id of the virtual audio sink device,
       // this device can be either user-configured or
@@ -1418,6 +1425,96 @@ namespace platf::audio {
         }
       }
       return device_ids;
+    }
+
+    /**
+     * @brief Windows' preference rank of a render endpoint for a role.
+     *
+     * Windows stores it as the `Level:<role>` value of the endpoint's MMDevices
+     * key; the endpoint id ends with that key's name. See
+     * audio_endpoint_preference.h for how the ranks are used.
+     */
+    static std::optional<std::uint64_t> endpoint_preference_rank(const std::wstring &endpoint_id, ERole role) {
+      const auto separator = endpoint_id.rfind(L'.');
+      if (separator == std::wstring::npos || separator + 1 >= endpoint_id.size()) {
+        return std::nullopt;
+      }
+      const auto key = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\Render\\" + endpoint_id.substr(separator + 1);
+      const auto value = L"Level:" + std::to_wstring(static_cast<int>(role));
+      // Windows 11 writes a REG_QWORD; accept a REG_DWORD too.
+      std::uint64_t rank = 0;
+      DWORD size = sizeof(rank);
+      if (RegGetValueW(HKEY_LOCAL_MACHINE, key.c_str(), value.c_str(), RRF_RT_REG_QWORD | RRF_RT_REG_DWORD, nullptr, &rank, &size) != ERROR_SUCCESS) {
+        return std::nullopt;
+      }
+      return rank;
+    }
+
+    std::wstring endpoint_friendly_name(const std::wstring &endpoint_id) {
+      audio::device_t device;
+      audio::prop_t prop;
+      prop_var_t name;
+      if (SUCCEEDED(device_enum->GetDevice(endpoint_id.c_str(), &device)) && device &&
+          SUCCEEDED(device->OpenPropertyStore(STGM_READ, &prop)) && prop &&
+          SUCCEEDED(prop->GetValue(PKEY_Device_FriendlyName, &name.prop)) && name.prop.vt == VT_LPWSTR && name.prop.pwszVal) {
+        return name.prop.pwszVal;
+      }
+      return endpoint_id;
+    }
+
+    /**
+     * @brief Per role, the unavailable endpoint the current default only stands in for.
+     *
+     * A monitor in standby removes its HDMI/DP audio endpoint, and Windows plays
+     * through the next endpoint in its preference order until the monitor wakes.
+     * If a stream starts then, the captured default is that fallback. The
+     * endpoint returned here is re-ranked after the fallback is restored, so
+     * Windows switches back to it as it would have without the stream.
+     */
+    role_device_ids_t unavailable_preferred_device_ids(const role_device_ids_t &defaults, const std::wstring &ignored_id) {
+      role_device_ids_t preferred;
+
+      collection_t collection;
+      if (FAILED(device_enum->EnumAudioEndpoints(eRender, DEVICE_STATEMASK_ALL, &collection)) || !collection) {
+        return preferred;
+      }
+      UINT count = 0;
+      collection->GetCount(&count);
+
+      std::vector<std::pair<std::wstring, DWORD>> endpoints;
+      for (UINT x = 0; x < count; ++x) {
+        audio::device_t device;
+        if (FAILED(collection->Item(x, &device)) || !device) {
+          continue;
+        }
+        audio::wstring_t id;
+        DWORD state = 0;
+        if (FAILED(device->GetId(&id)) || !id || FAILED(device->GetState(&state))) {
+          continue;
+        }
+        if (ignored_id != id.get()) {
+          endpoints.emplace_back(id.get(), state);
+        }
+      }
+
+      for (int x = 0; x < static_cast<int>(ERole_enum_count); ++x) {
+        const auto role = static_cast<ERole>(x);
+        const auto &current = defaults[role_index(role)];
+        if (current.empty()) {
+          continue;
+        }
+        std::vector<::audio::endpoint_preference::endpoint_t> ranked;
+        ranked.reserve(endpoints.size());
+        for (const auto &[id, state] : endpoints) {
+          ranked.push_back({id, state == DEVICE_STATE_ACTIVE, state == DEVICE_STATE_DISABLED, endpoint_preference_rank(id, role)});
+        }
+        if (auto id = ::audio::endpoint_preference::unavailable_preferred_endpoint(ranked, current)) {
+          BOOST_LOG(info) << "Default audio endpoint for role [" << x << "] is a fallback for unavailable "
+                          << utf_utils::to_utf8(endpoint_friendly_name(*id)) << "; it will be preferred again after the stream"sv;
+          preferred[role_index(role)] = std::move(*id);
+        }
+      }
+      return preferred;
     }
 
     static pending_role_restores_t normalize_pending_role_restores(
