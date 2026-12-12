@@ -818,6 +818,8 @@ sunshine_register_component(NAME test_component_legacy_restore_event_policy TEST
 sunshine_register_component(NAME test_component_recovery_status_policy TEST_SOURCE unit/test_recovery_status_policy.cpp)
 sunshine_register_component(NAME test_component_wake_recovery_cleanup_policy
     TEST_SOURCE unit/platform/windows/test_wake_recovery_cleanup_policy.cpp)
+sunshine_register_component(NAME test_component_frame_limiter_nvcp_recovery_policy
+    TEST_SOURCE unit/platform/windows/test_frame_limiter_nvcp_recovery_policy.cpp)
 sunshine_register_component(NAME test_component_http_auth TEST_SOURCE unit/test_http_auth.cpp
     EXTRA_TEST_SOURCES "${CMAKE_CURRENT_LIST_DIR}/unit/test_confighttp.cpp"
     PRODUCT_SOURCES
