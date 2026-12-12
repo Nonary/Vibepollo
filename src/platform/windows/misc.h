@@ -324,4 +324,7 @@ namespace platf {
    * turned on. Call once at startup.
    */
   void recover_mouse_keys();
+
+  /// @brief Restore any Mouse Keys settings Sunshine owns after the task pool has joined.
+  void restore_mouse_keys_on_shutdown();
 }  // namespace platf

@@ -3,6 +3,7 @@
 
 No Win32 host or repository build is required. --source accepts an older
 misc.cpp to demonstrate the repeated-frame restoration regression.
+Use --source and --main-source together to replay shutdown at a pinned revision.
 """
 import argparse
 from pathlib import Path
@@ -126,7 +127,15 @@ UINT GetRawInputDeviceList(RAWINPUTDEVICELIST *devices, UINT *count, UINT) {
 struct fake_task_pool {
   std::vector<std::function<void()>> delayed;
   template<class F, class Delay> void pushDelayed(F &&task, Delay) { delayed.emplace_back(std::forward<F>(task)); }
+  void stop() {}
+  void join() { delayed.clear(); }  // No delayed tasks are due during the simulated shutdown.
 } task_pool;
+namespace shutdown_phase {
+  enum class phase_e { task_pool_stop, task_pool_join };
+}
+struct {
+  void set(shutdown_phase::phase_e) {}
+} shutdown_phase_state;
 std::filesystem::path record_directory;
 std::filesystem::path appdata() { return record_directory; }
 // The process runs in current_session, whose logon started at current_logon.
@@ -338,7 +347,42 @@ int main(int argc, char **argv) {
     record_directory = appdata_directory;
   }
 
-  // Host restart.
+  // Graceful shutdown finishes deferred restoration while the mouse is still connected.
+  auto shutdown_target = original;
+  shutdown_target.iMaxSpeed = 63;
+  for (const bool early_exit : {false, true}) {
+    defer_restore();
+    desktop.iMaxSpeed = shutdown_target.iMaxSpeed;
+    if (early_exit) {
+      restart_host();
+      recover_mouse_keys();
+    }
+    sets = 0;
+    (early_exit ? finish_startup_shutdown : finish_normal_shutdown)();
+    check(raw_mice == 1 && released(shutdown_target) && sets == 1,
+          early_exit ? "an early startup exit restores inherited Mouse Keys settings" :
+                       "shutdown restores owned Mouse Keys settings and preserves the user's speed");
+  }
+
+  for (const bool read_fails : {false, true}) {
+    defer_restore();
+    desktop.iMaxSpeed = shutdown_target.iMaxSpeed;
+    const auto before_shutdown = desktop;
+    fail_get = read_fails;
+    fail_set = !read_fails;
+    sets = 0;
+    finish_normal_shutdown();
+    check(desktop == before_shutdown && sets == (read_fails ? 0u : 1u) &&
+            record_exists() && task_pool.delayed.empty(),
+          "a failed shutdown restore preserves the record without queuing a retry");
+    restart_host();
+    fail_get = fail_set = false;
+    raw_mice = 0;
+    recover_mouse_keys();
+    check(released(shutdown_target), "startup recovers after a refused shutdown restore");
+  }
+
+  // Recovery after an interrupted exit.
   defer_restore(); restart_host();
   check(!enabled_mouse_keys && record_exists(), "record survives a host restart while deferred");
   recover_mouse_keys();
@@ -537,6 +581,7 @@ int main(int argc, char **argv) {
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source', type=Path, default=ROOT / 'src/platform/windows/misc.cpp')
+    parser.add_argument('--main-source', type=Path, default=ROOT / 'src/main.cpp')
     parser.add_argument('--compiler', default='c++')
     args = parser.parse_args()
     source = args.source.read_text()
@@ -553,12 +598,29 @@ def main():
               + '    enable_mouse_keys();\n}\n')
     stop = function(source, '  void streaming_will_stop()')
     restore = 'void restore_mouse_keys() {\n' + stop[stop.index('    // Restore Mouse Keys'):]
+    shutdown_signature = '  void restore_mouse_keys_on_shutdown()'
+    shutdown = ''
+    if shutdown_signature in source:
+        shutdown = 'namespace platf {\n' + function(source, shutdown_signature) + '\n}\n'
+
+    # Compile the actual task-pool teardown tails for both Windows exit paths.
+    main_source = args.main_source.read_text()
+    pool_stop = 'shutdown_phase_state.set(shutdown_phase::phase_e::task_pool_stop);'
+    for name, begin, marker in (
+        ('finish_startup_shutdown', main_source.index(pool_stop), '\n  });'),
+        ('finish_normal_shutdown', main_source.rindex(pool_stop), '  runtime_teardown_guard.disable();'),
+    ):
+        tail = main_source[begin:main_source.index(marker, begin)]
+        tail = tail.replace('#ifdef _WIN32', '#if 1')
+        shutdown += f'void {name}() {{\n{tail}\n}}\n'
+
     with tempfile.TemporaryDirectory(prefix='mouse-keys-test-') as directory:
         cpp = Path(directory) / 'test.cpp'
         executable = Path(directory) / 'test'
         records = Path(directory) / 'appdata'
         records.mkdir()
-        cpp.write_text(PRELUDE + globals_source + helpers + '\n' + recover + '\n' + enable + '\n' + retain + restore + TESTS)
+        cpp.write_text(PRELUDE + globals_source + helpers + '\n' + recover + '\n' + enable + '\n'
+                       + retain + restore + '\n' + shutdown + TESTS)
         command = [args.compiler, '-std=c++20', '-Wall', '-Wextra', '-Werror', '-pthread']
         try:
             subprocess.run(command + ['-fsanitize=undefined', str(cpp), '-o', str(executable)],

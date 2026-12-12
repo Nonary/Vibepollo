@@ -1952,11 +1952,12 @@ namespace platf {
     bool mouse_keys_restore_failing = false;
 
     /// @pre `mouse_keys_mutex` is held.
-    void log_mouse_keys_restore_failure(const std::string_view what, const DWORD winerr) {
-      if (mouse_keys_restore_failing) {
+    void log_mouse_keys_restore_failure(const std::string_view what, const DWORD winerr, const bool shutting_down) {
+      if (mouse_keys_restore_failing && !shutting_down) {
         BOOST_LOG(debug) << what << ": "sv << winerr;
       } else {
-        BOOST_LOG(warning) << what << ": "sv << winerr << "; retrying every second."sv;
+        BOOST_LOG(warning) << what << ": "sv << winerr
+                           << (shutting_down ? " during shutdown."sv : "; retrying every second."sv);
       }
       mouse_keys_restore_failing = true;
     }
@@ -2036,19 +2037,20 @@ namespace platf {
      * it: turning Mouse Keys off leaves `SM_MOUSEPRESENT` at 0 and the cursor hidden
      * while the mouse still moves it, until every mouse is removed and reconnected.
      * With a recovery record, turn Mouse Keys back on if Raw Input confirms a
-     * mouse is connected despite `SM_MOUSEPRESENT` being 0.
+     * mouse is connected despite `SM_MOUSEPRESENT` being 0. On shutdown the
+     * polling worker is gone, so finish the restore even if Raw Input lists a mouse.
      *
      * Only the settings Sunshine still holds are restored, so if the current
      * settings cannot be read, nothing is written: Sunshine keeps ownership and
-     * the record, and the caller retries.
+     * the record for a retry or startup recovery.
      *
      * @pre `mouse_keys_mutex` is held and `enabled_mouse_keys` is true.
      */
-    mouse_keys_restore_e restore_mouse_keys_locked() {
+    mouse_keys_restore_e restore_mouse_keys_locked(const bool shutting_down) {
       MOUSEKEYS current = {};
       current.cbSize = sizeof(current);
       if (!SystemParametersInfoW(SPI_GETMOUSEKEYS, 0, &current, 0)) {
-        log_mouse_keys_restore_failure("Unable to read the current state of Mouse Keys to restore it"sv, GetLastError());
+        log_mouse_keys_restore_failure("Unable to read the current state of Mouse Keys to restore it"sv, GetLastError(), shutting_down);
         return mouse_keys_restore_e::failed;
       }
       auto target = mouse_keys_restore_target(current, previous_mouse_keys_state);
@@ -2059,11 +2061,11 @@ namespace platf {
       }
 
       if (!SystemParametersInfoW(SPI_SETMOUSEKEYS, 0, &target, 0)) {
-        log_mouse_keys_restore_failure("Unable to restore original state of Mouse Keys"sv, GetLastError());
+        log_mouse_keys_restore_failure("Unable to restore original state of Mouse Keys"sv, GetLastError(), shutting_down);
         return mouse_keys_restore_e::failed;
       }
 
-      if (keep_mouse_keys_on_after_restore_locked(current, target)) {
+      if (!shutting_down && keep_mouse_keys_on_after_restore_locked(current, target)) {
         return mouse_keys_restore_e::kept_on;
       }
       release_mouse_keys_locked();
@@ -2090,7 +2092,7 @@ namespace platf {
      * @pre `mouse_keys_mutex` is held and `enabled_mouse_keys` is true.
      */
     void restore_or_defer_mouse_keys_locked() {
-      switch (restore_mouse_keys_locked()) {
+      switch (restore_mouse_keys_locked(/*shutting_down=*/false)) {
         case mouse_keys_restore_e::restored:
           return;
         case mouse_keys_restore_e::failed:
@@ -2204,6 +2206,13 @@ namespace platf {
     const auto lock = std::lock_guard(mouse_keys_mutex);
     if (!enabled_mouse_keys && mouse_keys_streaming_users == 0) {
       recover_mouse_keys_record_locked();
+    }
+  }
+
+  void restore_mouse_keys_on_shutdown() {
+    const auto lock = std::lock_guard(mouse_keys_mutex);
+    if (enabled_mouse_keys) {
+      restore_mouse_keys_locked(/*shutting_down=*/true);
     }
   }
 

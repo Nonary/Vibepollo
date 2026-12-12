@@ -828,6 +828,9 @@ int main(int argc, char *argv[]) {
     task_pool.stop();
     shutdown_phase_state.set(shutdown_phase::phase_e::task_pool_join);
     task_pool.join();
+#ifdef _WIN32
+    platf::restore_mouse_keys_on_shutdown();
+#endif
   });
 
 #ifdef _WIN32
@@ -1281,6 +1284,9 @@ int main(int argc, char *argv[]) {
   task_pool.stop();
   shutdown_phase_state.set(shutdown_phase::phase_e::task_pool_join);
   task_pool.join();
+#ifdef _WIN32
+  platf::restore_mouse_keys_on_shutdown();
+#endif
   runtime_teardown_guard.disable();
 
   // stop system tray
