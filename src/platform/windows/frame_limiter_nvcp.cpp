@@ -1503,9 +1503,9 @@ namespace platf::frame_limiter_nvcp {
     };
   }
 
-  bool retry_frame_limit(int fps) {
+  bool retry_frame_limit(int fps, bool apply_frame_limit) {
     std::scoped_lock lock(g_mutex);
-    if (!g_state.initialized || !g_state.session || !g_state.profile || fps <= 0) {
+    if (!g_state.initialized || !g_state.session || !g_state.profile || (apply_frame_limit && fps <= 0)) {
       return false;
     }
 
@@ -1523,7 +1523,7 @@ namespace platf::frame_limiter_nvcp {
     }
 
     std::optional<NvU32> original_frame_limit;
-    const auto staged_frame_limit = stage_frame_limit(fps, true, original_frame_limit);
+    const auto staged_frame_limit = stage_frame_limit(fps, apply_frame_limit, original_frame_limit);
     if (!staged_frame_limit) {
       return false;
     }

@@ -23,9 +23,8 @@ stream = (root / "src/stream.cpp").read_text()
 webrtc = (root / "src/webrtc_stream.cpp").read_text()
 process = (root / "src/process.cpp").read_text()
 nvcp = (root / "src/platform/windows/frame_limiter_nvcp.cpp").read_text()
-cap_retry = "bool retry_frame_limit(int fps) {" + between(
-    nvcp, "bool retry_frame_limit(int fps) {", "\n\n  void streaming_stop() {"
-)
+cap_retry_signature = "bool retry_frame_limit(int fps, bool apply_frame_limit) {"
+cap_retry = cap_retry_signature + between(nvcp, cap_retry_signature, "\n\n  void streaming_stop() {")
 cap_restore_check = between(nvcp, '<< " profile settings";\n', "        auto append_unique_profile =")
 # Compile the actual Windows release/join statements as well as the provider
 # orchestrator. This catches a correct suspend API left unwired in either protocol.
@@ -267,10 +266,19 @@ namespace platf {
     .settings_saved = dirty && nvcp_save_success,
    };
   }
-  bool retry_frame_limit(int fps) {
-   assert(fps == 60 && (nvcp_vsync_off || nvcp_smooth_motion_enabled));
+  bool retry_frame_limit(int fps, bool apply_frame_limit) {
+   if (apply_frame_limit) {
+    assert(fps == 60 && (nvcp_vsync_off || nvcp_smooth_motion_enabled));
+   }
    ++nvcp_cap_retries;
-   return nvcp_cap_success && nvcp_save_success;
+   if (!nvcp_cap_success || !nvcp_save_success) {
+    return false;
+   }
+   if (!apply_frame_limit) {
+    nvcp_frame_limit_disabled = true;
+    nvcp_restore_frame_limit = true;
+   }
+   return true;
   }
   void streaming_stop() {
    ++stops;
@@ -349,9 +357,8 @@ namespace cap_retry_test {
  }
  int resolve_profile_for_restore(int, bool) { return 1; }
  std::optional<NvU32> stage_frame_limit(int fps, bool apply, std::optional<NvU32> &original_cap) {
-  assert(apply);
   original_cap = staged_cap;
-  staged_cap = fps;
+  staged_cap = apply ? fps : 0;
   return staged_cap;
  }
  int read_profile_setting(int, int, bool, NvU32 setting, std::optional<NvU32> &value) {
@@ -415,19 +422,19 @@ namespace cap_retry_test {
    driver_save_calls = 0;
 
    replace_ok = false;
-   assert(!retry_frame_limit(60));
+   assert(!retry_frame_limit(60, true));
    assert(driver_save_calls == 0 && live_cap == original && !g_state.frame_limit_applied);
    assert(recovery_file.vsync_applied && !recovery_file.frame_limit_applied);
 
    replace_ok = true;
    driver_save_ok = false;
-   assert(!retry_frame_limit(60));
+   assert(!retry_frame_limit(60, true));
    assert(driver_save_calls == 1 && live_cap == original && !g_state.frame_limit_applied);
    assert(g_recovery_file_owned && recovery_file.vsync_applied);
    assert(!recovery_file.frame_limit_applied && !recovery_file.pending_frame_limit);
 
    block_post_save_replace = true;
-   assert(!retry_frame_limit(60));
+   assert(!retry_frame_limit(60, true));
    assert(driver_save_calls == 2 && live_cap == original && !g_state.frame_limit_applied);
    assert(recovery_file.vsync_applied && !recovery_file.frame_limit_applied);
    assert(recovery_file.pending_frame_limit == 60 && recovery_file.frame_limit_value == original);
@@ -440,12 +447,22 @@ namespace cap_retry_test {
    block_post_save_replace = false;
    replace_ok = true;
    driver_save_ok = true;
-   assert(retry_frame_limit(60));
+   assert(retry_frame_limit(60, true));
    assert(driver_save_calls == 3 && live_cap == 60);
    assert(g_state.frame_limit_applied && g_state.original_frame_limit == original);
    assert(g_recovery_file_owned && recovery_file.frame_limit_value == original);
    assert(recovery_file.frame_limit_applied && recovery_file.vsync_applied && !recovery_file.pending_frame_limit);
   }
+
+  // A staged disabled value must also be recoverable if finalizing the snapshot fails.
+  g_state = {};
+  live_cap = 90;
+  save_streaming_snapshot();
+  block_post_save_replace = true;
+  assert(retry_frame_limit(0, false));
+  assert(live_cap == 0 && recovery_file.frame_limit_value == 90);
+  assert(recovery_file.vsync_applied && recovery_file.pending_frame_limit == 0);
+  assert(should_restore_cap(recovery_file));
  }
 }
 
@@ -865,7 +882,7 @@ int main() {
   assert(nvcp_frame_limit_disabled == restored_cap_disabled);
  }
 
- // Replay independent NVIDIA overrides while RTSS retains ownership.
+ // Reconcile the restored NVIDIA cap while an unconfirmed RTSS limit may be live.
  rtss_result = rtss_apply_result::retained_exclusive;
  rtss_refresh_result = rtss_apply_result::retained_exclusive;
  for (bool restored_cap_disabled : {false, true}) {
@@ -882,14 +899,37 @@ int main() {
 
    nvcp_recovery_pending = false;
    nvcp_frame_limit_disabled = restored_cap_disabled;
+   nvcp_vsync_success = !want_vsync;
+   nvcp_smooth_motion_success = want_vsync;
    retry_pool::run_retry();
-   assert(calls.size() == 2 && calls.back().vsync == want_vsync && calls.back().smooth_motion == !want_vsync);
+   assert(calls.size() == 2 && retry_pool::pending_retry);
+   assert(!nvcp_vsync_off && !nvcp_smooth_motion_enabled);
+
+   nvcp_vsync_success = true;
+   nvcp_smooth_motion_success = true;
+   const int cap_retries_before = nvcp_cap_retries;
+   nvcp_cap_success = restored_cap_disabled;
+   retry_pool::run_retry();
+   assert(calls.size() == 3 && calls.back().vsync == want_vsync && calls.back().smooth_motion == !want_vsync);
    assert(!calls.back().disable_limit && !calls.back().limit);
-   assert(!retry_pool::pending_retry && frame_limiter_active_provider() == frame_limiter_provider::none);
+   assert(nvcp_vsync_off == want_vsync && nvcp_smooth_motion_enabled == !want_vsync);
+   if (!restored_cap_disabled) {
+    assert(!nvcp_frame_limit_disabled && retry_pool::pending_retry);
+    assert(nvcp_cap_retries == cap_retries_before + 1);
+    nvcp_cap_success = true;
+    retry_pool::run_retry();
+    assert(nvcp_cap_retries == cap_retries_before + 2 && calls.size() == 3);
+    assert(nvcp_vsync_off == want_vsync && nvcp_smooth_motion_enabled == !want_vsync);
+   } else {
+    assert(nvcp_cap_retries == cap_retries_before);
+   }
+   assert(nvcp_frame_limit_disabled && !retry_pool::pending_retry);
+   assert(frame_limiter_active_provider() == frame_limiter_provider::none);
    assert(frame_limiter_get_status().rtss_limit_unconfirmed);
    const int previous_stops = stops;
    frame_limiter_streaming_stop(owner);
    assert(stops == previous_stops + 1 && nvcp_frame_limit_disabled == restored_cap_disabled);
+   assert(!nvcp_vsync_off && !nvcp_smooth_motion_enabled);
   }
  }
  rtss_result = rtss_apply_result::applied;

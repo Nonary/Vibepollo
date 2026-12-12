@@ -148,14 +148,17 @@ namespace platf {
 
       if (suppress_cap) {
         if (frame_limit == frame_limit_state::disabled) {
-          if (!g_nvcp_force_vsync_off && !g_nvcp_apply_smooth_motion) {
+          if (g_nvcp_started || (!g_nvcp_force_vsync_off && !g_nvcp_apply_smooth_motion)) {
             g_deferred_nvcp = nvcp_request::none;
             return available;
           }
           // Cap suppression is resolved even if the other overrides need retries.
           request = nvcp_request::overrides;
           g_deferred_nvcp = request;
-        } else if (g_rtss_limit_unconfirmed || frame_limit == frame_limit_state::unknown) {
+        } else if (!g_nvcp_started && g_rtss_limit_unconfirmed && (g_nvcp_force_vsync_off || g_nvcp_apply_smooth_motion)) {
+          // Replay the independent overrides and keep cap suppression pending.
+          request = nvcp_request::overrides;
+        } else if (frame_limit == frame_limit_state::unknown) {
           return available;
         }
       } else if (request == nvcp_request::apply_cap) {
@@ -166,10 +169,10 @@ namespace platf {
         }
       }
 
-      const bool continuing_cap = request == nvcp_request::apply_cap && g_nvcp_started;
+      const bool continuing_cap = g_nvcp_started && (request == nvcp_request::apply_cap || request == nvcp_request::suppress_cap);
       frame_limiter_nvcp::start_result result;
       if (continuing_cap) {
-        result.frame_limit_applied = frame_limiter_nvcp::retry_frame_limit(g_last_effective_limit.nvcp_fps);
+        result.frame_limit_applied = frame_limiter_nvcp::retry_frame_limit(g_last_effective_limit.nvcp_fps, request == nvcp_request::apply_cap);
       } else {
         const bool smooth_motion_only = request == nvcp_request::overrides && !g_nvcp_force_vsync_off && g_nvcp_apply_smooth_motion;
         result = start_nvcp(request, g_nvcp_force_vsync_off, smooth_motion_only);
@@ -183,14 +186,27 @@ namespace platf {
         complete = complete && result.vsync_applied;
       }
       if (request == nvcp_request::suppress_cap) {
-        available = frame_limiter_nvcp::is_available(&frame_limit);
-        complete = complete && frame_limit == frame_limit_state::disabled;
+        if (continuing_cap) {
+          complete = result.frame_limit_applied;
+        } else {
+          available = frame_limiter_nvcp::is_available(&frame_limit);
+          complete = complete && frame_limit == frame_limit_state::disabled;
+        }
       } else if (request == nvcp_request::apply_cap) {
         complete = result.frame_limit_applied;
         if (complete) {
           g_active_provider = frame_limiter_provider::nvidia_control_panel;
           BOOST_LOG(info) << "Frame limiter provider 'nvidia-control-panel' applied after NVIDIA recovery";
         }
+      }
+
+      if (complete && request == nvcp_request::overrides && g_deferred_nvcp == nvcp_request::suppress_cap) {
+        // Reuse the initialized session so cap retries preserve the overrides and their snapshot.
+        g_nvcp_started = true;
+        if (frame_limit == frame_limit_state::enabled && frame_limiter_nvcp::retry_frame_limit(0, false)) {
+          g_deferred_nvcp = nvcp_request::none;
+        }
+        return available;
       }
 
       const bool keep_overrides = request == nvcp_request::apply_cap && result.settings_saved;
@@ -572,10 +588,7 @@ namespace platf {
       const auto result = start_nvcp(request, want_nv_vsync_override);
       nvcp_already_invoked = true;
       if (result.recovery_pending) {
-        // When RTSS retains ownership, replay the other overrides without
-        // suppressing the recovered NVIDIA cap.
-        const bool replay_overrides_only = g_rtss_limit_unconfirmed && (g_nvcp_force_vsync_off || g_nvcp_apply_smooth_motion);
-        g_deferred_nvcp = replay_overrides_only ? nvcp_request::overrides : request;
+        g_deferred_nvcp = request;
         if (g_deferred_nvcp == nvcp_request::suppress_cap) {
           BOOST_LOG(warning) << "RTSS frame limit is unconfirmed because pending NVIDIA recovery blocked frame limit suppression";
         }

@@ -30,8 +30,8 @@ namespace platf::frame_limiter_nvcp {
   bool is_available(frame_limit_state *frame_limit = nullptr, bool *recovery_pending = nullptr);
   // For a deferred Smooth Motion-only request, discard incomplete changes and signal a retry.
   start_result streaming_start(int fps, bool apply_frame_limit, bool force_frame_limit_off, bool force_vsync_off, bool force_low_latency_off, bool apply_smooth_motion, bool retry_smooth_motion = false);
-  // Apply a deferred cap while preserving overrides already saved for this stream.
-  bool retry_frame_limit(int fps);
+  // Apply or suppress a cap while preserving overrides already saved for this stream.
+  bool retry_frame_limit(int fps, bool apply_frame_limit);
   void streaming_stop();
   void restore_pending_overrides();
 
