@@ -268,7 +268,7 @@ namespace audio {
           continue;
         }
         if (has_preferred && !preferred_active) {
-          rerank_preferred(epoch, role, preferred);
+          restore_preferred_after_fallback(epoch, role, preferred);
         }
       }
       return failures;
@@ -414,15 +414,29 @@ namespace audio {
       }
     }
 
-    // The restored default only stood in for an endpoint that is unavailable
-    // right now. Making that endpoint the default again while it is unavailable
-    // does not change what plays: Windows keeps the restored fallback until the
-    // preferred endpoint returns, then switches to it, as before the stream.
-    // Without this, the fallback written last outranks it for good.
-    void rerank_preferred(std::uint64_t epoch, Role role, const std::wstring &id) {
-      if (!registry_.current(epoch, role, captured_[index(role)])) {
+    void restore_preferred_after_fallback(std::uint64_t epoch, Role role, const std::wstring &id) {
+      // The endpoint may have returned during the fallback write. Read the live
+      // default after resolving it to catch choices made during either operation.
+      const bool preferred_active = devices_.resolve(id) == id;
+      const auto &fallback = captured_[index(role)];
+      const auto latest = devices_.defaults()[index(role)];
+      if (latest != fallback) {
+        registry_.publish(epoch, role, latest);
         return;
       }
+      if (!registry_.current(epoch, role, fallback)) {
+        return;
+      }
+      if (preferred_active) {
+        const auto result = write(epoch, role, id);
+        if (result && *result < 0) {
+          report(role, *result);
+          registry_.publish(epoch, role, devices_.defaults()[index(role)]);
+        }
+        return;
+      }
+
+      // Rank the unavailable endpoint while keeping the fallback as the live default.
       const auto status = devices_.write(role, id);
       if (status < 0) {
         report(role, status);

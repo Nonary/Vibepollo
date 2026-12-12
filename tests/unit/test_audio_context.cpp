@@ -509,6 +509,29 @@ namespace {
     require(std::count(f.os.events.begin(), f.os.events.end(), std::string {"prefer:dp"}) == 1, "DP was re-ranked for a role the user changed");
   }
 
+  void standby_preference_wakes_after_fallback(bool user_choice) {
+    fixture_t f;
+    f.os.monitor_standby();
+    auto devices = f.devices();
+    devices.write = [&f, user_choice, write = std::move(devices.write)](role_e role, const std::wstring &id) {
+      const auto status = write(role, id);
+      if (status >= 0 && role == role_e::console && id == L"fallback") {
+        f.os.monitor_wakes();
+        if (user_choice) {
+          f.os.user(role);
+        }
+      }
+      return status;
+    };
+    roles_t control(f.registry, std::move(devices));
+    control.capture(f.os.read(), {L"dp", L"", L""});
+    require(control.assign(L"stream") == 0, "assignment failed");
+    require(control.restore() == 0, "restore reported a failure");
+    const ids_t expected {user_choice ? L"user" : L"dp", L"fallback", L"headset"};
+    require(f.os.read() == expected, "restore selected the wrong default after the monitor woke");
+    require(f.registry.desired == expected, "restore did not record the live defaults");
+  }
+
   void endpoint_preference() {
     using audio::endpoint_preference::endpoint_t;
     using audio::endpoint_preference::unavailable_preferred_endpoint;
@@ -1496,6 +1519,12 @@ int main(int argc, char **argv) {
     {"roles.standby_preference_write_failure", standby_preference_write_failure},
     {"roles.standby_preference_failed_write_user_choice", standby_preference_failed_write_user_choice},
     {"roles.standby_preference_user_choice", standby_preference_user_choice},
+    {"roles.standby_preference_wakes_after_fallback", [] {
+       standby_preference_wakes_after_fallback(false);
+     }},
+    {"roles.standby_preference_wake_user_choice", [] {
+       standby_preference_wakes_after_fallback(true);
+     }},
     {"roles.endpoint_preference", endpoint_preference},
     {"roles.retry_user_choice", retry_user_choice},
     {"roles.inherited_recovery", inherited_recovery},
