@@ -140,6 +140,11 @@ export interface InputModifiers {
 
 export type InputMessage =
   | {
+      type: 'mouse_move_relative';
+      dx: number;
+      dy: number;
+    }
+  | {
       type: 'mouse_move';
       x: number;
       y: number;
@@ -150,8 +155,8 @@ export type InputMessage =
   | {
       type: 'mouse_down' | 'mouse_up';
       button: number;
-      x: number;
-      y: number;
+      x?: number;
+      y?: number;
       modifiers: InputModifiers;
       ts: number;
     }
