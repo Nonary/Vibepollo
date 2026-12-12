@@ -438,11 +438,13 @@ namespace {
   public:
     using ApplyStatus = display_helper::v2::ApplyStatus;
 
-    ApplyStatus apply(const display_device::SingleDisplayConfiguration &) override {
+    ApplyStatus apply(const display_device::SingleDisplayConfiguration &, const std::function<bool()> &) override {
       return ApplyStatus::Ok;
     }
 
-    ApplyStatus apply_topology(const display_device::ActiveTopology &topology) override {
+    ApplyStatus apply_topology(const display_device::ActiveTopology &topology, const std::function<bool()> &cancelled) override {
+      if (on_topology_access) on_topology_access();
+      if (cancelled && cancelled()) return ApplyStatus::Fatal;
       ++topology_calls;
       transition_order.push_back("topology:" + first_id(topology));
       if (topology_result != ApplyStatus::Ok) return topology_result;
@@ -477,10 +479,12 @@ namespace {
     }
 
     bool apply_snapshot(const display_device::DisplaySettingsSnapshot &snapshot) override {
-      return apply_snapshot_settings(snapshot);
+      return apply_snapshot_settings(snapshot, {});
     }
 
-    bool apply_snapshot_settings(const display_device::DisplaySettingsSnapshot &snapshot) override {
+    bool apply_snapshot_settings(const display_device::DisplaySettingsSnapshot &snapshot, const std::function<bool()> &cancelled) override {
+      if (on_settings_access) on_settings_access();
+      if (cancelled && cancelled()) return false;
       ++apply_calls;
       const auto id = first_id(snapshot);
       apply_order.push_back(id);
@@ -598,6 +602,8 @@ namespace {
     std::function<void()> on_rotation_applied;
     std::function<void()> on_hdr_applied;
     std::function<void()> on_capture_snapshot;
+    std::function<void()> on_topology_access;
+    std::function<void()> on_settings_access;
     std::function<void()> on_topology_applied;
     std::function<void()> on_enumerate;
     std::function<void()> on_current_layout_matches;
@@ -1087,6 +1093,29 @@ TEST(DisplayHelperV2RecoveryEngine, StopsBeforeSettingsWhenTopologyStageIsCancel
   EXPECT_TRUE(outcome.display_may_have_changed);
   EXPECT_EQ(harness.display.topology_calls, 1);
   EXPECT_EQ(harness.display.apply_calls, 0);
+}
+
+TEST(DisplayHelperV2RecoveryEngine, CancelsWhileWaitingForDisplayAccess) {
+  for (const bool cancel_topology : {true, false}) {
+    RecoveryHarness harness;
+    harness.add_device("A");
+    const auto baseline = make_snapshot({{"A"}});
+    ASSERT_TRUE(harness.storage.save(display_helper::v2::SnapshotTier::Current, baseline));
+    harness.display.current = make_snapshot({{"B"}});
+
+    auto &on_access = cancel_topology ? harness.display.on_topology_access : harness.display.on_settings_access;
+    on_access = [&] { harness.cancellation.cancel(); };
+
+    const auto token = harness.cancellation.token();
+    const auto outcome = harness.recovery.run(token);
+
+    EXPECT_TRUE(token.is_cancelled());
+    EXPECT_FALSE(outcome.success);
+    EXPECT_EQ(harness.display.topology_calls, cancel_topology ? 0 : 1);
+    EXPECT_EQ(harness.display.apply_calls, 0);
+    EXPECT_EQ(harness.display.hdr_apply_calls, 0);
+    EXPECT_TRUE(harness.storage.exists(display_helper::v2::SnapshotTier::Current));
+  }
 }
 
 TEST(DisplayHelperV2RecoveryEngine, ReportsFailedStagedStateReset) {
