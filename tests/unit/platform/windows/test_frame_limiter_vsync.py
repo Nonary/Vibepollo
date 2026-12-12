@@ -26,6 +26,7 @@ nvcp = (root / "src/platform/windows/frame_limiter_nvcp.cpp").read_text()
 cap_retry = "bool retry_frame_limit(int fps) {" + between(
     nvcp, "bool retry_frame_limit(int fps) {", "\n\n  void streaming_stop() {"
 )
+cap_restore_check = between(nvcp, '<< " profile settings";\n', "        auto append_unique_profile =")
 # Compile the actual Windows release/join statements as well as the provider
 # orchestrator. This catches a correct suspend API left unwired in either protocol.
 rtsp_release = "const bool shared_runtime_still_owned =" + between(
@@ -311,6 +312,7 @@ void end_application() {
 namespace cap_retry_test {
  using NvU32 = unsigned;
  constexpr int NVAPI_OK = 0;
+ constexpr NvU32 FRL_FPS_ID = 1;
  struct {
   bool initialized = true;
   int session = 1;
@@ -324,11 +326,13 @@ namespace cap_retry_test {
   bool frame_limit_applied;
   std::optional<NvU32> frame_limit_value;
   bool vsync_applied;
+  std::optional<NvU32> pending_frame_limit;
  };
  std::mutex g_mutex;
  bool g_recovery_file_owned = false;
  bool replace_ok = true;
  bool driver_save_ok = true;
+ bool block_post_save_replace = false;
  int driver_save_calls = 0;
  restore_info_t recovery_file {};
  std::optional<NvU32> live_cap, staged_cap;
@@ -338,16 +342,21 @@ namespace cap_retry_test {
   return NVAPI_OK;
  }
  int resolve_profile_for_restore(int, bool) { return 1; }
- bool stage_frame_limit(int fps, bool apply, std::optional<NvU32> &original_cap) {
+ std::optional<NvU32> stage_frame_limit(int fps, bool apply, std::optional<NvU32> &original_cap) {
   assert(apply);
   original_cap = staged_cap;
   staged_cap = fps;
-  return true;
+  return staged_cap;
+ }
+ int read_profile_setting(int, int, bool, NvU32 setting, std::optional<NvU32> &value) {
+  assert(setting == FRL_FPS_ID);
+  value = live_cap;
+  return NVAPI_OK;
  }
  void log_nvapi_error(int, const char *) {}
  void log_streaming_readback() {}
  restore_info_t streaming_snapshot() {
-  return {g_state.frame_limit_applied, g_state.original_frame_limit, g_state.vsync_applied};
+  return {g_state.frame_limit_applied, g_state.original_frame_limit, g_state.vsync_applied, std::nullopt};
  }
  bool write_overrides_file(const restore_info_t &snapshot) {
   if (!replace_ok) {
@@ -357,13 +366,19 @@ namespace cap_retry_test {
   return true;
  }
  void save_streaming_snapshot() {
-  g_recovery_file_owned = write_overrides_file(streaming_snapshot());
+  if (write_overrides_file(streaming_snapshot())) {
+   g_recovery_file_owned = true;
+  }
  }
  int NvAPI_DRS_SaveSettings(int) {
   ++driver_save_calls;
   // Recovery must already have both originals at the commit boundary.
-  assert(recovery_file.vsync_applied && recovery_file.frame_limit_applied);
+  assert(recovery_file.vsync_applied);
+  assert(recovery_file.frame_limit_applied || recovery_file.pending_frame_limit == staged_cap);
   assert(recovery_file.frame_limit_value == live_cap);
+  if (block_post_save_replace) {
+   replace_ok = false;
+  }
   if (!driver_save_ok) {
    return -1;
   }
@@ -372,6 +387,18 @@ namespace cap_retry_test {
  }
 
  /* PRODUCTION_CAP_RETRY */
+
+ bool should_restore_cap(const restore_info_t &restore_data) {
+  bool restore_frame_limit = restore_data.frame_limit_applied;
+  do {
+   const auto session = g_state.session;
+   const auto profile = g_state.profile;
+   const auto profile_is_global = g_state.profile_is_global;
+   int result = NVAPI_OK;
+   /* PRODUCTION_CAP_RESTORE_CHECK */
+  } while (false);
+  return restore_frame_limit;
+ }
 
  void check_recovery_before_cap_commit() {
   for (const auto original : {std::optional<NvU32>{90}, std::optional<NvU32>{}}) {
@@ -390,13 +417,28 @@ namespace cap_retry_test {
    driver_save_ok = false;
    assert(!retry_frame_limit(60));
    assert(driver_save_calls == 1 && live_cap == original && !g_state.frame_limit_applied);
+   assert(g_recovery_file_owned && recovery_file.vsync_applied);
+   assert(!recovery_file.frame_limit_applied && !recovery_file.pending_frame_limit);
 
+   block_post_save_replace = true;
+   assert(!retry_frame_limit(60));
+   assert(driver_save_calls == 2 && live_cap == original && !g_state.frame_limit_applied);
+   assert(recovery_file.vsync_applied && !recovery_file.frame_limit_applied);
+   assert(recovery_file.pending_frame_limit == 60 && recovery_file.frame_limit_value == original);
+   live_cap = 120;  // A user edit made before recovery runs.
+   assert(!should_restore_cap(recovery_file));
+   live_cap = 60;  // The same snapshot must cover a crash after the cap reaches the profile.
+   assert(should_restore_cap(recovery_file));
+
+   live_cap = original;
+   block_post_save_replace = false;
+   replace_ok = true;
    driver_save_ok = true;
    assert(retry_frame_limit(60));
-   assert(driver_save_calls == 2 && live_cap == 60);
+   assert(driver_save_calls == 3 && live_cap == 60);
    assert(g_state.frame_limit_applied && g_state.original_frame_limit == original);
    assert(g_recovery_file_owned && recovery_file.frame_limit_value == original);
-   assert(recovery_file.frame_limit_applied && recovery_file.vsync_applied);
+   assert(recovery_file.frame_limit_applied && recovery_file.vsync_applied && !recovery_file.pending_frame_limit);
   }
  }
 }
@@ -1015,6 +1057,7 @@ int main() {
         "SECONDARY_JOIN": secondary_join,
         "APPLICATION_END": application_end,
         "CAP_RETRY": cap_retry,
+        "CAP_RESTORE_CHECK": cap_restore_check,
     }.items():
         test_source = test_source.replace(f"/* PRODUCTION_{name} */", statements)
     test_path.write_text(test_source)
