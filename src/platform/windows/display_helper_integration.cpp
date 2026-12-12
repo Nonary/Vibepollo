@@ -44,6 +44,7 @@
   #include "src/logging.h"
   #include "src/platform/windows/display_helper_coordinator.h"
   #include "src/platform/windows/display_helper_request_helpers.h"
+  #include "src/platform/windows/display_helper_v2/timing.h"
   #include "src/platform/windows/frame_limiter_nvcp.h"
   #include "src/platform/windows/impersonating_display_device.h"
   #include "src/platform/windows/ipc/display_settings_client.h"
@@ -901,6 +902,10 @@ namespace {
   static std::atomic<std::uint64_t> g_final_restore_cleanup_generation {0};
   static std::atomic<std::uint64_t> g_disarm_generation_sent {0};
   static std::atomic<std::int64_t> g_last_revert_us {0};
+  // Recovery ticket of the most recent dispatched REVERT, so a fast stream
+  // restart can ask the helper whether that restore has finished.
+  static std::atomic<std::uint64_t> g_last_revert_ticket_id {0};
+  static std::atomic<std::uint64_t> g_last_revert_connection_generation {0};
   static std::atomic<std::int64_t> g_last_disarm_attempt_us {0};
   static std::atomic<std::int64_t> g_last_disarm_success_us {0};
   static std::atomic<std::int64_t> g_last_helper_start_failure_us {0};
@@ -2819,6 +2824,8 @@ namespace display_helper_integration {
     if (ok) {
       g_restore_expected.store(true, std::memory_order_relaxed);
       g_last_revert_us.store(now_steady_us(), std::memory_order_relaxed);
+      g_last_revert_connection_generation.store(connection_generation, std::memory_order_relaxed);
+      g_last_revert_ticket_id.store(ticket_id, std::memory_order_release);
       if (recovery_ticket && connection_generation != 0) {
         *recovery_ticket = {ticket_id, connection_generation};
       }
@@ -2937,6 +2944,67 @@ namespace display_helper_integration {
       operation_deadline,
       reconnect_for_stream_start
     );
+  }
+
+  bool wait_for_recent_restore_to_settle(
+    const std::function<bool()> &cancellation_predicate,
+    const std::chrono::steady_clock::time_point operation_deadline
+  ) {
+    constexpr std::chrono::seconds kPostGraceWindow {5};
+    constexpr std::chrono::milliseconds kSettleBudget {4000};
+    constexpr std::chrono::milliseconds kStatusQueryTimeout {250};
+    constexpr std::chrono::milliseconds kPollInterval {100};
+
+    if (!g_restore_expected.load(std::memory_order_acquire)) {
+      return false;
+    }
+    const RecoveryTicket ticket {
+      g_last_revert_ticket_id.load(std::memory_order_acquire),
+      g_last_revert_connection_generation.load(std::memory_order_relaxed),
+    };
+    if (ticket.id == 0 || ticket.connection_generation == 0) {
+      return false;
+    }
+    const auto last_revert_us = g_last_revert_us.load(std::memory_order_relaxed);
+    const auto revert_age = std::chrono::microseconds(now_steady_us() - last_revert_us);
+    const auto grace = display_helper::v2::timing::kRevertGrace;
+    // A ticket can report Active throughout the helper's grace period.
+    // Give DISARM priority during that interval, then allow a short window
+    // for joining a restore that may already be touching the display stack.
+    if (last_revert_us == 0 || revert_age < grace || revert_age > grace + kPostGraceWindow) {
+      return false;
+    }
+
+    const auto wait_deadline = std::min(
+      operation_deadline,
+      std::chrono::steady_clock::now() + kSettleBudget
+    );
+    while (!shutdown_requested() && !cancellation_requested(cancellation_predicate)) {
+      const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+        wait_deadline - std::chrono::steady_clock::now());
+      if (remaining <= std::chrono::milliseconds::zero()) {
+        break;
+      }
+      const auto status = query_recovery_status(ticket, false, std::min(remaining, kStatusQueryTimeout));
+      if (!status) {
+        // The ticket was superseded or the helper connection changed; there is
+        // no longer a single restore to wait for.
+        BOOST_LOG(info) << "Display helper: recent REVERT status unavailable; continuing stream start.";
+        return false;
+      }
+      if (status->status == RecoveryStatus::Restored) {
+        BOOST_LOG(info) << "Display helper: recent REVERT settled before stream start.";
+        return true;
+      }
+      if (status->status == RecoveryStatus::Failed) {
+        BOOST_LOG(warning) << "Display helper: recent REVERT reported failure; continuing stream start.";
+        return false;
+      }
+      const auto next_poll = std::chrono::steady_clock::now() + kPollInterval;
+      std::this_thread::sleep_until(std::min(wait_deadline, next_poll));
+    }
+    BOOST_LOG(debug) << "Display helper: stopped waiting for recent REVERT before stream start.";
+    return false;
   }
 
   bool restore_in_progress(

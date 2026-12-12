@@ -207,13 +207,16 @@ namespace display_helper::v2 {
         system_(system),
         enqueue_(std::move(enqueue)) {}
 
-    std::uint64_t dispatch_recovery(std::chrono::milliseconds delay = std::chrono::milliseconds(0)) {
+    std::uint64_t dispatch_recovery(
+      std::chrono::milliseconds delay,
+      std::optional<std::uint64_t> restore_window_id) {
       const auto token = system_.token();
       const auto generation = token.generation();
 
       dispatcher_.dispatch_recovery(
         token,
         delay,
+        restore_window_id,
         [enqueue = enqueue_, generation](const RecoveryOutcome &outcome) {
           RecoveryCompleted completed;
           completed.success = outcome.success;

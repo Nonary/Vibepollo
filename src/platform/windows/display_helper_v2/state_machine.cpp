@@ -1,6 +1,7 @@
 #include "src/platform/windows/display_helper_v2/state_machine.h"
 
 #include "src/platform/windows/display_helper_v2/diagnostics.h"
+#include "src/platform/windows/display_helper_v2/timing.h"
 
 #include <algorithm>
 #include <array>
@@ -454,9 +455,14 @@ namespace display_helper::v2 {
       exclusions_vector()
     );
     transition(State::Recovery, trigger);
+    // Failed Exclusive disconnect settlement can start recovery after
+    // APPLY disarms the scheduler.
+    const auto restore_window_id = trigger == ApplyAction::Apply
+      ? std::optional {scheduler_.window_or_one_shot_id()}
+      : scheduler_.window_id();
     active_mutation_worker_ = ActiveMutationWorker {
       .kind = MutationWorkerKind::Recovery,
-      .generation = recovery_.dispatch_recovery(delay),
+      .generation = recovery_.dispatch_recovery(delay, restore_window_id),
     };
     const auto ticket = recovery_status_policy_.ticket();
     if (ticket != 0) {
@@ -1447,7 +1453,7 @@ namespace display_helper::v2 {
     // Give Sunshine a short window to immediately start a new session and DISARM,
     // avoiding costly restore/apply thrash during fast client switching. The boot
     // --restore path runs immediately.
-    const auto grace = command.immediate ? std::chrono::milliseconds(0) : std::chrono::milliseconds(5000);
+    const auto grace = command.immediate ? std::chrono::milliseconds(0) : timing::kRevertGrace;
     scheduler_.arm_primary(system_.now(), grace);
     start_recovery(grace, ApplyAction::Revert);
   }

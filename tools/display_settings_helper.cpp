@@ -63,6 +63,7 @@
   #include "src/platform/windows/display_clone_group_repair.h"
   #include "src/platform/windows/display_restore_task.h"
   #include "src/platform/windows/display_restore_policy.h"
+  #include "src/platform/windows/display_helper_v2/timing.h"
   #include "tools/display_helper_paths.h"
   #include "tools/display_helper_ipc.h"
   #include "tools/display_helper_shell_refresh_worker.h"
@@ -6069,7 +6070,7 @@ namespace {
 
     // Give Sunshine a short window to immediately start a new session and DISARM,
     // avoiding costly restore/apply thrash during fast client switching.
-    state.arm_restore_grace(5000ms, "revert");
+    state.arm_restore_grace(display_helper::v2::timing::kRevertGrace, "revert");
     state.ensure_restore_polling(ServiceState::RestoreWindow::Primary);
   }
 
