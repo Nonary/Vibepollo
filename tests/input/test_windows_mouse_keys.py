@@ -311,18 +311,14 @@ int main(int argc, char **argv) {
   restore_mouse_keys(); run_polls();
   check(released(original), "ending the later stream retries the failed restore");
 
-  // An enumeration error is not an empty list.
-  defer_restore(); raw_fail = true; run_polls();
-  check(deferred_on(), "enumeration error while the mouse stays connected keeps Mouse Keys on");
-  raw_mice = 0; run_polls();
-  check(deferred_on(), "enumeration error never counts as a disconnected mouse");
-  raw_fail = false; run_polls();
-  check(released(original), "restoration waits for a successful empty enumeration");
+  // Raw Input errors fall back to restoring the user's settings.
+  reset(); start_mouse_keys_stream(); raw_fail = true; sets = 0; restore_mouse_keys();
+  check(released(original) && sets == 1, "enumeration error at stream end restores Mouse Keys once");
 
-  reset(); enable_mouse_keys(); raw_fail = true; restore_mouse_keys();
-  check(deferred_on(), "enumeration error at stream end defers instead of restoring");
-  raw_fail = false; run_polls();
-  check(released(original), "deferral after an enumeration error restores once no mouse is listed");
+  defer_restore();
+  check(deferred_on(), "a confirmed mouse defers restoration before enumeration fails");
+  raw_mice = 0; raw_fail = true; sets = 0; run_polls();
+  check(released(original) && sets == 1, "enumeration error during deferral restores Mouse Keys and stops polling");
 
   const auto appdata_directory = record_directory;
   for (const bool enumeration_fails : {false, true}) {
@@ -354,6 +350,9 @@ int main(int argc, char **argv) {
 
   reset(); enable_mouse_keys(); restart_host(); recover_mouse_keys();
   check(released(original), "host restart mid-stream restores the original settings at startup");
+
+  defer_restore(); restart_host(); raw_mice = 0; raw_fail = true; sets = 0; recover_mouse_keys();
+  check(released(original) && sets == 1, "enumeration error during recovery restores Mouse Keys and drops the record");
 
   reset(); enable_mouse_keys(); restart_host(true); sets = 0;
   recover_mouse_keys(); enable_mouse_keys(); run_polls();

@@ -2006,14 +2006,14 @@ namespace platf {
     enum class mouse_keys_restore_e {
       restored,  ///< Sunshine no longer owns Mouse Keys.
       failed,  ///< Windows refused to read or restore the settings; Mouse Keys is unchanged.
-      kept_on,  ///< Restoring would or might hide the cursor, so Mouse Keys was turned back on.
+      kept_on,  ///< Turning Mouse Keys off would hide the cursor, so it was turned back on.
     };
 
     /// @pre `mouse_keys_mutex` is held and the restore write succeeded.
     bool keep_mouse_keys_on_after_restore_locked(MOUSEKEYS &current, const MOUSEKEYS &target) {
       // The original settings must be recoverable after exit before we defer them.
       if (!mouse_keys_record_owner || !turns_mouse_keys_off(current, target) ||
-          GetSystemMetrics(SM_MOUSEPRESENT) || raw_input_mouse_present() == false) {
+          GetSystemMetrics(SM_MOUSEPRESENT) || !raw_input_mouse_present().value_or(false)) {
         return false;
       }
 
@@ -2034,8 +2034,8 @@ namespace platf {
      * reconnecting during a stream, or a Bluetooth mouse waking up), Windows misses
      * it: turning Mouse Keys off leaves `SM_MOUSEPRESENT` at 0 and the cursor hidden
      * while the mouse still moves it, until every mouse is removed and reconnected.
-     * With a recovery record, turn Mouse Keys back on if that happens or
-     * Raw Input cannot tell whether a mouse is connected.
+     * With a recovery record, turn Mouse Keys back on if Raw Input confirms a
+     * mouse is connected despite `SM_MOUSEPRESENT` being 0.
      *
      * Only the settings Sunshine still holds are restored, so if the current
      * settings cannot be read, nothing is written: Sunshine keeps ownership and
@@ -2082,9 +2082,9 @@ namespace platf {
     /**
      * @brief Restore Mouse Keys now, or keep it on and retry.
      *
-     * A restore that would hide the cursor is deferred until no mouse is
-     * connected. One that Windows refused, including a failed read of the current
-     * settings, is retried every second.
+     * A restore that would hide the cursor is deferred while Raw Input reports
+     * a mouse. If Windows refuses to read or restore the Mouse Keys settings,
+     * retry every second.
      *
      * @pre `mouse_keys_mutex` is held and `enabled_mouse_keys` is true.
      */
@@ -2098,7 +2098,7 @@ namespace platf {
         case mouse_keys_restore_e::kept_on:
           if (!mouse_keys_restore_deferred) {
             BOOST_LOG(warning) << "Keeping Mouse Keys on: a mouse may have reconnected while it was on, and if Windows lost track of it, "
-                                  "turning Mouse Keys off would hide the cursor. It will be restored once no mouse is connected."sv;
+                                  "turning Mouse Keys off would hide the cursor. It will be restored when Raw Input no longer lists a mouse."sv;
           }
           mouse_keys_restore_deferred = true;
           schedule_mouse_keys_poll_locked();
@@ -2156,8 +2156,8 @@ namespace platf {
      * @brief Retry Mouse Keys restoration while streaming is idle.
      *
      * A refused restore is retried like a stream end. If a deferred restore
-     * would still turn Mouse Keys off, wait until no mouse is listed so the next
-     * arrival is counted normally. A later stream's end also retries the restore.
+     * would still turn Mouse Keys off, wait while Raw Input reports a mouse.
+     * If enumeration fails, attempt the restore. A later stream's end also retries it.
      */
     void poll_mouse_keys_restore() {
       const auto lock = std::lock_guard(mouse_keys_mutex);
@@ -2186,7 +2186,7 @@ namespace platf {
           return;
         }
 
-        if ((!turns_mouse_keys_off(current, target) || raw_input_mouse_present() == false) &&
+        if ((!turns_mouse_keys_off(current, target) || !raw_input_mouse_present().value_or(false)) &&
             SystemParametersInfoW(SPI_SETMOUSEKEYS, 0, &target, 0) &&
             !keep_mouse_keys_on_after_restore_locked(current, target)) {
           BOOST_LOG(info) << "Restored Mouse Keys settings after deferral."sv;
