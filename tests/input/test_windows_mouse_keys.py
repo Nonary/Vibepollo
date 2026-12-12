@@ -466,6 +466,31 @@ int main(int argc, char **argv) {
   fail_get = false; run_polls();
   check(released(original), "retry restores once the read succeeds, without another stream or restart");
 
+  auto disabled = resumed; disabled.dwFlags &= ~MKF_MOUSEKEYSON;
+  for (const bool read_fails_at_start : {false, true}) {
+    reset(); start_mouse_keys_stream();
+    desktop = disabled;
+    fail_get = true; sets = 0;
+    restore_mouse_keys();
+    check(desktop == disabled && sets == 0 && record_exists() && task_pool.delayed.size() == 1,
+          "a failed restore read leaves the user's settings and queues a retry");
+
+    fail_get = read_fails_at_start;
+    start_mouse_keys_stream();
+    if (read_fails_at_start) {
+      run_polls();
+      check(desktop == disabled && sets == 0 && task_pool.delayed.size() == 1,
+            "an unreadable desktop keeps the active retry pending");
+      fail_get = false;
+      run_polls();
+    }
+    check(desktop == resumed && sets == 1 && record_exists(),
+          read_fails_at_start ? "the active poll re-enables Mouse Keys after a failed restore read" :
+                                "the next stream re-enables Mouse Keys after a failed restore read");
+    restore_mouse_keys(); run_polls();
+    check(released(user_speed), "ending the next stream restores the original flags and keeps the user's speed");
+  }
+
   reset(); enable_mouse_keys(); restart_host(); fail_get = true; sets = 0; recover_mouse_keys();
   check(enabled_mouse_keys && desktop == streaming && sets == 0 && record_exists() && task_pool.delayed.size() == 1,
         "failed first read during startup recovery writes nothing and queues a retry");

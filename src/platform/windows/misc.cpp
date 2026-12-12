@@ -240,7 +240,7 @@ namespace platf {
 
   namespace {
     bool mouse_keys_reenable_pending = false;
-    void reconcile_deferred_mouse_keys_locked();
+    void reenable_mouse_keys_if_needed_locked();
   }
 
   HANDLE qos_handle = nullptr;
@@ -1679,8 +1679,9 @@ namespace platf {
     {
       const auto lock = std::lock_guard(mouse_keys_mutex);
       if (mouse_keys_streaming_users++ == 0) {
-        mouse_keys_reenable_pending = mouse_keys_restore_deferred;
-        reconcile_deferred_mouse_keys_locked();
+        // Both a failed restore and a deferred restore retain ownership.
+        mouse_keys_reenable_pending = enabled_mouse_keys;
+        reenable_mouse_keys_if_needed_locked();
       }
     }
 
@@ -2131,9 +2132,9 @@ namespace platf {
       restore_or_defer_mouse_keys_locked();
     }
 
-    /// @brief Re-enable Mouse Keys if a new stream still needs the deferred workaround.
+    /// @brief Re-enable Mouse Keys if a new stream still needs the cursor workaround.
     /// @pre `mouse_keys_mutex` is held.
-    void reconcile_deferred_mouse_keys_locked() {
+    void reenable_mouse_keys_if_needed_locked() {
       if (!mouse_keys_reenable_pending) {
         return;
       }
@@ -2163,7 +2164,7 @@ namespace platf {
       const auto lock = std::lock_guard(mouse_keys_mutex);
       mouse_keys_restore_poll_scheduled = false;
       if (mouse_keys_streaming_users > 0) {
-        reconcile_deferred_mouse_keys_locked();
+        reenable_mouse_keys_if_needed_locked();
         schedule_mouse_keys_poll_locked();
         return;
       }
