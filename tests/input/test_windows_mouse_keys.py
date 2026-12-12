@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Exercise production Mouse Keys state ownership with a fake Windows desktop.
 
-No Win32 host or repository build is required. --source accepts an older
-misc.cpp to demonstrate the repeated-frame restoration regression.
-Use --source and --main-source together to replay shutdown at a pinned revision.
+No Win32 host or repository build is required. --source accepts a misc.cpp
+from before recovery was added and runs the baseline ownership checks, including
+the repeated-frame restoration regression. For sources with recovery support,
+use --source and --main-source together to replay shutdown at a pinned revision.
 """
 import argparse
 from pathlib import Path
@@ -174,7 +175,8 @@ void check(bool ok, const char *name) {
   if (!ok) { ++failures; std::cerr << "FAIL: " << name << '\n'; }
 }
 const MOUSEKEYS original {sizeof(MOUSEKEYS), 0x40, 77, 3000, 5, 0, 0};
-const MOUSEKEYS streaming {sizeof(MOUSEKEYS), MKF_MOUSEKEYSON | MKF_AVAILABLE, 10, 1000, 0, 0, 0};
+constexpr bool has_recovery = MOUSE_KEYS_HAS_RECOVERY;
+constexpr unsigned expected_get_calls = has_recovery ? 2 : 1;
 std::filesystem::path record_path(DWORD session) {
   return record_directory / ("mouse_keys_restore-" + std::to_string(session) + ".txt");
 }
@@ -187,14 +189,16 @@ void run_polls() {
 // Switch to a new host process while the desktop and record remain.
 void restart_host(bool writer_alive = false) {
   peer_holds_lease = writer_alive && lease_open;
+#if MOUSE_KEYS_HAS_RECOVERY
   release_mouse_keys_lease();
   mouse_keys_streaming_users = 0;
-  enabled_mouse_keys = false;
   mouse_keys_restore_deferred = false;
   mouse_keys_restore_poll_scheduled = false;
   mouse_keys_restore_failing = false;
-  previous_mouse_keys_state = {};
   mouse_keys_record_owner.reset();
+#endif
+  enabled_mouse_keys = false;
+  previous_mouse_keys_state = {};
   task_pool.delayed.clear();
 }
 void reset(MOUSEKEYS initial = original) {
@@ -208,6 +212,8 @@ void reset(MOUSEKEYS initial = original) {
   restart_host();
   for (const DWORD session : {1u, 2u}) std::filesystem::remove(record_path(session));
 }
+#if MOUSE_KEYS_HAS_RECOVERY
+const MOUSEKEYS streaming {sizeof(MOUSEKEYS), MKF_MOUSEKEYSON | MKF_AVAILABLE, 10, 1000, 0, 0, 0};
 // A mouse arrived while Mouse Keys was on and Windows missed it, then the stream ended.
 void defer_restore() {
   reset(); enable_mouse_keys(); raw_mice = 1; restore_mouse_keys();
@@ -216,9 +222,12 @@ bool deferred_on() {
   return enabled_mouse_keys && mouse_keys_restore_deferred && desktop == streaming && record_exists() &&
          task_pool.delayed.size() == 1;
 }
+#endif
 bool released(const MOUSEKEYS &expected) {
-  return desktop == expected && !enabled_mouse_keys && !mouse_keys_restore_deferred && !record_exists() &&
-         !lease_open && task_pool.delayed.empty();
+#if MOUSE_KEYS_HAS_RECOVERY
+  if (mouse_keys_restore_deferred) return false;
+#endif
+  return desktop == expected && !enabled_mouse_keys && !record_exists() && !lease_open && task_pool.delayed.empty();
 }
 int main(int argc, char **argv) {
   if (argc != 2) return 2;
@@ -231,15 +240,16 @@ int main(int argc, char **argv) {
 
   reset();
   enable_mouse_keys();
-  check(enabled_mouse_keys && desktop.dwFlags == (MKF_MOUSEKEYSON | MKF_AVAILABLE) && record_exists(),
-        "missing mouse enables cursor workaround and records the original settings");
+  check(enabled_mouse_keys && desktop.dwFlags == (MKF_MOUSEKEYSON | MKF_AVAILABLE) &&
+          record_exists() == has_recovery,
+        "missing mouse enables cursor workaround and records the original settings when supported");
   restore_mouse_keys();
-  check(released(original), "single enable restores exact settings and drops the record");
+  check(released(original), "single enable restores exact settings and releases ownership");
 
   reset();
   for (int i = 0; i != 1200; ++i) enable_mouse_keys();
   restore_mouse_keys();
-  check(desktop == original && get_calls == 2 && sets == 2,
+  check(desktop == original && get_calls == expected_get_calls && sets == 2,
         "per-frame checks preserve original baseline");
 
   reset();
@@ -249,7 +259,7 @@ int main(int argc, char **argv) {
   }
   for (auto &worker : workers) worker.join();
   restore_mouse_keys();
-  check(desktop == original && get_calls == 2 && sets == 2,
+  check(desktop == original && get_calls == expected_get_calls && sets == 2,
         "concurrent capture checks share one original snapshot");
 
   reset();
@@ -269,8 +279,10 @@ int main(int argc, char **argv) {
   check(desktop == original && !enabled_mouse_keys, "failed enable can retry");
 
   reset(); enable_mouse_keys(); fail_set = true; restore_mouse_keys();
-  check(enabled_mouse_keys && previous_mouse_keys_state == original && record_exists() && task_pool.delayed.size() == 1,
-        "failed restoration retains original snapshot and queues a retry");
+  check(enabled_mouse_keys && previous_mouse_keys_state == original && record_exists() == has_recovery,
+        "failed restoration retains original snapshot");
+#if MOUSE_KEYS_HAS_RECOVERY
+  check(task_pool.delayed.size() == 1, "failed restoration queues a retry");
   run_polls();
   check(enabled_mouse_keys && desktop == streaming && task_pool.delayed.size() == 1,
         "retry keeps polling while Windows refuses the restore");
@@ -278,6 +290,7 @@ int main(int argc, char **argv) {
   check(released(original), "retry restores a refused write without another stream or restart");
 
   reset(); enable_mouse_keys(); fail_set = true; restore_mouse_keys();
+#endif
   fail_set = false; enable_mouse_keys(); restore_mouse_keys(); run_polls();
   check(released(original), "later cleanup retries restoration without replacing original baseline");
 
@@ -291,6 +304,7 @@ int main(int argc, char **argv) {
   reset(existing); enable_mouse_keys(); enable_mouse_keys(); restore_mouse_keys();
   check(desktop == existing, "existing accessibility preferences survive streaming");
 
+#if MOUSE_KEYS_HAS_RECOVERY
   // Deferred restoration.
   defer_restore();
   check(deferred_on(), "missed mouse arrival keeps Mouse Keys on, recorded, with a poll queued");
@@ -571,6 +585,7 @@ int main(int argc, char **argv) {
         "an unidentified logon writes no record");
   restore_mouse_keys();
   check(desktop == original && !enabled_mouse_keys, "an unidentified logon still restores at stream end");
+#endif
 
   std::cout << cases << " Mouse Keys cases, " << failures << " failed\n";
   return failures ? 1 : 0;
@@ -578,33 +593,33 @@ int main(int argc, char **argv) {
 '''
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--source', type=Path, default=ROOT / 'src/platform/windows/misc.cpp')
-    parser.add_argument('--main-source', type=Path, default=ROOT / 'src/main.cpp')
-    parser.add_argument('--compiler', default='c++')
-    args = parser.parse_args()
-    source = args.source.read_text()
+def build_fixture(source, main_source_path):
     start = source.index(';', source.index('using adapteraddrs_t =')) + 1
     globals_source = source[start:source.index('  HANDLE qos_handle', start)]
-    helpers = function(source, '  namespace {\n    MOUSEKEYS streaming_mouse_keys_state()')
-    recover = function(source, '  void recover_mouse_keys()')
     enable = function(source, '  void enable_mouse_keys()')
+    stop = function(source, '  void streaming_will_stop()')
+    restore = 'void restore_mouse_keys() {\n' + stop[stop.index('    // Restore Mouse Keys'):]
+    fixture = PRELUDE + globals_source
+
+    helpers_signature = '  namespace {\n    MOUSEKEYS streaming_mouse_keys_state()'
+    if helpers_signature not in source:
+        return '#define MOUSE_KEYS_HAS_RECOVERY 0\n' + fixture + enable + '\n' + restore + TESTS
+
+    helpers = function(source, helpers_signature)
+    recover = function(source, '  void recover_mouse_keys()')
     start = function(source, '  void streaming_will_start()')
     # Keep the Mouse Keys portion of each callback. The scheduling fixture
     # exercises the complete callbacks, including the other platform work.
     retain = ('void start_mouse_keys_stream() {\n'
               + start[start.index('\n') + 1:start.index('    static std::once_flag')]
               + '    enable_mouse_keys();\n}\n')
-    stop = function(source, '  void streaming_will_stop()')
-    restore = 'void restore_mouse_keys() {\n' + stop[stop.index('    // Restore Mouse Keys'):]
     shutdown_signature = '  void restore_mouse_keys_on_shutdown()'
     shutdown = ''
     if shutdown_signature in source:
         shutdown = 'namespace platf {\n' + function(source, shutdown_signature) + '\n}\n'
 
     # Compile the actual task-pool teardown tails for both Windows exit paths.
-    main_source = args.main_source.read_text()
+    main_source = main_source_path.read_text()
     pool_stop = 'shutdown_phase_state.set(shutdown_phase::phase_e::task_pool_stop);'
     for name, begin, marker in (
         ('finish_startup_shutdown', main_source.index(pool_stop), '\n  });'),
@@ -613,14 +628,39 @@ def main():
         tail = main_source[begin:main_source.index(marker, begin)]
         tail = tail.replace('#ifdef _WIN32', '#if 1')
         shutdown += f'void {name}() {{\n{tail}\n}}\n'
+    return ('#define MOUSE_KEYS_HAS_RECOVERY 1\n' + fixture + helpers + '\n' + recover + '\n' + enable + '\n'
+            + retain + restore + '\n' + shutdown + TESTS)
 
+
+def test_legacy_source_replay():
+    enable = '  void enable_mouse_keys() {\n    // Enable from older source.\n  }'
+    restore = '    // Restore Mouse Keys from older source.\n  }'
+    source = ('  using adapteraddrs_t = int;\n'
+              '  std::mutex mouse_keys_mutex;\n'
+              '  HANDLE qos_handle;\n'
+              f'{enable}\n  void streaming_will_stop() {{\n{restore}\n')
+    # The older-source path must work without reading any main.cpp.
+    fixture = build_fixture(source, None)
+    assert fixture.startswith('#define MOUSE_KEYS_HAS_RECOVERY 0\n')
+    assert enable in fixture
+    assert 'void restore_mouse_keys() {\n' + restore in fixture
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--source', type=Path, default=ROOT / 'src/platform/windows/misc.cpp')
+    parser.add_argument('--main-source', type=Path, default=ROOT / 'src/main.cpp')
+    parser.add_argument('--compiler', default='c++')
+    args = parser.parse_args()
+
+    test_legacy_source_replay()
+    fixture = build_fixture(args.source.read_text(), args.main_source)
     with tempfile.TemporaryDirectory(prefix='mouse-keys-test-') as directory:
         cpp = Path(directory) / 'test.cpp'
         executable = Path(directory) / 'test'
         records = Path(directory) / 'appdata'
         records.mkdir()
-        cpp.write_text(PRELUDE + globals_source + helpers + '\n' + recover + '\n' + enable + '\n'
-                       + retain + restore + '\n' + shutdown + TESTS)
+        cpp.write_text(fixture)
         command = [args.compiler, '-std=c++20', '-Wall', '-Wextra', '-Werror', '-pthread']
         try:
             subprocess.run(command + ['-fsanitize=undefined', str(cpp), '-o', str(executable)],
