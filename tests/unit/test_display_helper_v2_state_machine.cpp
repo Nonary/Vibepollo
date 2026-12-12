@@ -1563,6 +1563,20 @@ TEST(DisplayHelperV2StateMachine, ExclusiveTransientDisconnectRechecksExactTopol
   harness.drain_messages();
   EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 1);
   EXPECT_EQ(harness.state_machine.state(), display_helper::v2::State::Recovery);
+  EXPECT_TRUE(harness.dispatcher.recovery_window_id.has_value());
+
+  // The one-shot ID grants a stack recovery opportunity without arming
+  // timer or generic display-event retries.
+  harness.dispatcher.recovery_completion(display_helper::v2::RecoveryOutcome {});
+  harness.drain_messages();
+  ASSERT_EQ(harness.state_machine.state(), display_helper::v2::State::EventLoop);
+  harness.clock.advance(std::chrono::seconds(2));
+  harness.state_machine.handle_tick();
+  harness.state_machine.handle_message(display_helper::v2::DisplayEventMessage {
+    display_helper::v2::DisplayEvent::DisplayChange,
+    harness.cancellation.current_generation(),
+  });
+  EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 1);
 }
 
 TEST(DisplayHelperV2StateMachine, ExclusiveVerifiedIdentityRepairRefreshesRollbackSnapshot) {

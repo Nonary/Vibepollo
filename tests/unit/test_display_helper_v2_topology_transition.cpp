@@ -98,12 +98,16 @@ namespace {
 
     bool recover_display_stack() override {
       ++recover_calls;
+      if (topology_after_recovery) {
+        topology_after_apply = *topology_after_recovery;
+      }
       return true;
     }
 
     ApplyStatus topology_status = ApplyStatus::Ok;
     ActiveTopology current_topology;
     ActiveTopology topology_after_apply;
+    std::optional<ActiveTopology> topology_after_recovery;
     display_device::EnumeratedDeviceList devices;
     int apply_topology_calls = 0;
     int enumerate_calls = 0;
@@ -213,6 +217,36 @@ TEST(DisplayHelperV2TopologyTransition, FreshPrimaryRestoreAllowsOneStackRecover
   ASSERT_TRUE(scheduler.should_attempt(clock.now()));
   EXPECT_EQ(try_restore({{"NEW"}}), ApplyStatus::Retryable);
   EXPECT_EQ(display.recover_calls, 4);
+}
+
+TEST(DisplayHelperV2TopologyTransition, OneShotDisconnectRestoreRecoversStackDuringCooldown) {
+  FakeClock clock;
+  FakeDisplaySettings display;
+  display.current_topology = display.topology_after_apply = {{"PHYSICAL"}};
+  TopologyTransition transition(display, clock);
+  CancellationSource cancellation;
+  RestoreScheduler scheduler;
+  scheduler.arm_primary(clock.now());
+  const auto previous_id = scheduler.window_id();
+  ASSERT_TRUE(previous_id);
+  ASSERT_EQ(transition.run({{"OLD"}}, cancellation.token(), {}, previous_id).status, ApplyStatus::Retryable);
+  ASSERT_EQ(display.recover_calls, 1);
+
+  // APPLY disarms the scheduler while the failed restore's cooldown runs.
+  scheduler.disarm();
+  const auto disconnect_id = scheduler.window_or_one_shot_id();
+  EXPECT_NE(disconnect_id, *previous_id);
+  EXPECT_FALSE(scheduler.armed());
+
+  // The target becomes active on the next apply only after a stack reset.
+  const ActiveTopology requested {{"RESTORED"}};
+  display.topology_after_recovery = requested;
+  display.devices = {make_active_device("RESTORED")};
+  const auto outcome = transition.run(requested, cancellation.token(), {}, disconnect_id);
+  EXPECT_EQ(outcome.status, ApplyStatus::Ok);
+  ASSERT_TRUE(outcome.applied_topology);
+  EXPECT_EQ(*outcome.applied_topology, requested);
+  EXPECT_EQ(display.recover_calls, 2);
 }
 
 TEST(DisplayHelperV2TopologyTransition, ReopenedEventWindowAllowsOneStackRecoveryDuringCooldown) {

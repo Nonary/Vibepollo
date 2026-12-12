@@ -455,9 +455,14 @@ namespace display_helper::v2 {
       exclusions_vector()
     );
     transition(State::Recovery, trigger);
+    // Failed Exclusive disconnect settlement can start recovery after
+    // APPLY disarms the scheduler.
+    const auto restore_window_id = trigger == ApplyAction::Apply
+      ? std::optional {scheduler_.window_or_one_shot_id()}
+      : scheduler_.window_id();
     active_mutation_worker_ = ActiveMutationWorker {
       .kind = MutationWorkerKind::Recovery,
-      .generation = recovery_.dispatch_recovery(delay, scheduler_.window_id()),
+      .generation = recovery_.dispatch_recovery(delay, restore_window_id),
     };
     const auto ticket = recovery_status_policy_.ticket();
     if (ticket != 0) {

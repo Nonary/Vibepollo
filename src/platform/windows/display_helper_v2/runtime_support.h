@@ -380,6 +380,15 @@ namespace display_helper::v2 {
       return std::nullopt;
     }
 
+    // A one-shot disconnect recovery shares an ID across snapshot fallbacks
+    // without opening a retry window.
+    std::uint64_t window_or_one_shot_id() {
+      if (!armed_) {
+        ++window_id_;
+      }
+      return window_id_;
+    }
+
     /// True exactly once when the active window has just expired (pauses attempts
     /// until the next display event re-opens an event window).
     bool window_just_expired(std::chrono::steady_clock::time_point now) {
