@@ -238,6 +238,11 @@ namespace platf {
   bool mouse_keys_restore_poll_scheduled = false;
   MOUSEKEYS previous_mouse_keys_state;
 
+  namespace {
+    bool mouse_keys_reenable_pending = false;
+    void reconcile_deferred_mouse_keys_locked();
+  }
+
   HANDLE qos_handle = nullptr;
 
   decltype(QOSCreateHandle) *fn_QOSCreateHandle = nullptr;
@@ -1673,7 +1678,10 @@ namespace platf {
   void streaming_will_start() {
     {
       const auto lock = std::lock_guard(mouse_keys_mutex);
-      ++mouse_keys_streaming_users;
+      if (mouse_keys_streaming_users++ == 0) {
+        mouse_keys_reenable_pending = mouse_keys_restore_deferred;
+        reconcile_deferred_mouse_keys_locked();
+      }
     }
 
     static std::once_flag load_wlanapi_once_flag;
@@ -2123,6 +2131,27 @@ namespace platf {
       restore_or_defer_mouse_keys_locked();
     }
 
+    /// @brief Re-enable Mouse Keys if a new stream still needs the deferred workaround.
+    /// @pre `mouse_keys_mutex` is held.
+    void reconcile_deferred_mouse_keys_locked() {
+      if (!mouse_keys_reenable_pending) {
+        return;
+      }
+
+      MOUSEKEYS current = {};
+      current.cbSize = sizeof(current);
+      if (!SystemParametersInfoW(SPI_GETMOUSEKEYS, 0, &current, 0)) {
+        return;
+      }
+      if (current.dwFlags & MKF_MOUSEKEYSON) {
+        mouse_keys_reenable_pending = false;
+      } else if (!GetSystemMetrics(SM_MOUSEPRESENT)) {
+        // Keep the user's other settings and the original restoration snapshot.
+        current.dwFlags |= MKF_MOUSEKEYSON;
+        mouse_keys_reenable_pending = !SystemParametersInfoW(SPI_SETMOUSEKEYS, 0, &current, 0);
+      }
+    }
+
     /**
      * @brief Retry Mouse Keys restoration while streaming is idle.
      *
@@ -2134,6 +2163,7 @@ namespace platf {
       const auto lock = std::lock_guard(mouse_keys_mutex);
       mouse_keys_restore_poll_scheduled = false;
       if (mouse_keys_streaming_users > 0) {
+        reconcile_deferred_mouse_keys_locked();
         schedule_mouse_keys_poll_locked();
         return;
       }
@@ -2248,6 +2278,7 @@ namespace platf {
     if (mouse_keys_streaming_users > 0 && --mouse_keys_streaming_users > 0) {
       return;
     }
+    mouse_keys_reenable_pending = false;
     if (enabled_mouse_keys) {
       restore_or_defer_mouse_keys_locked();
     }

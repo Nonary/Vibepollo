@@ -399,6 +399,42 @@ int main(int argc, char **argv) {
   defer_restore(); desktop = original; sets = 0; run_polls();
   check(released(original) && sets == 0, "user restoring the settings by hand ends the deferral without writing");
 
+  defer_restore(); raw_mice = 0; sets = 0;
+  desktop.dwFlags &= ~MKF_MOUSEKEYSON;
+  desktop.iMaxSpeed = 63;
+  start_mouse_keys_stream();
+  auto resumed = streaming; resumed.iMaxSpeed = 63;
+  check(desktop == resumed && sets == 1 && record_exists(),
+        "a later stream re-enables Mouse Keys at startup and keeps the user's speed");
+  restore_mouse_keys(); run_polls();
+  check(released(user_speed), "ending the later stream restores the original flags and keeps the user's speed");
+
+  auto mouse_keys_off = streaming; mouse_keys_off.dwFlags &= ~MKF_MOUSEKEYSON;
+  for (const bool read_fails : {false, true}) {
+    defer_restore(); raw_mice = 0; desktop = mouse_keys_off;
+    fail_get = read_fails; fail_set = !read_fails; sets = 0;
+    start_mouse_keys_stream();
+    run_polls();
+    check(desktop == mouse_keys_off && sets == (read_fails ? 0u : 2u) &&
+            record_exists() && task_pool.delayed.size() == 1,
+          "a failed re-enable retains the current settings and queues another attempt");
+    fail_get = fail_set = false; sets = 0;
+    run_polls();
+    check(deferred_on() && sets == 1, "the active poll re-enables Mouse Keys once Windows accepts it");
+    restore_mouse_keys(); run_polls();
+    check(released(original), "the active poll preserves the original settings for cleanup");
+  }
+
+  defer_restore(); desktop = mouse_keys_off; mouse_present = true; sets = 0;
+  start_mouse_keys_stream(); run_polls();
+  check(desktop == mouse_keys_off && sets == 0, "a mouse recognized by Windows makes re-enabling unnecessary");
+  mouse_present = false; raw_mice = 0; run_polls();
+  check(deferred_on() && sets == 1, "the active poll re-enables Mouse Keys after the mouse disconnects");
+  desktop = mouse_keys_off; sets = 0; run_polls();
+  check(desktop == mouse_keys_off && sets == 0, "the poll respects a later manual change during the same stream");
+  restore_mouse_keys(); run_polls();
+  check(released(original), "ending the stream restores remaining settings after a manual change");
+
   // A failed read of the current settings never writes the snapshot over a user change.
   defer_restore(); desktop.iMaxSpeed = 63; fail_get = true; sets = 0; restore_mouse_keys();
   check(enabled_mouse_keys && mouse_keys_restore_deferred && desktop.iMaxSpeed == 63 && desktop.dwFlags == streaming.dwFlags &&
