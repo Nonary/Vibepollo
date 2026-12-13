@@ -541,7 +541,7 @@
     "capture_desc": "자동 모드에서 Vibepollo은 가장 먼저 작동하는 것을 사용합니다. NvFBC에는 패치된 엔비디아 드라이버가 필요합니다.",
     "capture_auto_wgc": "자동(Windows 그래픽 캡처)",
     "capture_wgc_auto": "Windows 그래픽 캡처(변수)",
-    "wgc_pacing_smoothing": "WGC 페이싱 평활화",
+    "wgc_pacing_smoothing": "WGC 페이싱 스무딩",
     "wgc_pacing_smoothing_desc": "원시 프레임 도착 시점에 바로 다시 맞추지 않고, Windows Graphics Capture 페이싱을 스트림 주기에 맞춰 유지합니다.",
     "wgc_direct_encoder_input": "WGC 인코더 직접 입력",
     "wgc_direct_encoder_input_desc": "GPU 인코더가 호스트 쪽 복사본 대신 캡처 도우미에서 Windows Graphics Capture 프레임을 직접 읽습니다. 프레임마다 전체 프레임 복사 1회와 GPU 간 전달 1회가 줄어듭니다. 이전 복사 경로로 되돌리려면 끄세요. PyroWave와 Windows Graphics Capture(고정)는 항상 복사 경로를 사용합니다.",
