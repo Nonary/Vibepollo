@@ -235,7 +235,7 @@ namespace config {
       bool config_revert_on_disconnect;  ///< Specify whether to revert display configuration on client disconnect.
       int paused_virtual_display_timeout_secs;  ///< Optional delay before virtual display cleanup while stream is paused (0 keeps alive).
       enum class helper_engine_e : int {
-        automatic,  ///< v2 engine on pre-release builds, legacy engine on stable releases.
+        automatic,  ///< Use the default v2 state-machine engine.
         v2,  ///< Always use the v2 state-machine engine.
         legacy  ///< Always use the legacy engine.
       };
@@ -276,7 +276,6 @@ namespace config {
     bool auto_capture;
     bool sink_capture_only;  ///< Capture the selected Windows audio sink without changing default outputs.
     std::string format {"opus"};  ///< Encoded stream format: Opus, AC-3, or E-AC-3.
-    bool high_quality_audio {false};  ///< Higher bitrate for negotiated Dolby streams; ignored for Opus.
   };
 
   constexpr int ENCRYPTION_MODE_NEVER = 0;  // Never use video encryption, even if the client supports it
@@ -541,6 +540,8 @@ namespace config {
   extern stream_t stream;
   // One snapshot of the last completed apply; 0 preserves ENet defaults.
   std::chrono::milliseconds get_control_peer_timeout();
+  // Last completed apply, sampled when a PyroWave session creates its encoder.
+  bool get_pyrowave_high_priority();
   extern nvhttp_t nvhttp;
   extern input_t input;
   extern frame_limiter_t frame_limiter;

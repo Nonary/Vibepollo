@@ -46,11 +46,11 @@ namespace {
 
   class FakeDisplaySettings final : public IDisplaySettings {
   public:
-    ApplyStatus apply(const display_device::SingleDisplayConfiguration &) override {
+    ApplyStatus apply(const display_device::SingleDisplayConfiguration &, const std::function<bool()> &) override {
       return ApplyStatus::Ok;
     }
 
-    ApplyStatus apply_topology(const ActiveTopology &) override {
+    ApplyStatus apply_topology(const ActiveTopology &, const std::function<bool()> &) override {
       ++apply_topology_calls;
       events.push_back("apply_topology");
       current_topology = topology_after_apply;

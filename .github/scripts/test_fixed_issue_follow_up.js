@@ -2,476 +2,170 @@
 
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
-const fs = require("node:fs");
-const path = require("node:path");
+const { handleFixedLabel, handlePublishedRelease } = require("./fixed_issue_follow_up");
 
-const {
-  handleDailyReleaseFollowUp,
-  handleFixedLabel,
-  releaseFromContext,
-} = require("./fixed_issue_follow_up.js");
+const repo = { owner: "Nonary", repo: "fixture" };
+const before = "2026-12-05T01:00:00Z";
+const published = "2026-12-05T02:00:00Z";
+const after = "2026-12-05T03:00:00Z";
+const label = { name: "fixed" };
+const labelEvent = { id: 10, event: "labeled", label, created_at: before };
+const notice = "<!-- fixed-next-release:v2:10 -->\nPending";
+const actions = { login: "github-actions[bot]" };
 
-const RELEASE_TIME = "2026-10-22T06:17:00Z";
-const NOTICE_TIME = "2026-10-22T05:55:00Z";
-const PROOF_TIME = "2026-10-22T06:00:00Z";
-const SOURCE_COMMIT = "1".repeat(40);
-const RELEASE_COMMIT = "2".repeat(40);
-const UNRELATED_SOURCE_COMMIT = "3".repeat(40);
-const UNRELATED_RELEASE_COMMIT = "4".repeat(40);
-const DRIVER_SOURCE = "b".repeat(40);
-const DRIVER_ARCHIVE_SHA256 = "a".repeat(64);
-const DRIVER_LOCK_PATH = "third-party/libvirtualdisplay-release/windows-x64.json";
-
-const matchingLock = {
-  schema_version: 1,
-  repository: "Nonary/libvirtualdisplay",
-  tag: "v1.6.4",
-  source_revision: DRIVER_SOURCE,
-  archive_sha256: DRIVER_ARCHIVE_SHA256,
-};
-
-function createMockGit({ ancestor = true, lock = matchingLock } = {}) {
+function fixture({
+  issue = {}, release = {}, events = [labelEvent],
+  comments = [{ user: actions, body: notice }], recent = [],
+} = {}) {
+  const current = { number: 1, state: "open", labels: [label], ...issue };
+  const publishedRelease = {
+    tag_name: "2.0.1", draft: false, published_at: published,
+    assets: [{ name: "FixtureSetup.exe", state: "uploaded", size: 123 }],
+    ...release,
+  };
   const calls = [];
-  const git = (command, args) => {
-    calls.push({ command, args });
-    assert.equal(command, "git");
-    if (args[2] === "merge-base") {
-      if (!ancestor) throw new Error("candidate is not an ancestor");
-      return "";
-    }
-    if (args[2] === "show") return JSON.stringify(lock);
-    throw new Error(`Unexpected mocked git command: ${args.join(" ")}`);
-  };
-  return { git, calls };
-}
-
-const containingFixture = {
-  repositoryPath: "/mock/repository",
-  candidateCommit: SOURCE_COMMIT,
-  releaseCommit: RELEASE_COMMIT,
-  gitProof: createMockGit(),
-};
-const unrelatedFixture = {
-  repositoryPath: "/mock/repository",
-  candidateCommit: UNRELATED_SOURCE_COMMIT,
-  releaseCommit: UNRELATED_RELEASE_COMMIT,
-  gitProof: createMockGit({ ancestor: false }),
-};
-const mismatchedDependencyFixture = {
-  repositoryPath: "/mock/repository",
-  candidateCommit: SOURCE_COMMIT,
-  releaseCommit: RELEASE_COMMIT,
-  gitProof: createMockGit({ lock: { ...matchingLock, source_revision: "c".repeat(40) } }),
-};
-
-function makeIssue(overrides = {}) {
-  return {
-    number: 325,
-    state: "open",
-    pull_request: null,
-    labels: [{ name: "fixed" }],
-    created_at: "2026-07-15T00:00:00Z",
-    updated_at: NOTICE_TIME,
-    ...overrides,
-  };
-}
-
-function makeDaily(overrides = {}) {
-  return {
-    draft: false,
-    prerelease: true,
-    tag_name: "2.0.0-nightly.d20261022.222222222222",
-    published_at: RELEASE_TIME,
-    ...overrides,
-  };
-}
-
-function makeNoticeComment() {
-  return {
-    body: "<!-- fixed-candidate-notice:v1:cycle-1 --> Candidate fix is awaiting confirmation.",
-    user: { login: "github-actions[bot]", type: "Bot" },
-    created_at: NOTICE_TIME,
-    updated_at: NOTICE_TIME,
-  };
-}
-
-function makeProofComment(sourceCommit, overrides = {}) {
-  const proof = {
-    source_commit: sourceCommit,
-    dependencies: [{
-      lock_path: DRIVER_LOCK_PATH,
-      repository: "Nonary/libvirtualdisplay",
-      source_revision: DRIVER_SOURCE,
-      archive_sha256: DRIVER_ARCHIVE_SHA256,
-    }],
-  };
-  return {
-    body: `Maintainer-verified candidate metadata.\n<!-- fixed-candidate:v1\n${JSON.stringify(proof)}\n-->`,
-    author_association: "OWNER",
-    user: { login: "Nonary", type: "User" },
-    created_at: PROOF_TIME,
-    updated_at: PROOF_TIME,
-    ...overrides,
-  };
-}
-
-function createMockGithub(issues, commentsByIssue = new Map()) {
-  const calls = {
-    listIssues: [],
-    listComments: [],
-    createdComments: [],
-    stateUpdates: [],
-  };
-  const listForRepo = async (parameters) => parameters;
-  const listComments = async (parameters) => parameters;
   const github = {
+    paginate: (method, params) => method(params),
     rest: {
+      repos: {
+        getReleaseByTag: async () => ({ data: publishedRelease }),
+        listReleases: async () => ({ data: recent.map((fields) => ({ ...publishedRelease, ...fields })) }),
+      },
       issues: {
-        listForRepo,
-        listComments,
-        createComment: async (parameters) => {
-          calls.createdComments.push(parameters);
-          const existing = commentsByIssue.get(parameters.issue_number) || [];
-          const now = "2026-10-22T06:18:00Z";
-          existing.push({
-            body: parameters.body,
-            author_association: "NONE",
-            user: { login: "github-actions[bot]", type: "Bot" },
-            created_at: now,
-            updated_at: now,
-          });
-          commentsByIssue.set(parameters.issue_number, existing);
-          return { data: {} };
+        get: async () => ({ data: current }),
+        listForRepo: async () => [current],
+        listEvents: async () => events,
+        listComments: async () => comments,
+        createComment: async (params) => {
+          calls.push(params.body);
+          comments.push({ user: actions, body: params.body });
         },
-        update: async (parameters) => {
-          calls.stateUpdates.push(parameters);
-          return { data: {} };
+        update: async (params) => {
+          calls.push(params);
+          current.state = params.state;
         },
       },
     },
-    paginate: async (endpoint, parameters) => {
-      if (endpoint === listForRepo) {
-        calls.listIssues.push(parameters);
-        return issues;
-      }
-      if (endpoint === listComments) {
-        calls.listComments.push(parameters);
-        return commentsByIssue.get(parameters.issue_number) || [];
-      }
-      throw new Error("Unexpected mocked GitHub endpoint");
-    },
   };
-  return { github, calls, commentsByIssue };
+  return { github, calls, comments, events, current };
 }
 
-function createMockReleaseFetch(publishedRelease, { status = 200 } = {}) {
-  const calls = [];
-  const fetchImpl = async (url, options) => {
-    calls.push({ url, options });
-    return {
-      ok: status >= 200 && status < 300,
-      status,
-      json: async () => publishedRelease,
-    };
-  };
-  return { fetchImpl, calls };
+function labeled(github) {
+  return handleFixedLabel({
+    github,
+    context: { eventName: "issues", repo, payload: {
+      action: "labeled", issue: { number: 1, state: "open" }, label,
+    } },
+  });
 }
 
-function candidateComments(sourceCommit, proofOverrides = {}) {
-  return [makeNoticeComment(), makeProofComment(sourceCommit, proofOverrides)];
+function publishedRelease(github, eventName = "release") {
+  return handlePublishedRelease({
+    github,
+    context: { eventName, repo, payload: {
+      release: { tag_name: "2.0.1" },
+      client_payload: { tag_name: "2.0.1", published_at: after },
+    } },
+  });
 }
 
-async function runDaily({
-  issue = makeIssue(),
-  comments = candidateComments(containingFixture.candidateCommit),
-  release = makeDaily(),
-  publishedRelease = release,
-  fetchImpl = createMockReleaseFetch(publishedRelease).fetchImpl,
-  fixture = containingFixture,
-} = {}) {
-  const commentsByIssue = new Map([[issue.number, comments]]);
-  const mock = createMockGithub([issue], commentsByIssue);
-  const result = await handleDailyReleaseFollowUp({
-    github: mock.github,
-    owner: "Nonary",
-    repo: "Vibepollo",
-    release,
-    releaseCommit: fixture.releaseCommit,
-    repositoryPath: fixture.repositoryPath,
-    git: fixture.gitProof.git,
-    fetchImpl,
-  });
-  return { ...mock, result, issue, fixture };
+test("posts the fixed notice once, and keeps the issue open", async () => {
+  const { github, calls, current } = fixture({ comments: [liveUserNotice()] });
+  assert.equal(await labeled(github), true);
+  assert.equal(await labeled(github), false);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0], /has been fixed.*close it when the next release is available.*download link/);
+  assert.equal(current.state, "open");
+});
+
+function liveUserNotice() {
+  return { user: { login: "reporter" }, body: notice };
 }
 
-function assertNoIssueStateUpdates(mock) {
-  assert.deepEqual(mock.calls.stateUpdates, []);
-}
-
-test("the fixed label notice identifies a candidate and retries do not duplicate it", async () => {
-  const issue = makeIssue({ updated_at: "2026-10-22T05:40:00Z" });
-  const mock = createMockGithub([issue], new Map([[issue.number, []]]));
-  const context = {
-    eventName: "issues",
-    repo: { owner: "Nonary", repo: "Vibepollo" },
-    payload: {
-      action: "labeled",
-      label: { name: "fixed" },
-      issue,
-    },
-  };
-
-  const first = await handleFixedLabel({ github: mock.github, context });
-  const retry = await handleFixedLabel({ github: mock.github, context });
-
-  assert.equal(first.commented, true);
-  assert.equal(retry.reason, "notice-already-exists");
-  assert.equal(mock.calls.createdComments.length, 1);
-  const body = mock.calls.createdComments[0].body;
-  assert.match(body, /candidate/i);
-  assert.match(body, /awaiting your confirmation/i);
-  assert.match(body, /does not confirm the issue is resolved/i);
-  assert.doesNotMatch(body, /will be fixed in the next release/i);
-  assertNoIssueStateUpdates(mock);
+test("posts the release link first, invites replies or reopening, then closes as completed", async () => {
+  const { github, calls } = fixture();
+  assert.equal(await publishedRelease(github), 1);
+  assert.match(calls[0], /https:\/\/github.com\/Nonary\/fixture\/releases\/tag\/2\.0\.1/);
+  assert.match(calls[0], /reopen the issue if you can or reply here/);
+  assert.deepEqual(calls[1], { ...repo, issue_number: 1, state: "closed", state_reason: "completed" });
+  assert.equal(await publishedRelease(github, "repository_dispatch"), 0);
+  assert.equal(calls.length, 2);
 });
 
-test("draft releases are ignored", async () => {
-  const result = await runDaily({ release: makeDaily({ draft: true }) });
-  assert.equal(result.result.comments_created, 0);
-  assert.equal(result.calls.listIssues.length, 0);
-  assertNoIssueStateUpdates(result);
+test("can close on a published prerelease delivered through repository_dispatch", async () => {
+  const { github } = fixture({ release: { prerelease: true } });
+  assert.equal(await publishedRelease(github, "repository_dispatch"), 1);
 });
 
-test("a dispatch cannot claim a daily is published when GitHub has no release", async () => {
-  const api = createMockReleaseFetch(null, { status: 404 });
-  const result = await runDaily({ fetchImpl: api.fetchImpl });
-  assert.equal(result.result.comments_created, 0);
-  assert.equal(result.calls.listIssues.length, 0);
-  assert.equal(api.calls.length, 1);
-  assertNoIssueStateUpdates(result);
-});
-
-test("dispatch publication fields cannot override a draft or publication timestamp", async () => {
-  const draftApi = createMockReleaseFetch(makeDaily({ draft: true }));
-  const draftResult = await runDaily({
-    release: makeDaily({ draft: false, prerelease: true, published_at: RELEASE_TIME }),
-    fetchImpl: draftApi.fetchImpl,
+test("a queued label job catches up with the first build published while it waited", async () => {
+  const { github, calls, current } = fixture({
+    comments: [],
+    recent: [{ tag_name: "2.0.2", published_at: after }, {}],
   });
-  assert.equal(draftResult.result.comments_created, 0);
-  assertNoIssueStateUpdates(draftResult);
-
-  const actualRelease = makeDaily({ published_at: "2026-10-22T06:05:00Z" });
-  const claimedRelease = makeDaily({ published_at: RELEASE_TIME });
-  const lateProof = candidateComments(containingFixture.candidateCommit, {
-    created_at: "2026-10-22T06:10:00Z",
-    updated_at: "2026-10-22T06:10:00Z",
-  });
-  const timeResult = await runDaily({
-    release: claimedRelease,
-    publishedRelease: actualRelease,
-    comments: lateProof,
-  });
-  assert.equal(timeResult.result.comments_created, 0);
-  assert.equal(timeResult.calls.createdComments.length, 0);
-  assertNoIssueStateUpdates(timeResult);
+  assert.equal(await publishedRelease(github), 0);
+  assert.equal(await labeled(github), true);
+  assert.equal(current.state, "closed");
+  assert.match(calls[1], /releases\/tag\/2\.0\.1/);
 });
 
-test("legacy daily tags remain eligible for verified follow-up", async () => {
-  const result = await runDaily({ release: makeDaily({ tag_name: "2.0.0-daily.d20261022" }) });
-  assert.equal(result.result.comments_created, 1);
-  assertNoIssueStateUpdates(result);
-});
-
-test("unrelated prereleases are ignored", async () => {
-  const result = await runDaily({ release: makeDaily({ tag_name: "2.0.0-beta.1" }) });
-  assert.equal(result.result.comments_created, 0);
-  assert.equal(result.calls.listIssues.length, 0);
-  assertNoIssueStateUpdates(result);
-});
-
-test("unlabeled issues are ignored", async () => {
-  const result = await runDaily({ issue: makeIssue({ labels: [{ name: "bug" }] }) });
-  assert.equal(result.calls.createdComments.length, 0);
-  assertNoIssueStateUpdates(result);
-});
-
-test("pull requests are ignored", async () => {
-  const result = await runDaily({ issue: makeIssue({ pull_request: { url: "https://example.invalid/pr/1" } }) });
-  assert.equal(result.calls.createdComments.length, 0);
-  assertNoIssueStateUpdates(result);
-});
-
-test("issues created after the daily are ignored", async () => {
-  const result = await runDaily({
-    issue: makeIssue({ created_at: "2026-10-22T06:18:00Z" }),
-  });
-  assert.equal(result.calls.createdComments.length, 0);
-  assertNoIssueStateUpdates(result);
-});
-
-test("proof comments created after publication are ignored", async () => {
-  const result = await runDaily({
-    comments: candidateComments(containingFixture.candidateCommit, {
-      created_at: "2026-10-22T06:18:00Z",
-      updated_at: "2026-10-22T06:18:00Z",
-    }),
-  });
-  assert.equal(result.calls.createdComments.length, 0);
-  assertNoIssueStateUpdates(result);
-});
-
-test("missing proof leaves the issue untouched", async () => {
-  const result = await runDaily({ comments: [makeNoticeComment()] });
-  assert.equal(result.calls.createdComments.length, 0);
-  assertNoIssueStateUpdates(result);
-});
-
-test("proof from an untrusted commenter leaves the issue untouched", async () => {
-  const result = await runDaily({
-    comments: candidateComments(containingFixture.candidateCommit, {
-      author_association: "NONE",
-    }),
-  });
-  assert.equal(result.calls.createdComments.length, 0);
-  assertNoIssueStateUpdates(result);
-});
-
-test("malformed proof field types fail closed", async () => {
-  const invalidProof = {
-    source_commit: SOURCE_COMMIT,
-    dependencies: [{
-      lock_path: 7,
-      repository: "Nonary/libvirtualdisplay",
-      source_revision: DRIVER_SOURCE,
-      archive_sha256: DRIVER_ARCHIVE_SHA256,
-    }],
-  };
-  const comments = [
-    makeNoticeComment(),
-    makeProofComment(SOURCE_COMMIT, {
-      body: `<!-- fixed-candidate:v1\n${JSON.stringify(invalidProof)}\n-->`,
-    }),
-  ];
-  const result = await runDaily({ comments });
-  assert.equal(result.calls.createdComments.length, 0);
-  assertNoIssueStateUpdates(result);
-});
-
-test("a non-ancestor candidate is not presented as included", async () => {
-  const result = await runDaily({
-    comments: candidateComments(unrelatedFixture.candidateCommit),
-    fixture: unrelatedFixture,
-  });
-  assert.equal(result.calls.createdComments.length, 0);
-  assertNoIssueStateUpdates(result);
-  assert.ok(unrelatedFixture.gitProof.calls.some(({ args }) =>
-    args[2] === "merge-base" && args[4] === UNRELATED_SOURCE_COMMIT &&
-    args[5] === UNRELATED_RELEASE_COMMIT,
-  ));
-});
-
-test("a dependency lock mismatch is not presented as included", async () => {
-  const result = await runDaily({ fixture: mismatchedDependencyFixture });
-  assert.equal(result.calls.createdComments.length, 0);
-  assertNoIssueStateUpdates(result);
-  assert.ok(mismatchedDependencyFixture.gitProof.calls.some(({ args }) =>
-    args[2] === "show" && args[3] === `${RELEASE_COMMIT}:${DRIVER_LOCK_PATH}`,
-  ));
-});
-
-test("an eligible containing daily asks for confirmation and leaves the issue open", async () => {
-  const result = await runDaily();
-  assert.equal(result.result.comments_created, 1);
-  assert.equal(result.calls.createdComments.length, 1);
-  const body = result.calls.createdComments[0].body;
-  assert.match(body, /2\.0\.0-nightly\.d20261022\.222222222222/);
-  assert.match(body, /Could you test this specific build and confirm/i);
-  assert.match(body, /issue remains open until you confirm/i);
-  assert.equal(result.issue.state, "open");
-  assertNoIssueStateUpdates(result);
-});
-
-test("release events, dispatch retries, and later dailies deduplicate one candidate cycle", async () => {
-  const release = makeDaily();
-  const fromRelease = releaseFromContext({
-    eventName: "release",
-    payload: { release },
-  });
-  const fromDispatch = releaseFromContext({
-    eventName: "repository_dispatch",
-    payload: {
-      action: "daily-release-published",
-      client_payload: { ...release, source_commit: containingFixture.releaseCommit },
-    },
-  });
-  assert.deepEqual(fromRelease, release);
-  assert.equal(fromDispatch.tag_name, release.tag_name);
-
-  const commentsByIssue = new Map([[
-    325,
-    candidateComments(containingFixture.candidateCommit),
-  ]]);
-  const mock = createMockGithub([makeIssue()], commentsByIssue);
-  for (const daily of [
-    fromRelease,
-    { ...fromDispatch },
-    makeDaily({ tag_name: "2.0.0-daily.d20261023", published_at: "2026-10-23T06:17:00Z" }),
+test("leaves stale labels, late labels, reopened issues, and pull requests alone", async () => {
+  for (const opts of [
+    { comments: [] },
+    { comments: [liveUserNotice()] },
+    { issue: { labels: [] } },
+    { issue: { pull_request: {} } },
+    { events: [{ ...labelEvent, created_at: after }] },
+    { events: [{ ...labelEvent, event: "unlabeled" }] },
+    { events: [labelEvent, { id: 12, event: "reopened", created_at: before }] },
+    { events: [labelEvent, { ...labelEvent, id: 12 }] },
   ]) {
-    await handleDailyReleaseFollowUp({
-      github: mock.github,
-      owner: "Nonary",
-      repo: "Vibepollo",
-      release: daily,
-      releaseCommit: containingFixture.releaseCommit,
-      repositoryPath: containingFixture.repositoryPath,
-      git: containingFixture.gitProof.git,
-      fetchImpl: createMockReleaseFetch(daily).fetchImpl,
-    });
+    const { github, calls } = fixture(opts);
+    assert.equal(await publishedRelease(github), 0);
+    assert.deepEqual(calls, []);
   }
-
-  assert.equal(mock.calls.createdComments.length, 1);
-  assertNoIssueStateUpdates(mock);
 });
 
-
-test("workflow eligibility accepts legacy daily and commit-bound nightly tags", () => {
-  const workflow = fs.readFileSync(path.join(__dirname, "../workflows/fixed-issue-follow-up.yml"), "utf8");
-  const literal = workflow.match(/const dailyTag = (\/[^\n]+\/);/);
-  assert.ok(literal, "workflow must retain its release tag gate");
-  const gate = new Function(`return ${literal[1]}`)();
-  const numericLiteral = workflow.match(/const numericTag = (\/[^\n]+\/);/);
-  assert.ok(numericLiteral, "workflow must accept numeric candidates for later metadata verification");
-  const numericGate = new Function(`return ${numericLiteral[1]}`)();
-  assert.ok(numericGate.test("2.1.0"));
-  assert.ok(!numericGate.test("2.1.0-beta"));
-  assert.ok(gate.test("2.0.2-daily.d20261020.4"));
-  assert.ok(gate.test("2.0.2-nightly.d20261025.r.2.aaaaaaaaaaaa"));
-  assert.ok(!gate.test("2.0.2-nightly.d20261025.r.0.aaaaaaaaaaaa"));
-  assert.ok(gate.test("2.0.2-nightly.d20261022.aaaaaaaaaaaa"));
-  assert.equal(gate.test("2.0.2-nightly.d20261022.invalid"), false);
-});
-
-
-test("numeric releases require verified nightly metadata bound to the tag source", async () => {
-  const release = makeDaily({ tag_name: "2.1.0", assets: [{ name: "nightly-metadata.json" }] });
-  const metadata = { schema_version: 1, channel: "nightly", tag: "2.1.0", version: "2.1.0", source_commit: RELEASE_COMMIT };
-  const fetchFor = (published, data, unavailable = false) => async (url) => ({
-    ok: !(unavailable && url.includes("/releases/download/")),
-    json: async () => url.includes("/releases/download/") ? data : published,
+test("an explicitly relabeled issue can enter a new release cycle after reopening", async () => {
+  const { github, calls } = fixture({
+    events: [labelEvent, { event: "reopened" }, { ...labelEvent, id: 11 }],
   });
-  const valid = await runDaily({ release, fetchImpl: fetchFor(release, metadata) });
-  assert.equal(valid.result.comments_created, 1);
-  for (const [published, data, unavailable] of [
-    [{ ...release, prerelease: false }, metadata, false],
-    [{ ...release, assets: [] }, metadata, false],
-    [{ ...release, assets: [...release.assets, ...release.assets] }, metadata, false],
-    [release, { ...metadata, channel: "stable" }, false],
-    [release, { ...metadata, tag: "2.1.1" }, false],
-    [release, { ...metadata, version: "2.1.1" }, false],
-    [release, { ...metadata, source_commit: SOURCE_COMMIT }, false],
-    [release, metadata, true],
+  assert.equal(await labeled(github), true);
+  assert.match(calls[0], /fixed-next-release:v2:11/);
+  assert.equal(await publishedRelease(github), 1);
+});
+
+test("checks release status and downloadable packages rather than trusting the event", async () => {
+  for (const release of [
+    { draft: true },
+    { published_at: null },
+    { tag_name: "different-tag" },
+    { assets: [] },
+    { assets: [{ name: "Symbols.7z", state: "uploaded", size: 100 }] },
+    { assets: [{ name: "Setup.exe", state: "starter", size: 0 }] },
   ]) {
-    const result = await runDaily({ release, fetchImpl: fetchFor(published, data, unavailable) });
-    assert.equal(result.result.comments_created, 0);
+    const { github, calls } = fixture({ release });
+    assert.equal(await publishedRelease(github, "repository_dispatch"), 0);
+    assert.deepEqual(calls, []);
   }
+});
+
+test("a retry after a failed close reuses the existing release comment", async () => {
+  const { github, calls } = fixture();
+  const update = github.rest.issues.update;
+  github.rest.issues.update = async () => { throw new Error("close failed"); };
+  await assert.rejects(publishedRelease(github), /close failed/);
+  github.rest.issues.update = update;
+  assert.equal(await publishedRelease(github), 1);
+  assert.equal(calls.length, 2);
+});
+
+test("leaves the issue open if its label changes during release follow-up", async () => {
+  const { github, current } = fixture();
+  const create = github.rest.issues.createComment;
+  github.rest.issues.createComment = async (params) => {
+    await create(params);
+    current.labels = [];
+  };
+  assert.equal(await publishedRelease(github), 0);
+  assert.equal(current.state, "open");
 });

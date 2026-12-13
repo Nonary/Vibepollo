@@ -637,7 +637,7 @@ if prepare.index("return result;") > prepare.index("cancel_scheduled_revert()"):
     raise AssertionError("failed power admission must preserve scheduled display cleanup")
 pending_handoff = rtsp.split("bool retain_pending_runtime_holds(", 1)[1].split("\n    void session_clear", 1)[0]
 require(pending_handoff, "entry.session->unique_id == snapshot->unique_id", "pending-to-startup power handoff identity guard")
-require(pending_handoff, "entry.expires_at > now", "pending-to-startup power handoff freshness guard")
+require(pending_handoff, "pending_launches_t::is_live(entry, now)", "pending-to-startup power handoff freshness guard")
 require(pending_handoff, "snapshot->display_power_guard = entry.session->display_power_guard", "pending-to-startup power handoff")
 require(stream, "session->display_power_guard = launch_session.display_power_guard", "active capture power ownership")
 require(stream, "session.display_power_guard.reset()", "capture teardown releases display power")

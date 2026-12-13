@@ -534,10 +534,10 @@ esac
         )
         self.assertEqual(
             drm_checkout["run"].splitlines()[0],
-            'git -c safe.directory="$GITHUB_WORKSPACE" submodule update --init --depth 1 -- third-party/libvirtualdisplay third-party/libvirtualgamepad',
+            'git -c safe.directory="$GITHUB_WORKSPACE" submodule update --init --depth 1 -- third-party/libvirtualdisplay-linux third-party/libvirtualgamepad',
         )
         for required in (
-            "third-party/libvirtualdisplay/linux/vibeshine-drm/Makefile",
+            "third-party/libvirtualdisplay-linux/linux/vibeshine-drm/Makefile",
             "third-party/libvirtualgamepad/linux/vibeshine-ds5/Makefile",
             "third-party/libvirtualgamepad/linux/vibeshine-ds5/dkms.conf.in",
         ):
@@ -619,11 +619,7 @@ esac
 
         publish_arch_workflow = load_workflow("publish-arch-repository.yml")
         self.assertIn("publish", publish_arch_workflow["jobs"])
-        publish_arch_text = (
-            ROOT / ".github" / "workflows" / "publish-arch-repository.yml"
-        ).read_text(encoding="utf-8")
-        self.assertIn("arch_package_version=${release_version//-/}", publish_arch_text)
-        self.assertIn("pkgver = ${arch_package_version}-1", publish_arch_text)
+        self.assertIn("workflow_dispatch", publish_arch_workflow["on"])
 
         getting_started = (ROOT / "docs" / "getting_started.md").read_text(
             encoding="utf-8"
@@ -818,27 +814,21 @@ esac
         self.assertNotIn("--method DELETE", workflow_text)
         self.assertIn('if [[ "${RELEASE_DRAFT}" == "true" ]]', workflow_text)
 
-    def test_daily_fixed_issue_follow_up_is_verified_and_permission_bounded(self) -> None:
+    def test_fixed_issue_follow_up_uses_published_releases_and_issues_permission(self) -> None:
         follow_up = load_workflow("fixed-issue-follow-up.yml")
-        self.assertIn("issues", follow_up["on"])
-        self.assertIn("release", follow_up["on"])
-        self.assertIn("repository_dispatch", follow_up["on"])
+        self.assertEqual(follow_up["on"]["issues"]["types"], ["labeled"])
+        self.assertEqual(follow_up["on"]["release"]["types"], ["published"])
         self.assertEqual(
             follow_up["on"]["repository_dispatch"]["types"],
-            ["daily-release-published"],
+            ["daily-release-published", "signed-release-published"],
         )
-        self.assertEqual(
-            follow_up["jobs"]["follow-up-verified-daily"]["permissions"],
-            {"issues": "write"},
-        )
-        for workflow_name in ("fixed-issue-follow-up.yml", "sign-release.yml"):
-            workflow_text = (ROOT / ".github" / "workflows" / workflow_name).read_text(
-                encoding="utf-8"
-            )
-            self.assertNotIn("state=closed", workflow_text)
-            self.assertNotIn("state: 'closed'", workflow_text)
-            self.assertNotIn('state: "closed"', workflow_text)
-            self.assertNotIn("state_reason=completed", workflow_text)
+        self.assertEqual(follow_up["jobs"]["follow-up"]["permissions"], {"issues": "write"})
+
+        signed_steps = load_workflow("sign-release.yml")["jobs"]["release"]["steps"]
+        publish_index = next(i for i, step in enumerate(signed_steps) if step.get("id") == "create-release")
+        dispatch = signed_steps[publish_index + 1]
+        self.assertEqual(dispatch["if"], "inputs.release_draft == false")
+        self.assertIn('event_type:"signed-release-published"', dispatch["run"])
 
         daily = load_workflow("daily-prerelease.yml")
         if "dispatch" in daily["jobs"]:

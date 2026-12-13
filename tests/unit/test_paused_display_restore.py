@@ -96,7 +96,8 @@ namespace config {
   void maybe_apply_deferred() {}
 }
 namespace proc {
-  struct Proc { int app_id = 1; int current_app_id() const { return app_id; } } proc;
+  enum class rtsp_pause_e {ready,deferred,terminating};
+  struct Proc { rtsp_pause_e rtsp_pause = rtsp_pause_e::ready; int app_id = 1; int current_app_id() const { return app_id; } } proc;
   bool consume_deferred_display_revert() { return false; }
 }
 namespace rtsp_stream {
@@ -189,7 +190,7 @@ void reset() {
   fake::dispatch_ok = true; fake::rtsp_pending = fake::webrtc_active = fake::webrtc_capture = false;
   fake::rtsp_sessions = fake::webrtc_teardown = 0;
   remote_display_topology::topology = {};
-  config::video = {}; proc::proc.app_id = 1;
+  config::video = {}; proc::proc = {};
   stream::session::running_sessions = stream::session::teardown_sessions = 0;
   stream::session::shared_platform_started = true;
   stream::session::shared_runtime_cleanup_armed = true;
@@ -217,6 +218,18 @@ int main() {
     assert(display_helper_integration::last_retention_policy == display_helper_integration::FinalRestoreDisplayPolicy::Retain);
     display_target::leases().release("paused-restore-test", 1);
   }
+  reset();
+  remote_display_topology::topology.identities = 0;
+  proc::proc.rtsp_pause = proc::rtsp_pause_e::deferred;
+  config::video.dd.config_revert_on_disconnect = false;
+  shared_runtime_finalize_context_t replacement_context {};
+  replacement_context.force_display_revert_when_idle = true;
+  assert(!finalize_shared_runtime_if_idle("input-replacement", replacement_context));
+  assert(shared_runtime_cleanup_armed && fake::dispatches == 0 && fake::platform_stops == 0);
+  proc::proc.app_id = 0;
+  proc::proc.rtsp_pause = proc::rtsp_pause_e::terminating;
+  assert(finalize_shared_runtime_if_idle("replacement-rejected", {}));
+  assert(!shared_runtime_cleanup_armed && fake::dispatches == 1 && fake::platform_stops == 1);
   reset();
   config::video.dd.remove_virtual_display_after_restore = true;
   assert(!finalize_shared_runtime_if_idle("pause-retains", {}));

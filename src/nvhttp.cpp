@@ -8,6 +8,7 @@
 // standard includes
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -747,9 +748,10 @@ namespace nvhttp {
           if (!active_stream_uses_private || (device.m_device_id != active_stream_output && device.m_display_name != active_stream_output) || std::find(managed_outputs.begin(), managed_outputs.end(), device.m_device_id) != managed_outputs.end()) {
             continue;
           }
-        } else if (active_stream_uses_private) {
-          // An existing private stream defines the desktop being extended; do
-          // not expose physical outputs that its exclusive policy hid.
+        } else if (active_stream_uses_private &&
+                   !platf::linux_private_display::preserve_physical_for_encoded_owner(device.m_device_id)) {
+          // A pending exclusive stream still shares the desktop with its lit
+          // physical screens until its own encoder accepts the reserved source.
           continue;
         }
 
@@ -4380,6 +4382,7 @@ namespace nvhttp {
             std::getline(std::cin, pin);
 
             getservercert(ptr->second, tree, pin);
+            return;
           } else {
 #if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
             system_tray::update_tray_require_pin();
@@ -7392,30 +7395,20 @@ namespace nvhttp {
     }
 
     auto args = request->parse_query_string();
-    const int requested = (int) util::from_view(get_arg(args, "bitrate", "0"));
-    if (requested <= 0) {
+    const auto bitrate = get_arg(args, "bitrate", "0");
+    int requested = 0;
+    const auto end = bitrate.data() + bitrate.size();
+    const auto [parsed_end, parse_error] = std::from_chars(bitrate.data(), end, requested);
+    if (parse_error != std::errc {} || parsed_end != end || requested <= 0) {
       tree.put("root.bitrate", 0);
       tree.put("root.<xmlattr>.status_code", 400);
       tree.put("root.<xmlattr>.status_message", "Missing or invalid bitrate parameter");
       return;
     }
 
-    // Clamp to the host bitrate ceiling. max_bitrate == 0 means "unlimited" in config, so also
-    // enforce an absolute ceiling to keep the value sane and avoid overflow downstream
-    // (bitrate_kbps * 1000 must fit the encoder's 32-bit rate-control fields).
-    constexpr int absolute_max_bitrate_kbps = 500000;  // 500 Mbps
-    int applied = requested;
-    if (config::video.max_bitrate > 0 && applied > config::video.max_bitrate) {
-      applied = config::video.max_bitrate;
-    }
-    if (applied > absolute_max_bitrate_kbps) {
-      applied = absolute_max_bitrate_kbps;
-    }
-    if (applied != requested) {
-      BOOST_LOG(info) << "Clamped requested bitrate "sv << requested << " kbps to "sv << applied << " kbps"sv;
-    }
-
-    const int updated = stream::set_bitrate_for_sessions(verified_client->uuid, applied);
+    const int host_max_kbps = config::video.max_bitrate;
+    const int requested_kbps = host_max_kbps > 0 ? std::min(requested, host_max_kbps) : requested;
+    const auto [updated, applied] = stream::set_bitrate_for_sessions(verified_client->uuid, requested_kbps);
     if (updated < 0) {
       tree.put("root.bitrate", 0);
       tree.put("root.<xmlattr>.status_code", 400);
@@ -7430,6 +7423,9 @@ namespace nvhttp {
       return;
     }
 
+    if (applied != requested) {
+      BOOST_LOG(info) << "Clamped requested bitrate "sv << requested << " kbps to "sv << applied << " kbps"sv;
+    }
     BOOST_LOG(info) << "Client ["sv << verified_client->name << "] set runtime bitrate to "sv << applied << " kbps ("sv << updated << " session(s))"sv;
     tree.put("root.bitrate", applied);
     tree.put("root.<xmlattr>.status_code", 200);
@@ -8292,7 +8288,7 @@ namespace nvhttp {
 
   bool update_device_info(
     const std::string &uuid,
-    const std::string &name,
+    const std::optional<std::string> &name,
     const std::string &display_mode,
     const std::string &output_name_override,
     const bool always_use_virtual_display,
@@ -8307,11 +8303,14 @@ namespace nvhttp {
       return false;
     }
 
-    const auto trimmed_name = boost::algorithm::trim_copy(name);
-    if (trimmed_name.size() > pairing_policy::max_paired_client_name_length) return false;
-    if (is_placeholder_client_name(trimmed_name)) {
-      BOOST_LOG(warning) << "Refusing to update paired client '" << uuid << "' to reserved name '" << trimmed_name << "'.";
-      return false;
+    std::string trimmed_name;
+    if (name) {
+      trimmed_name = boost::algorithm::trim_copy(*name);
+      if (trimmed_name.size() > pairing_policy::max_paired_client_name_length) return false;
+      if (is_placeholder_client_name(trimmed_name)) {
+        BOOST_LOG(warning) << "Refusing to update paired client '" << uuid << "' to reserved name '" << trimmed_name << "'.";
+        return false;
+      }
     }
     const auto trimmed_display_mode = boost::algorithm::trim_copy(display_mode);
     const auto trimmed_output_override = boost::algorithm::trim_copy(output_name_override);
@@ -8332,7 +8331,7 @@ namespace nvhttp {
           continue;
         }
 
-        named_cert->name = trimmed_name;
+        if (name) named_cert->name = trimmed_name;
         named_cert->display_mode = trimmed_display_mode;
         named_cert->always_use_virtual_display = always_use_virtual_display;
         named_cert->output_name_override = always_use_virtual_display ? "" : trimmed_output_override;

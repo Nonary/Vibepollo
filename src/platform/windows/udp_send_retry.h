@@ -30,8 +30,9 @@ namespace platf::udp_send_retry {
     if (error == WSAEINVAL || error == WSAEOPNOTSUPP || error == WSAENOPROTOOPT) {
       return true;
     }
-    // A large segmented message can be rejected even when each UDP packet fits.
-    return error == WSAEMSGSIZE && datagram_size <= (ipv6 ? 65527u : 65507u);
+    // An interrupted segmented send can try the unsegmented path. A large
+    // segmented message can also be rejected even when each UDP packet fits.
+    return (error == WSAEINTR || error == WSAEMSGSIZE) && datagram_size <= (ipv6 ? 65527u : 65507u);
   }
 
   /**

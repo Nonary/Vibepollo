@@ -99,7 +99,8 @@ TEST(PausedAppMonitor, ReplacementAndDeferredEligibilityAreObservedUnderOneGate)
   app.alive = true;
   app.deferred = true;
   owner.unlock();
-  observer.get();
+  // The busy gate returned the snapshot taken before the replacement.
+  EXPECT_EQ(observer.get(), 1);
   EXPECT_EQ(app.observe(), 2);
   EXPECT_EQ(app.polls, 0);
   EXPECT_EQ(app.cleanups, 0);

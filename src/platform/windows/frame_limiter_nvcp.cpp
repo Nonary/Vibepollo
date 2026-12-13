@@ -7,6 +7,7 @@
 
   #include "frame_limiter_nvcp.h"
 
+  #include "frame_limiter_nvcp_recovery_policy.h"
   #include "nvapi_driver_settings.h"
   #include "src/logging.h"
 
@@ -251,19 +252,32 @@ namespace platf::frame_limiter_nvcp {
       return fn(session, profile, setting_id);
     }
 
-    bool is_process_running(std::uint32_t pid) {
+    frame_limiter_nvcp_recovery_policy::process_identity probe_process(std::uint32_t pid) {
       if (pid == 0) {
-        return false;
+        return {};
       }
 
-      HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid);
+      HANDLE process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+      const bool can_query_start_time = process != nullptr;
       if (!process) {
-        return false;
+        process = OpenProcess(SYNCHRONIZE, FALSE, pid);
+        if (!process) {
+          return {};
+        }
       }
 
-      const DWORD wait_result = WaitForSingleObject(process, 0);
+      frame_limiter_nvcp_recovery_policy::process_identity identity {
+        .running = WaitForSingleObject(process, 0) == WAIT_TIMEOUT,
+      };
+      FILETIME created {};
+      FILETIME exited {};
+      FILETIME kernel {};
+      FILETIME user {};
+      if (identity.running && can_query_start_time && GetProcessTimes(process, &created, &exited, &kernel, &user)) {
+        identity.start_time = (static_cast<std::uint64_t>(created.dwHighDateTime) << 32) | created.dwLowDateTime;
+      }
       CloseHandle(process);
-      return wait_result == WAIT_TIMEOUT;
+      return identity;
     }
 
     void cleanup() {
@@ -354,15 +368,15 @@ namespace platf::frame_limiter_nvcp {
       return true;
     }
 
-    NvAPI_Status get_current_setting(NvU32 setting_id, std::optional<NvU32> &storage, bool *had_override = nullptr, NvU32 *current_value = nullptr) {
+    NvAPI_Status read_profile_setting(NvDRSSessionHandle session, NvDRSProfileHandle profile, bool profile_is_global, NvU32 setting_id, std::optional<NvU32> &storage, bool *had_override = nullptr, NvU32 *current_value = nullptr) {
       NVDRS_SETTING existing = {};
       existing.version = NVDRS_SETTING_VER;
-      NvAPI_Status status = drs_get_setting(g_state.session, g_state.profile, setting_id, &existing);
+      NvAPI_Status status = drs_get_setting(session, profile, setting_id, &existing);
       if (status == NVAPI_OK) {
         const bool setting_visible_in_profile =
           existing.settingLocation == NVDRS_CURRENT_PROFILE_LOCATION ||
-          (g_state.profile_is_global && existing.settingLocation == NVDRS_GLOBAL_PROFILE_LOCATION) ||
-          (!g_state.profile_is_global && existing.settingLocation == NVDRS_BASE_PROFILE_LOCATION);
+          (profile_is_global && existing.settingLocation == NVDRS_GLOBAL_PROFILE_LOCATION) ||
+          (!profile_is_global && existing.settingLocation == NVDRS_BASE_PROFILE_LOCATION);
         const bool setting_in_profile = setting_visible_in_profile && existing.isCurrentPredefined == 0;
         if (had_override) {
           *had_override = setting_in_profile;
@@ -389,6 +403,42 @@ namespace platf::frame_limiter_nvcp {
         *had_override = false;
       }
       return status;
+    }
+
+    NvAPI_Status get_current_setting(NvU32 setting_id, std::optional<NvU32> &storage, bool *had_override = nullptr, NvU32 *current_value = nullptr) {
+      return read_profile_setting(g_state.session, g_state.profile, g_state.profile_is_global, setting_id, storage, had_override, current_value);
+    }
+
+    std::optional<NvU32> stage_frame_limit(int fps, bool apply_frame_limit, std::optional<NvU32> &original_frame_limit) {
+      NvU32 current_value = 0;
+      auto status = get_current_setting(FRL_FPS_ID, original_frame_limit, nullptr, &current_value);
+      if (status != NVAPI_OK) {
+        log_nvapi_error(status, "DRS_GetSetting(FRL_FPS)");
+        return std::nullopt;
+      }
+      if (!apply_frame_limit && current_value == FRL_FPS_DISABLED) {
+        return std::nullopt;
+      }
+
+      const int clamped_fps = apply_frame_limit ? std::clamp(fps, (int) (FRL_FPS_MIN + 1), (int) FRL_FPS_MAX) : 0;
+      NVDRS_SETTING setting = {};
+      setting.version = NVDRS_SETTING_VER;
+      setting.settingId = FRL_FPS_ID;
+      setting.settingType = NVDRS_DWORD_TYPE;
+      setting.settingLocation = NVDRS_CURRENT_PROFILE_LOCATION;
+      setting.u32CurrentValue = apply_frame_limit ? (NvU32) clamped_fps : FRL_FPS_DISABLED;
+
+      status = drs_set_setting(g_state.session, g_state.profile, &setting);
+      if (status != NVAPI_OK) {
+        log_nvapi_error(status, "DRS_SetSetting(FRL_FPS)");
+        return std::nullopt;
+      }
+      if (apply_frame_limit) {
+        BOOST_LOG(info) << "NVIDIA Control Panel frame limiter requested at " << clamped_fps;
+      } else {
+        BOOST_LOG(info) << "NVIDIA Control Panel frame limiter disable requested for stream";
+      }
+      return setting.u32CurrentValue;
     }
 
     void log_setting_readback(NvU32 setting_id, const char *label) {
@@ -503,7 +553,39 @@ namespace platf::frame_limiter_nvcp {
       bool smooth_motion_mask_override = false;
       std::optional<bool> profile_is_global;
       std::optional<std::uint32_t> owner_pid;
+      std::optional<std::uint64_t> owner_start_time;
+      std::optional<NvU32> pending_frame_limit = std::nullopt;
     };
+
+    restore_info_t streaming_snapshot() {
+      return {
+        g_state.frame_limit_applied,
+        g_state.original_frame_limit,
+        g_state.vsync_applied,
+        g_state.original_vsync,
+        g_state.llm_applied,
+        g_state.original_prerender_limit,
+        g_state.ull_cpl_applied,
+        g_state.original_ull_cpl_state,
+        g_state.original_ull_cpl_state_value,
+        g_state.original_ull_cpl_state_override,
+        g_state.ull_enabled_applied,
+        g_state.original_ull_enabled,
+        g_state.original_ull_enabled_value,
+        g_state.original_ull_enabled_override,
+        g_state.smooth_motion_applied,
+        g_state.original_smooth_motion,
+        g_state.original_smooth_motion_value,
+        g_state.original_smooth_motion_override,
+        g_state.smooth_motion_mask_applied,
+        g_state.original_smooth_motion_mask,
+        g_state.original_smooth_motion_mask_value,
+        g_state.original_smooth_motion_mask_override,
+        g_state.profile_is_global,
+        static_cast<std::uint32_t>(GetCurrentProcessId()),
+        probe_process(static_cast<std::uint32_t>(GetCurrentProcessId())).start_time,
+      };
+    }
 
     bool restore_with_fresh_session(const restore_info_t &restore_data);
 
@@ -538,7 +620,7 @@ namespace platf::frame_limiter_nvcp {
     }
 
     bool write_overrides_file(const restore_info_t &info) {
-      if (!info.frame_limit_applied && !info.vsync_applied && !info.llm_applied && !info.ull_cpl_applied && !info.ull_enabled_applied && !info.smooth_motion_applied && !info.smooth_motion_mask_applied) {
+      if (!info.frame_limit_applied && !info.pending_frame_limit && !info.vsync_applied && !info.llm_applied && !info.ull_cpl_applied && !info.ull_enabled_applied && !info.smooth_motion_applied && !info.smooth_motion_mask_applied) {
         return true;
       }
 
@@ -590,25 +672,46 @@ namespace platf::frame_limiter_nvcp {
       if (info.owner_pid.has_value()) {
         j["owner_pid"] = *info.owner_pid;
       }
-
-      std::ofstream out(file_path, std::ios::binary | std::ios::trunc);
-      if (!out.is_open()) {
-        BOOST_LOG(warning) << "NVIDIA Control Panel overrides: failed to open recovery file for write";
-        return false;
+      if (info.owner_start_time.has_value()) {
+        j["owner_start_time"] = *info.owner_start_time;
       }
 
+      if (info.pending_frame_limit) {
+        j["pending_frame_limit"] = *info.pending_frame_limit;
+      }
+
+      // A deferred cap can extend an existing snapshot. Keep the previous
+      // copy valid until the replacement has been written in full.
+      auto temporary_path = file_path;
+      temporary_path += L"." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(GetTickCount64()) + L".tmp";
       try {
-        out << j.dump();
-        if (!out.good()) {
-          BOOST_LOG(warning) << "NVIDIA Control Panel overrides: failed to write recovery file";
+        const auto data = j.dump();
+        const HANDLE file = CreateFileW(temporary_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) {
+          BOOST_LOG(warning) << "NVIDIA Control Panel overrides: failed to create temporary recovery file";
           return false;
         }
+        DWORD written = 0;
+        const bool flushed = WriteFile(file, data.data(), static_cast<DWORD>(data.size()), &written, nullptr) &&
+                             written == data.size() && FlushFileBuffers(file);
+        const bool closed = CloseHandle(file);
+        if (flushed && closed && MoveFileExW(temporary_path.c_str(), file_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+          return true;
+        }
+        BOOST_LOG(warning) << "NVIDIA Control Panel overrides: failed to replace recovery file";
       } catch (const std::exception &ex) {
         BOOST_LOG(warning) << "NVIDIA Control Panel overrides: exception while writing recovery file: " << ex.what();
-        return false;
       }
 
-      return true;
+      std::filesystem::remove(temporary_path, ec);
+      return false;
+    }
+
+    void save_streaming_snapshot() {
+      log_streaming_readback();
+      if (write_overrides_file(streaming_snapshot())) {
+        g_recovery_file_owned = true;
+      }
     }
 
     std::optional<restore_info_t> read_overrides_file() {
@@ -700,8 +803,15 @@ namespace platf::frame_limiter_nvcp {
       if (j.contains("owner_pid") && j["owner_pid"].is_number_unsigned()) {
         info.owner_pid = j["owner_pid"].get<std::uint32_t>();
       }
+      if (j.contains("owner_start_time") && j["owner_start_time"].is_number_unsigned()) {
+        info.owner_start_time = j["owner_start_time"].get<std::uint64_t>();
+      }
 
-      if (!info.frame_limit_applied && !info.vsync_applied && !info.llm_applied && !info.ull_cpl_applied && !info.ull_enabled_applied && !info.smooth_motion_applied && !info.smooth_motion_mask_applied) {
+      if (const auto pending = j.find("pending_frame_limit"); pending != j.end() && pending->is_number_unsigned()) {
+        info.pending_frame_limit = pending->get<NvU32>();
+      }
+
+      if (!info.frame_limit_applied && !info.pending_frame_limit && !info.vsync_applied && !info.llm_applied && !info.ull_cpl_applied && !info.ull_enabled_applied && !info.smooth_motion_applied && !info.smooth_motion_mask_applied) {
         return std::nullopt;
       }
 
@@ -720,31 +830,34 @@ namespace platf::frame_limiter_nvcp {
       }
     }
 
-    void maybe_restore_from_overrides_file() {
+    // Return whether it is safe to take a new snapshot.
+    bool maybe_restore_from_overrides_file() {
       if (g_recovery_file_owned) {
-        return;
+        return true;
       }
       auto info_opt = read_overrides_file();
       if (!info_opt) {
-        return;
+        return true;
       }
       if (info_opt->owner_pid.has_value()) {
         const auto owner_pid = *info_opt->owner_pid;
         const auto current_pid = static_cast<std::uint32_t>(GetCurrentProcessId());
-        if (owner_pid != current_pid && is_process_running(owner_pid)) {
-          BOOST_LOG(debug) << "NVIDIA Control Panel overrides: recovery file owned by active process " << owner_pid << "; skipping restore";
-          return;
+        if (owner_pid != current_pid && frame_limiter_nvcp_recovery_policy::owner_is_alive(info_opt->owner_start_time, probe_process(owner_pid))) {
+          BOOST_LOG(warning) << "NVIDIA Control Panel overrides: recovery file owned by active process " << owner_pid << "; skipping restore";
+          return false;
         }
       }
 
       BOOST_LOG(info) << "NVIDIA Control Panel overrides: pending recovery file detected; attempting restore";
       if (restore_with_fresh_session(*info_opt)) {
         delete_overrides_file();
+        return true;
       }
+      return false;
     }
 
     bool restore_with_fresh_session(const restore_info_t &restore_data) {
-      if (!restore_data.frame_limit_applied && !restore_data.vsync_applied && !restore_data.llm_applied && !restore_data.ull_cpl_applied && !restore_data.ull_enabled_applied && !restore_data.smooth_motion_applied && !restore_data.smooth_motion_mask_applied) {
+      if (!restore_data.frame_limit_applied && !restore_data.pending_frame_limit && !restore_data.vsync_applied && !restore_data.llm_applied && !restore_data.ull_cpl_applied && !restore_data.ull_enabled_applied && !restore_data.smooth_motion_applied && !restore_data.smooth_motion_mask_applied) {
         return true;
       }
 
@@ -763,6 +876,7 @@ namespace platf::frame_limiter_nvcp {
       }
 
       NvAPI_Status result = NVAPI_OK;
+      bool restore_frame_limit = restore_data.frame_limit_applied;
 
       do {
         result = NvAPI_DRS_LoadSettings(session);
@@ -790,6 +904,18 @@ namespace platf::frame_limiter_nvcp {
           break;
         }
         BOOST_LOG(debug) << "NVIDIA Control Panel overrides: restoring " << (profile_is_global ? "global" : "base") << " profile settings";
+
+        // A crash or failed snapshot replacement can leave a staged cap on
+        // disk. Restore it only if the saved profile holds that override.
+        if (!restore_frame_limit && restore_data.pending_frame_limit) {
+          std::optional<NvU32> live_frame_limit;
+          result = read_profile_setting(session, profile, profile_is_global, FRL_FPS_ID, live_frame_limit);
+          if (result != NVAPI_OK) {
+            log_nvapi_error(result, "DRS_GetSetting(FRL_FPS pending recovery)");
+            break;
+          }
+          restore_frame_limit = live_frame_limit == restore_data.pending_frame_limit;
+        }
 
         auto append_unique_profile = [](std::vector<NvDRSProfileHandle> &profiles, NvDRSProfileHandle candidate) {
           if (candidate && std::find(profiles.begin(), profiles.end(), candidate) == profiles.end()) {
@@ -935,7 +1061,7 @@ namespace platf::frame_limiter_nvcp {
           }
         }
 
-        if (restore_data.frame_limit_applied) {
+        if (restore_frame_limit) {
           if (!restore_setting(FRL_FPS_ID, restore_data.frame_limit_value.has_value(), restore_data.frame_limit_value, std::nullopt, false, "DRS_SetSetting(FRL_FPS restore)", "DRS_RestoreProfileDefaultSetting(FRL_FPS)", "DRS_DeleteProfileSetting(FRL_FPS)")) {
             result = NVAPI_ERROR;
             break;
@@ -1024,6 +1150,13 @@ namespace platf::frame_limiter_nvcp {
       NvAPI_Unload();
 
       if (result == NVAPI_OK) {
+        if (restore_frame_limit) {
+          if (restore_data.frame_limit_value) {
+            BOOST_LOG(info) << "NVIDIA Control Panel frame limiter restored to " << *restore_data.frame_limit_value;
+          } else {
+            BOOST_LOG(info) << "NVIDIA Control Panel frame limiter restored to profile default";
+          }
+        }
         BOOST_LOG(info) << "NVIDIA Control Panel overrides restored";
         return true;
       }
@@ -1037,11 +1170,16 @@ namespace platf::frame_limiter_nvcp {
     maybe_restore_from_overrides_file();
   }
 
-  bool is_available() {
+  bool is_available(frame_limit_state *frame_limit, bool *recovery_pending) {
     std::scoped_lock lock(g_mutex);
-    maybe_restore_from_overrides_file();
+    const bool recovery_clear = maybe_restore_from_overrides_file();
+    if (recovery_pending) {
+      *recovery_pending = !recovery_clear;
+    }
 
-    if (g_state.initialized) {
+    if (frame_limit) {
+      *frame_limit = frame_limit_state::unknown;
+    } else if (g_state.initialized) {
       return true;
     }
 
@@ -1058,15 +1196,26 @@ namespace platf::frame_limiter_nvcp {
     }
 
     status = NvAPI_DRS_LoadSettings(session);
+    if (status == NVAPI_OK && frame_limit && recovery_clear) {
+      if (auto profile = resolve_profile(session, nullptr)) {
+        NVDRS_SETTING setting = {};
+        setting.version = NVDRS_SETTING_VER;
+        const auto cap_status = drs_get_setting(session, profile, FRL_FPS_ID, &setting);
+        if (cap_status == NVAPI_OK || cap_status == NVAPI_SETTING_NOT_FOUND) {
+          const bool disabled = cap_status == NVAPI_SETTING_NOT_FOUND || setting.u32CurrentValue == FRL_FPS_DISABLED;
+          *frame_limit = disabled ? frame_limit_state::disabled : frame_limit_state::enabled;
+        }
+      }
+    }
     NvAPI_DRS_DestroySession(session);
     NvAPI_Unload();
 
     return status == NVAPI_OK;
   }
 
-  start_result streaming_start(int fps, bool apply_frame_limit, bool force_frame_limit_off, bool force_vsync_off, bool force_low_latency_off, bool apply_smooth_motion) {
+  start_result streaming_start(int fps, bool apply_frame_limit, bool force_frame_limit_off, bool force_vsync_off, bool force_low_latency_off, bool apply_smooth_motion, bool retry_smooth_motion) {
     std::scoped_lock lock(g_mutex);
-    maybe_restore_from_overrides_file();
+    const bool recovery_clear = maybe_restore_from_overrides_file();
 
     g_state.frame_limit_applied = false;
     g_state.vsync_applied = false;
@@ -1091,10 +1240,6 @@ namespace platf::frame_limiter_nvcp {
     g_state.original_smooth_motion_override = false;
     g_state.original_smooth_motion_mask_override = false;
 
-    if (!apply_frame_limit && !force_frame_limit_off && !force_vsync_off && !force_low_latency_off && !apply_smooth_motion) {
-      return {};
-    }
-
     if (apply_frame_limit && force_frame_limit_off) {
       force_frame_limit_off = false;
     }
@@ -1104,49 +1249,28 @@ namespace platf::frame_limiter_nvcp {
       apply_frame_limit = false;
     }
 
-    if (!ensure_initialized()) {
+    if (!apply_frame_limit && !force_frame_limit_off && !force_vsync_off && !force_low_latency_off && !apply_smooth_motion) {
       return {};
+    }
+
+    if (!recovery_clear) {
+      // The pending file holds the user's values from before an earlier stream.
+      // A snapshot now would read that stream's overrides as the originals and
+      // overwrite the file, so wait until recovery clears.
+      BOOST_LOG(warning) << "NVIDIA Control Panel overrides: waiting for an earlier recovery file before applying overrides";
+      return {.recovery_pending = true};
+    }
+
+    if (!ensure_initialized()) {
+      return {.initialization_failed = true};
     }
 
     bool dirty = false;
     bool smooth_motion_already_enabled = false;
 
     if (apply_frame_limit || force_frame_limit_off) {
-      NvU32 current_value = 0;
-      NvAPI_Status status = get_current_setting(FRL_FPS_ID, g_state.original_frame_limit, nullptr, &current_value);
-      if (status != NVAPI_OK) {
-        log_nvapi_error(status, "DRS_GetSetting(FRL_FPS)");
-      } else {
-        const bool already_disabled = current_value == FRL_FPS_DISABLED;
-        NVDRS_SETTING setting = {};
-        setting.version = NVDRS_SETTING_VER;
-        setting.settingId = FRL_FPS_ID;
-        setting.settingType = NVDRS_DWORD_TYPE;
-        setting.settingLocation = NVDRS_CURRENT_PROFILE_LOCATION;
-        int clamped_fps = 0;
-        if (apply_frame_limit) {
-          clamped_fps = std::clamp(fps, (int) (FRL_FPS_MIN + 1), (int) FRL_FPS_MAX);
-          setting.u32CurrentValue = (NvU32) clamped_fps;
-        } else {
-          clamped_fps = 0;
-          setting.u32CurrentValue = FRL_FPS_DISABLED;
-        }
-
-        if (!already_disabled || apply_frame_limit) {
-          status = drs_set_setting(g_state.session, g_state.profile, &setting);
-          if (status != NVAPI_OK) {
-            log_nvapi_error(status, "DRS_SetSetting(FRL_FPS)");
-          } else {
-            g_state.frame_limit_applied = true;
-            dirty = true;
-            if (apply_frame_limit) {
-              BOOST_LOG(info) << "NVIDIA Control Panel frame limiter requested at " << clamped_fps;
-            } else {
-              BOOST_LOG(info) << "NVIDIA Control Panel frame limiter disable requested for stream";
-            }
-          }
-        }
-      }
+      g_state.frame_limit_applied = stage_frame_limit(fps, apply_frame_limit, g_state.original_frame_limit).has_value();
+      dirty = g_state.frame_limit_applied;
     }
 
     if (force_vsync_off) {
@@ -1263,6 +1387,7 @@ namespace platf::frame_limiter_nvcp {
           BOOST_LOG(info) << "NVIDIA Smooth Motion already enabled globally";
         }
 
+        bool ull_ready = false;
         if (mask_status == NVAPI_OK) {
           const bool mask_matches = effective_mask_value == SMOOTH_MOTION_API_MASK_VALUE;
           if (!mask_matches) {
@@ -1273,9 +1398,9 @@ namespace platf::frame_limiter_nvcp {
             mask_setting.settingLocation = NVDRS_CURRENT_PROFILE_LOCATION;
             mask_setting.u32CurrentValue = SMOOTH_MOTION_API_MASK_VALUE;
 
-            NvAPI_Status set_mask_status = drs_set_setting(g_state.session, g_state.profile, &mask_setting);
-            if (set_mask_status != NVAPI_OK) {
-              log_nvapi_error(set_mask_status, "DRS_SetSetting(SMOOTH_MOTION_MASK)");
+            mask_status = drs_set_setting(g_state.session, g_state.profile, &mask_setting);
+            if (mask_status != NVAPI_OK) {
+              log_nvapi_error(mask_status, "DRS_SetSetting(SMOOTH_MOTION_MASK)");
             } else {
               g_state.smooth_motion_mask_applied = true;
               dirty = true;
@@ -1304,9 +1429,9 @@ namespace platf::frame_limiter_nvcp {
               setting.settingLocation = NVDRS_CURRENT_PROFILE_LOCATION;
               setting.u32CurrentValue = ULTRA_LOW_LATENCY_CPL_STATE_ULTRA;
 
-              NvAPI_Status set_status = drs_set_setting(g_state.session, g_state.profile, &setting);
-              if (set_status != NVAPI_OK) {
-                log_nvapi_error(set_status, "DRS_SetSetting(ULL_CPL_STATE)");
+              ull_cpl_status = drs_set_setting(g_state.session, g_state.profile, &setting);
+              if (ull_cpl_status != NVAPI_OK) {
+                log_nvapi_error(ull_cpl_status, "DRS_SetSetting(ULL_CPL_STATE)");
               } else {
                 g_state.ull_cpl_applied = true;
                 dirty = true;
@@ -1335,9 +1460,9 @@ namespace platf::frame_limiter_nvcp {
               setting.settingLocation = NVDRS_CURRENT_PROFILE_LOCATION;
               setting.u32CurrentValue = ULTRA_LOW_LATENCY_ENABLED_ON;
 
-              NvAPI_Status set_status = drs_set_setting(g_state.session, g_state.profile, &setting);
-              if (set_status != NVAPI_OK) {
-                log_nvapi_error(set_status, "DRS_SetSetting(ULL_ENABLED)");
+              ull_enabled_status = drs_set_setting(g_state.session, g_state.profile, &setting);
+              if (ull_enabled_status != NVAPI_OK) {
+                log_nvapi_error(ull_enabled_status, "DRS_SetSetting(ULL_ENABLED)");
               } else {
                 g_state.ull_enabled_applied = true;
                 dirty = true;
@@ -1345,6 +1470,12 @@ namespace platf::frame_limiter_nvcp {
               }
             }
           }
+          ull_ready = ull_cpl_status == NVAPI_OK && ull_enabled_status == NVAPI_OK;
+        }
+        if (retry_smooth_motion && (status != NVAPI_OK || mask_status != NVAPI_OK || !ull_ready)) {
+          // Discard partial changes so the next attempt reads the original profile.
+          cleanup();
+          return {.smooth_motion_retry_needed = true};
         }
       }
     }
@@ -1357,46 +1488,67 @@ namespace platf::frame_limiter_nvcp {
         // Changes staged in this DRS session were not committed. Drop them
         // instead of scheduling a restore that would overwrite later edits.
         cleanup();
-        return {.settings_applied = smooth_motion_already_enabled};
+        return {.settings_applied = smooth_motion_already_enabled, .save_failed = true};
       } else {
         saved = true;
-        log_streaming_readback();
-        restore_info_t info {
-          g_state.frame_limit_applied,
-          g_state.original_frame_limit,
-          g_state.vsync_applied,
-          g_state.original_vsync,
-          g_state.llm_applied,
-          g_state.original_prerender_limit,
-          g_state.ull_cpl_applied,
-          g_state.original_ull_cpl_state,
-          g_state.original_ull_cpl_state_value,
-          g_state.original_ull_cpl_state_override,
-          g_state.ull_enabled_applied,
-          g_state.original_ull_enabled,
-          g_state.original_ull_enabled_value,
-          g_state.original_ull_enabled_override,
-          g_state.smooth_motion_applied,
-          g_state.original_smooth_motion,
-          g_state.original_smooth_motion_value,
-          g_state.original_smooth_motion_override,
-          g_state.smooth_motion_mask_applied,
-          g_state.original_smooth_motion_mask,
-          g_state.original_smooth_motion_mask_value,
-          g_state.original_smooth_motion_mask_override,
-          g_state.profile_is_global,
-          static_cast<std::uint32_t>(GetCurrentProcessId()),
-        };
-        if (write_overrides_file(info)) {
-          g_recovery_file_owned = true;
-        }
+        save_streaming_snapshot();
       }
     }
 
     return {
       .frame_limit_applied = apply_frame_limit && g_state.frame_limit_applied && saved,
       .settings_applied = saved || smooth_motion_already_enabled,
+      .vsync_applied = g_state.vsync_applied && saved,
+      .settings_saved = saved,
     };
+  }
+
+  bool retry_frame_limit(int fps, bool apply_frame_limit) {
+    std::scoped_lock lock(g_mutex);
+    if (!g_state.initialized || !g_state.session || !g_state.profile || (apply_frame_limit && fps <= 0)) {
+      return false;
+    }
+
+    // Reload before each attempt so a failed save cannot supply the original
+    // cap for the next attempt. Keep the originals for the committed overrides.
+    auto status = NvAPI_DRS_LoadSettings(g_state.session);
+    if (status != NVAPI_OK) {
+      log_nvapi_error(status, "DRS_LoadSettings(frame limiter retry)");
+      return false;
+    }
+    if (auto profile = resolve_profile_for_restore(g_state.session, g_state.profile_is_global)) {
+      g_state.profile = profile;
+    } else {
+      return false;
+    }
+
+    std::optional<NvU32> original_frame_limit;
+    const auto staged_frame_limit = stage_frame_limit(fps, apply_frame_limit, original_frame_limit);
+    if (!staged_frame_limit) {
+      return false;
+    }
+
+    // Keep the original cap available if the host stops during the driver save.
+    const auto committed = streaming_snapshot();
+    auto recovery = committed;
+    recovery.pending_frame_limit = staged_frame_limit;
+    recovery.frame_limit_value = original_frame_limit;
+    if (!write_overrides_file(recovery)) {
+      return false;
+    }
+    g_recovery_file_owned = true;
+
+    status = NvAPI_DRS_SaveSettings(g_state.session);
+    if (status != NVAPI_OK) {
+      write_overrides_file(committed);
+      log_nvapi_error(status, "DRS_SaveSettings(frame limiter retry)");
+      return false;
+    }
+
+    g_state.frame_limit_applied = true;
+    g_state.original_frame_limit = original_frame_limit;
+    save_streaming_snapshot();
+    return true;
   }
 
   void streaming_stop() {
@@ -1406,32 +1558,7 @@ namespace platf::frame_limiter_nvcp {
       return;
     }
 
-    restore_info_t info {
-      g_state.frame_limit_applied,
-      g_state.original_frame_limit,
-      g_state.vsync_applied,
-      g_state.original_vsync,
-      g_state.llm_applied,
-      g_state.original_prerender_limit,
-      g_state.ull_cpl_applied,
-      g_state.original_ull_cpl_state,
-      g_state.original_ull_cpl_state_value,
-      g_state.original_ull_cpl_state_override,
-      g_state.ull_enabled_applied,
-      g_state.original_ull_enabled,
-      g_state.original_ull_enabled_value,
-      g_state.original_ull_enabled_override,
-      g_state.smooth_motion_applied,
-      g_state.original_smooth_motion,
-      g_state.original_smooth_motion_value,
-      g_state.original_smooth_motion_override,
-      g_state.smooth_motion_mask_applied,
-      g_state.original_smooth_motion_mask,
-      g_state.original_smooth_motion_mask_value,
-      g_state.original_smooth_motion_mask_override,
-      g_state.profile_is_global,
-      static_cast<std::uint32_t>(GetCurrentProcessId()),
-    };
+    const auto info = streaming_snapshot();
 
     cleanup();
 

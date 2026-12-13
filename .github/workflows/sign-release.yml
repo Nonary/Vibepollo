@@ -962,3 +962,17 @@ jobs:
             current_release="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${release_id}")"
             jq -e --argjson prerelease "${PRERELEASE}" '.draft == false and .prerelease == $prerelease and (.published_at | type == "string" and length > 0)' <<< "${current_release}" >/dev/null
           fi
+
+      - name: Queue fixed issue follow-up after uploading signed packages
+        if: inputs.release_draft == false
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ steps.create-release.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          tag="$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" --jq .tag_name)"
+          payload="$(jq -n --arg tag "$tag" \
+            '{event_type:"signed-release-published",client_payload:{tag_name:$tag}}')"
+          if ! gh api --method POST "repos/$GITHUB_REPOSITORY/dispatches" --input - <<< "$payload" >/dev/null; then
+            echo "::warning::Could not queue fixed issue follow-up for $tag."
+          fi

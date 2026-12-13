@@ -50,6 +50,7 @@ static int broker_fixture_execv(const char *path, char *const arguments[]) {
 }
 
 #include "test_session_display_request.h"
+#include "../../../../packaging/linux/vibepollo-session-capture-client.h"
 
 #define CHECK(expression) do { \
   if (!(expression)) { \
@@ -57,6 +58,85 @@ static int broker_fixture_execv(const char *path, char *const arguments[]) {
     return 1; \
   } \
 } while (0)
+
+static int check_kwin_capture_channel(void) {
+  CHECK(vibepollo_session_capture_mode_valid(4096, 2160, 120));
+  CHECK(vibepollo_session_capture_mode_valid(2160, 4096, 120));
+  CHECK(!vibepollo_session_capture_mode_valid(4096, 2161, 30));
+  CHECK(!vibepollo_session_capture_mode_valid(UINT32_MAX, UINT32_MAX, 1));
+  struct session_identity identity = {0};
+  strcpy(identity.backend, "kwin");
+  strcpy(identity.role, "desktop");
+  char *argv[] = {"broker", "kwin-capture", "Virtual-8", "3840", "2160", "120", NULL};
+  CHECK(kwin_capture_request(6, argv, &identity));
+  argv[2] = "DP-1";
+  CHECK(!kwin_capture_request(6, argv, &identity));
+  argv[2] = "Virtual-01";
+  CHECK(!kwin_capture_request(6, argv, &identity));
+  argv[2] = "Virtual-1";
+  argv[3] = "99999";
+  CHECK(!kwin_capture_request(6, argv, &identity));
+  argv[3] = "1920";
+  strcpy(identity.role, "greeter");
+  CHECK(!kwin_capture_request(6, argv, &identity));
+  strcpy(identity.role, "desktop");
+  strcpy(identity.backend, "hyprland-kms");
+  CHECK(!kwin_capture_request(6, argv, &identity));
+
+  int control[2], frame[2];
+  CHECK(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, control));
+  CHECK(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, frame));
+  CHECK(send_capture_channel(control[1], frame[1], 42));
+  CHECK(vibepollo_receive_capture_channel(control[0], 43) < 0);
+  int untyped[2];
+  CHECK(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, untyped));
+  CHECK(send_capture_channel(control[1], untyped[0], 42));
+  CHECK(vibepollo_receive_capture_channel(control[0], 42) < 0);
+  close(untyped[0]);
+  close(untyped[1]);
+  CHECK(send_capture_channel(control[1], frame[1], 42));
+  int received = vibepollo_receive_capture_channel(control[0], 42);
+  CHECK(received >= 0 && (fcntl(received, F_GETFD) & FD_CLOEXEC));
+  close(frame[1]);
+  char sample;
+  CHECK(write(frame[0], "F", 1) == 1 && read(received, &sample, 1) == 1 && sample == 'F');
+  CHECK(write(received, "A", 1) == 1 && read(frame[0], &sample, 1) == 1 && sample == 'A');
+  close(received);
+  close(frame[0]);
+  close(control[0]);
+  close(control[1]);
+  return 0;
+}
+
+static int check_capture_slot_resolution(void) {
+  char path[] = "/tmp/vibepollo-capture-slots-XXXXXX", slot[24];
+  CHECK(mkdtemp(path));
+  int pool = open(path, O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+  CHECK(pool >= 0 && !mkdirat(pool, "Virtual-1", 0700));
+  int name = openat(pool, "Virtual-1/drm_name", O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+  CHECK(name >= 0 && write(name, "Virtual-9\n", 10) == 10);
+  close(name);
+  CHECK(resolve_capture_slot(path, "Virtual-9", slot) && !strcmp(slot, "Virtual-1"));
+  CHECK(!resolve_capture_slot(path, "Virtual-1", slot));
+  CHECK(!mkdirat(pool, "Virtual-2", 0700));
+  name = openat(pool, "Virtual-2/drm_name", O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+  CHECK(name >= 0 && write(name, "Virtual-9\n", 10) == 10);
+  close(name);
+  CHECK(!resolve_capture_slot(path, "Virtual-9", slot));
+  int lease = openat(pool, "Virtual-1.owner", O_CREAT | O_RDONLY | O_CLOEXEC, 0600);
+  CHECK(lease >= 0 && capture_lease_current(lease));
+  CHECK(!unlinkat(pool, "Virtual-1.owner", 0));
+  int reassigned = openat(pool, "Virtual-1.owner", O_CREAT | O_RDONLY | O_CLOEXEC, 0600);
+  CHECK(reassigned >= 0 && !capture_lease_current(lease) && capture_lease_current(reassigned));
+  close(reassigned);
+  close(lease);
+  CHECK(!unlinkat(pool, "Virtual-1.owner", 0));
+  CHECK(!unlinkat(pool, "Virtual-1/drm_name", 0) && !unlinkat(pool, "Virtual-1", AT_REMOVEDIR));
+  CHECK(!unlinkat(pool, "Virtual-2/drm_name", 0) && !unlinkat(pool, "Virtual-2", AT_REMOVEDIR));
+  close(pool);
+  CHECK(!rmdir(path));
+  return 0;
+}
 
 static bool signal_test_worker(pid_t target, int signal_number) {
   return !kill(target, signal_number) || errno == ESRCH;
@@ -279,6 +359,8 @@ int main(void) {
   CHECK(!getenv("APOLLO_CLIENT_FPS") && !getenv("ENABLE_HDR_WSI"));
   user_service_fixture = false;
 
+  CHECK(!check_kwin_capture_channel());
+  CHECK(!check_capture_slot_resolution());
   CHECK(!check_display_cancellation());
   char *observe_request[] = {"broker", "display-observe", NULL};
   CHECK(display_observe_arguments_are_safe(2, observe_request));

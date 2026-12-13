@@ -39,7 +39,10 @@ namespace {
 
   class FakeDisplaySettings final : public display_helper::v2::IDisplaySettings {
   public:
-    display_helper::v2::ApplyStatus apply(const display_device::SingleDisplayConfiguration &config) override {
+    display_helper::v2::ApplyStatus apply(
+      const display_device::SingleDisplayConfiguration &config, const std::function<bool()> &cancelled) override {
+      if (on_settings_access) on_settings_access();
+      if (cancelled && cancelled()) return display_helper::v2::ApplyStatus::Fatal;
       events.emplace_back("settings");
       ++apply_calls;
       applied_configuration = config;
@@ -64,7 +67,9 @@ namespace {
     std::function<void()> blank_behavior;
     bool blank_result = true;
 
-    display_helper::v2::ApplyStatus apply_topology(const display_device::ActiveTopology &requested) override {
+    display_helper::v2::ApplyStatus apply_topology(const display_device::ActiveTopology &requested, const std::function<bool()> &cancelled) override {
+      if (on_topology_access) on_topology_access();
+      if (cancelled && cancelled()) return display_helper::v2::ApplyStatus::Fatal;
       events.emplace_back("topology");
       ++apply_topology_calls;
       if (apply_topology_status == display_helper::v2::ApplyStatus::Ok) {
@@ -222,6 +227,8 @@ namespace {
     int reset_settings_calls = 0;
     bool reset_settings_result = true;
     std::function<void()> reset_settings_callback;
+    std::function<void()> on_topology_access;
+    std::function<void()> on_settings_access;
     std::optional<display_device::ActiveTopology> cached_settings_topology;
     int set_display_origin_calls = 0;
     int set_refresh_rate_calls = 0;
@@ -957,6 +964,43 @@ TEST(DisplayHelperV2ApplyOperation, CancellationAfterRecoveryBoundarySkipsDispla
   EXPECT_FALSE(outcome.display_may_have_changed);
   EXPECT_EQ(display.apply_topology_calls, 0);
   EXPECT_EQ(display.apply_calls, 0);
+}
+
+TEST(DisplayHelperV2ApplyOperation, SkipsDisplayMutationOnCancellationOrDeadlineDuringAccessWait) {
+  using namespace std::chrono_literals;
+  using namespace display_helper::v2;
+
+  enum class Stage { Topology, Settings, SettingsOnlyRepair };
+  for (const auto stage : {Stage::Topology, Stage::Settings, Stage::SettingsOnlyRepair}) {
+    for (const bool expire_deadline : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "stage=" << static_cast<int>(stage) << ", expire_deadline=" << expire_deadline);
+      FakeClock clock;
+      FakeDisplaySettings display;
+      CancellationSource source;
+      ApplyOperation operation(display, clock);
+      ApplyRequest request;
+      request.configuration = display_device::SingleDisplayConfiguration {};
+      request.configuration->m_device_id = "TARGET";
+      request.topology = display_device::ActiveTopology {{"TARGET"}};
+      request.settings_only_repair = stage == Stage::SettingsOnlyRepair;
+      request.deadline = clock.now() + 100ms;
+
+      auto &on_access = stage == Stage::Topology ? display.on_topology_access : display.on_settings_access;
+      on_access = [&] {
+        if (expire_deadline) {
+          clock.advance(100ms);
+        } else {
+          source.cancel();
+        }
+      };
+
+      const auto outcome = operation.run(request, source.token());
+
+      EXPECT_EQ(outcome.status, ApplyStatus::Fatal);
+      EXPECT_EQ(display.apply_topology_calls, stage == Stage::Settings ? 1 : 0);
+      EXPECT_EQ(display.apply_calls, 0);
+    }
+  }
 }
 
 TEST(DisplayHelperV2ApplyOperation, FailedPreflightDoesNotRecoverOrMutateDisplayStack) {

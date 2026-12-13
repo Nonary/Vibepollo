@@ -1,0 +1,111 @@
+diff --git a/Granite/vulkan/memory_allocator.cpp b/Granite/vulkan/memory_allocator.cpp
+--- a/Granite/vulkan/memory_allocator.cpp
++++ b/Granite/vulkan/memory_allocator.cpp
+@@ -27,6 +27,7 @@
+ 
+ #ifndef _WIN32
+ #include <unistd.h>
++#include <fcntl.h>
+ #else
+ #define WIN32_LEAN_AND_MEAN
+ #include <windows.h>
+@@ -689,6 +690,13 @@
+ 	VkImportMemoryWin32HandleInfoKHR import_info = { VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR };
+ #else
+ 	VkImportMemoryFdInfoKHR import_info = { VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR };
++	// Keep the caller's DMA-BUF alive until image creation (including bind and
++	// views) succeeds. Vulkan consumes only this duplicate at allocation time.
++	struct ImportedDmaBuf
++	{
++		int fd = -1;
++		~ImportedDmaBuf() { if (fd >= 0) ::close(fd); }
++	} imported_dmabuf;
+ #endif
+ 
+ 	if (dedicated_object != 0)
+@@ -714,6 +722,13 @@
+ 			import_info.handle = external->handle;
+ #else
+ 			import_info.fd = external->handle;
++			if (external->memory_handle_type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)
++			{
++				imported_dmabuf.fd = fcntl(external->handle, F_DUPFD_CLOEXEC, 0);
++				if (imported_dmabuf.fd < 0)
++					return false;
++				import_info.fd = imported_dmabuf.fd;
++			}
+ #endif
+ 		}
+ 		else
+@@ -762,6 +777,10 @@
+ 	{
+ 		GRANITE_SCOPED_TIMELINE_EVENT_FILE(device->get_system_handles().timeline_trace_file, "vkAllocateMemory");
+ 		res = table->vkAllocateMemory(device->get_device(), &info, nullptr, &device_memory);
++#ifndef _WIN32
++		if (res == VK_SUCCESS)
++			imported_dmabuf.fd = -1;
++#endif
+ 	}
+ 
+ 	if (res == VK_SUCCESS)
+@@ -794,6 +813,10 @@
+ 				GRANITE_SCOPED_TIMELINE_EVENT_FILE(device->get_system_handles().timeline_trace_file,
+ 				                                   "vkAllocateMemory");
+ 				res = table->vkAllocateMemory(device->get_device(), &info, nullptr, &device_memory);
++#ifndef _WIN32
++		if (res == VK_SUCCESS)
++			imported_dmabuf.fd = -1;
++#endif
+ 			}
+ 			++block_itr;
+ 		}
+diff --git a/Granite/vulkan/vulkan_common.hpp b/Granite/vulkan/vulkan_common.hpp
+--- a/Granite/vulkan/vulkan_common.hpp
++++ b/Granite/vulkan/vulkan_common.hpp
+@@ -101,8 +101,7 @@
+ 
+ 		return type != VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT &&
+ 		       type != VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT &&
+-		       type != VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_KMT_BIT &&
+-		       type != VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++		       type != VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_KMT_BIT;
+ 	}
+ 
+ 	static bool semaphore_handle_type_imports_by_reference(VkExternalSemaphoreHandleTypeFlagBits type)
+diff --git a/pyrowave_decoder.cpp b/pyrowave_decoder.cpp
+--- a/pyrowave_decoder.cpp
++++ b/pyrowave_decoder.cpp
+@@ -213,6 +213,16 @@
+ 		}
+ 
+ 		size_t packet_size = header->payload_words * sizeof(uint32_t);
++
++		// A block is at least its own header. Without this check a duplicate
++		// block_index with payload_words == 0 passes decode_packet()'s duplicate
++		// early-out and the cursor never advances, spinning the decoder forever
++		// on network input (found by Punktfunk's security review).
++		if (header->payload_words < sizeof(*header) / sizeof(uint32_t))
++		{
++			LOGE("payload_words (%u) is smaller than the block header.\n", unsigned(header->payload_words));
++			return false;
++		}
+ 
+ 		if (packet_size > size)
+ 		{
+diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
+--- a/pyrowave_encoder.cpp
++++ b/pyrowave_encoder.cpp
+@@ -191,8 +191,11 @@
+ 	meta_buffer = device->create_buffer(info);
+ 	device->set_name(*meta_buffer, "meta-buffer");
+ 
+-	// Worst case estimate.
+-	info.size = aligned_width * aligned_height * 2;
++	// Worst case estimate. 4:4:4 carries 3 samples per pixel against 1.5 for
++	// 4:2:0, so it needs twice the headroom or busy content overruns this
++	// buffer on the GPU (found and validated by Punktfunk).
++	info.size = VkDeviceSize(aligned_width) * aligned_height *
++	            (chroma == ChromaSubsampling::Chroma444 ? 4 : 2);
+ 	payload_data = device->create_buffer(info);
+ 	device->set_name(*payload_data, "payload-data");
+ 

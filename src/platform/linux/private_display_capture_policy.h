@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <optional>
 #include <span>
@@ -35,8 +36,9 @@ namespace platf::linux_private_display_capture {
   // keeps the DRM card it first reserved until the last owner releases that name.
   class reserved_connector_t {
   public:
-    void forget_if_released(const std::map<std::string, std::string> &reservations) {
-      if (!path_.empty() && std::ranges::none_of(reservations, [&](const auto &entry) { return entry.second == output_; })) {
+    template<class Binding = std::string, class Name = std::identity>
+    void forget_if_released(const std::map<std::string, Binding> &reservations, Name name = {}) {
+      if (!path_.empty() && std::ranges::none_of(reservations, [&](const auto &entry) { return std::invoke(name, entry.second) == output_; })) {
         path_.clear();
       }
     }
@@ -94,11 +96,12 @@ namespace platf::linux_private_display_capture {
   }
 
   /** Several clients can share one connector. An independently reserved peer needs a composed desktop. */
+  template<class Binding = std::string, class Name = std::identity>
   [[nodiscard]] inline bool exclusive_output(
-    bool requested, std::string_view output, const std::map<std::string, std::string> &reservations
+    bool requested, std::string_view output, const std::map<std::string, Binding> &reservations, Name name = {}
   ) {
     return requested && !reservations.empty() &&
-           std::ranges::all_of(reservations, [&](const auto &entry) { return entry.second == output; });
+           std::ranges::all_of(reservations, [&](const auto &entry) { return std::invoke(name, entry.second) == output; });
   }
 
   /** An explicit KMS backend must survive a temporarily dormant scanout. */

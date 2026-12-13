@@ -7,6 +7,7 @@
 #include <array>
 #include <spa/param/video/format-utils.h>
 #include <spa/pod/filter.h>
+#include <src/platform/linux/kwin_capture_sample.h>
 #include <src/platform/linux/pipewire_format.h>
 
 namespace {
@@ -84,6 +85,59 @@ TEST(PipewireFormat, CanOmitOptionalMaximumForGamescope) {
   const auto *format = consumer.finish();
   EXPECT_NE(spa_pod_find_prop(format, nullptr, SPA_FORMAT_VIDEO_framerate), nullptr);
   EXPECT_EQ(spa_pod_find_prop(format, nullptr, SPA_FORMAT_VIDEO_maxFramerate), nullptr);
+}
+
+TEST(PipewireFormat, RelayRequiresThePublishedModeAndProducerCadence) {
+  const platf::kwin_capture_relay::mode_t mode {1280, 720, 120};
+  EXPECT_TRUE(mode.matches_output(1280, 720, 119880, 119880));
+  EXPECT_FALSE(mode.matches_output(1280, 720, 60000, 119880));
+  EXPECT_FALSE(mode.matches_output(1280, 720, 60000, 60000));
+  EXPECT_FALSE(mode.matches_output(1280, 720, 144000, 119880));
+
+  format_pod_t producer;
+  producer.add_producer_rates(1, 144);
+  format_pod_t consumer;
+  pipewire::add_framerate_parameters(&consumer.builder, true, mode.fps);
+  spa_video_info_raw negotiated {};
+  ASSERT_GE(negotiate(producer.finish(), consumer.finish(), negotiated), 0);
+  EXPECT_EQ(negotiated.max_framerate.num, 120u);
+  negotiated.size = SPA_RECTANGLE(mode.width, mode.height);
+  EXPECT_TRUE(mode.matches_format(negotiated));
+  negotiated.max_framerate = SPA_FRACTION(119880, 1000);
+  EXPECT_TRUE(mode.matches_format(negotiated));
+  negotiated.max_framerate = SPA_FRACTION(60, 1);
+  EXPECT_FALSE(mode.matches_format(negotiated));
+  negotiated.max_framerate = SPA_FRACTION(0, 1);
+  EXPECT_TRUE(mode.matches_format(negotiated));
+}
+
+TEST(PipewireFormat, RelayCopiesOnlyValidatedPackedRows) {
+  const platf::kwin_capture_relay::mode_t mode {64, 64, 60};
+  constexpr uint32_t row_bytes = 64 * 4;
+  constexpr int32_t pitch = row_bytes + 16;
+  std::array<uint8_t, pitch * 64 + 7> source {};
+  spa_chunk chunk {.offset = 7, .size = pitch * 63 + row_bytes, .stride = pitch};
+  spa_data plane {.type = SPA_DATA_MemPtr, .maxsize = source.size(), .data = source.data(), .chunk = &chunk};
+  source[7 + pitch] = 37;
+  std::vector<uint8_t> pixels;
+  ASSERT_TRUE(mode.copy_frame(plane, pixels));
+  ASSERT_EQ(pixels.size(), row_bytes * 64);
+  EXPECT_EQ(pixels[row_bytes], 37);
+  EXPECT_EQ(pixels[row_bytes - 1], 0);
+
+  const auto expected = pixels;
+  --chunk.size;
+  EXPECT_FALSE(mode.copy_frame(plane, pixels));
+  ++chunk.size;
+  chunk.stride = row_bytes - 1;
+  EXPECT_FALSE(mode.copy_frame(plane, pixels));
+  chunk.stride = pitch;
+  chunk.offset = UINT32_MAX;
+  EXPECT_FALSE(mode.copy_frame(plane, pixels));
+  chunk.offset = 0;
+  chunk.size = plane.maxsize = UINT32_MAX;
+  EXPECT_FALSE(mode.copy_frame(plane, pixels));
+  EXPECT_EQ(pixels, expected);
 }
 
 TEST(PipewireFormat, ZeroOnlyMaximumReproducesKwinNegotiationFailure) {

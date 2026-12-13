@@ -29,6 +29,33 @@
 
 namespace display_helper::v2 {
   namespace {
+    bool screensaver_running() {
+      BOOL running = FALSE;
+      return SystemParametersInfoW(SPI_GETSCREENSAVERRUNNING, 0, &running, 0) && running;
+    }
+
+    BOOL CALLBACK close_screensaver_window(HWND window, LPARAM) {
+      if (IsWindowVisible(window)) {
+        PostMessageW(window, WM_CLOSE, 0, 0);
+      }
+      return TRUE;
+    }
+
+    // Asks a running (non-secure) screen saver to exit. Windows runs it on its
+    // own "Screen-saver" desktop; everything there belongs to the screen saver.
+    // The class-name fallback covers savers built on scrnsave.lib that run on
+    // the default desktop. A secure saver hands off to the lock screen, which
+    // this cannot and must not bypass.
+    void dismiss_screensaver() {
+      if (HDESK desktop = OpenDesktopW(L"Screen-saver", 0, FALSE, DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS)) {
+        EnumDesktopWindows(desktop, close_screensaver_window, 0);
+        CloseDesktop(desktop);
+      }
+      if (HWND window = FindWindowW(L"WindowsScreenSaverClass", nullptr)) {
+        PostMessageW(window, WM_CLOSE, 0, 0);
+      }
+    }
+
     std::optional<std::u16string> monitor_path_to_utf16(const std::string &monitor_path) {
       if (monitor_path.empty() || monitor_path.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
         return std::nullopt;
@@ -106,7 +133,38 @@ namespace display_helper::v2 {
       return oss.str();
     }
   }  // namespace
-  ApplyStatus WinDisplaySettings::apply(const SingleDisplayConfiguration &config) {
+  void WinDisplaySettings::wait_for_display_api_access(const std::function<bool()> &cancelled) const {
+    // SetDisplayConfig returns ERROR_ACCESS_DENIED while another desktop (a
+    // running screen saver, the lock screen, a UAC prompt) owns input. APPLY
+    // then fails as "temporarily unavailable" and the stream captures an
+    // inactive display. Dismiss a screen saver and give the desktop a moment.
+    if ((cancelled && cancelled()) || display_device_->isApiAccessAvailable()) {
+      return;
+    }
+    const bool saver = screensaver_running();
+    BOOST_LOG(warning) << "Display helper v2: display configuration API is not accessible"
+                       << (saver ? " (screen saver is running; dismissing it)." : "; waiting for the input desktop.");
+    const auto deadline = std::chrono::steady_clock::now() + kDisplayApiAccessWait;
+    while (std::chrono::steady_clock::now() < deadline) {
+      if (cancelled && cancelled()) {
+        return;
+      }
+      if (screensaver_running()) {
+        dismiss_screensaver();
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      if (cancelled && cancelled()) {
+        return;
+      }
+      if (display_device_->isApiAccessAvailable()) {
+        BOOST_LOG(info) << "Display helper v2: display configuration API is accessible again.";
+        return;
+      }
+    }
+    BOOST_LOG(warning) << "Display helper v2: display configuration API is still not accessible.";
+  }
+
+  ApplyStatus WinDisplaySettings::apply(const SingleDisplayConfiguration &config, const std::function<bool()> &cancelled) {
     auto borrow_mutation = display_helper::borrow::native_mutation_scope_t::enter(
       display_helper::borrow::helper_process().load(std::memory_order_acquire));
     if (!borrow_mutation) return ApplyStatus::HelperUnavailable;
@@ -114,7 +172,11 @@ namespace display_helper::v2 {
       return ApplyStatus::HelperUnavailable;
     }
 
+    wait_for_display_api_access(cancelled);
     std::lock_guard lock(settings_mutex_);
+    if (cancelled && cancelled()) {
+      return ApplyStatus::Fatal;
+    }
     display_device::DisplayRecoveryBehaviorGuard recovery_guard(display_device::DisplayRecoveryBehavior::Skip);
     try {
       display_helper::clone_group::detach_before_apply(*display_device_, *win_api_, config.m_device_id);
@@ -450,7 +512,7 @@ namespace display_helper::v2 {
     return restored && !cancelled();
   }
 
-  ApplyStatus WinDisplaySettings::apply_topology(const ActiveTopology &topology) {
+  ApplyStatus WinDisplaySettings::apply_topology(const ActiveTopology &topology, const std::function<bool()> &cancelled) {
     auto borrow_mutation = display_helper::borrow::native_mutation_scope_t::enter(
       display_helper::borrow::helper_process().load(std::memory_order_acquire));
     if (!borrow_mutation) return ApplyStatus::HelperUnavailable;
@@ -458,6 +520,10 @@ namespace display_helper::v2 {
       return ApplyStatus::HelperUnavailable;
     }
 
+    wait_for_display_api_access(cancelled);
+    if (cancelled && cancelled()) {
+      return ApplyStatus::Fatal;
+    }
     display_device::DisplayRecoveryBehaviorGuard recovery_guard(display_device::DisplayRecoveryBehavior::Skip);
     try {
       if (display_device_->setTopology(topology)) {
@@ -723,12 +789,16 @@ namespace display_helper::v2 {
     return apply_snapshot_with_layouts(snapshot, nullptr);
   }
 
-  bool WinDisplaySettings::apply_snapshot_settings(const Snapshot &snapshot) {
+  bool WinDisplaySettings::apply_snapshot_settings(const Snapshot &snapshot, const std::function<bool()> &cancelled) {
     auto borrow_mutation = display_helper::borrow::native_mutation_scope_t::enter(
       display_helper::borrow::helper_process().load(std::memory_order_acquire));
     if (!borrow_mutation) return false;
     if (!ensure_initialized()) {
       BOOST_LOG(error) << "apply_snapshot_settings: display device not initialized";
+      return false;
+    }
+    wait_for_display_api_access(cancelled);
+    if (cancelled && cancelled()) {
       return false;
     }
 

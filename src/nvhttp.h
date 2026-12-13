@@ -269,11 +269,12 @@ namespace nvhttp {
 
   /**
    * @brief Update stored settings for a paired client.
+   * @param name New name, or std::nullopt to retain the stored name.
    * @return True if the client was found and updated.
    */
   bool update_device_info(
     const std::string &uuid,
-    const std::string &name,
+    const std::optional<std::string> &name,
     const std::string &display_mode,
     const std::string &output_name_override,
     bool always_use_virtual_display,

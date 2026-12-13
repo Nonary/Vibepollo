@@ -43,6 +43,12 @@ namespace input::geometry {
       port.offset_y = snapshot.offset_y;
       port.env_width = snapshot.desktop_width;
       port.env_height = snapshot.desktop_height;
+      if constexpr (requires { port.env_logical_width; port.env_logical_height; }) {
+        if (snapshot.desktop_logical_width > 0 && snapshot.desktop_logical_height > 0) {
+          port.env_logical_width = snapshot.desktop_logical_width;
+          port.env_logical_height = snapshot.desktop_logical_height;
+        }
+      }
     }
     port.capture_generation = snapshot.capture_generation;
     port.geometry_sequence = snapshot.geometry_sequence;

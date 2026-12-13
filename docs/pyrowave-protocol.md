@@ -16,12 +16,11 @@ and `Vibepollo/docs/pyrowave-protocol.md`). Change both together.
 
 Both ends vendor upstream PyroWave at the same commit through
 `pyrowave/vendor-pyrowave.ps1` (moonlight-qt) and `third-party/pyrowave`
-(Vibepollo); see `VENDOR.txt`. The PyroWave bitstream has no version field, so the
-host advertises the vendored commit (below) and the client warns on a mismatch.
+(Vibepollo); see `VENDOR.txt`. The current library implements the frozen upstream v1 bitstream. Hosts and clients retain the original wire identifier so previously deployed peers can negotiate the same format.
 
 | Name | Value |
 |---|---|
-| `PYROWAVE_BITSTREAM_ID` | `186f0393` (first 8 hex digits of the vendored pyrowave commit) |
+| `PYROWAVE_BITSTREAM_ID` | `186f0393` (GameStream compatibility identifier for this bitstream) |
 
 Local patches retain the native bitstream layout. The deterministic-padding encoder patch
 initializes unused sign bits and word-alignment bytes so identical coefficients
@@ -139,10 +138,27 @@ The host keeps sending the usual HDR mode and metadata control messages.
 
 PyroWave frames use Vibepollo's existing video transport: RTP, the
 `NV_VIDEO_PACKET` header and FEC block layout (up to four blocks), optional
-AES-GCM, and the 8-byte short frame header in front of the first payload. The frame
+AES-GCM, and a short frame header in front of the first payload. The base header
+is 8 bytes, with an optional timestamp when both peers negotiate capture timing. The frame
 header `frameType` is always `2` (IDR). moonlight-common-c trims the last payload
 to `lastPayloadLen` as it does for AV1. The host ignores IDR and
 reference-invalidation requests for PyroWave sessions.
+
+### Capture timing
+
+The host advertises `x-ss-video.captureTiming:1` in DESCRIBE. The client opts
+in with `x-ml-video.captureTiming:1` in ANNOUNCE. For any codec, the opt-in
+appends an unsigned little-endian 64-bit host-monotonic capture-start timestamp
+to the eight-byte short frame header. The timestamp is in microseconds, with
+zero for unavailable. The extra bytes count toward payload length, shard
+alignment, FEC, and encryption. The RTP timestamp retains its presentation
+semantics.
+
+On the session control channel, unsequenced message `0x5510` carries the
+client's monotonic send timestamp. The `0x5511` reply carries that timestamp
+followed by host receive and send timestamps from the same clock as capture.
+Each field is an unsigned little-endian 64-bit microsecond count. The client
+records its own receipt time to estimate the host clock offset.
 
 Every PyroWave frame is independent, so a lost packet costs at most
 that frame, and with record framing usually only the detail it carried (see
@@ -360,9 +376,8 @@ Output planes are three single-channel UNORM images (R8 for 8-bit streams, R16 f
 
 ## Rate control
 
-The client's configured bitrate (`x-ml-video.configuredBitrateKbps`) is used exactly
-as for the other codecs; the host subtracts audio and control overhead, but not
-FEC at negotiation. Record-framed encoders then reduce the image budget to reserve
+Moonlight sends the total wire budget in `x-ml-video.configuredBitrateKbps`.
+The host reserves negotiated audio, audio parity and control at RTSP setup. Record-framed encoders then reduce the image budget to reserve
 baseline critical FEC, whole-packet rounding, and packet headers (conservatively
 including IPv6 and encryption). Only the critical block's maximum feasible parity
 is reserved; finer detail is not charged the critical FEC percentage. Record padding fits within the reduced image
@@ -387,11 +402,29 @@ wait budgets, not guarantees of exact frame arrival timing. Capture mutex waits
 are also bounded by the negotiated frame interval. Packetizer storage follows
 the codec's reported bitstream buffer size plus its sequence header.
 
-Guidance: the client's default bitrate follows Themaister's objective regression
-(`eval-results/objective-bitrate-evaluation.md` in the PyroWave repository) at 35 dB
-PSNR-HVS-M-H and a viewing distance of twice the screen height, plus his 1.2x for
-HDR10. At 60 fps that is about 220 Mbps for 1080p and 290 Mbps for 1440p and 4K in
-4:2:0 SDR; 4:4:4 costs 8-21% more, and bitrate scales linearly with frame rate.
+The author's 35 dB PSNR-HVS-M-H curve estimates the **encoded image bitrate**
+at a viewing distance of twice the screen height. Moonlight also applies his
+approximate 1.2× HDR10 allowance. The image target scales with FPS.
+[Themaister's bitrate evaluation](https://github.com/Themaister/pyrowave/blob/master/eval-results/objective-bitrate-evaluation.md)
+
+Moonlight's bitrate setting is the **total wire budget**. The automatic default
+rounds the image target up to the 5 Mbps calibration step, budgets critical
+parity and transport overhead, then rounds up to the next supported wire rate.
+These examples use 1392-byte LAN packets, 20% critical FEC, at least two parity
+shards, and the conservative audio/control reserve. The calculation allows for
+both clear and encrypted packet layouts and the capture timestamp.
+
+| Format | Model image rate | Moonlight default |
+|---|---:|---:|
+| 1080p60 4:2:0 SDR | 220 Mbps | 285 Mbps |
+| 1440p60 4:2:0 SDR | 289 Mbps | 360 Mbps |
+| 4K60 4:2:0 SDR | 291 Mbps | 365 Mbps |
+| 4K116 4:4:4 HDR10 | 728 Mbps | 880 Mbps |
+| 4K120 4:4:4 HDR10 | 753 Mbps | 910 Mbps |
+
+At launch, automatic bitrate uses the host's advertised critical FEC and the
+estimated packet size for the route. Calibration also checks the capacity of
+the connection and decoder. Manual and calibrated rates already include overhead.
 
 ## Compatibility
 
@@ -440,25 +473,41 @@ IPv6/encrypted streaming budget. HTTPS returns XML `expected`, `sent`, and
 packets, and previous probes cannot inflate delivery. Sequence IDs tolerate
 reordering; a 100 ms drain still charges tail delay against the send schedule.
 
-Calibration starts at the selected bitrate (bounded by known routed wired link
-speeds and the 3 Gbps UI limit), grows by 25% while passing, then bisects the
-passing/failing bracket to 5 Mbps. A pass requires all planned packets sent,
-no more than 0.1% aggregate loss or 1% loss in any 100 ms window, p99 transit
-variation at most 4 ms, delay growth at most 2 ms, and sender duration within
+Calibration offers four targets: Minimum is half the developer's recommended
+image bitrate rounded down to 5 Mbps (at least 5 Mbps), Recommended is the full
+image recommendation, Moderate aims for 60% of the slower known link speed (never below
+Recommended, lowered to the stable budget when the path cannot carry it),
+and Maximum uses the full stable budget. Applied rates include FEC and overhead;
+Moderate's 60% includes those costs.
+
+The UDP search starts at the ceiling bounded by known routed endpoint link
+speeds and the 3 Gbps UI limit. For Minimum and Recommended, the ceiling also
+stops at the largest quality target in the matrix, allowing applied rounding
+and the 5% confirmation margin. Failed ceilings are bisected to 5 Mbps. A pass requires at least 98% of planned packets sent
+(unsent packets count as lost), under 2% aggregate loss and under 5% in any
+100 ms window, finite timing measurements, delay growth at most 2 ms, and sender duration within
 2% of the requested duration. These are calibration policy thresholds, not FEC
 recovery guarantees. The highest passing rate is reduced by 5% where possible
 and measured twice afresh. Failed confirmation reduces the rate by 20% and
 retests; persistent loss, blocked UDP, malformed responses, or an unsupported
 host do not produce a rate. Cancellation abandons the current result.
+The separate strict diagnostic grade retains the 4 ms p99 transit-variation
+threshold. It does not gate the usable budget or produce a calibration warning;
+result colors reflect whether the selected image-quality target is met.
 
-Each GPU format starts at the author's image recommendation within that
-confirmed wire budget, then increases image bitrate until it reaches the budget
-or device overload. Three bisections refine the device boundary; the existing
-lower-quality/device test remains for formats that fail at their initial rate.
+Each GPU format tests its chosen image target directly within that confirmed
+wire budget. A passing ceiling stops the search; no lower successful probes are
+needed first. After a failure, the author guide can establish a lower bracket
+for bandwidth targets. The existing lower-quality floor probe and 10% GPU-cost
+saving check govern recovery below the guide. At most six bitrate bisections
+refine the device boundary. Every passing candidate uses the same full timed
+measurement as before (at least 300 frames or three seconds of frames, p99),
+with the same warmup and system-stall retry. UDP duration, loss/delay thresholds,
+5 Mbps search precision and two fresh confirmations are unchanged.
 Results show the applied total Mbps, visible reduced/low quality, and image Mbps
 in the details. Format measurements use the selected packet size and respect
 the sender's frame capacity. Rates round up to 5 Mbps only when they still fit
-the confirmed budget. The default uncalibrated author guide is unchanged.
+the confirmed budget.
 
 Moonlight announces `x-ss-video[0].pyrowaveLinkMbps` when the routed client wired
 link speed is known. Host packet pacing uses the smaller known host/client link

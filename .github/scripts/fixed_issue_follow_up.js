@@ -1,338 +1,145 @@
 "use strict";
 
-const { createHash } = require("node:crypto");
-const { execFileSync } = require("node:child_process");
+const BOT = "github-actions[bot]";
+const INSTALLABLE_ASSET = /\.(?:exe|msi|dmg|appimage|flatpak|deb|rpm|pkg\.tar\.(?:zst|xz))$/i;
 
-const TRUSTED_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
-const DAILY_TAG = /^\d+\.\d+\.\d+-(?:daily\.d\d{8}(?:\.\d+)?|nightly\.d\d{8}\.(?:r\.[1-9]\d{0,2}\.)?[0-9a-f]{12})$/;
-const NUMERIC_TAG = /^\d+\.\d+\.\d+$/;
-const SOURCE_SHA = /^[0-9a-f]{40}$/i;
-const ARCHIVE_SHA256 = /^[0-9a-f]{64}$/i;
-const NOTICE_PREFIX = "<!-- fixed-candidate-notice:v1:";
-const PROOF_PREFIX = "<!-- fixed-candidate:v1";
-
-function asTime(value) {
-  const parsed = Date.parse(value || "");
-  return Number.isFinite(parsed) ? parsed : null;
+function isOpenFixed(issue) {
+  return issue.state === "open" && !issue.pull_request &&
+    issue.labels.some((label) => label.name === "fixed");
 }
 
-function hasFixedLabel(issue) {
-  return Array.isArray(issue.labels) && issue.labels.some((label) =>
-    (typeof label === "string" ? label : label?.name) === "fixed",
-  );
+async function activeLabelEvent(github, params) {
+  const { data: issue } = await github.rest.issues.get(params);
+  if (!isOpenFixed(issue)) return null;
+
+  // Issue events arrive in timeline order. A reopen invalidates the old label
+  // cycle, so a recurring report stays open until it is explicitly marked again.
+  const events = await github.paginate(github.rest.issues.listEvents, { ...params, per_page: 100 });
+  const last = events.findLast(({ event, label }) => event === "reopened" ||
+    (label?.name === "fixed" && (event === "labeled" || event === "unlabeled")));
+  return last?.event === "labeled" ? last : null;
 }
 
-function isIssueCandidate(issue, publishedAt) {
-  const createdAt = asTime(issue.created_at);
-  const releaseTime = asTime(publishedAt);
-  return issue.state === "open" &&
-    !issue.pull_request &&
-    hasFixedLabel(issue) &&
-    createdAt !== null &&
-    releaseTime !== null &&
-    createdAt < releaseTime;
+function hasBotMarker(comments, marker) {
+  return comments.some(({ user, body }) => user?.login === BOT && body?.startsWith(marker + "\n"));
 }
 
-function getMarkerComment(comments, prefix) {
-  return comments
-    .filter((comment) => typeof comment.body === "string" &&
-      comment.body.includes(prefix))
-    .sort((left, right) => (asTime(left.created_at) ?? 0) - (asTime(right.created_at) ?? 0))
-    .at(-1);
+function listComments(github, params) {
+  return github.paginate(github.rest.issues.listComments, { ...params, per_page: 100 });
 }
 
-function isBotComment(comment) {
-  const login = comment.user?.login || "";
-  return comment.user?.type === "Bot" || login.endsWith("[bot]");
-}
-
-function parseCandidateProof(body) {
-  if (typeof body !== "string") return null;
-  const match = body.match(/<!-- fixed-candidate:v1\s+([\s\S]*?)\s*-->/);
-  if (!match) return null;
-
-  let proof;
-  try {
-    proof = JSON.parse(match[1]);
-  } catch {
-    return null;
-  }
-
-  if (!proof || typeof proof !== "object" || Array.isArray(proof) ||
-      typeof proof.source_commit !== "string" || !SOURCE_SHA.test(proof.source_commit) ||
-      !Array.isArray(proof.dependencies) || proof.dependencies.length > 32) {
-    return null;
-  }
-
-  const dependencies = [];
-  const seenLockPaths = new Set();
-  for (const dependency of proof.dependencies) {
-    const lockPath = dependency?.lock_path;
-    const pathParts = typeof lockPath === "string" ? lockPath.split("/") : [];
-    if (typeof lockPath !== "string" || !/^[A-Za-z0-9_./-]{1,256}$/.test(lockPath) ||
-        lockPath.startsWith("/") || lockPath.includes(":") ||
-        pathParts.some((part) => part === "" || part === "." || part === "..") ||
-        seenLockPaths.has(lockPath) ||
-        typeof dependency?.repository !== "string" ||
-        !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(dependency.repository) ||
-        typeof dependency?.source_revision !== "string" ||
-        !SOURCE_SHA.test(dependency.source_revision) ||
-        typeof dependency?.archive_sha256 !== "string" ||
-        !ARCHIVE_SHA256.test(dependency.archive_sha256)) {
-      return null;
-    }
-    seenLockPaths.add(lockPath);
-    dependencies.push({
-      lock_path: lockPath,
-      repository: dependency.repository,
-      source_revision: dependency.source_revision.toLowerCase(),
-      archive_sha256: dependency.archive_sha256.toLowerCase(),
-    });
-  }
-
-  dependencies.sort((left, right) => left.lock_path.localeCompare(right.lock_path));
-  return {
-    source_commit: proof.source_commit.toLowerCase(),
-    dependencies,
-  };
-}
-
-function proofMarker(proof, noticeMarker) {
-  const identity = JSON.stringify({
-    notice: noticeMarker,
-    source_commit: proof.source_commit,
-    dependencies: proof.dependencies,
-  });
-  const cycle = createHash("sha256").update(identity).digest("hex").slice(0, 24);
-  return `<!-- fixed-follow-up:v1:${cycle} -->`;
-}
-
-function verifyCandidateInRelease(proof, releaseCommit, repositoryPath, git = execFileSync) {
-  if (!SOURCE_SHA.test(releaseCommit || "")) return false;
-  try {
-    git("git", ["-C", repositoryPath, "merge-base", "--is-ancestor", proof.source_commit, releaseCommit], {
-      stdio: "ignore",
-    });
-  } catch {
-    return false;
-  }
-
-  for (const dependency of proof.dependencies) {
-    let lock;
-    try {
-      const contents = git("git", ["-C", repositoryPath, "show", `${releaseCommit}:${dependency.lock_path}`], {
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "ignore"],
-      });
-      lock = JSON.parse(contents);
-    } catch {
-      return false;
-    }
-    if (lock?.schema_version !== 1 ||
-        lock?.repository !== dependency.repository ||
-        typeof lock?.source_revision !== "string" ||
-        lock.source_revision.toLowerCase() !== dependency.source_revision ||
-        typeof lock?.archive_sha256 !== "string" ||
-        lock.archive_sha256.toLowerCase() !== dependency.archive_sha256) {
-      return false;
-    }
-  }
-  return true;
-}
-
-async function listIssueComments(github, owner, repo, issueNumber) {
-  return github.paginate(github.rest.issues.listComments, {
-    owner,
-    repo,
-    issue_number: issueNumber,
-    per_page: 100,
-  });
+function noticeMarker(event) {
+  return `<!-- fixed-next-release:v2:${event.id} -->`;
 }
 
 async function handleFixedLabel({ github, context }) {
-  const issue = context.payload?.issue;
-  if (context.eventName !== "issues" || context.payload?.action !== "labeled" ||
-      context.payload?.label?.name !== "fixed" || issue?.state !== "open" ||
-      issue?.pull_request) {
-    return { commented: false, reason: "not-an-open-fixed-issue" };
-  }
+  const issue = context.payload.issue;
+  if (context.payload.action !== "labeled" || context.payload.label?.name !== "fixed" ||
+      issue?.state !== "open" || issue.pull_request) return false;
 
-  const { owner, repo } = context.repo;
-  const comments = await listIssueComments(github, owner, repo, issue.number);
-  const cycle = createHash("sha256")
-    .update(`${issue.number}:${issue.updated_at || issue.created_at || ""}`)
-    .digest("hex")
-    .slice(0, 24);
-  const marker = `${NOTICE_PREFIX}${cycle} -->`;
-  if (comments.some((comment) => isBotComment(comment) && comment.body?.includes(marker))) {
-    return { commented: false, reason: "notice-already-exists" };
-  }
+  const params = { ...context.repo, issue_number: issue.number };
+  const event = await activeLabelEvent(github, params);
+  if (!event) return false;
 
-  await github.rest.issues.createComment({
-    owner,
-    repo,
-    issue_number: issue.number,
-    body: `${marker}\nThe maintainer has marked this as a candidate because a change appears to address the report. That does not confirm the issue is resolved, and the candidate is still awaiting your confirmation. We will ask you to test a specific daily build only after this change and any required packaged dependencies are verified in it. No next-release inclusion is promised; the issue stays open pending your report.`,
-  });
-  return { commented: true, reason: "candidate-notice-created" };
-}
-
-function isPublishedDaily(release) {
-  return !!release && release.draft === false && release.prerelease === true &&
-    (DAILY_TAG.test(release.tag_name || "") || NUMERIC_TAG.test(release.tag_name || "")) && asTime(release.published_at) !== null;
-}
-
-async function getPublishedDailyRelease({ owner, repo, tagName, fetchImpl = globalThis.fetch }) {
-  if (!(DAILY_TAG.test(tagName || "") || NUMERIC_TAG.test(tagName || "")) || typeof fetchImpl !== "function") return null;
-  const url = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}` +
-    `/releases/tags/${encodeURIComponent(tagName)}`;
-  try {
-    const response = await fetchImpl(url, {
-      headers: {
-        Accept: "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-      },
+  const comments = await listComments(github, params);
+  const marker = noticeMarker(event);
+  const posted = !hasBotMarker(comments, marker);
+  if (posted) {
+    await github.rest.issues.createComment({
+      ...params,
+      body: `${marker}\nThis issue has been fixed. We’ll close it when the next release is available and post a download link here.`,
     });
-    if (!response.ok) return null;
-    const release = await response.json();
-    return release?.tag_name === tagName && isPublishedDaily(release) ? release : null;
-  } catch {
-    return null;
-  }
-}
-
-function releaseFromContext(context) {
-  if (context.eventName === "release") return context.payload?.release || null;
-  if (context.eventName === "repository_dispatch" &&
-      context.payload?.action === "daily-release-published") {
-    return context.payload?.client_payload || null;
-  }
-  return null;
-}
-
-function isMaintainerProof(comment) {
-  return TRUSTED_ASSOCIATIONS.has(comment.author_association) &&
-    typeof comment.body === "string" && comment.body.includes(PROOF_PREFIX);
-}
-
-function isBotNotice(comment) {
-  return isBotComment(comment) &&
-    typeof comment.body === "string" && comment.body.includes(NOTICE_PREFIX);
-}
-
-async function handleDailyReleaseFollowUp({
-  github,
-  owner,
-  repo,
-  release,
-  releaseCommit,
-  repositoryPath,
-  git = execFileSync,
-  fetchImpl = globalThis.fetch,
-}) {
-  if (!(DAILY_TAG.test(release?.tag_name || "") || NUMERIC_TAG.test(release?.tag_name || ""))) {
-    return { comments_created: 0, reason: "release-not-a-published-daily" };
   }
 
-  // Release and repository_dispatch payloads identify the tag but are not
-  // publication evidence. Read the public GitHub Release by tag and use its
-  // draft, prerelease, and published_at fields as the sole authority.
-  const publishedRelease = await getPublishedDailyRelease({
-    owner,
-    repo,
-    tagName: release.tag_name,
-    fetchImpl,
+  // The release job can run before a queued label event has posted its notice.
+  // Catch up against releases published since this particular label was added.
+  const { data: recentReleases } = await github.rest.repos.listReleases({
+    ...context.repo, per_page: 30,
   });
-  if (!publishedRelease) {
-    return { comments_created: 0, reason: "release-not-a-published-daily" };
-  }
+  const release = recentReleases.filter((candidate) =>
+    isPublishedBuild(candidate) && Date.parse(event.created_at) < Date.parse(candidate.published_at),
+  ).sort((a, b) => Date.parse(a.published_at) - Date.parse(b.published_at))[0];
+  if (release) await closeFixedIssue(github, params, event, release);
+  return posted;
+}
 
-  // Numeric tags do not identify a channel. Require the published release's
-  // own metadata asset and bind it to the independently resolved tag target.
-  if (NUMERIC_TAG.test(publishedRelease.tag_name)) {
-    const assets = (publishedRelease.assets || []).filter((asset) => asset.name === "nightly-metadata.json");
-    if (assets.length !== 1 || !SOURCE_SHA.test(releaseCommit || "")) {
-      return { comments_created: 0, reason: "release-not-a-published-daily" };
-    }
-    const url = `https://github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}` +
-      `/releases/download/${encodeURIComponent(publishedRelease.tag_name)}/nightly-metadata.json`;
-    try {
-      const response = await fetchImpl(url, { headers: { Accept: "application/json" } });
-      if (!response.ok) throw new Error("metadata unavailable");
-      const metadata = await response.json();
-      if (metadata?.schema_version !== 1 || metadata.channel !== "nightly" ||
-          metadata.tag !== publishedRelease.tag_name || metadata.version !== publishedRelease.tag_name ||
-          !SOURCE_SHA.test(metadata.source_commit || "") ||
-          metadata.source_commit.toLowerCase() !== releaseCommit.toLowerCase()) {
-        throw new Error("metadata identity mismatch");
-      }
-    } catch {
-      return { comments_created: 0, reason: "release-not-a-published-daily" };
-    }
+function isPublishedBuild(release) {
+  return release.draft === false && Number.isFinite(Date.parse(release.published_at)) &&
+    release.assets?.some((asset) => asset.state === "uploaded" && asset.size > 0 &&
+      INSTALLABLE_ASSET.test(asset.name));
+}
+
+async function getPublishedRelease({ github, repository, tag }) {
+  if (typeof tag !== "string" || !tag) return null;
+  try {
+    const { data: release } = await github.rest.repos.getReleaseByTag({ ...repository, tag });
+    return release.tag_name === tag && isPublishedBuild(release) ? release : null;
+  } catch (error) {
+    if (error.status === 404) return null;
+    throw error;
   }
+}
+
+async function closeFixedIssue(github, params, event, release) {
+  if ((await activeLabelEvent(github, params))?.id !== event.id) return false;
+  const comments = await listComments(github, params);
+  if (!hasBotMarker(comments, noticeMarker(event))) return false;
+
+  const marker = `<!-- fixed-release-follow-up:v2:${event.id} -->`;
+  if (!hasBotMarker(comments, marker)) {
+    const { owner, repo } = params;
+    const url = `https://github.com/${owner}/${repo}/releases/tag/${encodeURIComponent(release.tag_name)}`;
+    await github.rest.issues.createComment({
+      ...params,
+      body: `${marker}\nThe fix is available in the [published build](${url}). We’re closing this issue now. If the problem still occurs after trying that build, reopen the issue if you can or reply here with what you’re seeing, and we’ll investigate again.`,
+    });
+  }
+  if ((await activeLabelEvent(github, params))?.id !== event.id) return false;
+  await github.rest.issues.update({ ...params, state: "closed", state_reason: "completed" });
+  return true;
+}
+
+async function handlePublishedRelease({ github, context }) {
+  const repository = context.repo;
+  // The event selects a tag. The release API supplies the actual publication
+  // time and assets, including for the dispatch sent by the nightly publisher.
+  const tag = context.eventName === "release"
+    ? context.payload.release?.tag_name
+    : context.payload.client_payload?.tag_name;
+  const release = await getPublishedRelease({ github, repository, tag });
+  if (!release) return 0;
 
   const issues = await github.paginate(github.rest.issues.listForRepo, {
-    owner,
-    repo,
+    ...repository,
     state: "open",
     labels: "fixed",
     per_page: 100,
   });
-  const publishedAt = asTime(publishedRelease.published_at);
-  let created = 0;
+  let closed = 0;
+  for (const issue of issues.filter(isOpenFixed)) {
+    const params = { ...repository, issue_number: issue.number };
+    const event = await activeLabelEvent(github, params);
+    if (!event || !(Date.parse(event.created_at) < Date.parse(release.published_at))) continue;
 
-  for (const issue of issues) {
-    if (!isIssueCandidate(issue, publishedRelease.published_at)) continue;
-
-    const comments = await listIssueComments(github, owner, repo, issue.number);
-    const latestNotice = getMarkerComment(comments.filter(isBotNotice), NOTICE_PREFIX);
-    if (!latestNotice) continue;
-    const noticeCreatedAt = asTime(latestNotice.created_at);
-    if (noticeCreatedAt === null || noticeCreatedAt >= publishedAt) continue;
-    const noticeMarker = latestNotice.body.match(/<!-- fixed-candidate-notice:v1:[^ ]+ -->/)?.[0];
-    if (!noticeMarker) continue;
-
-    // The newest maintainer proof after this label cycle owns the decision. A
-    // newer malformed, late, or incomplete proof does not fall back to stale data.
-    const latestProof = getMarkerComment(
-      comments.filter(isMaintainerProof).filter((comment) => {
-        const createdAt = asTime(comment.created_at);
-        return createdAt !== null && createdAt > noticeCreatedAt;
-      }),
-      PROOF_PREFIX,
-    );
-    if (!latestProof) continue;
-    const proofCreatedAt = asTime(latestProof.created_at);
-    const proofUpdatedAt = asTime(latestProof.updated_at || latestProof.created_at);
-    if (proofCreatedAt === null || proofUpdatedAt === null ||
-        proofCreatedAt >= publishedAt || proofUpdatedAt >= publishedAt) {
-      continue;
-    }
-
-    const proof = parseCandidateProof(latestProof.body);
-    if (!proof || !verifyCandidateInRelease(proof, releaseCommit, repositoryPath, git)) continue;
-    const marker = proofMarker(proof, noticeMarker);
-    if (comments.some((comment) => isBotComment(comment) && comment.body?.includes(marker))) continue;
-
-    const releaseUrl = `https://github.com/${owner}/${repo}/releases/tag/${encodeURIComponent(publishedRelease.tag_name)}`;
-    await github.rest.issues.createComment({
-      owner,
-      repo,
-      issue_number: issue.number,
-      body: `${marker}\nA daily build containing this candidate change and its declared dependency locks is available: [${publishedRelease.tag_name}](${releaseUrl}). Could you test this specific build and confirm whether it resolves the reported issue? If it does not, please share what still fails. The issue remains open until you confirm.`,
-    });
-    created += 1;
+    // Older labels meant "candidate" in some repositories. The current bot
+    // notice records that this label was applied under the release-close policy.
+    if (await closeFixedIssue(github, params, event, release)) closed += 1;
   }
-
-  return { comments_created: created, reason: created ? "follow-up-created" : "no-eligible-candidate" };
+  return closed;
 }
 
-module.exports = {
-  handleFixedLabel,
-  handleDailyReleaseFollowUp,
-  isPublishedDaily,
-  getPublishedDailyRelease,
-  releaseFromContext,
-  parseCandidateProof,
-  verifyCandidateInRelease,
-};
+module.exports = { handleFixedLabel, handlePublishedRelease };
+
+/* Older tags run a release workflow that loads these exports from master. */
+module.exports.releaseFromContext = (context) =>
+  context.eventName === "release" ? context.payload.release : context.payload.client_payload;
+
+module.exports.isPublishedDaily = (release) =>
+  release?.draft === false && release.prerelease === true &&
+  Number.isFinite(Date.parse(release.published_at));
+
+module.exports.handleDailyReleaseFollowUp = ({ github, owner, repo, release }) =>
+  handlePublishedRelease({
+    github,
+    context: { eventName: "release", repo: { owner, repo }, payload: { release } },
+  });

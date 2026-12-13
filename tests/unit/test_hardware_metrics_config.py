@@ -23,7 +23,6 @@ nvhttp = (root / "src/nvhttp.cpp").read_text()
 metrics = (root / "src/hardware_metrics.cpp").read_text()
 metrics_header = (root / "src/hardware_metrics.h").read_text()
 config_header = (root / "src/config.h").read_text()
-crypto = (root / "src/crypto.h").read_text()
 utility = (root / "src/utility.h").read_text()
 
 
@@ -59,7 +58,6 @@ access = between(nvhttp, "    hardware_metrics::access_t hardware_metrics_access
 verified_access = (function(nvhttp, "    inline verified_client_t get_verified_cert(") +
                    function(nvhttp, "    inline PERM client_perm(") +
                    function(nvhttp, "    inline bool has_client_perm("))
-permissions = between(crypto, "  enum class PERM :", "  struct command_entry_t")
 # The timeout local belongs to an independently tested feature, not this fixture.
 entry = entry.replace("    std::chrono::milliseconds control_peer_timeout {0};\n", "")
 defaults = between(config_header, "    bool hardware_metrics {", "    bool realtime_stats_enabled {")
@@ -89,6 +87,7 @@ program = r'''
 #include <shared_mutex>
 #include <thread>
 #include <unordered_map>
+#include "src/crypto_perm.h"
 #include "src/hardware_metrics_config.h"
 ''' + tuple_macro + r'''
 namespace util {
@@ -147,7 +146,7 @@ body_t serialize(const sample_t &, int interval) { return {{"interval_ms", std::
 ''' + query + r'''
 }
 using req_https_t = bool;
-''' + permissions + r'''
+using crypto::PERM;
 struct identity_t { std::string uuid; PERM perm; bool enabled; };
 using verified_client_t = std::optional<identity_t>;
 std::mutex client_mutex;

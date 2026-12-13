@@ -5,10 +5,12 @@
 // standard includes
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 
 // platform includes
 #include <winsock2.h>  // Must precede Windows SDK headers that include windows.h.
@@ -93,8 +95,9 @@ namespace pyrowave::host {
           encode_rate_logger {debug, "PyroWave: encode rate", "fps"},
           budget_logger {debug, "PyroWave: frame budget", "bytes"} {
         framing.framing = params.framing;
-        framing.shard_payload = policy::shard_payload_bytes(params.packetsize);
-        framing.max_frame_bytes = policy::max_frame_bytes(params.packetsize, params.critical_fec);
+        framing.frame_header_bytes = params.frame_header_bytes;
+        framing.shard_payload = policy::shard_payload_bytes(params.packetsize, params.frame_header_bytes);
+        framing.max_frame_bytes = policy::max_frame_bytes(params.packetsize, params.critical_fec, params.frame_header_bytes);
 
         BOOST_LOG(info) << "PyroWave encoder session: "sv << params.width << 'x' << params.height
                         << (params.yuv444 ? " 4:4:4"sv : " 4:2:0"sv) << ", "sv << params.colorspace.bit_depth << "-bit "sv
@@ -280,6 +283,7 @@ namespace pyrowave::host {
         config.capture_wait = std::chrono::ceil<std::chrono::milliseconds>(std::chrono::duration<double>(1.0 / params.framerate));
         config.yuv444 = params.yuv444;
         config.ten_bit = params.colorspace.bit_depth > 8;
+        config.high_queue_priority = params.high_queue_priority;
         config.color_matrix = color_matrix_for(params.colorspace);
         if (params.rtx_hdr) {
 #ifdef SUNSHINE_ENABLE_NV_TRUEHDR
@@ -292,8 +296,16 @@ namespace pyrowave::host {
 #endif
         }
         config.shader_path = utf_utils::from_utf8(SUNSHINE_SHADERS_DIR "/convert_pyrowave_cs.hlsl");
-#ifdef SUNSHINE_EXPERIMENTAL_PYROWAVE_D3D12
-        config.experimental_d3d12_conversion = !params.rtx_hdr;
+#ifdef SUNSHINE_PYROWAVE_D3D12_CONVERSION
+        // The D3D12 compute queue is the default conversion path. The RTX HDR
+        // transform produces its own RGB texture and stays on D3D11. Setting
+        // VIBEPOLLO_PYROWAVE_CONVERSION=d3d11 forces D3D11 for a session.
+        const char *conversion_override = std::getenv("VIBEPOLLO_PYROWAVE_CONVERSION");
+        const bool force_d3d11 = conversion_override && std::string_view(conversion_override) == "d3d11"sv;
+        if (force_d3d11) {
+          BOOST_LOG(warning) << "PyroWave: VIBEPOLLO_PYROWAVE_CONVERSION=d3d11 is set; the D3D12 conversion is disabled"sv;
+        }
+        config.d3d12_conversion = !params.rtx_hdr && !force_d3d11;
 #endif
 
         core = d3d11::core_t::create(adapter.Get(), config, log_core_message);

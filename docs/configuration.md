@@ -1168,20 +1168,19 @@ dualsense_haptics_gain = 1.5
     <tr><td>Example</td><td colspan="2"><code>audio_format = ac3</code></td></tr>
 </table>
 
-### high_quality_audio
+For AC-3 and E-AC-3, the client requests the audio quality for each stream using
+`x-nv-audio.surround.AudioQuality`. The requested quality selects the Dolby bitrate:
 
-<table>
-    <tr>
-        <td>Description</td>
-        <td colspan="2">
-            When AC-3 or E-AC-3 is accepted by the client, selects a higher Dolby bitrate at the cost of increased
-            network bandwidth. Stereo uses 128 kbit/s by default or 192 kbit/s with high quality; AC-3 5.1 uses
-            384 or 640 kbit/s; E-AC-3 5.1 uses 192 or 384 kbit/s. This setting has no effect when Opus is selected.
-        </td>
-    </tr>
-    <tr><td>Default</td><td colspan="2"><code>disabled</code></td></tr>
-    <tr><td>Example</td><td colspan="2"><code>high_quality_audio = enabled</code></td></tr>
-</table>
+| Format | Standard quality | High quality |
+| --- | ---: | ---: |
+| AC-3 or E-AC-3 stereo | 128 kbit/s | 192 kbit/s |
+| AC-3 5.1 | 384 kbit/s | 640 kbit/s |
+| E-AC-3 5.1 | 192 kbit/s | 384 kbit/s |
+
+**Upgrading:** Remove `high_quality_audio` from the host configuration. Vibepollo ignores
+this setting. If you previously used `high_quality_audio = enabled`, select high audio
+quality on the client if it offers that choice. A client requesting standard quality
+(`AudioQuality=0`) now receives 128 kbit/s for stereo AC-3 even if the old setting is enabled.
 
 ### install_steam_audio_drivers
 
@@ -2105,8 +2104,7 @@ dd_remove_virtual_display_after_restore = disabled
         <td>Description</td>
         <td colspan="2">
             Engine used to apply and restore display settings.
-            In automatic mode the new v2 state-machine engine runs on pre-release builds only;
-            stable releases keep the legacy engine unless you opt in with @code{}v2@endcode.
+            Automatic mode uses v2 on all builds. Select @code{}legacy@endcode to opt into the legacy engine.
             @note{Applies to Windows only.}
         </td>
     </tr>
@@ -2121,7 +2119,7 @@ dd_remove_virtual_display_after_restore = disabled
     <tr>
         <td>Example</td>
         <td colspan="2">@code{}
-            dd_display_helper_engine = v2
+            dd_display_helper_engine = legacy
             @endcode</td>
     </tr>
 </table>
@@ -3206,8 +3204,8 @@ PyroWave is unchanged. Example: `pacing_group_demand_limit = true`.
             and a value greater than 0, and adds at least 2 error correcting packets when the critical data
             and parity fit in one FEC block. Length-prefixed frames and unaligned record frames receive no
             parity; see [PyroWave protocol](pyrowave-protocol.md) for the packet-size requirements.
-            With record framing and a value greater than 0, encoded image size
-            is capped at the encoder bitrate divided by negotiated FPS. At sustained frame rates below negotiated FPS,
+            With record framing and a value greater than 0, the host budgets one frame at the
+            negotiated FPS, then reserves whole packets for headers and critical parity before encoding. At sustained frame rates below negotiated FPS,
             mostly unchanged pictures also receive adaptive protection for finer detail, using only unused
             bitrate and available FEC block space. Detail parity follows the cadence shortfall, up to 50%,
             independently of this setting's critical-packet rate. This targets flicker caused by packet loss;
@@ -3400,6 +3398,31 @@ PyroWave is unchanged. Example: `pacing_group_demand_limit = true`.
         <td>Example</td>
         <td colspan="2">@code{}
             pyrowave = disabled
+            @endcode</td>
+    </tr>
+</table>
+
+### pyrowave_high_priority
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Requests HIGH global priority for the Windows and Linux PyroWave Vulkan encode queue.
+            If the driver lacks support or refuses the request, the host uses MEDIUM.
+            The session log reports the requested and effective priority.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            enabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            pyrowave_high_priority = disabled
             @endcode</td>
     </tr>
 </table>
