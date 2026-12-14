@@ -36,7 +36,9 @@ target_compile_definitions(sunshine PUBLIC ${SUNSHINE_DEFINITIONS})
 set_target_properties(sunshine PROPERTIES CXX_STANDARD 23)
 # A versioned executable plus symlink is a Unix install convention. Inside a macOS .app the main
 # executable must be a regular file: codesign rejects the symlink, and install() copies both files.
-if(NOT SUNSHINE_BUILD_STEAMOS AND NOT (APPLE AND NOT SUNSHINE_BUILD_HOMEBREW))
+# Debian maintainer scripts require the public executable to be a regular file, so Debian
+# package builds (VIBEPOLLO_DEB_PLAIN_EXECUTABLE) skip the versioned executable and symlink.
+if(NOT SUNSHINE_BUILD_STEAMOS AND NOT (APPLE AND NOT SUNSHINE_BUILD_HOMEBREW) AND NOT VIBEPOLLO_DEB_PLAIN_EXECUTABLE)
     set_target_properties(sunshine PROPERTIES
             VERSION ${PROJECT_VERSION}
             SOVERSION ${PROJECT_VERSION_MAJOR})

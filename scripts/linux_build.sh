@@ -639,6 +639,9 @@ function run_step_cmake() {
 
   if [[ "$appimage_build" == 1 ]]; then
     cmake_args+=("-DSUNSHINE_BUILD_APPIMAGE=ON")
+  elif [[ "$distro" == "debian" ]] || [[ "$distro" == "ubuntu" ]]; then
+    # The DEB postinst rejects a symlinked /usr/bin/vibepollo.
+    cmake_args+=("-DVIBEPOLLO_DEB_PLAIN_EXECUTABLE=ON")
   fi
 
   # Publisher metadata
