@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <boost/algorithm/string/predicate.hpp>
 #include <display_device/mode_verification.h>
 
 namespace display_helper::v2::topology {
@@ -117,6 +118,24 @@ namespace display_helper::v2::topology {
 
   bool equal_initial(const InitialState &lhs, const InitialState &rhs) {
     return lhs.m_topology == rhs.m_topology && lhs.m_primary_devices == rhs.m_primary_devices;
+  }
+
+  bool has_active_peer(const ActiveTopology &topology, const std::string &target_id) {
+    bool target_active = false;
+    bool peer_active = false;
+    for (const auto &group : topology) {
+      for (const auto &id : group) {
+        if (id.empty()) {
+          continue;
+        }
+        if (boost::iequals(id, target_id)) {
+          target_active = true;
+        } else {
+          peer_active = true;
+        }
+      }
+    }
+    return target_active && peer_active;
   }
 
   std::optional<InitialState> compute_initial_state(

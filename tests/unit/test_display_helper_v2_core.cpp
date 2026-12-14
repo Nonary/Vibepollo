@@ -928,6 +928,41 @@ TEST(DisplayHelperV2ApplyOperation, ExclusiveApplyFailureRestoresPreApplyTopolog
   EXPECT_LT(settings, topology);
 }
 
+TEST(DisplayHelperV2ApplyOperation, ExclusiveTopologyCorrectionOnlyRemovesActivePeers) {
+  using namespace display_helper::v2;
+  const ActiveTopology singleton {{"VDD-TARGET"}};
+  const ActiveTopology observations[] {
+    {},
+    {{"PHYSICAL"}},
+    singleton,
+    {{"vdd-target"}, {"PHYSICAL"}},
+    {{"VDD-TARGET", "PHYSICAL"}},
+  };
+
+  for (const auto &active : observations) {
+    FakeClock clock;
+    FakeDisplaySettings display;
+    display.topology = active;
+    ApplyRequest request;
+    request.configuration = SingleDisplayConfiguration {};
+    request.configuration->m_device_id = "VDD-TARGET";
+    request.virtual_layout = "exclusive";
+    request.exclusive_topology_repair_only = true;
+
+    CancellationSource source;
+    ApplyOperation operation(display, clock);
+    const auto outcome = operation.run(request, source.token());
+    const bool has_peer = active.size() > 1 || (!active.empty() && active.front().size() > 1);
+    EXPECT_EQ(outcome.status, ApplyStatus::Ok);
+    EXPECT_EQ(outcome.display_may_have_changed, has_peer);
+    EXPECT_EQ(display.apply_topology_calls, has_peer ? 1 : 0);
+    EXPECT_EQ(display.topology, has_peer ? singleton : active);
+    EXPECT_EQ(display.apply_calls, 0);
+    EXPECT_EQ(display.preflight_calls, 0);
+    EXPECT_FALSE(outcome.staged_state_prepared);
+  }
+}
+
 TEST(DisplayHelperV2ApplyOperation, CancellationAfterRecoveryBoundarySkipsDisplayMutation) {
   FakeClock clock;
   FakeDisplaySettings display;

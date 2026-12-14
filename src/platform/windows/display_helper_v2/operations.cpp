@@ -335,6 +335,31 @@ namespace display_helper::v2 {
       }
     }
 
+    if (request.exclusive_topology_repair_only) {
+      if (!exclusive_contract) {
+        outcome.status = ApplyStatus::InvalidRequest;
+        return outcome;
+      }
+
+      // Recheck on the serialized worker. The notification can outlive the
+      // returned path or the virtual target itself.
+      const auto active_topology = display_.capture_topology();
+      if (token.is_cancelled() || clock_.now() >= request.deadline) {
+        return outcome;
+      }
+      if (!topology::has_active_peer(active_topology, request.configuration->m_device_id)) {
+        outcome.status = ApplyStatus::Ok;
+        return outcome;
+      }
+
+      BOOST_LOG(info) << "Display helper v2: an extra output is active in Exclusive; correcting the topology once.";
+      outcome.display_may_have_changed = true;
+      outcome.status = restore_exclusive_topology(display_, *exclusive_contract) ?
+                         ApplyStatus::Ok :
+                         ApplyStatus::VerificationFailed;
+      return outcome;
+    }
+
     if (request.reactivation_only) {
       // The verified live transaction already owns the durable restore lease.
       // Do not snapshot, reset SettingsManager, toggle unrelated HDR, or replay

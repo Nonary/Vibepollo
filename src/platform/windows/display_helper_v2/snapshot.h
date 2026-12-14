@@ -56,6 +56,9 @@ namespace display_helper::v2 {
     explicit SnapshotService(IDisplaySettings &display);
 
     Snapshot capture() const;
+    ActiveTopology capture_topology() const {
+      return display_.capture_topology();
+    }
     ApplyStatus apply(const Snapshot &snapshot, const CancellationToken &token) const;
     bool validate(const Snapshot &snapshot) const;
     bool matches_current(const Snapshot &snapshot) const;

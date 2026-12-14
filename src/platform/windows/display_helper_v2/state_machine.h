@@ -264,6 +264,10 @@ namespace display_helper::v2 {
       return service_.capture();
     }
 
+    ActiveTopology capture_topology() const {
+      return service_.capture_topology();
+    }
+
     bool save(SnapshotTier tier, Snapshot snapshot, const std::set<std::string> &blacklist) {
       return persistence_.save(tier, std::move(snapshot), blacklist);
     }
@@ -396,6 +400,7 @@ namespace display_helper::v2 {
     struct ActiveMutationWorker {
       MutationWorkerKind kind;
       std::uint64_t generation;
+      bool exclusive_topology_repair = false;
     };
 
     void retarget_virtual_display_device_id_if_needed(const std::string &resolved_device_id);
@@ -447,6 +452,7 @@ namespace display_helper::v2 {
     bool dispatch_next_transient_disconnect_verification();
     void dispatch_transient_disconnect_repair();
     void dispatch_exclusive_topology_rollback();
+    void maybe_repair_exclusive_topology();
     ApplyRequest transient_disconnect_verification_request() const;
     void dispatch_settings_only_repair();
     void dispatch_apply_worker(const ApplyRequest &request, std::chrono::milliseconds delay, bool reset_virtual_display);
@@ -492,6 +498,7 @@ namespace display_helper::v2 {
     // controls only whether a disconnected live session begins a recovery.
     bool explicit_recovery_required_ = false;
     bool virtual_hdr_fallback_attempted_ = false;
+    bool exclusive_topology_repair_attempted_ = false;
     bool baseline_topology_repair_available_ = false;
     bool baseline_topology_repair_in_flight_ = false;
     // Same-id physical returns may be inactive after monitor power loss.

@@ -3439,7 +3439,7 @@ TEST(DisplayHelperV2StateMachine, ActivePhysicalBaselineReturnGetsOneTopologyRep
     (display_device::ActiveTopology {{"physical_primary"}, {"virtual_replacement"}}));
 }
 
-TEST(DisplayHelperV2StateMachine, ExclusiveVirtualLayoutIgnoresActivePhysicalBaselineReturn) {
+TEST(DisplayHelperV2StateMachine, ExclusiveVirtualLayoutCorrectsActiveTopologyDriftOnce) {
   StateMachineHarness harness;
   ASSERT_TRUE(harness.storage.save(
     display_helper::v2::SnapshotTier::Golden,
@@ -3484,6 +3484,39 @@ TEST(DisplayHelperV2StateMachine, ExclusiveVirtualLayoutIgnoresActivePhysicalBas
   EXPECT_EQ(harness.state_machine.state(), display_helper::v2::State::VirtualDisplayMonitoring);
   EXPECT_EQ(harness.dispatcher.apply_dispatch_count, apply_dispatches_before);
   EXPECT_EQ(harness.dispatcher.verification_dispatch_count, verification_dispatches_before);
+
+  // The display is now in the active topology, with the same virtual target.
+  harness.display_settings.topology.push_back({"physical_returned"});
+  const display_helper::v2::DisplayEventMessage arrival {
+    display_helper::v2::DisplayEvent::DeviceArrival,
+    harness.cancellation.current_generation(),
+  };
+  harness.state_machine.handle_message(arrival);
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, apply_dispatches_before + 1);
+  EXPECT_TRUE(harness.dispatcher.apply_request.exclusive_topology_repair_only);
+  ASSERT_TRUE(harness.dispatcher.apply_request.configuration);
+  EXPECT_EQ(harness.dispatcher.apply_request.configuration->m_device_id, "virtual_current");
+
+  // Feedback during and after a failed repair cannot spend a second attempt.
+  harness.state_machine.handle_message(arrival);
+  display_helper::v2::ApplyOutcome failed;
+  failed.status = display_helper::v2::ApplyStatus::VerificationFailed;
+  failed.display_may_have_changed = true;
+  harness.dispatcher.apply_completion(failed);
+  harness.drain_messages();
+  harness.state_machine.handle_message(display_helper::v2::DisplayEventMessage {
+    display_helper::v2::DisplayEvent::DisplayChange,
+    harness.cancellation.current_generation(),
+  });
+  EXPECT_EQ(harness.state_machine.state(), display_helper::v2::State::VirtualDisplayMonitoring);
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, apply_dispatches_before + 1);
+  EXPECT_EQ(harness.dispatcher.verification_dispatch_count, verification_dispatches_before);
+  EXPECT_EQ(harness.apply_result_count, 1);
+  EXPECT_EQ(harness.verification_result_count, 1);
+  EXPECT_TRUE(harness.state_machine.recovery_armed());
+  const auto golden = harness.storage.load(display_helper::v2::SnapshotTier::Golden);
+  ASSERT_TRUE(golden);
+  EXPECT_EQ(golden->m_topology, (display_device::ActiveTopology {{"physical_returned"}}));
 }
 
 TEST(DisplayHelperV2StateMachine, ChangedVirtualIdentityRepairPreservesPhysicalTopologyMembers) {

@@ -164,6 +164,8 @@ namespace display_helper::v2 {
     /// Internal serialized operation that restores exclusive_pre_apply_topology
     /// after the bounded verification retry fails.
     bool exclusive_topology_rollback_only = false;
+    /// Internal topology-only correction for a verified Exclusive session.
+    bool exclusive_topology_repair_only = false;
   };
 
   struct SnapshotCommandPayload {

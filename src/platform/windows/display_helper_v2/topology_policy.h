@@ -20,6 +20,7 @@ namespace display_helper::v2::topology {
                      const std::map<std::string, display_device::Point> &rhs);
   bool equal_snapshot(const Snapshot &lhs, const Snapshot &rhs);
   bool equal_initial(const InitialState &lhs, const InitialState &rhs);
+  bool has_active_peer(const ActiveTopology &topology, const std::string &target_id);
 
   std::optional<InitialState> compute_initial_state(
     const std::optional<InitialState> &previous_state,
