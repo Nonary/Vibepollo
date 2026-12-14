@@ -835,6 +835,13 @@ elif grep -q 'VERSION_ID="26.04"' /etc/os-release; then
   package_install_command="${sudo_cmd} apt-get install -y"
   cuda_patches=1
   gcc_version="14"
+elif grep -q '^UBUNTU_CODENAME=noble$' /etc/os-release; then
+  # Ubuntu 24.04 derivatives (for example Linux Mint 22) use the noble archive.
+  distro="ubuntu"
+  version="24.04"
+  package_update_command="${sudo_cmd} apt-get update"
+  package_install_command="${sudo_cmd} apt-get install -y"
+  gcc_version="14"
 else
   echo "Unsupported Distro or Version"
   exit 1
