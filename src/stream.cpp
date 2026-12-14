@@ -80,6 +80,8 @@ extern "C" {
 #include "video_pacing_policy.h"
 #include "webrtc_stream.h"
 #ifdef _WIN32
+  #include <process.h>
+
   #include "platform/windows/frame_limiter.h"
   #include "platform/windows/display.h"
   #include "platform/windows/ipc/misc_utils.h"
@@ -248,6 +250,11 @@ namespace stream {
           // The deadline worker still terminates if diagnostics fail.
         }
       }
+
+      static unsigned __stdcall log_timeout_on_thread(void *stage) noexcept {
+        log_timeout_and_flush(nullptr, stage);
+        return 0;
+      }
 #endif
 
       void run() {
@@ -269,6 +276,14 @@ namespace stream {
         // state. Give it a bounded chance to flush even if the logger is stuck.
         if (TrySubmitThreadpoolCallback(log_timeout_and_flush, const_cast<char *>(stage), nullptr)) {
           std::this_thread::sleep_for(1s);
+        } else {
+          // Try the same diagnostic on a dedicated thread with the same time budget.
+          const auto worker = _beginthreadex(nullptr, 0, log_timeout_on_thread, const_cast<char *>(stage), 0, nullptr);
+          if (worker) {
+            const auto handle = reinterpret_cast<HANDLE>(worker);
+            WaitForSingleObject(handle, 1000);
+            CloseHandle(handle);
+          }
         }
 
         // Bypass breakpoint handling and DLL teardown. The service respawns

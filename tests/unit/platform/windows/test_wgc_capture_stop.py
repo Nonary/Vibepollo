@@ -71,6 +71,7 @@ code=r'''
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <future>
@@ -80,23 +81,32 @@ code=r'''
 #include <mutex>
 #include <span>
 #include <sstream>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include "src/thread_safe.h"
 #include "src/sync.h"
 using namespace std::literals;
-#define BOOST_LOG(level) std::ostringstream{}
+std::ostream &test_log(std::string_view level) {
+  thread_local std::ostringstream discarded;
+  return level == "fatal" ? std::cerr : static_cast<std::ostream &>(discarded);
+}
+#define BOOST_LOG(level) test_log(#level)
 std::atomic_int traps{0};namespace lifetime {void debug_trap(){++traps;}}
 using HANDLE=void*;using DWORD=unsigned;constexpr DWORD WAIT_OBJECT_0=0,WAIT_TIMEOUT=258;
 struct Helper {bool live=true;HANDLE get_process_handle(){return this;}void terminate(){}};
-DWORD WaitForSingleObject(HANDLE h,int){return static_cast<Helper*>(h)->live?WAIT_TIMEOUT:WAIT_OBJECT_0;}
 bool GetExitCodeProcess(HANDLE,DWORD* code){*code=0;return true;}
 
 #define CALLBACK
+#if !defined(_WIN32) && !defined(__stdcall)
+  #define __stdcall
+#endif
 using PTP_CALLBACK_INSTANCE = void *;
 constexpr DWORD ERROR_PROCESS_ABORTED = 1067;
 bool reject_timeout_log = false;
+bool reject_fallback_worker = false;
 std::promise<void> flush_started;
+std::function<void()> fallback_log;
 
 namespace logging {
   void log_flush() {
@@ -119,6 +129,30 @@ bool TrySubmitThreadpoolCallback(void (*callback)(PTP_CALLBACK_INSTANCE, void *)
   return true;
 }
 
+std::uintptr_t start_fallback_log_thread(void *, unsigned, unsigned (__stdcall *callback)(void *), void *stage, unsigned, unsigned *) {
+  if (reject_fallback_worker) {
+    return 0;
+  }
+  fallback_log = [callback, stage] { callback(stage); };
+  return reinterpret_cast<std::uintptr_t>(&fallback_log);
+}
+
+DWORD WaitForSingleObject(HANDLE handle, DWORD timeout) {
+  if (handle != &fallback_log) {
+    return static_cast<Helper *>(handle)->live ? WAIT_TIMEOUT : WAIT_OBJECT_0;
+  }
+  if (timeout != 1000) {
+    std::_Exit(1);
+  }
+
+  // Schedule the fallback worker when the watchdog waits, then simulate a
+  // timeout after the diagnostic reaches the blocked flush.
+  std::thread(std::move(fallback_log)).detach();
+  flush_started.get_future().wait();
+  return WAIT_TIMEOUT;
+}
+
+bool CloseHandle(HANDLE handle) { return handle == &fallback_log; }
 HANDLE GetCurrentProcess() { return nullptr; }
 void TerminateProcess(HANDLE, DWORD code) { std::_Exit(code == ERROR_PROCESS_ABORTED ? 73 : 1); }
 
@@ -171,7 +205,9 @@ struct capture_thread_async_ctx_t {
  sync_util::sync_t<std::weak_ptr<platf::display_t>> display_wp;std::thread capture_thread;
 };
 #define _WIN32
+#define _beginthreadex start_fallback_log_thread
 // WATCH
+#undef _beginthreadex
 // END
 #undef _WIN32
 struct session_t{std::thread videoThread,audioThread;safe::signal_t controlEnd;std::shared_ptr<void> audio_context_guard=std::make_shared<int>(1);};
@@ -196,7 +232,8 @@ template<class Display> void cancel(int phase){
 }
 int main(int argc, char **argv) {
  if (argc == 2) {
-   reject_timeout_log = std::strcmp(argv[1], "rejected-log") == 0;
+   reject_timeout_log = std::strcmp(argv[1], "blocked-log") != 0;
+   reject_fallback_worker = std::strcmp(argv[1], "rejected-log-no-worker") == 0;
    std::promise<void> blocked;
    session_t session;
    session.videoThread = std::thread([&] { blocked.get_future().wait(); });
@@ -223,7 +260,10 @@ with tempfile.TemporaryDirectory(prefix='wgc-stop-replay-') as temp:
     cpp=Path(temp)/'test.cpp';exe=Path(temp)/'test';cpp.write_text(code)
     subprocess.run([compiler,'-std=c++23','-O2','-pthread','-Wall','-Wextra',*compile_includes,str(cpp),'-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True,timeout=8)
-    for mode in ('blocked-log', 'rejected-log'):
-        result = subprocess.run([str(exe), mode], timeout=5)
+    diagnostic = 'Hang detected! Session failed to terminate in 10 seconds. Stuck waiting for: video thread'
+    for mode in ('blocked-log', 'rejected-log', 'rejected-log-no-worker'):
+        result = subprocess.run([str(exe), mode], timeout=5, capture_output=True, text=True)
         if result.returncode != 73:
             raise AssertionError(f'{mode}: expected forced process exit, got {result.returncode}')
+        if mode != 'rejected-log-no-worker' and diagnostic not in result.stderr:
+            raise AssertionError(f'{mode}: missing watchdog diagnostic: {result.stderr!r}')
