@@ -201,8 +201,7 @@ namespace pyrowave::host {
       };
 
 #ifdef SUNSHINE_ENABLE_NV_TRUEHDR
-      bool convert_rtx_hdr(ID3D11Texture2D *input, d3d11::source_t &frame) {
-        const RECT capture_rect {display->offset_x, display->offset_y, display->offset_x + display->width, display->offset_y + display->height};
+      bool convert_rtx_hdr(ID3D11Texture2D *input, d3d11::source_t &frame, const RECT &capture_rect) {
         const auto state = rtx_hdr_runtime.update_for_frame(capture_rect);
         frame.sdr_white_nits = platf::rtx_hdr::sdr_brightness_to_white_nits(state.sdr_brightness);
         D3D11_TEXTURE2D_DESC desc {};
@@ -283,8 +282,14 @@ namespace pyrowave::host {
         config.color_matrix = color_matrix_for(params.colorspace);
         if (params.rtx_hdr) {
 #ifdef SUNSHINE_ENABLE_NV_TRUEHDR
-          config.transform_rgb = [this](ID3D11Texture2D *input, d3d11::source_t &source) {
-            return convert_rtx_hdr(input, source);
+          const auto *capture_display = dynamic_cast<const platf::dxgi::display_base_t *>(display.get());
+          if (!capture_display) {
+            BOOST_LOG(error) << "PyroWave RTX HDR requires a DXGI display";
+            return false;
+          }
+          const RECT capture_rect = capture_display->captured_output_desc.DesktopCoordinates;
+          config.transform_rgb = [this, capture_rect](ID3D11Texture2D *input, d3d11::source_t &source) {
+            return convert_rtx_hdr(input, source, capture_rect);
           };
 #else
           BOOST_LOG(error) << "PyroWave RTX HDR is unavailable in this build";
