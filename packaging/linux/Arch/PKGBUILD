@@ -65,6 +65,7 @@ depends=(
   'vulkan-headers'  # required by the installed KWin header probe
   'vulkan-icd-loader'
   'wayland-utils'
+  'xdg-utils'
   'xorg-xdpyinfo'
 )
 

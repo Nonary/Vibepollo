@@ -438,6 +438,7 @@ set(CPACK_DEBIAN_PACKAGE_DEPENDS "\
             socat, \
             util-linux, \
             wayland-utils, \
+            xdg-utils, \
             x11-utils")
 set(CPACK_RPM_PACKAGE_REQUIRES "\
             ${CPACK_RPM_PLATFORM_PACKAGE_REQUIRES} \
@@ -447,6 +448,7 @@ set(CPACK_RPM_PACKAGE_REQUIRES "\
             (python3 >= 3.9 or /usr/bin/python3.11), \
             /usr/bin/wayland-info, \
             /usr/bin/xdpyinfo, \
+            /usr/bin/xdg-open, \
             libcap >= 2.22, \
             libcurl >= 7.0, \
             libdrm >= 2.4.97, \
