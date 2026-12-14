@@ -1753,7 +1753,12 @@ namespace display_helper::v2 {
       if (completed.status != ApplyStatus::Ok) {
         BOOST_LOG(warning) << "Display helper: bounded Exclusive topology correction did not verify.";
       }
+      // Give queued control commands priority over the disconnected session.
       drain_deferred_mutation_commands();
+      if (transient_disconnect_settlement_requested_ && !mutation_worker_active() && !staged_state_reset_pending_) {
+        prepare_transient_disconnect_settlement();
+        (void) dispatch_next_transient_disconnect_verification();
+      }
       return;
     }
 

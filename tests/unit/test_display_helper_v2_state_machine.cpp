@@ -3519,6 +3519,70 @@ TEST(DisplayHelperV2StateMachine, ExclusiveVirtualLayoutCorrectsActiveTopologyDr
   EXPECT_EQ(golden->m_topology, (display_device::ActiveTopology {{"physical_returned"}}));
 }
 
+TEST(DisplayHelperV2StateMachine, ExclusiveTopologyCorrectionResumesDisconnectSettlement) {
+  StateMachineHarness harness;
+  std::uint64_t active_connection_epoch = 1;
+  harness.state_machine.set_connection_epoch_provider([&] {
+    return active_connection_epoch;
+  });
+  harness.seed_current_snapshot("PHYSICAL");
+
+  display_helper::v2::ApplyRequest request;
+  request.configuration = display_device::SingleDisplayConfiguration {};
+  request.configuration->m_device_id = "VDD-CURRENT";
+  request.topology = display_device::ActiveTopology {{"VDD-CURRENT"}};
+  request.virtual_layout = "exclusive";
+  request.restore_on_disconnect = true;
+  harness.virtual_display.current_device_id = "VDD-CURRENT";
+  harness.display_settings.topology = *request.topology;
+  harness.state_machine.handle_message(display_helper::v2::ApplyCommand {
+    request,
+    harness.cancellation.current_generation(),
+    active_connection_epoch,
+  });
+  display_helper::v2::ApplyOutcome applied;
+  applied.status = display_helper::v2::ApplyStatus::Ok;
+  harness.dispatcher.apply_completion(applied);
+  harness.drain_messages();
+  harness.dispatcher.verification_completion(true);
+  harness.drain_messages();
+  ASSERT_EQ(harness.state_machine.state(), display_helper::v2::State::VirtualDisplayMonitoring);
+
+  harness.display_settings.topology.push_back({"PHYSICAL"});
+  harness.state_machine.handle_message(display_helper::v2::DisplayEventMessage {
+    display_helper::v2::DisplayEvent::DisplayChange,
+    harness.cancellation.current_generation(),
+    active_connection_epoch,
+  });
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+  ASSERT_TRUE(harness.dispatcher.apply_request.exclusive_topology_repair_only);
+
+  ++active_connection_epoch;
+  ASSERT_TRUE(harness.state_machine.begin_transient_disconnect_settlement());
+  EXPECT_EQ(harness.dispatcher.verification_dispatch_count, 1);
+  EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 0);
+
+  display_helper::v2::ApplyOutcome failed;
+  failed.status = display_helper::v2::ApplyStatus::VerificationFailed;
+  failed.display_may_have_changed = true;
+  harness.dispatcher.apply_completion(failed);
+  harness.drain_messages();
+
+  ASSERT_EQ(harness.dispatcher.verification_dispatch_count, 2);
+  EXPECT_EQ(harness.dispatcher.verification_delay, std::chrono::milliseconds(250));
+  EXPECT_EQ(harness.dispatcher.verification_topology, request.topology);
+  EXPECT_EQ(harness.state_machine.state(), display_helper::v2::State::Verification);
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+  EXPECT_EQ(harness.apply_result_count, 1);
+  EXPECT_EQ(harness.verification_result_count, 1);
+
+  harness.dispatcher.verification_completion(false);
+  harness.drain_messages();
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 3);
+  EXPECT_TRUE(harness.dispatcher.apply_request.settings_only_repair);
+  EXPECT_EQ(harness.dispatcher.apply_request.topology, request.topology);
+}
+
 TEST(DisplayHelperV2StateMachine, ChangedVirtualIdentityRepairPreservesPhysicalTopologyMembers) {
   StateMachineHarness harness;
   display_helper::v2::ApplyRequest request;
