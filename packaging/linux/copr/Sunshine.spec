@@ -151,6 +151,7 @@ Requires: /usr/bin/pactl
 Requires: /usr/bin/parec
 Requires: /usr/bin/python3
 Requires: /usr/bin/wayland-info
+Requires: /usr/bin/xdg-open
 Requires: /usr/bin/xdpyinfo
 Requires: socat
 Requires: util-linux
@@ -445,8 +446,9 @@ vibepollo_unit_is_masked() {
 vibepollo_restore_template_is_masked() {
   vibepollo_restore_mask=$(timeout --signal=KILL 5 systemctl is-enabled \
     'vibepollo-session-restore@.service' 2>/dev/null || true)
+  # Show needs an instance. Keep its name valid for the restore-unit scan.
   vibepollo_restore_load=$(timeout --signal=KILL 5 systemctl show \
-    'vibepollo-session-restore@.service' --property=LoadState 2>/dev/null) || return 1
+    'vibepollo-session-restore@2147483647.service' --property=LoadState 2>/dev/null) || return 1
   case "$vibepollo_restore_mask" in
     masked | masked-runtime) [ "$vibepollo_restore_load" = 'LoadState=masked' ] ;;
     *) return 1 ;;
@@ -3275,8 +3277,9 @@ vibepollo_package_open_owned_host_for_stop() {
 vibepollo_restore_template_is_masked() {
   vibepollo_restore_mask=$(timeout --signal=KILL 5 systemctl is-enabled \
     'vibepollo-session-restore@.service' 2>/dev/null || true)
+  # Show needs an instance. Keep its name valid for the restore-unit scan.
   vibepollo_restore_load=$(timeout --signal=KILL 5 systemctl show \
-    'vibepollo-session-restore@.service' --property=LoadState 2>/dev/null) || return 1
+    'vibepollo-session-restore@2147483647.service' --property=LoadState 2>/dev/null) || return 1
   case "$vibepollo_restore_mask" in
     masked | masked-runtime) [ "$vibepollo_restore_load" = 'LoadState=masked' ] ;;
     *) return 1 ;;
@@ -5014,7 +5017,7 @@ vibepollo_preun_unit_is_disabled() {
 
 vibepollo_preun_unit_is_masked() {
   vibepollo_enabled=$(timeout --signal=KILL 5 systemctl is-enabled "$1" 2>/dev/null || true)
-  vibepollo_load=$(timeout --signal=KILL 5 systemctl show "$1" \
+  vibepollo_load=$(timeout --signal=KILL 5 systemctl show "${2:-$1}" \
     --property=LoadState 2>/dev/null) || return 1
   case "$vibepollo_enabled" in
     masked | masked-runtime) [ "$vibepollo_load" = 'LoadState=masked' ] ;;
@@ -5949,7 +5952,11 @@ $vibepollo_unit
   done <"$vibepollo_broker_list"
 )
 
-vibepollo_restore_template_is_masked() { vibepollo_preun_unit_is_masked 'vibepollo-session-restore@.service'; }
+vibepollo_restore_template_is_masked() {
+  # Show needs an instance. Keep its name valid for the restore-unit scan.
+  vibepollo_preun_unit_is_masked 'vibepollo-session-restore@.service' \
+    'vibepollo-session-restore@2147483647.service'
+}
 vibepollo_control_socket_is_masked() { vibepollo_preun_unit_is_masked vibeshine-vkms-control.socket; }
 vibepollo_broker_socket_is_masked() { vibepollo_preun_unit_is_masked vibepollo-session-exec.socket; }
 vibepollo_host_unit_is_masked() { vibepollo_preun_unit_is_masked vibepollo.service; }
@@ -7448,7 +7455,7 @@ vibepollo_host_is_stable_or_quiescent() {
 
 vibepollo_unit_is_masked() {
   vibepollo_enabled=$(timeout --signal=KILL 5 systemctl is-enabled "$1" 2>/dev/null || true)
-  vibepollo_load=$(timeout --signal=KILL 5 systemctl show "$1" \
+  vibepollo_load=$(timeout --signal=KILL 5 systemctl show "${2:-$1}" \
     --property=LoadState 2>/dev/null) || return 1
   case "$vibepollo_enabled" in
     masked | masked-runtime) [ "$vibepollo_load" = 'LoadState=masked' ] ;;
@@ -7456,7 +7463,11 @@ vibepollo_unit_is_masked() {
   esac
 }
 
-vibepollo_restore_template_is_masked() { vibepollo_unit_is_masked 'vibepollo-session-restore@.service'; }
+vibepollo_restore_template_is_masked() {
+  # Show needs an instance. Keep its name valid for the restore-unit scan.
+  vibepollo_unit_is_masked 'vibepollo-session-restore@.service' \
+    'vibepollo-session-restore@2147483647.service'
+}
 vibepollo_control_socket_is_masked() { vibepollo_unit_is_masked vibeshine-vkms-control.socket; }
 vibepollo_broker_socket_is_masked() { vibepollo_unit_is_masked vibepollo-session-exec.socket; }
 vibepollo_host_unit_is_masked() { vibepollo_unit_is_masked vibepollo.service; }
