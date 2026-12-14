@@ -234,6 +234,22 @@ namespace stream {
         firing,
       };
 
+      static void log_timeout(const char *stage) {
+        BOOST_LOG(fatal) << "Hang detected! Session failed to terminate in 10 seconds. Stuck waiting for: "sv
+                         << stage;
+      }
+
+#ifdef _WIN32
+      static void CALLBACK log_timeout_and_flush(PTP_CALLBACK_INSTANCE, void *stage) noexcept {
+        try {
+          log_timeout(static_cast<const char *>(stage));
+          logging::log_flush();
+        } catch (...) {
+          // The deadline worker still terminates if diagnostics fail.
+        }
+      }
+#endif
+
       void run() {
         std::unique_lock lock {mutex_};
         constexpr auto kJoinDeadline = std::chrono::seconds(10);
@@ -247,8 +263,20 @@ namespace stream {
         // successful join cannot leave a stale watchdog that traps later.
         state_ = state_e::firing;
         lock.unlock();
-        BOOST_LOG(fatal) << "Hang detected! Session failed to terminate in 10 seconds. Stuck waiting for: "sv
-                         << hung_stage_->load();
+        const char *stage = hung_stage_->load();
+#ifdef _WIN32
+        // The stage names are string literals, so the callback needs no session
+        // state. Give it a bounded chance to flush even if the logger is stuck.
+        if (TrySubmitThreadpoolCallback(log_timeout_and_flush, const_cast<char *>(stage), nullptr)) {
+          std::this_thread::sleep_for(1s);
+        }
+
+        // Bypass breakpoint handling and DLL teardown. The service respawns
+        // the child on this exit code.
+        TerminateProcess(GetCurrentProcess(), ERROR_PROCESS_ABORTED);
+#else
+        log_timeout(stage);
+#endif
         lifetime::debug_trap();
       }
 

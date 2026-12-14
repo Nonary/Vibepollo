@@ -71,6 +71,7 @@ code=r'''
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <future>
 #include <functional>
@@ -90,6 +91,37 @@ using HANDLE=void*;using DWORD=unsigned;constexpr DWORD WAIT_OBJECT_0=0,WAIT_TIM
 struct Helper {bool live=true;HANDLE get_process_handle(){return this;}void terminate(){}};
 DWORD WaitForSingleObject(HANDLE h,int){return static_cast<Helper*>(h)->live?WAIT_TIMEOUT:WAIT_OBJECT_0;}
 bool GetExitCodeProcess(HANDLE,DWORD* code){*code=0;return true;}
+
+#define CALLBACK
+using PTP_CALLBACK_INSTANCE = void *;
+constexpr DWORD ERROR_PROCESS_ABORTED = 1067;
+bool reject_timeout_log = false;
+std::promise<void> flush_started;
+
+namespace logging {
+  void log_flush() {
+    flush_started.set_value();
+    std::promise<void> blocked;
+    blocked.get_future().wait();
+  }
+}
+
+bool TrySubmitThreadpoolCallback(void (*callback)(PTP_CALLBACK_INSTANCE, void *), void *stage, void *) {
+  if (reject_timeout_log) {
+    return false;
+  }
+  if (std::strcmp(static_cast<const char *>(stage), "video thread") != 0) {
+    std::_Exit(1);
+  }
+
+  std::thread(callback, nullptr, stage).detach();
+  flush_started.get_future().wait();
+  return true;
+}
+
+HANDLE GetCurrentProcess() { return nullptr; }
+void TerminateProcess(HANDLE, DWORD code) { std::_Exit(code == ERROR_PROCESS_ABORTED ? 73 : 1); }
+
 struct TestClock {
  using time_point=std::chrono::steady_clock::time_point;
  static inline auto origin=std::chrono::steady_clock::now();
@@ -138,8 +170,8 @@ struct capture_thread_async_ctx_t {
  std::shared_ptr<safe::queue_t<int>> capture_ctx_queue=std::make_shared<safe::queue_t<int>>();
  sync_util::sync_t<std::weak_ptr<platf::display_t>> display_wp;std::thread capture_thread;
 };
-// WATCH
 #define _WIN32
+// WATCH
 // END
 #undef _WIN32
 struct session_t{std::thread videoThread,audioThread;safe::signal_t controlEnd;std::shared_ptr<void> audio_context_guard=std::make_shared<int>(1);};
@@ -162,7 +194,15 @@ template<class Display> void cancel(int phase){
  std::thread reaper([&]{join_session(s);});resume.set_value();reaper.join();
  check(traps==0,"WGC cancellation completes before video watchdog");check(ipc->stop_requested(),"stop targets this WGC generation");check(ipc->setups==0,"cancelled helper imports no handles");check(!s.videoThread.joinable()&&!s.audioThread.joinable(),"video and audio threads are joined");check(!s.audio_context_guard,"capture hold is released after joins");
 }
-int main(){
+int main(int argc, char **argv) {
+ if (argc == 2) {
+   reject_timeout_log = std::strcmp(argv[1], "rejected-log") == 0;
+   std::promise<void> blocked;
+   session_t session;
+   session.videoThread = std::thread([&] { blocked.get_future().wait(); });
+   join_session(session);
+   return 1;
+ }
  for(int p=0;p<3;++p){cancel<platf::dxgi::display_wgc_ipc_vram_t>(p);cancel<platf::dxgi::display_wgc_ipc_ram_t>(p);}
  auto old=std::make_shared<IPC>();old->control_pipe->phase=3;old->request_stop();old->initialize_if_needed();check(old->control_pipe->receives==0&&!old->_initialized,"retired generation cannot reinitialize");
  auto resumed=std::make_shared<IPC>();resumed->control_pipe->phase=3;resumed->initialize_if_needed();check(resumed->_initialized&&resumed->setups==1&&!resumed->stop_requested(),"fresh resume generation initializes");
@@ -183,3 +223,7 @@ with tempfile.TemporaryDirectory(prefix='wgc-stop-replay-') as temp:
     cpp=Path(temp)/'test.cpp';exe=Path(temp)/'test';cpp.write_text(code)
     subprocess.run([compiler,'-std=c++23','-O2','-pthread','-Wall','-Wextra',*compile_includes,str(cpp),'-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True,timeout=8)
+    for mode in ('blocked-log', 'rejected-log'):
+        result = subprocess.run([str(exe), mode], timeout=5)
+        if result.returncode != 73:
+            raise AssertionError(f'{mode}: expected forced process exit, got {result.returncode}')
