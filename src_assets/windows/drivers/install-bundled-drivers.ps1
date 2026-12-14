@@ -27,7 +27,14 @@ foreach ($step in $steps) {
         $output = $runner.Invoke()
         $childExitCode = $runner.Runspace.SessionStateProxy.GetVariable('LASTEXITCODE')
         if ($runner.HadErrors -or $runner.InvocationStateInfo.State -eq 'Failed' -or ($null -ne $childExitCode -and $childExitCode -notin @(0,3010))) {
-            $failureMessage = "exit=$childExitCode $($runner.Streams.Error -join '; ')"
+            # A caught provider error can leave HadErrors set after the child
+            # has already emitted a detailed warning and completed successfully.
+            $alreadyReported = $step.Name -eq 'sunshine' -and $runner.InvocationStateInfo.State -eq 'Completed' -and
+                $childExitCode -eq 0 -and $runner.Streams.Error.Count -eq 0 -and
+                @($runner.Streams.Warning | Where-Object { $_.Message.Contains($step.Marker) }).Count -gt 0
+            if (-not $alreadyReported) {
+                $failureMessage = "exit=$childExitCode $($runner.Streams.Error -join '; ')"
+            }
         }
     } catch {
         $failureMessage = $_.Exception.Message

@@ -1025,6 +1025,14 @@ function Install-DriverPackage {
     Invoke-DriverProcess -FilePath $pnputil -ArgumentList @('/add-driver', $infPath, '/install')
 }
 
+function Get-DriverStateRegistryAcl {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    # Windows PowerShell 5.1 can lose the registry drive with Get-Acl -LiteralPath.
+    # Keep the enumerated instance name literal when using the working -Path form.
+    Get-Acl -Path ([System.Management.Automation.WildcardPattern]::Escape($Path)) -ErrorAction Stop
+}
+
 function Grant-RegistryKeyAccess {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
@@ -1053,7 +1061,7 @@ function Grant-RegistryKeyAccess {
     )
 
     if ($SkipIfGranted) {
-        $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+        $acl = Get-DriverStateRegistryAcl -Path $Path
         foreach ($existing in $acl.GetAccessRules($true, $false, $identityReference.GetType())) {
             if ($existing.IdentityReference -eq $identityReference -and
                 $existing.AccessControlType -eq $rule.AccessControlType -and

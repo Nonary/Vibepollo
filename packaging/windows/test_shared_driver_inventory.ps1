@@ -63,6 +63,19 @@ try {
     Check ($disabled -notmatch 'FIXTURE_STEP:') 'Explicit opt-out must run no driver scripts'
     $gamepadOnly=(& (Join-Path $scratch 'install-bundled-drivers.ps1') -InstallDisplayDrivers 0 6>&1 3>&1 | Out-String -Width 32768)
     Check ($gamepadOnly -match 'FIXTURE_STEP:vhf-gamepad' -and $gamepadOnly -notmatch 'sunshine|sudovda') 'Display opt-out must still permit a selected base gamepad update'
+    $handled = @'
+param([switch]$InstallerBestEffort,[int]$DailyUnsignedPolicy)
+try { Get-Item -LiteralPath (Join-Path $PSScriptRoot 'absent-fixture') -ErrorAction Stop }
+catch { Write-Warning '[SunshineVirtualDisplay] VIRTUAL_DISPLAY_DRIVER_WARNING: retained diagnostic'; exit 0 }
+'@
+    [IO.File]::WriteAllText((Join-Path $scratch 'sunshine/install.ps1'), $handled)
+    $reported=(& (Join-Path $scratch 'install-bundled-drivers.ps1') -InstallSudovda 0 -InstallGamepad 0 6>&1 3>&1 | Out-String -Width 32768)
+    Check ($reported -match 'VIRTUAL_DISPLAY_DRIVER_WARNING: retained diagnostic' -and $reported -notmatch 'setup failed: exit=0') "Coordinator masked a handled warning: $reported"
+    $withError = $handled.Replace('; exit 0', "; Write-Error 'unhandled error' -ErrorAction Continue; exit 0")
+    [IO.File]::WriteAllText((Join-Path $scratch 'sunshine/install.ps1'), $withError)
+    $errorsReported=(& (Join-Path $scratch 'install-bundled-drivers.ps1') -InstallSudovda 0 -InstallGamepad 0 6>&1 3>&1 | Out-String -Width 32768)
+    Check ($errorsReported -match 'setup failed: exit=0\s+unhandled error') "Coordinator lost a real error: $errorsReported"
+    & (Join-Path $PSScriptRoot 'test_retained_display_registry.ps1') -RepositoryRoot $RepositoryRoot -Scratch $scratch
     Write-Output ([VibeshineDriverInventory]::Summary())
     Write-Output 'Shared inventory, cross-runspace reuse, failed-mutation invalidation, component isolation and selection tests passed. No drivers/trust/boot state changed.'
 } finally {
