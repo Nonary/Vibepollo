@@ -288,6 +288,7 @@ function add_arch_deps() {
     'python-jinja'  # glad OpenGL/EGL loader generator
     'python-setuptools'  # glad OpenGL/EGL loader generated, v2.0.0
     'shaderc'
+    'sqlite'  # session history
     'udev'
     'vulkan-icd-loader'
     'wayland'
@@ -326,6 +327,7 @@ function add_debian_based_deps() {
     "libopus-dev"
     "libpipewire-0.3-dev"
     "libpulse-dev"
+    "libsqlite3-dev"  # session history
     "libssl-dev"
     "libsystemd-dev"
     "libudev-dev"
@@ -431,6 +433,7 @@ function add_fedora_deps() {
     "python3-jinja2"  # glad OpenGL/EGL loader generator
     "python3-setuptools"  # glad OpenGL/EGL loader generated, v2.0.0
     "rpm-build"  # if you want to build an RPM binary package
+    "sqlite-devel"  # session history
     "vulkan-loader-devel"
     "glslc"
     "wget"  # necessary for cuda install with `run` file
