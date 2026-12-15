@@ -255,6 +255,20 @@ namespace stream {
         log_timeout_and_flush(nullptr, stage);
         return 0;
       }
+
+      static unsigned __stdcall trap_on_thread(void *) noexcept {
+        lifetime::debug_trap();
+        return 0;
+      }
+
+      static void wait_for_diagnostic(unsigned (__stdcall *callback)(void *), void *context, DWORD timeout_ms) {
+        const auto worker = _beginthreadex(nullptr, 0, callback, context, 0, nullptr);
+        if (worker) {
+          const auto handle = reinterpret_cast<HANDLE>(worker);
+          WaitForSingleObject(handle, timeout_ms);
+          CloseHandle(handle);
+        }
+      }
 #endif
 
       void run() {
@@ -278,16 +292,15 @@ namespace stream {
           std::this_thread::sleep_for(1s);
         } else {
           // Try the same diagnostic on a dedicated thread with the same time budget.
-          const auto worker = _beginthreadex(nullptr, 0, log_timeout_on_thread, const_cast<char *>(stage), 0, nullptr);
-          if (worker) {
-            const auto handle = reinterpret_cast<HANDLE>(worker);
-            WaitForSingleObject(handle, 1000);
-            CloseHandle(handle);
-          }
+          wait_for_diagnostic(log_timeout_on_thread, const_cast<char *>(stage), 1000);
         }
 
-        // Bypass breakpoint handling and DLL teardown. The service respawns
-        // the child on this exit code.
+        // Give exception-based dump collectors a chance to capture the hang.
+        // Keep the breakpoint off the deadline worker so it can still force
+        // termination if exception handling blocks the diagnostic thread.
+        wait_for_diagnostic(trap_on_thread, nullptr, 2000);
+
+        // Bypass DLL teardown. The service respawns the child on this exit code.
         TerminateProcess(GetCurrentProcess(), ERROR_PROCESS_ABORTED);
 #else
         log_timeout(stage);

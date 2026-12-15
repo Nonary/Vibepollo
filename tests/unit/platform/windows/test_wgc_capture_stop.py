@@ -92,7 +92,17 @@ std::ostream &test_log(std::string_view level) {
   return level == "fatal" ? std::cerr : static_cast<std::ostream &>(discarded);
 }
 #define BOOST_LOG(level) test_log(#level)
-std::atomic_int traps{0};namespace lifetime {void debug_trap(){++traps;}}
+std::atomic_int traps{0};
+std::promise<void> breakpoint_started;
+namespace lifetime {
+  void debug_trap() {
+    ++traps;
+    std::cerr << "Watchdog breakpoint entered\n";
+    breakpoint_started.set_value();
+    std::promise<void> blocked;
+    blocked.get_future().wait();
+  }
+}
 using HANDLE=void*;using DWORD=unsigned;constexpr DWORD WAIT_OBJECT_0=0,WAIT_TIMEOUT=258;
 struct Helper {bool live=true;HANDLE get_process_handle(){return this;}void terminate(){}};
 bool GetExitCodeProcess(HANDLE,DWORD* code){*code=0;return true;}
@@ -105,14 +115,19 @@ using PTP_CALLBACK_INSTANCE = void *;
 constexpr DWORD ERROR_PROCESS_ABORTED = 1067;
 bool reject_timeout_log = false;
 bool reject_fallback_worker = false;
+bool reject_breakpoint_worker = false;
+bool block_flush = false;
 std::promise<void> flush_started;
 std::function<void()> fallback_log;
+std::function<void()> breakpoint;
 
 namespace logging {
   void log_flush() {
-    flush_started.set_value();
-    std::promise<void> blocked;
-    blocked.get_future().wait();
+    if (block_flush) {
+      flush_started.set_value();
+      std::promise<void> blocked;
+      blocked.get_future().wait();
+    }
   }
 }
 
@@ -124,20 +139,40 @@ bool TrySubmitThreadpoolCallback(void (*callback)(PTP_CALLBACK_INSTANCE, void *)
     std::_Exit(1);
   }
 
-  std::thread(callback, nullptr, stage).detach();
-  flush_started.get_future().wait();
+  if (block_flush) {
+    std::thread(callback, nullptr, stage).detach();
+    flush_started.get_future().wait();
+  } else {
+    callback(nullptr, stage);
+  }
   return true;
 }
 
-std::uintptr_t start_fallback_log_thread(void *, unsigned, unsigned (__stdcall *callback)(void *), void *stage, unsigned, unsigned *) {
+std::uintptr_t start_diagnostic_thread(void *, unsigned, unsigned (__stdcall *callback)(void *), void *context, unsigned, unsigned *) {
+  if (!context) {
+    if (reject_breakpoint_worker) {
+      return 0;
+    }
+    breakpoint = [callback] { callback(nullptr); };
+    return reinterpret_cast<std::uintptr_t>(&breakpoint);
+  }
   if (reject_fallback_worker) {
     return 0;
   }
-  fallback_log = [callback, stage] { callback(stage); };
+  fallback_log = [callback, context] { callback(context); };
   return reinterpret_cast<std::uintptr_t>(&fallback_log);
 }
 
 DWORD WaitForSingleObject(HANDLE handle, DWORD timeout) {
+  if (handle == &breakpoint) {
+    if (timeout != 2000) {
+      std::_Exit(1);
+    }
+    // Only the diagnostic thread is blocked. Simulate expiry of its wait budget.
+    std::thread(std::move(breakpoint)).detach();
+    breakpoint_started.get_future().wait();
+    return WAIT_TIMEOUT;
+  }
   if (handle != &fallback_log) {
     return static_cast<Helper *>(handle)->live ? WAIT_TIMEOUT : WAIT_OBJECT_0;
   }
@@ -152,7 +187,7 @@ DWORD WaitForSingleObject(HANDLE handle, DWORD timeout) {
   return WAIT_TIMEOUT;
 }
 
-bool CloseHandle(HANDLE handle) { return handle == &fallback_log; }
+bool CloseHandle(HANDLE handle) { return handle == &fallback_log || handle == &breakpoint; }
 HANDLE GetCurrentProcess() { return nullptr; }
 void TerminateProcess(HANDLE, DWORD code) { std::_Exit(code == ERROR_PROCESS_ABORTED ? 73 : 1); }
 
@@ -205,7 +240,7 @@ struct capture_thread_async_ctx_t {
  sync_util::sync_t<std::weak_ptr<platf::display_t>> display_wp;std::thread capture_thread;
 };
 #define _WIN32
-#define _beginthreadex start_fallback_log_thread
+#define _beginthreadex start_diagnostic_thread
 // WATCH
 #undef _beginthreadex
 // END
@@ -232,8 +267,11 @@ template<class Display> void cancel(int phase){
 }
 int main(int argc, char **argv) {
  if (argc == 2) {
-   reject_timeout_log = std::strcmp(argv[1], "blocked-log") != 0;
-   reject_fallback_worker = std::strcmp(argv[1], "rejected-log-no-worker") == 0;
+   const std::string_view mode = argv[1];
+   reject_timeout_log = mode == "rejected-log" || mode == "rejected-log-no-worker";
+   reject_fallback_worker = mode == "rejected-log-no-worker";
+   reject_breakpoint_worker = mode == "rejected-breakpoint-worker";
+   block_flush = mode == "blocked-log" || mode == "rejected-log";
    std::promise<void> blocked;
    session_t session;
    session.videoThread = std::thread([&] { blocked.get_future().wait(); });
@@ -261,9 +299,12 @@ with tempfile.TemporaryDirectory(prefix='wgc-stop-replay-') as temp:
     subprocess.run([compiler,'-std=c++23','-O2','-pthread','-Wall','-Wextra',*compile_includes,str(cpp),'-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True,timeout=8)
     diagnostic = 'Hang detected! Session failed to terminate in 10 seconds. Stuck waiting for: video thread'
-    for mode in ('blocked-log', 'rejected-log', 'rejected-log-no-worker'):
+    for mode in ('blocked-collector', 'blocked-log', 'rejected-log', 'rejected-log-no-worker', 'rejected-breakpoint-worker'):
         result = subprocess.run([str(exe), mode], timeout=5, capture_output=True, text=True)
         if result.returncode != 73:
             raise AssertionError(f'{mode}: expected forced process exit, got {result.returncode}')
         if mode != 'rejected-log-no-worker' and diagnostic not in result.stderr:
             raise AssertionError(f'{mode}: missing watchdog diagnostic: {result.stderr!r}')
+        breakpoint_entered = 'Watchdog breakpoint entered' in result.stderr
+        if breakpoint_entered != (mode != 'rejected-breakpoint-worker'):
+            raise AssertionError(f'{mode}: unexpected breakpoint result: {result.stderr!r}')
