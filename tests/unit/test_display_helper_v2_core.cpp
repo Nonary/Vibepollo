@@ -67,6 +67,9 @@ namespace {
     display_helper::v2::ApplyStatus apply_topology(const display_device::ActiveTopology &requested) override {
       events.emplace_back("topology");
       ++apply_topology_calls;
+      if (apply_topology_callback) {
+        return apply_topology_callback(requested);
+      }
       if (apply_topology_status == display_helper::v2::ApplyStatus::Ok) {
         topology = applied_topology_override.value_or(requested);
       }
@@ -192,6 +195,7 @@ namespace {
 
     display_helper::v2::ApplyStatus apply_status = display_helper::v2::ApplyStatus::Ok;
     display_helper::v2::ApplyStatus apply_topology_status = display_helper::v2::ApplyStatus::Ok;
+    std::function<display_helper::v2::ApplyStatus(const display_device::ActiveTopology &)> apply_topology_callback;
     std::optional<display_device::ActiveTopology> applied_topology_override;
     std::optional<display_device::ActiveTopology> settings_topology_override;
     std::optional<display_device::SingleDisplayConfiguration> applied_configuration;
@@ -959,6 +963,47 @@ TEST(DisplayHelperV2ApplyOperation, ExclusiveTopologyCorrectionOnlyRemovesActive
     EXPECT_EQ(display.topology, has_peer ? singleton : active);
     EXPECT_EQ(display.apply_calls, 0);
     EXPECT_EQ(display.preflight_calls, 0);
+    EXPECT_FALSE(outcome.staged_state_prepared);
+  }
+}
+
+TEST(DisplayHelperV2ApplyOperation, ExclusiveTopologyCorrectionFailureRestoresPriorTopology) {
+  using namespace display_helper::v2;
+  const ActiveTopology original {{"VDD-TARGET"}, {"PHYSICAL"}};
+  const ActiveTopology singleton {{"VDD-TARGET"}};
+
+  for (const auto correction_status : {ApplyStatus::VerificationFailed, ApplyStatus::Ok}) {
+    SCOPED_TRACE(static_cast<int>(correction_status));
+    FakeClock clock;
+    FakeDisplaySettings display;
+    display.topology = original;
+    display.apply_topology_callback = [&](const ActiveTopology &requested) {
+      if (display.apply_topology_calls == 1) {
+        EXPECT_EQ(requested, singleton);
+        // The desktop changed even though the requested topology did not land.
+        display.topology = {{"PHYSICAL"}};
+        return correction_status;
+      }
+      EXPECT_EQ(requested, original);
+      display.topology = requested;
+      return ApplyStatus::Ok;
+    };
+
+    ApplyRequest request;
+    request.configuration = SingleDisplayConfiguration {};
+    request.configuration->m_device_id = "VDD-TARGET";
+    request.virtual_layout = "exclusive";
+    request.exclusive_topology_repair_only = true;
+
+    CancellationSource source;
+    ApplyOperation operation(display, clock);
+    const auto outcome = operation.run(request, source.token());
+
+    EXPECT_EQ(outcome.status, ApplyStatus::VerificationFailed);
+    EXPECT_TRUE(outcome.display_may_have_changed);
+    EXPECT_EQ(display.apply_topology_calls, 2);
+    EXPECT_EQ(display.topology, original);
+    EXPECT_EQ(display.apply_calls, 0);
     EXPECT_FALSE(outcome.staged_state_prepared);
   }
 }

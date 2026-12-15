@@ -357,6 +357,10 @@ namespace display_helper::v2 {
       outcome.status = restore_exclusive_topology(display_, *exclusive_contract) ?
                          ApplyStatus::Ok :
                          ApplyStatus::VerificationFailed;
+      // A failed topology apply can still change the desktop.
+      if (outcome.status != ApplyStatus::Ok && !restore_exclusive_topology(display_, active_topology)) {
+        BOOST_LOG(error) << "Display helper v2: failed to restore the topology active before the Exclusive correction.";
+      }
       return outcome;
     }
 
