@@ -8,6 +8,7 @@
 #include <bitset>
 #include <chrono>
 #include <functional>
+#include <sys/types.h>
 #include <vector>
 
 #ifdef SUNSHINE_BUILD_WAYLAND
@@ -57,6 +58,8 @@ namespace wl {
     dmabuf_t &operator=(dmabuf_t &&) = delete;
 
     void listen(const interface_t &capture_interface, wl_output *output, bool blend_cursor = false);
+    void cancel_frame();
+    const std::string &render_device() const { return render_path; }
     static void buffer_params_created(void *data, struct zwp_linux_buffer_params_v1 *params, struct wl_buffer *wl_buffer);
     static void buffer_params_failed(void *data, struct zwp_linux_buffer_params_v1 *params);
     void buffer(zwlr_screencopy_frame_v1 *frame, std::uint32_t format, std::uint32_t width, std::uint32_t height, std::uint32_t stride);
@@ -79,7 +82,8 @@ namespace wl {
   private:
     bool init_gbm();
     void cleanup_gbm();
-    void create_and_copy_dmabuf(zwlr_screencopy_frame_v1 *frame);
+    bool keep_default_bo(struct gbm_bo *bo) const;
+    void create_and_copy_dmabuf();
 
     const interface_t *capture_interface {nullptr};
     bool using_linear_bo = false;
@@ -100,6 +104,10 @@ namespace wl {
       std::uint32_t height;
     } dmabuf_info;
 
+    std::string render_path;
+    std::optional<dev_t> render_node;
+    zwlr_screencopy_frame_v1 *current_capture {nullptr};
+    zwp_linux_buffer_params_v1 *pending_params {nullptr};
     struct gbm_device *gbm_device {nullptr};
     struct gbm_bo *current_bo {nullptr};
     struct wl_buffer *current_wl_buffer {nullptr};

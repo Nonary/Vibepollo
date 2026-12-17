@@ -201,6 +201,10 @@ namespace pyrowave::host {
     source.pixels = pixels.data();
     source.width = source.height = 128;
     source.stride = 512;
-    return core->encode(source, 65536, UINT32_MAX, bits, packets, detail);
+    if (!core->encode(source, 65536, UINT32_MAX, bits, packets, detail)) {
+      return false;
+    }
+    core->remember_capture_modifiers();
+    return true;
   }
 }  // namespace pyrowave::host

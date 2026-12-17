@@ -9,6 +9,8 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <sys/types.h>
 #include <string>
 #include <vector>
 
@@ -53,6 +55,9 @@ namespace pyrowave::linux_gpu {
     static void shutdown();
     ~core_t();
     bool using_truehdr_external_sync() const;
+    // Publish capabilities only from a successful probe on the specified DRM node.
+    void remember_capture_modifiers() const;
+    static std::optional<bool> supports_capture_modifier(dev_t node, std::uint32_t fourcc, std::uint64_t modifier, std::uint32_t width, std::uint32_t height);
     bool encode(const source_t &source, std::size_t budget, std::size_t boundary, std::vector<std::uint8_t> &bitstream, std::vector<packet_t> &packets, std::string &error);
 
   private:
