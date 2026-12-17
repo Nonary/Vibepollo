@@ -274,6 +274,7 @@ namespace wl {
       return false;
     }
 
+    gbm_render_fd = drm_fd;
     struct stat node {};
     if (fstat(drm_fd, &node) == 0 && S_ISCHR(node.st_mode)) {
       render_node = node.st_rdev;
@@ -379,9 +380,9 @@ namespace wl {
     }
 
     if (gbm_device) {
-      // We should close the DRM FD, but it's owned by GBM
       gbm_device_destroy(gbm_device);
-      gbm_device = nullptr;
+      // GBM borrows its caller's DRM descriptor.
+      close(gbm_render_fd);
     }
   }
 
@@ -494,7 +495,15 @@ namespace wl {
 
   bool dmabuf_t::modifier_rejected(std::uint64_t modifier) const {
     const auto state = modifier_states.find({dmabuf_info.format, modifier});
-    return state != modifier_states.end() && state->second == modifier_state_e::rejected;
+    if (state != modifier_states.end() && state->second == modifier_state_e::rejected) {
+      return true;
+    }
+    const auto format = consumer_layout_failures.find(dmabuf_info.format);
+    if (format == consumer_layout_failures.end()) {
+      return false;
+    }
+    const auto failure = format->second.find(modifier);
+    return failure != format->second.end() && failure->second->load();
   }
 
   void dmabuf_t::reject_current_modifier() {
@@ -523,15 +532,14 @@ namespace wl {
     const auto advertised = capture_interface->advertised_dmabuf_modifiers();
     const bool linear_allowed = capture_interface->supports_dmabuf_modifier(dmabuf_info.format, linear) && !modifier_rejected(linear);
     const bool default_linear = fd >= 0 && gbm_bo_get_modifier(current_bo) == linear && gbm_bo_get_plane_count(current_bo) == 1;
-    const auto retry = layout_retries.find(dmabuf_info.format);
-    const bool recover_linear = retry != layout_retries.end() && retry->second.linear && retry->second.linear->load();
-    const bool recover_default = retry != layout_retries.end() && retry->second.gbm_default && retry->second.gbm_default->load();
-    const bool has_default = fd >= 0;
-    const bool compatible_default = has_default && !recover_default && !advertised.empty() &&
+    const auto failures = consumer_layout_failures.find(dmabuf_info.format);
+    const bool recovering = failures != consumer_layout_failures.end() &&
+                            std::ranges::any_of(failures->second, [](const auto &entry) { return entry.second->load(); });
+    const bool compatible_default = fd >= 0 && !advertised.empty() &&
                                     !modifier_rejected(gbm_bo_get_modifier(current_bo)) && keep_default_bo(current_bo);
     bool allocated_explicit = false;
-    using_explicit_bo = !recover_default && (recover_linear ? (linear_allowed && default_linear) : compatible_default);
-    if (!recover_default && !advertised.empty() && !using_explicit_bo) {
+    using_explicit_bo = recovering ? (linear_allowed && default_linear) : compatible_default;
+    if (!advertised.empty() && !using_explicit_bo) {
       auto try_modifier = [&](std::uint64_t modifier) {
         std::unique_ptr<gbm_bo, decltype(&gbm_bo_destroy)> candidate {
           gbm_bo_create_with_modifiers2(gbm_device, dmabuf_info.width, dmabuf_info.height, dmabuf_info.format, &modifier, 1, GBM_BO_USE_RENDERING),
@@ -554,12 +562,12 @@ namespace wl {
         return true;
       };
 
-      const bool try_linear_first = linear_allowed && (recover_linear ||
+      const bool try_linear_first = linear_allowed && (recovering ||
         (probed_modifier_support(linear).value_or(false) && egl_modifier_support(linear).value_or(false)));
       using_explicit_bo = try_linear_first && try_modifier(linear);
       // A failed linear allocation leaves the plain GBM buffer available.
       using_explicit_bo = using_explicit_bo || compatible_default;
-      if (!using_explicit_bo && !recover_linear) {
+      if (!using_explicit_bo) {
         for (const auto &[format, modifier] : advertised) {
           if (format == dmabuf_info.format && modifier != linear && modifier != DRM_FORMAT_MOD_INVALID &&
               !modifier_rejected(modifier) && probed_modifier_support(modifier).value_or(false) &&
@@ -594,11 +602,10 @@ namespace wl {
     next_frame->sd.offsets[0] = offset;
     next_frame->sd.modifier = modifier;
     next_frame->layout_retry.reset();
-    const bool can_retry_linear = using_explicit_bo && modifier != linear && linear_allowed && !recover_linear;
-    // Queue at most two layout changes: linear if available, then plain GBM.
-    if (can_retry_linear || (allocated_explicit && has_default)) {
-      auto &retries = layout_retries[dmabuf_info.format];
-      auto &retry_state = can_retry_linear ? retries.linear : retries.gbm_default;
+    // Each selected modifier can fail once per FourCC. The final plain GBM
+    // fallback has no signal, so a failed fallback ends the attempt.
+    if (using_explicit_bo) {
+      auto &retry_state = consumer_layout_failures[dmabuf_info.format][modifier];
       if (!retry_state) {
         retry_state = std::make_shared<std::atomic_bool>(false);
       }

@@ -35,6 +35,9 @@ def fixture(root):
     retry = capture[capture.index('{', retry_loop) + 1:capture.index('// Release the display before', retry_loop)]
     # The existing production reinit must release the old producer first.
     assert capture.index('disp.reset();', retry_loop) < capture.index(reset, retry_loop)
+    wayland = (root / 'src/platform/linux/wayland.cpp').read_text()
+    gbm_lifetime = '\n'.join(block(wayland, signature) for signature in (
+        'bool dmabuf_t::init_gbm(', 'dmabuf_t::~dmabuf_t('))
     windows = (root / 'src/platform/windows/display_base.cpp').read_text()
     rate_init = windows[windows.index('client_frame_rate = config.framerate;'):windows.index('\n    HRESULT status;', windows.index('client_frame_rate = config.framerate;'))]
     rate_adjust = block(windows, 'auto adjust_client_frame_rate = ')
@@ -70,7 +73,10 @@ def fixture(root):
     return r'''
 #include "src/video_capture_source.h"
 #include "src/video_policy.h"
+#include <cassert>
 #include <cmath>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <iostream>
 #include <future>
 #include <set>
@@ -96,6 +102,52 @@ struct config_t {
   bool shared_capture_other_codec = false;
   video::capture_source_e capture_source = video::capture_source_e::active_output;
 };
+namespace platf { std::string resolve_render_device() { return "/dev/dri/render-test"; } }
+namespace wlgrab_fixture {
+  using namespace std::string_view_literals;
+  bool enabled = false, fail_init = false;
+  int next_fd = 100, peak_fds = 0;
+  std::set<int> open_fds, gbm_fds;
+  int open(const char *, int flags) {
+    assert(flags == O_RDWR);
+    const int fd = next_fd++;
+    open_fds.insert(fd);
+    peak_fds = std::max(peak_fds, static_cast<int>(open_fds.size()));
+    return fd;
+  }
+  int close(int fd) {
+    assert(!gbm_fds.contains(fd));
+    assert(open_fds.erase(fd) == 1);
+    return 0;
+  }
+  struct stat { unsigned st_mode, st_rdev; };
+  int fstat(int fd, struct stat *) { assert(open_fds.contains(fd)); return -1; }
+  struct gbm_device { int fd; };
+  gbm_device *gbm_create_device(int fd) {
+    assert(open_fds.contains(fd));
+    if (fail_init) return nullptr;
+    gbm_fds.insert(fd);
+    return new gbm_device {fd};
+  }
+  void gbm_device_destroy(gbm_device *device) {
+    assert(open_fds.contains(device->fd));
+    assert(gbm_fds.erase(device->fd) == 1);
+    delete device;
+  }
+  struct dmabuf_t {
+    struct gbm_device *gbm_device = nullptr;
+    int gbm_render_fd = -1;
+    std::string render_path;
+    std::optional<unsigned> render_node;
+    std::vector<int *> abandoned_params;
+    struct { void destroy() {} } frames[2];
+    void cancel_frame() {}
+    void zwp_linux_buffer_params_v1_destroy(int *) {}
+    bool init_gbm();
+    ~dmabuf_t();
+  };
+''' + gbm_lifetime + r'''
+}
 namespace platf {
 struct img_t { int capture_id; };
 int active = 0, peak_active = 0, generations = 0;
@@ -107,7 +159,12 @@ struct display_t {
   DXGI_RATIONAL client_frame_rate_strict {0, 0};
   DXGI_RATIONAL display_refresh_rate {0, 1};
   int display_refresh_rate_rounded = 0;
+  std::unique_ptr<wlgrab_fixture::dmabuf_t> dmabuf;
   explicit display_t(const config_t &config) {
+    if (wlgrab_fixture::enabled) {
+      dmabuf = std::make_unique<wlgrab_fixture::dmabuf_t>();
+      assert(dmabuf->init_gbm() && dmabuf->init_gbm());
+    }
     display_refresh_rate = desktop_refresh;
     display_refresh_rate_rounded = desktop_refresh_rounded;
 ''' + rate_init + r'''
@@ -344,8 +401,58 @@ int main() {
     run.tick();
     check(platf::generations == 2 && platf::peak_active == 1, "EGL replacement keeps one producer");
   }
+  auto test_mixed_to_egl_only = [](bool track_mix) {
+    platf::track_codec_mix = track_mix;
+    run_t run(false);
+    auto pyro = run.add(60, 0, pyrowave::protocol::BITSTREAM_FORMAT);
+    auto egl = run.add(60);
+    run.start();
+    run.tick();
+    check(platf::generations == 1 && run.producer_config.shared_capture_pyrowave &&
+          run.producer_config.shared_capture_other_codec, "steady mixed demand retains the producer");
+    pyro->stop();
+    run.tick();
+    check(platf::generations == (track_mix ? 2 : 1) && platf::peak_active == 1 &&
+          run.producer_config.shared_capture_pyrowave == !track_mix &&
+          run.producer_config.shared_capture_other_codec, "last PyroWave departure clears tracked Vulkan layout demand");
+  };
+  test_mixed_to_egl_only(true);
+  test_mixed_to_egl_only(false);
+
+  auto test_wlgrab_codec_churn_fd_lifetime = [] {
+    namespace wl = wlgrab_fixture;
+    platf::track_codec_mix = true;
+    wl::enabled = true;
+    {
+      run_t run(false);
+      auto pyro = run.add(60, 0, pyrowave::protocol::BITSTREAM_FORMAT);
+      run.start();
+      for (int i = 0; i < 3; ++i) {
+        auto egl = run.add(60);
+        run.tick();
+        run.tick();
+        check(platf::generations == 2 + 2 * i && wl::open_fds.size() == 1, "mixed join and steady demand retain only the current DRM fd");
+        egl->stop();
+        run.tick();
+        check(platf::generations == 3 + 2 * i && wl::open_fds.size() == 1, "EGL departure releases the retired DRM fd");
+      }
+      check(platf::peak_active == 1 && wl::peak_fds == 1 && wl::next_fd == 107, "seven serialized generations with one fd each");
+    }
+    wl::enabled = false;
+    check(wl::open_fds.empty() && wl::gbm_fds.empty(), "final wlgrab release closes its DRM fd");
+
+    wl::fail_init = true;
+    {
+      wl::dmabuf_t dmabuf;
+      const auto open_before_failure = wl::open_fds;
+      check(!dmabuf.init_gbm() && wl::open_fds == open_before_failure, "failed GBM initialization closes its unused DRM fd");
+    }
+    wl::fail_init = false;
+    check(wl::open_fds.empty() && wl::gbm_fds.empty(), "failed GBM initialization leaves no owned fd");
+  };
+  test_wlgrab_codec_churn_fd_lifetime();
   check(platf::active == 0, "final producer released");
-  if (!failures) std::cout << "PASS: 28 source-derived scenarios; codec demand, pending admission, Windows pacing and single producer checked\n";
+  if (!failures) std::cout << "PASS: 31 source-derived scenarios; codec demand, DRM fd lifetime, Windows pacing and single producer checked\n";
   return failures ? 1 : 0;
 }
 '''

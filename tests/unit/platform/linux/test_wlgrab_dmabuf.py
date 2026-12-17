@@ -45,7 +45,7 @@ constexpr dev_t capture_node = 128;
 std::optional<std::uint64_t> importable_modifier = DRM_FORMAT_MOD_LINEAR;
 bool imports_both = false;
 std::optional<std::uint64_t> unfilterable_modifier;
-bool tile_import_fails = false, cpu_fails = false;
+bool tile_import_fails = false, linear_import_fails = false, cpu_fails = false;
 bool snapshot_succeeds = false, implicit_snapshot_succeeds = false;
 bool egl_linear = true, egl_tiled = true, egl_tiled_external = false;
 int egl_queries = 0;
@@ -92,6 +92,7 @@ struct consumer_t {
   Vulkan::ImageHandle import(const egl::surface_descriptor_t &sd, std::string &, bool &ready) {
     ready = true;
     if (sd.modifier != implicit && sd.fds[0] >= 0 && !(sd.modifier == tiled && sd.fds[0] == 13 && tile_import_fails) &&
+        !(sd.modifier == DRM_FORMAT_MOD_LINEAR && linear_import_fails) &&
         pyrowave::linux_gpu::core_t::supports_capture_modifier(capture_node, sd.fourcc, sd.modifier, sd.width, sd.height).value_or(false)) {
       return std::make_unique<int>(sd.fds[0]);
     }
@@ -279,6 +280,7 @@ struct dmabuf_t {
     std::shared_ptr<std::atomic_bool> linear, gbm_default;
   };
   std::map<std::uint32_t, layout_retries_t> layout_retries;
+  std::map<std::uint32_t, std::map<std::uint64_t, std::shared_ptr<std::atomic_bool>>> consumer_layout_failures;
   struct { uint32_t width = 64, height = 32, format = ab24; } dmabuf_info;
   struct frame_data_t {
     egl::surface_descriptor_t sd;
@@ -646,6 +648,48 @@ void test_gbm_recovery(dmabuf_t &capture, zwlr_screencopy_frame_v1 &first, std::
   assert(encoder.encoder.snapshots == (linear_available ? 3 : 2));
 }
 
+void test_linear_recovery(dmabuf_t &capture, zwlr_screencopy_frame_v1 &first, std::string_view scenario) {
+  imports_both = true;
+  linear_import_fails = scenario != "linear-runtime-ok";
+  cpu_fails = linear_import_fails;
+  tile_import_fails = scenario == "linear-runtime-both-fail";
+  start(capture, first);
+  assert(submitted.modifier == DRM_FORMAT_MOD_LINEAR);
+  deliver_created(params[0]);
+  capture.ready(&first, 0, 0, 0);
+  encode_fixture_t encoder;
+  if (!linear_import_fails) {
+    expect_direct_import(capture.current_frame->sd, linear.fd);
+    assert(encoder.encode(*capture.current_frame) == 0 && submissions == 1);
+    assert(encoder.encoder.snapshots == 0 && tiled_attempts == 0 && cpu_uploads == 0);
+    return;
+  }
+
+  const auto queued_linear = *capture.current_frame;
+  assert(encoder.encode(queued_linear) == 1 && encoder.encoder.snapshots == 1 && cpu_uploads == 1);
+  zwlr_screencopy_frame_v1 retry {&capture};
+  start(capture, retry);
+  assert(submitted.modifier == tiled && linear_attempts == 1 && tiled_attempts == 1);
+  deliver_created(params[1]);
+  capture.ready(&retry, 0, 0, 0);
+  assert(encoder.encode(queued_linear) == 1 && encoder.encoder.snapshots == 1 && cpu_uploads == 1);
+  if (!tile_import_fails) {
+    assert(encoder.encode(*capture.current_frame) == 0 && encoder.encoder.snapshots == 1);
+    return;
+  }
+
+  const auto queued_tile = *capture.current_frame;
+  assert(encoder.encode(queued_tile) == 1 && encoder.encoder.snapshots == 2);
+  zwlr_screencopy_frame_v1 last {&capture};
+  start(capture, last);
+  assert(submitted.modifier == implicit && submissions == 3 && tiled_attempts == 1 && linear_attempts == 1);
+  deliver_created(params[2]);
+  capture.ready(&last, 0, 0, 0);
+  assert(encoder.encode(queued_tile) == 1 && encoder.encoder.snapshots == 2);
+  assert(!capture.current_frame->linear_retry && encoder.encode(*capture.current_frame) == -1);
+  assert(encoder.encoder.snapshots == 3 && cpu_uploads == 1);
+}
+
 struct egl_converter_t {
   struct { int *get() const { return nullptr; } } display, gbm;
   struct {
@@ -711,6 +755,28 @@ void test_shared_conversion(dmabuf_t &capture, zwlr_screencopy_frame_v1 &first, 
   capture.ready(&retry, 0, 0, 0);
   assert(egl.convert(*capture.current_frame) == 0 && !egl.converted_frame.repeats_previous);
   assert(pyro.encode(*capture.current_frame) == 0 && cpu_uploads == 1);
+}
+
+void test_egl_only_after_mixed_capture(dmabuf_t &mixed, zwlr_screencopy_frame_v1 &first) {
+  legacy.modifier = tiled;
+  mixed.egl_consumer = platf::mem_type_e::vaapi;
+  egl_linear = false;
+  cpu_fails = true;
+  start(mixed, first);
+  assert(submitted.modifier == DRM_FORMAT_MOD_LINEAR);
+  deliver_created(params[0]);
+  mixed.ready(&first, 0, 0, 0);
+  assert(encode_fixture_t {}.encode(*mixed.current_frame) == 0);
+
+  // The replacement has no PyroWave modifier negotiation.
+  dmabuf_t egl_only;
+  zwlr_screencopy_frame_v1 next {&egl_only};
+  start(egl_only, next);
+  assert(submitted.fd == legacy.fd && submitted.modifier == tiled && linear_attempts == 1 && tiled_attempts == 0);
+  deliver_created(params[1]);
+  egl_only.ready(&next, 0, 0, 0);
+  egl_converter_t egl;
+  assert(egl.convert(*egl_only.current_frame) == 0 && !egl.converted_frame.repeats_previous);
 }
 
 void test_rejected_modifier(dmabuf_t &capture, zwlr_screencopy_frame_v1 &frame, std::string_view scenario) {
@@ -801,6 +867,14 @@ int main(int argc, const char **argv) {
                              scenario == "gbm-linear-ok" || scenario == "gbm-linear-mmap-fails"));
   announce_modifier(capture.capture, allow_linear ? ab24 : other_fourcc, DRM_FORMAT_MOD_LINEAR);
   announce_modifier(capture.capture, scenario == "CompositorLinearOnly" ? other_fourcc : ab24, tiled);
+  if (scenario == "egl-only-after-mixed") {
+    test_egl_only_after_mixed_capture(capture, frame);
+    return 0;
+  }
+  if (scenario.starts_with("linear-runtime-")) {
+    test_linear_recovery(capture, frame, scenario);
+    return 0;
+  }
   if (scenario.starts_with("first-")) {
     test_first_failure(capture, frame, scenario);
     return 0;
@@ -1166,3 +1240,15 @@ class WlgrabDmabufTest(unittest.TestCase):
 
     def test_mixed_tile_ok(self):
         self.exercise("shared-runtime-ok")
+
+    def test_linear_fails(self):
+        self.exercise("linear-runtime-fail")
+
+    def test_issue882(self):
+        self.exercise("linear-runtime-ok")
+
+    def test_both_fail(self):
+        self.exercise("linear-runtime-both-fail")
+
+    def test_egl_only_after_mixed_capture(self):
+        self.exercise("egl-only-after-mixed")

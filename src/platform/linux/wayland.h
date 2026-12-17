@@ -104,11 +104,7 @@ namespace wl {
     std::map<std::pair<std::uint32_t, std::uint64_t>, modifier_state_e> modifier_states;
     std::optional<platf::mem_type_e> egl_consumer;
     std::map<std::uint32_t, std::optional<std::vector<std::uint64_t>>> egl_modifiers;
-    struct layout_retries_t {
-      std::shared_ptr<std::atomic_bool> linear;
-      std::shared_ptr<std::atomic_bool> gbm_default;
-    };
-    std::map<std::uint32_t, layout_retries_t> layout_retries;
+    std::map<std::uint32_t, std::map<std::uint64_t, std::shared_ptr<std::atomic_bool>>> consumer_layout_failures;
 
     struct {
       bool supported {false};
@@ -127,6 +123,7 @@ namespace wl {
 
     std::string render_path;
     std::optional<dev_t> render_node;
+    int gbm_render_fd = -1;
     zwlr_screencopy_frame_v1 *current_capture {nullptr};
     zwp_linux_buffer_params_v1 *pending_params {nullptr};
     std::vector<zwp_linux_buffer_params_v1 *> abandoned_params;
