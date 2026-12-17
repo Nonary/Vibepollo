@@ -695,7 +695,14 @@ namespace display_helper::v2 {
     mode_check.m_hdr_state.reset();
     if ((config.m_resolution || config.m_refresh_rate) && !display_.configuration_matches(mode_check, target)) {
       const auto current = display_.capture_snapshot();
-      for (const auto &id : target.duplicate_device_ids) {
+      const auto current_target = resolve_configuration_target(
+        {DeviceTargetKind::ExplicitDevice, {config.m_device_id}}, current.m_topology);
+      if (!current_target || current_target->duplicate_device_ids != target.duplicate_device_ids) {
+        // A former clone can still be active with its own independent mode.
+        outcome.status = ApplyStatus::Retryable;
+        return;
+      }
+      for (const auto &id : current_target->duplicate_device_ids) {
         const auto found = current.m_modes.find(id);
         if (found == current.m_modes.end()) {
           outcome.status = ApplyStatus::Retryable;
@@ -738,7 +745,7 @@ namespace display_helper::v2 {
         return;
       }
       outcome.display_may_have_changed = true;
-      if (!display_.apply_snapshot_settings(settings)) {
+      if (!display_.apply_temporary_streaming_modes(settings.m_modes, cancelled)) {
         return;
       }
     }
@@ -991,6 +998,7 @@ namespace display_helper::v2 {
         // Peers outside the admitted contract may disconnect normally
         // between samples. Keep the grouping of every peer still present.
         if (!preserves_topology_groups(live, *topology_contract) ||
+            (request.topology && !preserves_topology_groups(live, topology::retain_present_devices(*request.topology, live))) ||
             !preserves_topology_groups(live, topology::retain_present_devices(physical_sample, live))) {
           return false;
         }
@@ -1019,7 +1027,6 @@ namespace display_helper::v2 {
       return true;
     };
 
-    bool retried_incomplete_read = false;
     const auto take_sample = [&] {
       if (cancelled()) {
         return false;
@@ -1027,12 +1034,11 @@ namespace display_helper::v2 {
       if (matches_requested_state()) {
         return !cancelled();
       }
-      if (!incomplete_read || retried_incomplete_read) {
+      if (!incomplete_read) {
         return false;
       }
       // A wake can race the two queries. Give an inconsistent observation
       // one more chance within the same budget, with no mutation.
-      retried_incomplete_read = true;
       if (!unconfirmed_path) {
         clock_.sleep_for(std::chrono::milliseconds(250));
       }

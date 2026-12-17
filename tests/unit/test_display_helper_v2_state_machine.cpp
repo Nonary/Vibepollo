@@ -16,6 +16,8 @@
 
   #include <algorithm>
   #include <array>
+  #include <cmath>
+  #include <display_device/windows/display_mode_resolution.h>
   #include <deque>
   #include <map>
   #include <set>
@@ -265,7 +267,7 @@ namespace {
 
     std::optional<display_device::EnumeratedDeviceList> try_enumerate(
       display_device::DeviceEnumerationDetail detail) override {
-      if (query_display_config_unavailable || path_mapping_incomplete) {
+      if (query_display_config_unavailable || path_mapping_incomplete || (allow_enumeration && !allow_enumeration())) {
         return std::nullopt;
       }
       return enumerate(detail);
@@ -280,6 +282,9 @@ namespace {
     }
 
     display_device::DisplaySettingsSnapshot capture_snapshot() override {
+      if (before_snapshot) {
+        before_snapshot();
+      }
       return snapshot;
     }
 
@@ -313,8 +318,11 @@ namespace {
       }
       const auto &mode = snapshot.m_modes.at(config.m_device_id);
       const auto &hdr = snapshot.m_hdr_states.at(config.m_device_id);
+      const auto hz = [](const display_device::Rational &rate) {
+        return static_cast<double>(rate.m_numerator) / rate.m_denominator;
+      };
       return (!config.m_resolution || mode.m_resolution == *config.m_resolution) &&
-             (!config.m_refresh_rate || config.m_refresh_rate == display_device::FloatingPoint {mode.m_refresh_rate}) &&
+             (!config.m_refresh_rate || std::abs(hz(std::get<display_device::Rational>(*config.m_refresh_rate)) - hz(mode.m_refresh_rate)) <= 0.9) &&
              (!config.m_hdr_state || hdr == config.m_hdr_state);
     }
 
@@ -322,11 +330,33 @@ namespace {
       if (!track_virtual_settings) {
         return apply_snapshot(settings);
       }
+      const auto supports_exact_mode = [&](const auto &entry) {
+        return streaming_modes.empty() || std::any_of(streaming_modes.begin(), streaming_modes.end(), [&](const auto &mode) {
+          return entry.second.m_resolution == mode.m_resolution && entry.second.m_refresh_rate == mode.m_refresh_rate;
+        });
+      };
+      if (!std::all_of(settings.m_modes.begin(), settings.m_modes.end(), supports_exact_mode)) {
+        return false;
+      }
+      return record_mode_write(settings.m_modes);
+    }
+
+    bool apply_temporary_streaming_modes(
+      const display_device::DeviceDisplayModeMap &modes, const std::function<bool()> &cancelled
+    ) override {
+      if (cancelled()) {
+        return false;
+      }
+      auto resolved = modes;
+      for (auto &[id, mode] : resolved) {
+        mode = display_device::win_utils::resolveRequestedDisplayMode(mode, streaming_modes, std::nullopt);
+      }
+      return record_mode_write(resolved);
+    }
+
+    bool record_mode_write(const display_device::DeviceDisplayModeMap &modes) {
       ++mode_writes;
-      EXPECT_EQ(settings.m_modes.size(), 1);
-      EXPECT_TRUE(settings.m_primary_device.empty());
-      EXPECT_TRUE(settings.m_origins.empty());
-      for (const auto &[id, mode] : settings.m_modes) {
+      for (const auto &[id, mode] : modes) {
         snapshot.m_modes[id] = mode;
       }
       if (on_virtual_mode_write) {
@@ -398,6 +428,9 @@ namespace {
     bool track_virtual_settings = false;
     int mode_writes = 0;
     std::function<void()> on_virtual_mode_write;
+    std::function<void()> before_snapshot;
+    std::function<bool()> allow_enumeration;
+    std::vector<display_device::DisplayMode> streaming_modes;
     int hdr_writes = 0;
     int apply_snapshot_calls = 0;
     int apply_topology_calls = 0;
@@ -3089,7 +3122,9 @@ namespace {
       if (harness.display_settings.track_virtual_settings) {
         auto &mode = harness.display_settings.snapshot.m_modes.at("virtual_current");
         request.configuration->m_resolution = mode.m_resolution;
-        request.configuration->m_refresh_rate = mode.m_refresh_rate;
+        if (request_virtual_refresh) {
+          request.configuration->m_refresh_rate = mode.m_refresh_rate;
+        }
         request.configuration->m_hdr_state = display_device::HdrState::Enabled;
         harness.display_settings.snapshot.m_hdr_states["virtual_current"] = display_device::HdrState::Enabled;
       }
@@ -3213,6 +3248,82 @@ namespace {
       EXPECT_TRUE(finish_verification());
     }
 
+    void repair_with_late_peer() {
+      using namespace display_helper::v2;
+      start_extended = true;
+      ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, true, true, std::chrono::seconds(1)));
+      auto &display = harness.display_settings;
+      display.devices.erase(display.devices.begin() + 1);
+      display.topology = {{"virtual_current"}};
+      display.snapshot.m_topology = display.topology;
+      notify_return();
+      ASSERT_FALSE(finish_verification());
+
+      harness.add_active_device("physical_a");
+      display.topology.push_back({"physical_a"});
+      const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+      ASSERT_EQ(applied.status, ApplyStatus::Ok);
+      ASSERT_EQ(display.topology, repaired_topology);
+      harness.dispatcher.apply_completion(applied);
+      harness.drain_messages();
+    }
+
+    void expect_extended_replacement(int expected_apply_count) {
+      using namespace display_helper::v2;
+      harness.display_settings.topology = repaired_topology;
+      harness.virtual_display.current_device_id = "virtual_replacement";
+      notify_return();
+      ASSERT_EQ(harness.dispatcher.apply_dispatch_count, expected_apply_count);
+      EXPECT_EQ(harness.dispatcher.apply_request.topology,
+                (ActiveTopology {{"virtual_replacement"}, {"physical_a"}, {"physical_b"}}));
+    }
+
+    void queue_virtual_settings_repair() {
+      harness.display_settings.track_virtual_settings = true;
+      ASSERT_NO_FATAL_FAILURE(start_session());
+      notify_return();
+      ASSERT_FALSE(finish_verification());
+      auto &display = harness.display_settings;
+      display.devices.back().m_info.emplace();
+      display.topology = repaired_topology;
+      display.snapshot.m_topology = repaired_topology;
+      make_virtual_settings_drift();
+    }
+
+    void expect_temporary_mode_repair(const display_device::Rational &expected_refresh) {
+      using namespace display_helper::v2;
+      auto &display = harness.display_settings;
+      const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+      ASSERT_EQ(applied.status, ApplyStatus::Ok);
+      const auto &mode = display.snapshot.m_modes.at("virtual_current");
+      EXPECT_EQ(mode.m_resolution, (display_device::Resolution {1920, 1080}));
+      EXPECT_EQ(mode.m_refresh_rate, expected_refresh);
+      EXPECT_EQ(display.snapshot.m_hdr_states.at("virtual_current"), display_device::HdrState::Enabled);
+      EXPECT_EQ(display.hdr_writes, 1);
+      EXPECT_EQ(display.apply_topology_calls, 1);
+      EXPECT_EQ(display.staged_reset_calls, 0);
+      harness.dispatcher.apply_completion(applied);
+      harness.drain_messages();
+      EXPECT_TRUE(finish_verification());
+    }
+
+    void expect_confirmation_survives_transient_reads(bool fail_initial) {
+      ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, true, true, std::chrono::seconds(1)));
+      notify_return();
+      auto &display = harness.display_settings;
+      display.devices.back().m_info.emplace();
+      display.topology = repaired_topology;
+      int reads = 0;
+      display.allow_enumeration = [&] {
+        ++reads;
+        return fail_initial ? reads != 1 && reads != 3 : reads != 2;
+      };
+      EXPECT_TRUE(finish_verification());
+      EXPECT_EQ(reads, fail_initial ? 4 : 3);
+      display.allow_enumeration = {};
+      expect_extended_replacement(2);
+    }
+
     StateMachineHarness harness;
     display_helper::v2::ApplyOperation apply {harness.display_settings, harness.clock};
     display_helper::v2::VerificationOperation verify {harness.display_settings, harness.clock};
@@ -3220,6 +3331,7 @@ namespace {
     std::uint64_t epoch = 7;
     bool with_overrides = false;
     bool start_extended = false;
+    bool request_virtual_refresh = true;
 
     void start_with_overrides() {
       with_overrides = true;
@@ -4153,6 +4265,123 @@ TEST_F(PhysicalReturnTest, SelfRecoveryWithRightVirtualMode) {
   EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 1);
   EXPECT_EQ(harness.display_settings.mode_writes, 0);
   EXPECT_EQ(harness.display_settings.hdr_writes, 0);
+}
+
+TEST_F(PhysicalReturnTest, LatePeerMirroredByOsKeepsExtendedReplacement) {
+  ASSERT_NO_FATAL_FAILURE(repair_with_late_peer());
+  harness.display_settings.topology = {{"virtual_current"}, {"physical_a", "physical_b"}};
+  EXPECT_FALSE(finish_verification());
+  expect_extended_replacement(3);
+}
+
+TEST_F(PhysicalReturnTest, LatePeerStaysExtended) {
+  ASSERT_NO_FATAL_FAILURE(repair_with_late_peer());
+  ASSERT_TRUE(finish_verification());
+  expect_extended_replacement(3);
+}
+
+TEST_F(PhysicalReturnTest, LatePeerCanDisconnectAfterRepair) {
+  ASSERT_NO_FATAL_FAILURE(repair_with_late_peer());
+  harness.display_settings.devices.pop_back();
+  harness.display_settings.topology = {{"virtual_current"}, {"physical_b"}};
+  EXPECT_TRUE(finish_verification());
+}
+
+TEST_F(PhysicalReturnTest, ExtendPeerBeforeModeSnapshotPreservesItsOwnResolution) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(queue_virtual_settings_repair());
+  auto &display = harness.display_settings;
+  harness.add_active_device("clone_peer");
+  display.topology.front().push_back("clone_peer");
+  display.snapshot.m_modes["clone_peer"] = {{2560, 1440}, {120, 1}};
+  display.snapshot.m_hdr_states["clone_peer"] = display_device::HdrState::Enabled;
+  display.before_snapshot = [&] {
+    display.topology.front().pop_back();
+    display.topology.push_back({"clone_peer"});
+    display.snapshot.m_topology = display.topology;
+  };
+
+  const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  EXPECT_EQ(applied.status, ApplyStatus::Retryable);
+  EXPECT_FALSE(applied.display_may_have_changed);
+  EXPECT_EQ(display.mode_writes, 0);
+  EXPECT_EQ(display.snapshot.m_modes.at("clone_peer").m_resolution, (display_device::Resolution {2560, 1440}));
+}
+
+TEST_F(PhysicalReturnTest, KeepCloneDuringModeRepair) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(queue_virtual_settings_repair());
+  auto &display = harness.display_settings;
+  harness.add_active_device("clone_peer");
+  display.topology.front().push_back("clone_peer");
+  display.snapshot.m_topology = display.topology;
+  display.snapshot.m_modes["clone_peer"] = {{1280, 720}, {120, 1}};
+  display.snapshot.m_hdr_states["clone_peer"] = display_device::HdrState::Enabled;
+
+  const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  ASSERT_EQ(applied.status, ApplyStatus::Ok);
+  EXPECT_EQ(display.mode_writes, 1);
+  EXPECT_EQ(display.snapshot.m_modes.at("virtual_current").m_resolution, (display_device::Resolution {1920, 1080}));
+  EXPECT_EQ(display.snapshot.m_modes.at("clone_peer").m_resolution, (display_device::Resolution {1920, 1080}));
+  EXPECT_EQ(display.snapshot.m_modes.at("clone_peer").m_refresh_rate, (display_device::Rational {120, 1}));
+}
+
+TEST_F(PhysicalReturnTest, IndependentTransientFailuresAtEachSample) {
+  expect_confirmation_survives_transient_reads(true);
+}
+
+TEST_F(PhysicalReturnTest, TransientConfirmationOnly) {
+  expect_confirmation_survives_transient_reads(false);
+}
+
+TEST_F(PhysicalReturnTest, ResolutionOnlyUnsupportedOldRateUsesSupportedRate) {
+  request_virtual_refresh = false;
+  ASSERT_NO_FATAL_FAILURE(queue_virtual_settings_repair());
+  auto &display = harness.display_settings;
+  display.snapshot.m_modes["virtual_current"] = {{5120, 1440}, {175, 1}};
+  display.streaming_modes = {{{5120, 1440}, {175, 1}}, {{1920, 1080}, {144, 1}}, {{1920, 1080}, {240, 1}}};
+  expect_temporary_mode_repair({144, 1});
+}
+
+TEST_F(PhysicalReturnTest, ResolutionOnlySupportedOldRateIsRetained) {
+  request_virtual_refresh = false;
+  ASSERT_NO_FATAL_FAILURE(queue_virtual_settings_repair());
+  auto &display = harness.display_settings;
+  display.snapshot.m_modes["virtual_current"] = {{5120, 1440}, {144, 1}};
+  display.streaming_modes = {{{5120, 1440}, {144, 1}}, {{1920, 1080}, {144, 1}}, {{1920, 1080}, {240, 1}}};
+  expect_temporary_mode_repair({144, 1});
+}
+
+TEST_F(PhysicalReturnTest, FractionalRefreshUsesStreamingTolerance) {
+  ASSERT_NO_FATAL_FAILURE(queue_virtual_settings_repair());
+  harness.display_settings.streaming_modes = {{{1920, 1080}, {60000, 1001}}};
+  expect_temporary_mode_repair({60000, 1001});
+}
+
+TEST_F(PhysicalReturnTest, PendingIdleWakeBetweenQueriesThenDisable) {
+  ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, false));
+  auto &display = harness.display_settings;
+  ping(false);
+  notify_return();
+  ASSERT_EQ(harness.dispatcher.verification_dispatch_count, 1);
+
+  int reads = 0;
+  display.before_snapshot = [&] {
+    if (++reads == 1) {
+      display.devices.back().m_info.emplace();
+      display.snapshot.m_topology = repaired_topology;
+    }
+  };
+  notify_return();
+  EXPECT_EQ(reads, 2);
+  display.before_snapshot = {};
+  harness.clock.advance(std::chrono::seconds(2));
+  display.devices.back().m_info.reset();
+  display.snapshot.m_topology = {{"virtual_current"}, {"physical_a"}};
+  ping(true);
+  harness.state_machine.handle_tick();
+  EXPECT_EQ(harness.dispatcher.verification_dispatch_count, 1);
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 1);
 }
 
 TEST(DisplayHelperV2StateMachine, HealthyPhysicalReturnConsumesEvidenceBeforeLaterManualDisable) {

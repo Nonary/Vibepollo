@@ -24,11 +24,12 @@ def function(source, signature):
     return source[start:end]
 
 
-def program(root):
-    v2 = (root / "src/platform/windows/display_helper_v2/win_display_settings.cpp").read_text()
+def program(root, windows_source=None):
+    v2 = (windows_source or root / "src/platform/windows/display_helper_v2/win_display_settings.cpp").read_text()
     legacy = (root / "tools/display_settings_helper.cpp").read_text()
     adapters = "\n".join(function(v2, signature) for signature in [
         "bool WinDisplaySettings::apply_snapshot_settings(const Snapshot &snapshot)",
+        "bool WinDisplaySettings::apply_temporary_streaming_modes(",
         "bool WinDisplaySettings::apply_snapshot_hdr_states(const Snapshot &snapshot)",
         "bool WinDisplaySettings::apply_snapshot_with_layouts(const Snapshot &snapshot, const codec::layout_rotation_map_t *layout_rotations)",
     ])
@@ -38,6 +39,7 @@ def program(root):
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -65,6 +67,7 @@ namespace display_helper::borrow {
   };
 }
 namespace display_device {
+  using DeviceDisplayModeMap = std::map<std::string, int>;
   enum class DisplayRecoveryBehavior { Skip };
   struct DisplayRecoveryBehaviorGuard { explicit DisplayRecoveryBehaviorGuard(DisplayRecoveryBehavior) {} };
   struct DisplaySettingsSnapshot {
@@ -104,6 +107,7 @@ struct Device {
   Topology getCurrentTopology() { return topology; }
   bool isTopologyTheSame(const Topology &a, const Topology &b) { return a == b; }
   bool setDisplayModesExactTemporary(const auto &) { return call("modes"); }
+  bool setDisplayModesTemporary(const auto &) { return call("streaming-modes"); }
   bool setAsPrimary(const std::string &) { hdr.clear(); return call("primary"); }
   bool setDisplayOrigin(const std::string &id, int) { hdr.clear(); return call("origin:" + id); }
   bool setHdrStates(const HdrMap &states) {
@@ -125,6 +129,7 @@ struct WinDisplaySettings {
   }
   bool apply_layout_rotations(const layout_rotation_map_t &) { return display_device_->rotate(); }
   bool apply_snapshot_settings(const Snapshot &);
+  bool apply_temporary_streaming_modes(const display_device::DeviceDisplayModeMap &, const std::function<bool()> &);
   bool apply_snapshot_hdr_states(const Snapshot &);
   bool apply_snapshot_with_layouts(const Snapshot &, const layout_rotation_map_t *);
 };
@@ -189,6 +194,18 @@ int main() {
     assert(no_color.calls.back() == "rotation");
     ++cases;
   }
+  WinDisplaySettings streaming;
+  const display_device::DeviceDisplayModeMap mode {{"A", 60}};
+  const auto live = [] { return false; };
+  assert(!streaming.apply_temporary_streaming_modes(mode, [] { return true; }));
+  assert(streaming.display_device_->calls.empty());
+  ++cases;
+  assert(streaming.apply_temporary_streaming_modes(mode, live));
+  assert((streaming.display_device_->calls == std::vector<std::string> {"streaming-modes"}));
+  ++cases;
+  streaming.display_device_->thrown = "streaming-modes";
+  assert(!streaming.apply_temporary_streaming_modes(mode, live));
+  ++cases;
   std::cout << cases << " recording-controller adapter cases passed\n";
 }
 '''.replace("ADAPTERS", adapters).replace("LEGACY", legacy_adapter)
@@ -198,10 +215,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("repo", nargs="?", type=Path, default=Path(__file__).resolve().parents[2])
     parser.add_argument("--compiler", default="g++")
+    parser.add_argument("--windows-source", type=Path)
     parser.add_argument("--prepare-only", type=Path)
     args = parser.parse_args()
     root = args.repo.resolve()
-    source = program(root)
+    source = program(root, args.windows_source)
     if args.prepare_only:
         args.prepare_only.parent.mkdir(parents=True, exist_ok=True)
         args.prepare_only.write_text(source)

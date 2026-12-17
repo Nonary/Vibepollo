@@ -750,6 +750,22 @@ namespace display_helper::v2 {
     }
   }
 
+  bool WinDisplaySettings::apply_temporary_streaming_modes(
+    const display_device::DeviceDisplayModeMap &modes, const std::function<bool()> &cancelled
+  ) {
+    auto borrow_mutation = display_helper::borrow::native_mutation_scope_t::enter(
+      display_helper::borrow::helper_process().load(std::memory_order_acquire));
+    if (!borrow_mutation || !ensure_initialized() || cancelled()) {
+      return false;
+    }
+    display_device::DisplayRecoveryBehaviorGuard recovery_guard(display_device::DisplayRecoveryBehavior::Skip);
+    try {
+      return display_device_->setDisplayModesTemporary(modes);
+    } catch (...) {
+      return false;
+    }
+  }
+
   bool WinDisplaySettings::apply_snapshot_hdr_states(const Snapshot &snapshot) {
     auto borrow_mutation = display_helper::borrow::native_mutation_scope_t::enter(
       display_helper::borrow::helper_process().load(std::memory_order_acquire));

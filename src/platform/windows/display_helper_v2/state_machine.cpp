@@ -229,20 +229,6 @@ namespace display_helper::v2 {
     if (observation_available) {
       *observation_available = false;
     }
-    display_device::EnumeratedDeviceList devices;
-    ActiveTopology active_topology;
-    try {
-      const auto enumerated = service_.try_enumerate();
-      if (!enumerated) {
-        return std::nullopt;
-      }
-      devices = *enumerated;
-      active_topology = service_.capture().m_topology;
-    } catch (const std::exception &ex) {
-      BOOST_LOG(debug) << "Display helper: physical return observation unavailable: " << ex.what();
-      return std::nullopt;
-    }
-
     const auto contains_id = [](const auto &ids, const std::string &needle) {
       return std::any_of(ids.begin(), ids.end(), [&needle](const std::string &candidate) {
         return boost::iequals(candidate, needle);
@@ -253,20 +239,44 @@ namespace display_helper::v2 {
         return contains_id(group, needle);
       });
     };
-    // A confirmed healthy monitor completes its power cycle even if a
-    // different path prevents us from using this topology for admission.
-    for (const auto &device : devices) {
-      const auto &id = device.m_device_id;
-      if (device.m_info && !id.empty() && !boost::iequals(id, virtual_device_id) &&
-          !contains_id(exclusions, id) && !codec::is_virtual_display_device(device) &&
-          topology_contains(active_topology, id)) {
-        const auto normalized = codec::normalize_device_id(id);
-        observed_absent_devices.erase(normalized);
-        observed_disabled_devices.erase(normalized);
+    display_device::EnumeratedDeviceList devices;
+    ActiveTopology active_topology;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      try {
+        auto enumerated = service_.try_enumerate();
+        if (!enumerated) {
+          return std::nullopt;
+        }
+        devices = std::move(*enumerated);
+        active_topology = service_.capture().m_topology;
+      } catch (const std::exception &ex) {
+        BOOST_LOG(debug) << "Display helper: physical return observation unavailable: " << ex.what();
+        return std::nullopt;
+      }
+
+      // A confirmed healthy monitor completes its power cycle even if a
+      // different path prevents us from using this topology for admission.
+      for (const auto &device : devices) {
+        const auto &id = device.m_device_id;
+        if (device.m_info && !id.empty() && !boost::iequals(id, virtual_device_id) &&
+            !contains_id(exclusions, id) && !codec::is_virtual_display_device(device) &&
+            topology_contains(active_topology, id)) {
+          const auto normalized = codec::normalize_device_id(id);
+          observed_absent_devices.erase(normalized);
+          observed_disabled_devices.erase(normalized);
+        }
+      }
+
+      if (topology::topology_devices_are_active(active_topology, devices)) {
+        break;
+      }
+      // A monitor can wake between the two queries. Confirm it with a
+      // fresh pair before accepting the topology or treating it as healthy.
+      if (attempt == 1) {
+        return std::nullopt;
       }
     }
-    if (virtual_device_id.empty() || !topology_contains(active_topology, virtual_device_id) ||
-        !topology::topology_devices_are_active(active_topology, devices)) {
+    if (virtual_device_id.empty() || !topology_contains(active_topology, virtual_device_id)) {
       return std::nullopt;
     }
 
@@ -965,6 +975,7 @@ namespace display_helper::v2 {
 
   ApplyRequest StateMachine::physical_return_request() const {
     auto request = current_request_;
+    request.topology.reset();
     request.deadline = baseline_topology_repair_deadline_;
     request.physical_return_devices = admitted_physical_returns_;
     request.physical_return_owner = [
@@ -1932,6 +1943,11 @@ namespace display_helper::v2 {
         verification_topology = current_request_.topology;
       }
       auto request = baseline_topology_repair ? physical_return_request() : verification_request();
+      if (baseline_topology_repair) {
+        // The admission contract names required paths. The worker also saw
+        // optional peers whose surviving groups must agree with its layout.
+        request.topology = completed.physical_return_topology;
+      }
       apply_.dispatch_verification(
         request,
         verification_topology,
