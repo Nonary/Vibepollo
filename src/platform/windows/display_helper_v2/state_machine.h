@@ -276,6 +276,8 @@ namespace display_helper::v2 {
       return persistence_.rotate_current_to_previous();
     }
 
+    std::optional<ActiveTopology> coherent_active_topology();
+
     bool tier_exists(SnapshotTier tier) {
       return persistence_.storage().exists(tier);
     }
@@ -405,7 +407,7 @@ namespace display_helper::v2 {
       std::uint64_t generation;
     };
 
-    void retarget_virtual_display_device_id_if_needed(const std::string &resolved_device_id);
+    bool retarget_virtual_display_device_id(const std::string &resolved_device_id);
     ApplyRequest verification_request() const;
     ApplyRequest physical_return_request() const;
     StreamOwnerState stream_owner_state() const;
@@ -543,6 +545,7 @@ namespace display_helper::v2 {
     // Candidate physical-return topology. It remains separate from the
     // authoritative current request until the exact topology verifies.
     std::optional<ActiveTopology> expected_topology_;
+    std::set<std::string> incidental_physical_peers_;
     std::set<std::string> admitted_physical_returns_;
     std::optional<VerificationCompleted> deferred_physical_return_check_;
     struct PendingPhysicalReturn {
@@ -560,6 +563,7 @@ namespace display_helper::v2 {
     // during recovery/feedback suppression without making feedback a retry.
     std::optional<DisplayEventMessage> deferred_recovery_display_event_;
     std::optional<std::set<std::string>> recovery_baseline_present_devices_;
+    bool pending_return_identity_probe_available_ = false;
     std::size_t virtual_identity_discoveries_remaining_ = 0;
     std::size_t virtual_identity_repairs_remaining_ = 0;
     std::set<std::string> snapshot_blacklist_;

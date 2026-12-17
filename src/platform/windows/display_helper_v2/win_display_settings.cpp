@@ -760,7 +760,12 @@ namespace display_helper::v2 {
     }
     display_device::DisplayRecoveryBehaviorGuard recovery_guard(display_device::DisplayRecoveryBehavior::Skip);
     try {
-      return display_device_->setDisplayModesTemporary(modes);
+      const auto live = display_device_->getCurrentTopology();
+      const bool same_group = std::ranges::any_of(live, [&](const auto &group) {
+        return group.size() == modes.size() &&
+               std::ranges::all_of(group, [&](const auto &id) { return modes.contains(id); });
+      });
+      return same_group && !cancelled() && display_device_->setDisplayModesTemporary(modes);
     } catch (...) {
       return false;
     }
@@ -824,6 +829,32 @@ namespace display_helper::v2 {
       return false;
     } catch (...) {
       BOOST_LOG(error) << "apply_snapshot: unknown exception";
+      return false;
+    }
+  }
+
+  bool WinDisplaySettings::is_primary(const std::string &id) {
+    if (!ensure_initialized()) {
+      return false;
+    }
+    display_device::DisplayRecoveryBehaviorGuard recovery_guard(display_device::DisplayRecoveryBehavior::Skip);
+    try {
+      return display_device_->isPrimary(id);
+    } catch (...) {
+      return false;
+    }
+  }
+
+  bool WinDisplaySettings::set_primary(const std::string &id, const std::function<bool()> &cancelled) {
+    auto borrow_mutation = display_helper::borrow::native_mutation_scope_t::enter(
+      display_helper::borrow::helper_process().load(std::memory_order_acquire));
+    if (!borrow_mutation || !ensure_initialized() || cancelled()) {
+      return false;
+    }
+    display_device::DisplayRecoveryBehaviorGuard recovery_guard(display_device::DisplayRecoveryBehavior::Skip);
+    try {
+      return display_device_->setAsPrimary(id);
+    } catch (...) {
       return false;
     }
   }

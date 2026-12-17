@@ -684,7 +684,9 @@ namespace display_helper::v2 {
       return;
     }
     const auto &target = *outcome.resolved_target;
-    if (display_.configuration_matches(config, target)) {
+    const bool ensure_primary = config.m_device_prep == SingleDisplayConfiguration::DevicePreparation::EnsurePrimary;
+    const bool primary_matches = !ensure_primary || display_.is_primary(target.representative_device_id);
+    if (primary_matches && display_.configuration_matches(config, target)) {
       return;
     }
 
@@ -702,9 +704,18 @@ namespace display_helper::v2 {
         outcome.status = ApplyStatus::Retryable;
         return;
       }
+      const auto target_mode = current.m_modes.find(target.representative_device_id);
+      const auto target_origin = current.m_origins.find(target.representative_device_id);
+      const bool cloned = current_target->duplicate_device_ids.size() > 1;
       for (const auto &id : current_target->duplicate_device_ids) {
         const auto found = current.m_modes.find(id);
-        if (found == current.m_modes.end()) {
+        const auto origin = current.m_origins.find(id);
+        // Mode and origin queries follow topology capture. A clone split
+        // during those queries can leave independent modes in the snapshot.
+        if (found == current.m_modes.end() || (cloned &&
+            (target_mode == current.m_modes.end() || found->second.m_resolution != target_mode->second.m_resolution ||
+             origin == current.m_origins.end() || target_origin == current.m_origins.end() ||
+             origin->second.m_x != target_origin->second.m_x || origin->second.m_y != target_origin->second.m_y))) {
           outcome.status = ApplyStatus::Retryable;
           return;
         }
@@ -732,7 +743,7 @@ namespace display_helper::v2 {
     if (config.m_hdr_state) {
       settings.m_hdr_states.emplace(target.representative_device_id, config.m_hdr_state);
     }
-    if (settings.m_modes.empty() && settings.m_hdr_states.empty()) {
+    if (primary_matches && settings.m_modes.empty() && settings.m_hdr_states.empty()) {
       outcome.status = ApplyStatus::Retryable;
       return;
     }
@@ -746,6 +757,15 @@ namespace display_helper::v2 {
       }
       outcome.display_may_have_changed = true;
       if (!display_.apply_temporary_streaming_modes(settings.m_modes, cancelled)) {
+        return;
+      }
+    }
+    if (ensure_primary && !cancelled() && !display_.is_primary(target.representative_device_id)) {
+      if (cancelled()) {
+        return;
+      }
+      outcome.display_may_have_changed = true;
+      if (!display_.set_primary(target.representative_device_id, cancelled)) {
         return;
       }
     }
@@ -1016,9 +1036,12 @@ namespace display_helper::v2 {
         return true;
       }
       const auto &target = physical_return ? live_target : resolved_target;
-      if (target ?
+      const bool wrong_primary = physical_return && live_target &&
+                                 request.configuration->m_device_prep == SingleDisplayConfiguration::DevicePreparation::EnsurePrimary &&
+                                 !display_.is_primary(live_target->representative_device_id);
+      if (wrong_primary || (target ?
             !display_.configuration_matches(*request.configuration, *target) :
-            !display_.configuration_matches(*request.configuration)) {
+            !display_.configuration_matches(*request.configuration))) {
         if (physical_return && virtual_settings_mismatch) {
           *virtual_settings_mismatch = true;
         }

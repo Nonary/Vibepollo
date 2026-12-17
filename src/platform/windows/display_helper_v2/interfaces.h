@@ -72,6 +72,14 @@ namespace display_helper::v2 {
       return true;
     }
 
+    virtual bool is_primary(const std::string &id) {
+      return capture_snapshot().m_primary_device == id;
+    }
+
+    virtual bool set_primary(const std::string &, const std::function<bool()> &) {
+      return false;
+    }
+
     virtual bool snapshot_matches_current(const Snapshot &snapshot) = 0;
     virtual bool configuration_matches(const SingleDisplayConfiguration &config) = 0;
     /// Verify configuration fields using the target scope resolved by the

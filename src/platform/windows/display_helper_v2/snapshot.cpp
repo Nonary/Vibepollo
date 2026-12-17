@@ -169,6 +169,10 @@ namespace display_helper::v2 {
     return display_.capture_snapshot();
   }
 
+  ActiveTopology SnapshotService::capture_topology() const {
+    return display_.capture_topology();
+  }
+
   ApplyStatus SnapshotService::apply(const Snapshot &snapshot, const CancellationToken &token) const {
     if (token.is_cancelled()) {
       return ApplyStatus::Fatal;

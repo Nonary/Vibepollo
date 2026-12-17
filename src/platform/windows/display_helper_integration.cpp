@@ -2271,6 +2271,10 @@ namespace {
   static std::atomic<std::uint64_t> stream_owner_sample {0};
   static std::atomic_bool watchdog_owner_refresh_requested {false};
 
+  static bool stream_owns_display() {
+    return rtsp_stream::has_display_owner() || webrtc_stream::has_active_or_pending_sessions();
+  }
+
   static void watchdog_proc(std::stop_token st) {
     using namespace std::chrono_literals;
     constexpr auto kActiveInterval = 5s;
@@ -2295,10 +2299,9 @@ namespace {
       // Helper IPC liveness alone must not retain an orphaned display
       // mutation. Count transports, rather than an app left paused for resume.
       const auto sample = stream_owner_sample.fetch_add(1, std::memory_order_relaxed) + 1;
-      const bool active = stream_is_active_or_pending() || rtsp_stream::has_pending_launch_or_startup();
       return use_legacy_helper_engine() ?
-               platf::display_helper_client::send_ping(active) :
-               platf::display_helper_client::send_stream_owner_ping(active, sample);
+               platf::display_helper_client::send_ping(stream_is_active_or_pending() || rtsp_stream::has_pending_launch_or_startup()) :
+               platf::display_helper_client::send_stream_owner_ping(stream_owns_display(), sample);
     };
 
     while (!st.stop_requested()) {
@@ -3658,7 +3661,7 @@ namespace display_helper_integration {
 
   void notify_stream_owner_idle() {
     const auto sample = stream_owner_sample.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (!use_legacy_helper_engine() && !stream_is_active_or_pending() && !rtsp_stream::has_pending_launch_or_startup()) {
+    if (!use_legacy_helper_engine() && !stream_owns_display()) {
       (void) platf::display_helper_client::send_stream_owner_ping(false, sample, 100);
     }
   }

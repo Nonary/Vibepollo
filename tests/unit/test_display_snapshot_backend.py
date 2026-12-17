@@ -30,6 +30,8 @@ def program(root, windows_source=None):
     adapters = "\n".join(function(v2, signature) for signature in [
         "bool WinDisplaySettings::apply_snapshot_settings(const Snapshot &snapshot)",
         "bool WinDisplaySettings::apply_temporary_streaming_modes(",
+        "bool WinDisplaySettings::is_primary(",
+        "bool WinDisplaySettings::set_primary(",
         "bool WinDisplaySettings::apply_snapshot_hdr_states(const Snapshot &snapshot)",
         "bool WinDisplaySettings::apply_snapshot_with_layouts(const Snapshot &snapshot, const codec::layout_rotation_map_t *layout_rotations)",
     ])
@@ -93,6 +95,7 @@ struct Device {
   std::string failed, thrown;
   HdrMap hdr;
   Topology topology;
+  std::string primary = "A";
   bool ignore_hdr = false;
   bool call(const std::string &stage) {
     calls.push_back(stage);
@@ -108,7 +111,13 @@ struct Device {
   bool isTopologyTheSame(const Topology &a, const Topology &b) { return a == b; }
   bool setDisplayModesExactTemporary(const auto &) { return call("modes"); }
   bool setDisplayModesTemporary(const auto &) { return call("streaming-modes"); }
-  bool setAsPrimary(const std::string &) { hdr.clear(); return call("primary"); }
+  bool isPrimary(const std::string &id) { return primary == id; }
+  bool setAsPrimary(const std::string &id) {
+    hdr.clear();
+    if (!call("primary")) return false;
+    primary = id;
+    return true;
+  }
   bool setDisplayOrigin(const std::string &id, int) { hdr.clear(); return call("origin:" + id); }
   bool setHdrStates(const HdrMap &states) {
     if (!call("hdr")) return false;
@@ -130,6 +139,8 @@ struct WinDisplaySettings {
   bool apply_layout_rotations(const layout_rotation_map_t &) { return display_device_->rotate(); }
   bool apply_snapshot_settings(const Snapshot &);
   bool apply_temporary_streaming_modes(const display_device::DeviceDisplayModeMap &, const std::function<bool()> &);
+  bool is_primary(const std::string &);
+  bool set_primary(const std::string &, const std::function<bool()> &);
   bool apply_snapshot_hdr_states(const Snapshot &);
   bool apply_snapshot_with_layouts(const Snapshot &, const layout_rotation_map_t *);
 };
@@ -195,6 +206,7 @@ int main() {
     ++cases;
   }
   WinDisplaySettings streaming;
+  streaming.display_device_->topology = {{"A"}, {"B"}};
   const display_device::DeviceDisplayModeMap mode {{"A", 60}};
   const auto live = [] { return false; };
   assert(!streaming.apply_temporary_streaming_modes(mode, [] { return true; }));
@@ -205,6 +217,23 @@ int main() {
   ++cases;
   streaming.display_device_->thrown = "streaming-modes";
   assert(!streaming.apply_temporary_streaming_modes(mode, live));
+  ++cases;
+  WinDisplaySettings split;
+  split.display_device_->topology = {{"A"}, {"B"}};
+  const display_device::DeviceDisplayModeMap clone_modes {{"A", 60}, {"B", 60}};
+  assert(!split.apply_temporary_streaming_modes(clone_modes, live));
+  assert(split.display_device_->calls.empty());
+  ++cases;
+  split.display_device_->topology = {{"A", "B"}};
+  assert(split.apply_temporary_streaming_modes(clone_modes, live));
+  ++cases;
+  split.display_device_->calls.clear();
+  assert(!split.set_primary("B", [] { return true; }));
+  assert(split.display_device_->calls.empty());
+  assert(split.is_primary("A"));
+  assert(split.set_primary("B", live));
+  assert(split.is_primary("B"));
+  assert((split.display_device_->calls == std::vector<std::string> {"primary"}));
   ++cases;
   std::cout << cases << " recording-controller adapter cases passed\n";
 }
