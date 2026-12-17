@@ -9,6 +9,7 @@ namespace {
 
   constexpr std::uint64_t tiled_modifier = 0x0300000000606013ULL;
   constexpr VkFormat format = VK_FORMAT_B8G8R8A8_UNORM;
+  constexpr VkFormatFeatureFlags filterable = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
 
   class PyrowaveImportDiagnostics: public testing::Test {
   protected:
@@ -84,8 +85,7 @@ namespace {
 
   TEST_F(PyrowaveImportDiagnostics, ValidMatchesKeepPlaneCountAndGenerateNoError) {
     for (const auto planes : {1u, 2u, 3u, 4u}) {
-      // Zero feature bits must not introduce a new acceptance gate here.
-      const std::vector<VkDrmFormatModifierPropertiesEXT> modifiers {{DRM_FORMAT_MOD_LINEAR, 1, 1}, {tiled_modifier, planes, 0}};
+      const std::vector<VkDrmFormatModifierPropertiesEXT> modifiers {{DRM_FORMAT_MOD_LINEAR, 1, filterable}, {tiled_modifier, planes, filterable}};
       const auto check = diagnostic::classify(surface, format, modifiers);
       EXPECT_EQ(check.rejection, diagnostic::rejection_e::none);
       EXPECT_TRUE(check.matched);
@@ -94,8 +94,19 @@ namespace {
       EXPECT_TRUE(diagnostic::describe(surface, format, check, device).empty());
     }
     surface.modifier = DRM_FORMAT_MOD_LINEAR;
-    const auto check = diagnostic::classify(surface, format, {{DRM_FORMAT_MOD_LINEAR, 1, 1}});
+    const auto check = diagnostic::classify(surface, format, {{DRM_FORMAT_MOD_LINEAR, 1, filterable}});
     EXPECT_EQ(check.rejection, diagnostic::rejection_e::none);
+  }
+
+  TEST_F(PyrowaveImportDiagnostics, ImportRequiresSampledImageAndLinearFilteringOnTheModifier) {
+    for (const VkFormatFeatureFlags features : {0u, VkFormatFeatureFlags(VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT), VkFormatFeatureFlags(VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)}) {
+      SCOPED_TRACE(features);
+      const auto check = diagnostic::classify(surface, format, {{tiled_modifier, 1, features}});
+      EXPECT_NE(check.rejection, diagnostic::rejection_e::none);
+      EXPECT_TRUE(check.matched);
+      EXPECT_EQ(check.tiling_features, features);
+      has(diagnostic::describe(surface, format, check, device), "reason=linear-filter-unsupported");
+    }
   }
 
   TEST_F(PyrowaveImportDiagnostics, ImplicitLayoutIsNotReportedAsAQueriedCapability) {

@@ -8,6 +8,7 @@
 #include <bitset>
 #include <chrono>
 #include <functional>
+#include <map>
 #include <span>
 #include <sys/types.h>
 #include <utility>
@@ -37,6 +38,7 @@ namespace wl {
     void destroy();
 
     egl::surface_descriptor_t sd;
+    std::shared_ptr<std::atomic_bool> linear_retry;
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
   };
 
@@ -47,7 +49,7 @@ namespace wl {
     enum status_e {
       WAITING,  ///< Waiting for a frame
       READY,  ///< Frame is ready
-      RETRY,  ///< Start another frame with the default GBM allocation
+      RETRY,  ///< Start another frame with a different GBM layout
       REINIT,  ///< Reinitialize the frame
     };
 
@@ -88,11 +90,14 @@ namespace wl {
     void cleanup_gbm();
     std::optional<bool> probed_modifier_support(std::uint64_t modifier) const;
     bool keep_default_bo(struct gbm_bo *bo) const;
+    bool modifier_rejected(std::uint64_t modifier) const;
+    void reject_current_modifier();
     void create_and_copy_dmabuf();
 
     const interface_t *capture_interface {nullptr};
     bool using_explicit_bo = false;
-    bool explicit_bo_rejected = false;
+    std::vector<std::pair<std::uint32_t, std::uint64_t>> rejected_modifiers;
+    std::map<std::uint32_t, std::shared_ptr<std::atomic_bool>> linear_retries;
 
     struct {
       bool supported {false};

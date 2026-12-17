@@ -418,7 +418,7 @@ namespace pyrowave::linux_gpu {
       for (const auto &[fourcc, format] : capture_formats) {
         for (const auto &mod : modifier_properties(gpu, format)) {
           if (mod.drmFormatModifierPlaneCount != 1 ||
-              !(mod.drmFormatModifierTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) {
+              !import_diagnostics::supports_linear_sampling(mod.drmFormatModifierTilingFeatures)) {
             continue;
           }
           VkPhysicalDeviceImageDrmFormatModifierInfoEXT tiling {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT};
@@ -476,7 +476,10 @@ namespace pyrowave::linux_gpu {
     return core;
   }
 
-  bool core_t::encode(const source_t &s, std::size_t budget, std::size_t boundary, std::vector<std::uint8_t> &bitstream, std::vector<packet_t> &packets, std::string &error) {
+  bool core_t::encode(const source_t &s, std::size_t budget, std::size_t boundary, std::vector<std::uint8_t> &bitstream, std::vector<packet_t> &packets, std::string &error, bool *capture_import_failed) {
+    if (capture_import_failed) {
+      *capture_import_failed = false;
+    }
     auto lock = loader_gate.lock_shared();
     auto &d = *impl;
     budget = std::min<std::size_t>(budget, UINT32_MAX) & ~std::size_t(3);
@@ -489,6 +492,9 @@ namespace pyrowave::linux_gpu {
     auto source = s.surface ? d.prepare_surface(s, error, used_linear_upload_fallback) :
                               (s.pixels && s.stride >= s.width * 4 ? d.upload(s.pixels, s.width, s.height, s.stride, VK_FORMAT_B8G8R8A8_UNORM) : Vulkan::ImageHandle {});
     if (!source) {
+      if (capture_import_failed) {
+        *capture_import_failed = s.surface != nullptr;
+      }
       if (error.empty()) {
         error = "no valid capture image";
       }

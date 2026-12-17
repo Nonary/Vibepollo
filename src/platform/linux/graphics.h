@@ -6,6 +6,7 @@
 
 // standard includes
 #include <array>
+#include <atomic>
 #include <optional>
 #include <string_view>
 
@@ -324,10 +325,13 @@ namespace egl {
 
     void reset() {
       reset_surface(sd);
+      wayland_linear_retry.reset();
     }
 
     surface_descriptor_t sd;
     std::string capture_render_device;
+    // wlgrab advertises this only when a tiled replacement displaced a linear buffer.
+    std::shared_ptr<std::atomic_bool> wayland_linear_retry;
     int capture_offset_x = 0;
     int capture_offset_y = 0;
 

@@ -435,6 +435,14 @@ namespace wl {
            probed_modifier_support(modifier).value_or(true);
   }
 
+  bool dmabuf_t::modifier_rejected(std::uint64_t modifier) const {
+    return std::ranges::find(rejected_modifiers, std::pair {dmabuf_info.format, modifier}) != rejected_modifiers.end();
+  }
+
+  void dmabuf_t::reject_current_modifier() {
+    rejected_modifiers.emplace_back(dmabuf_info.format, get_next_frame()->sd.modifier);
+  }
+
   // DMA-BUF creation helper
   void dmabuf_t::create_and_copy_dmabuf() {
     if (!init_gbm()) {
@@ -446,9 +454,16 @@ namespace wl {
 
     current_bo = gbm_bo_create(gbm_device, dmabuf_info.width, dmabuf_info.height, dmabuf_info.format, GBM_BO_USE_RENDERING);
     int fd = current_bo ? gbm_bo_get_fd(current_bo) : -1;
+    constexpr std::uint64_t linear = DRM_FORMAT_MOD_LINEAR;
     const auto advertised = capture_interface->advertised_dmabuf_modifiers();
-    using_explicit_bo = false;
-    if (!advertised.empty() && !explicit_bo_rejected && (fd < 0 || !keep_default_bo(current_bo))) {
+    const bool linear_allowed = capture_interface->supports_dmabuf_modifier(dmabuf_info.format, linear) && !modifier_rejected(linear);
+    const bool default_linear = fd >= 0 && gbm_bo_get_modifier(current_bo) == linear && gbm_bo_get_plane_count(current_bo) == 1;
+    const auto retry = linear_retries.find(dmabuf_info.format);
+    const bool recover_linear = linear_allowed && retry != linear_retries.end() && retry->second->load();
+    const bool compatible_default = fd >= 0 && !advertised.empty() &&
+                                    !modifier_rejected(gbm_bo_get_modifier(current_bo)) && keep_default_bo(current_bo);
+    using_explicit_bo = recover_linear ? default_linear : compatible_default;
+    if (!advertised.empty() && !using_explicit_bo) {
       auto try_modifier = [&](std::uint64_t modifier) {
         std::unique_ptr<gbm_bo, decltype(&gbm_bo_destroy)> candidate {
           gbm_bo_create_with_modifiers2(gbm_device, dmabuf_info.width, dmabuf_info.height, dmabuf_info.format, &modifier, 1, GBM_BO_USE_RENDERING),
@@ -470,14 +485,15 @@ namespace wl {
         return true;
       };
 
-      constexpr std::uint64_t linear = DRM_FORMAT_MOD_LINEAR;
-      const bool linear_advertised = capture_interface->supports_dmabuf_modifier(dmabuf_info.format, linear);
-      const bool try_linear_first = linear_advertised && probed_modifier_support(linear).value_or(false);
+      const bool try_linear_first = linear_allowed && (recover_linear || probed_modifier_support(linear).value_or(false));
       using_explicit_bo = try_linear_first && try_modifier(linear);
+      // If recapturing linear fails to allocate, a compatible default can
+      // still be used. This frame cannot request the same recovery again.
+      using_explicit_bo = using_explicit_bo || compatible_default;
       if (!using_explicit_bo) {
         for (const auto &[format, modifier] : advertised) {
           if (format == dmabuf_info.format && modifier != linear && modifier != DRM_FORMAT_MOD_INVALID &&
-              probed_modifier_support(modifier).value_or(false) && try_modifier(modifier)) {
+              !modifier_rejected(modifier) && probed_modifier_support(modifier).value_or(false) && try_modifier(modifier)) {
             using_explicit_bo = true;
             break;
           }
@@ -485,9 +501,8 @@ namespace wl {
       }
 
       // Preserve the linear upload fallback when no known direct layout works.
-      const bool default_linear = fd >= 0 && gbm_bo_get_modifier(current_bo) == linear && gbm_bo_get_plane_count(current_bo) == 1;
-      if (!using_explicit_bo && !try_linear_first && linear_advertised && !default_linear) {
-        using_explicit_bo = try_modifier(linear);
+      if (!using_explicit_bo && linear_allowed) {
+        using_explicit_bo = default_linear || (!try_linear_first && try_modifier(linear));
       }
     }
     if (fd < 0) {
@@ -507,6 +522,14 @@ namespace wl {
     next_frame->sd.pitches[0] = stride;
     next_frame->sd.offsets[0] = offset;
     next_frame->sd.modifier = modifier;
+    next_frame->linear_retry.reset();
+    if (using_explicit_bo && modifier != linear && default_linear && linear_allowed && !recover_linear) {
+      auto &retry_state = linear_retries[dmabuf_info.format];
+      if (!retry_state) {
+        retry_state = std::make_shared<std::atomic_bool>(false);
+      }
+      next_frame->linear_retry = retry_state;
+    }
 
     // Create linux-dmabuf buffer
     pending_params = zwp_linux_dmabuf_v1_create_params(capture_interface->dmabuf_interface);
@@ -564,12 +587,14 @@ namespace wl {
     if (!self->finish_params(params)) {
       return;
     }
+    if (self->using_explicit_bo) {
+      self->reject_current_modifier();
+    }
     self->cleanup_gbm();
     self->get_next_frame()->destroy();
 
     if (self->using_explicit_bo) {
       // The frame has not received a copy request yet and can still be used.
-      self->explicit_bo_rejected = true;
       self->create_and_copy_dmabuf();
       return;
     }
@@ -612,11 +637,13 @@ namespace wl {
   // Failed callback
   void dmabuf_t::failed(zwlr_screencopy_frame_v1 *frame) {
     const bool retry = using_explicit_bo && current_wl_buffer;
+    if (retry) {
+      reject_current_modifier();
+    }
     cancel_frame();
 
     if (retry) {
       // A copy request can only be issued once per screencopy frame.
-      explicit_bo_rejected = true;
       status = RETRY;
       return;
     }
@@ -635,6 +662,7 @@ namespace wl {
   ) {};
 
   void frame_t::destroy() {
+    linear_retry.reset();
     for (auto x = 0; x < 4; ++x) {
       if (sd.fds[x] >= 0) {
         close(sd.fds[x]);

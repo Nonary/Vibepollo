@@ -79,9 +79,13 @@ namespace pyrowave::host {
 #endif
         }
         std::string capture_device;
-        if (auto *img = dynamic_cast<egl::img_descriptor_t *>(&image)) {
+        auto *img = dynamic_cast<egl::img_descriptor_t *>(&image);
+        if (img) {
           if (!img->sequence || img->sd.fds[0] < 0) {
             return 1;
+          }
+          if (img->wayland_linear_retry && img->wayland_linear_retry->load()) {
+            return 1;  // A queued frame from before the capture layout switched.
           }
           source.surface = &img->sd;
           source.width = display->width;
@@ -130,7 +134,12 @@ namespace pyrowave::host {
         }
         bool records = params.framing == policy::framing_e::records;
         auto boundary = records ? std::size_t(UINT32_MAX) : protocol::LENGTH_PREFIXED_PACKET_BOUNDARY;
-        if (!core->encode(source, budget.bytes_per_frame(), boundary, scratch, packets, detail)) {
+        bool capture_import_failed = false;
+        if (!core->encode(source, budget.bytes_per_frame(), boundary, scratch, packets, detail, &capture_import_failed)) {
+          if (capture_import_failed && img && img->wayland_linear_retry) {
+            img->wayland_linear_retry->store(true);
+            return 1;
+          }
           BOOST_LOG(error) << "PyroWave: " << detail;
           return -1;
         }

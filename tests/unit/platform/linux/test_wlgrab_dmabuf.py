@@ -20,10 +20,12 @@ def method(source, signature):
 
 PROGRAM = r"""
 #include "src/platform/linux/dmabuf_surface.h"
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <functional>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -42,20 +44,40 @@ constexpr std::uint64_t tiled = 0x120000000000002a;
 constexpr dev_t capture_node = 128;
 std::optional<std::uint64_t> importable_modifier = DRM_FORMAT_MOD_LINEAR;
 bool imports_both = false;
+std::optional<std::uint64_t> unfilterable_modifier;
+bool tile_import_fails = false, cpu_fails = false;
+int cpu_uploads = 0;
+using VkFormatFeatureFlags = std::uint32_t;
+constexpr VkFormatFeatureFlags VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT = 1;
+constexpr VkFormatFeatureFlags VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT = 0x1000;
+
+namespace import_diagnostics {
+  @SAMPLING_HELPER@
+}
 
 namespace pyrowave::linux_gpu {
   struct core_t {
     static std::optional<bool> supports_capture_modifier(dev_t node, uint32_t format, uint64_t modifier, uint32_t width, uint32_t height) {
       assert(node == capture_node && format == ab24 && width == 64 && height == 32);
       if (!importable_modifier) return std::nullopt;
-      return modifier == *importable_modifier || (imports_both && modifier == tiled);
+      if (modifier != *importable_modifier && !(imports_both && modifier == tiled)) return false;
+      struct {
+        int drmFormatModifierPlaneCount = 1;
+        VkFormatFeatureFlags drmFormatModifierTilingFeatures = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+      } mod;
+      if (modifier != unfilterable_modifier) {
+        mod.drmFormatModifierTilingFeatures |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+      }
+      return @PROBE_FILTER@;
     }
   };
 }
 
 namespace Vulkan { using ImageHandle = std::unique_ptr<int>; }
 namespace linear_upload {
-  bool should_attempt_linear_upload(const egl::surface_descriptor_t &, bool) { return false; }
+  bool should_attempt_linear_upload(const egl::surface_descriptor_t &sd, bool ready) {
+    return ready && sd.modifier == DRM_FORMAT_MOD_LINEAR && sd.fds[0] >= 0 && sd.fds[1] < 0;
+  }
 }
 int format_for(uint32_t fourcc) { return fourcc; }
 struct source_t {
@@ -66,14 +88,16 @@ struct source_t {
 struct consumer_t {
   Vulkan::ImageHandle import(const egl::surface_descriptor_t &sd, std::string &, bool &ready) {
     ready = true;
-    if (sd.modifier != implicit && sd.fds[0] >= 0 && (sd.modifier == importable_modifier || (imports_both && sd.modifier == tiled))) {
+    if (sd.modifier != implicit && sd.fds[0] >= 0 && !(sd.modifier == tiled && tile_import_fails) &&
+        pyrowave::linux_gpu::core_t::supports_capture_modifier(capture_node, sd.fourcc, sd.modifier, sd.width, sd.height).value_or(false)) {
       return std::make_unique<int>(sd.fds[0]);
     }
     return {};
   }
-  Vulkan::ImageHandle upload_linear_surface(const egl::surface_descriptor_t &, int, std::string &) {
-    assert(false);
-    return {};
+  Vulkan::ImageHandle upload_linear_surface(const egl::surface_descriptor_t &sd, int, std::string &) {
+    ++cpu_uploads;
+    assert(sd.modifier == DRM_FORMAT_MOD_LINEAR);
+    return cpu_fails ? nullptr : std::make_unique<int>(sd.fds[0]);
   }
   Vulkan::ImageHandle prepare_surface(const source_t &, std::string &, bool &);
 };
@@ -215,15 +239,18 @@ struct dmabuf_t {
   const interface_t *capture_interface = &capture;
   bool using_linear_bo = false, linear_bo_rejected = false;
   bool using_explicit_bo = false, explicit_bo_rejected = false;
+  std::vector<std::pair<std::uint32_t, std::uint64_t>> rejected_modifiers;
+  std::map<std::uint32_t, std::shared_ptr<std::atomic_bool>> linear_retries;
   struct { uint32_t width = 64, height = 32, format = ab24; } dmabuf_info;
   struct frame_data_t {
     egl::surface_descriptor_t sd;
+    std::shared_ptr<std::atomic_bool> linear_retry;
     std::chrono::steady_clock::time_point frame_timestamp;
-    void destroy() { descriptor_destroys += sd.fds[0] >= 0; sd.fds[0] = -1; }
+    void destroy() { linear_retry.reset(); descriptor_destroys += sd.fds[0] >= 0; sd.fds[0] = -1; }
   } previous, next;
   frame_data_t *current_frame = &previous;
   bool init_gbm() { return true; }
-  auto get_next_frame() { return &next; }
+  auto get_next_frame() { return current_frame == &next ? &previous : &next; }
   void cleanup_gbm();
   void cancel_frame();
   void abandon_frame();
@@ -237,6 +264,8 @@ struct dmabuf_t {
   void ready(zwlr_screencopy_frame_v1 *, std::uint32_t, std::uint32_t, std::uint32_t);
   std::optional<bool> probed_modifier_support(std::uint64_t modifier) const;
   bool keep_default_bo(gbm_bo *) const;
+  bool modifier_rejected(std::uint64_t modifier) const;
+  void reject_current_modifier();
   void create_and_copy_dmabuf(zwlr_screencopy_frame_v1 *);
   void create_and_copy_dmabuf();
   static void buffer_params_created(void *, zwp_linux_buffer_params_v1 *, wl_buffer *);
@@ -275,9 +304,10 @@ struct test_clock {
 void start(dmabuf_t &capture, zwlr_screencopy_frame_v1 &frame) {
   capture.current_capture = &frame;
   capture.status = dmabuf_t::WAITING;
-  capture.next.sd.fourcc = capture.dmabuf_info.format;
-  capture.next.sd.width = capture.dmabuf_info.width;
-  capture.next.sd.height = capture.dmabuf_info.height;
+  auto &sd = capture.get_next_frame()->sd;
+  sd.fourcc = capture.dmabuf_info.format;
+  sd.width = capture.dmabuf_info.width;
+  sd.height = capture.dmabuf_info.height;
   capture.@CREATE@;
 }
 
@@ -339,10 +369,98 @@ void announce_modifier(interface_t &interface, std::uint32_t fourcc, std::uint64
   dmabuf_modifier_event(&interface, interface.dmabuf_interface, fourcc, modifier >> 32, modifier & 0xffffffff);
 }
 
+struct encode_fixture_t {
+  struct {
+    std::shared_ptr<std::atomic_bool> wayland_linear_retry;
+  } image;
+  struct {
+    int bytes_per_frame() const { return 100; }
+  } budget;
+  struct {
+    int snapshots = 0;
+    bool uploaded = false;
+    bool encode(const source_t &source, int, int, int, int, std::string &detail, bool *failed = nullptr) {
+      auto result = consumer_t {}.prepare_surface(source, detail, uploaded);
+      if (failed) *failed = !result;
+      return bool(result);
+    }
+  } encoder;
+  int encode(const dmabuf_t::frame_data_t &frame) {
+    image.wayland_linear_retry = frame.linear_retry;
+    auto *img = &image;
+    auto *core = &encoder;
+    source_t source {&frame.sd, [&](const auto &, const auto &) { ++encoder.snapshots; return false; }};
+    std::string detail;
+    const int boundary = 1, scratch = 0, packets = 0;
+    bool capture_import_failed = false;
+    @SKIP_QUEUED_FRAME@
+    @ENCODE_FAILURE@
+    return 0;
+  }
+};
+
+void test_default_linear(dmabuf_t &capture, zwlr_screencopy_frame_v1 &frame, std::string_view scenario) {
+  legacy.modifier = DRM_FORMAT_MOD_LINEAR;
+  importable_modifier = tiled;
+  if (scenario == "default-linear-unfilterable-tile") unfilterable_modifier = tiled;
+  tile_import_fails = scenario == "default-linear-import-fails";
+  cpu_fails = scenario == "default-linear-cpu-fails";
+
+  start(capture, frame);
+  deliver_created(params[0]);
+  capture.ready(&frame, 0, 0, 0);
+  encode_fixture_t encoder;
+  const int result = encoder.encode(*capture.current_frame);
+  if (tile_import_fails) {
+    assert(result == 1 && cpu_uploads == 0 && encoder.encoder.snapshots == 1);
+    assert(capture.current_frame->linear_retry && capture.current_frame->linear_retry->load());
+    assert(encoder.encode(*capture.current_frame) == 1 && encoder.encoder.snapshots == 1);
+    zwlr_screencopy_frame_v1 replacement {&capture};
+    start(capture, replacement);
+    assert(submitted.modifier == DRM_FORMAT_MOD_LINEAR && submitted.fd == 11);
+    deliver_created(params[1]);
+    capture.ready(&replacement, 0, 0, 0);
+    assert(encoder.encode(*capture.current_frame) == 0 && cpu_uploads == 1);
+  } else if (cpu_fails) {
+    assert(result == 0 && submitted.modifier == tiled && cpu_uploads == 0 && encoder.encoder.snapshots == 0);
+  } else {
+    assert(result == 0 && submitted.modifier == DRM_FORMAT_MOD_LINEAR && cpu_uploads == 1);
+  }
+}
+
+void test_rejected_modifier(dmabuf_t &capture, zwlr_screencopy_frame_v1 &frame, std::string_view scenario) {
+  const bool reject_linear = scenario == "implicit-linear-rejected";
+  const bool copy_rejected = scenario == "implicit-tile-copy-rejected";
+  imports_both = reject_linear;
+  if (!reject_linear) importable_modifier = tiled;
+
+  start(capture, frame);
+  assert(submitted.modifier == (reject_linear ? DRM_FORMAT_MOD_LINEAR : tiled));
+  zwlr_screencopy_frame_v1 replacement {&capture};
+  if (copy_rejected) {
+    deliver_created(params[0]);
+    capture.failed(&frame);
+    assert(frame.destroyed && capture.status == dmabuf_t::RETRY);
+    start(capture, replacement);
+  } else {
+    deliver_failed(params[0]);
+    assert(!frame.destroyed && capture.status == dmabuf_t::WAITING);
+  }
+  assert(submissions == 2 && submitted.modifier == (reject_linear ? tiled : DRM_FORMAT_MOD_LINEAR));
+  assert(linear_attempts == 1 && tiled_attempts == 1);
+  deliver_created(params[1]);
+  capture.ready(copy_rejected ? &replacement : &frame, 0, 0, 0);
+  encode_fixture_t encoder;
+  assert(encoder.encode(capture.next) == 0);
+  assert(cpu_uploads == (reject_linear ? 0 : 1));
+  assert(params[1].buffer.destroys == 1);
+}
+
 void test_shared_modifier(dmabuf_t &capture, zwlr_screencopy_frame_v1 &frame, std::string_view scenario) {
-  if (scenario == "implicit-linear-allocation-fails") {
+  if (scenario == "implicit-linear-allocation-fails" || scenario == "implicit-unfilterable-linear") {
     imports_both = true;
-    fail_allocation = true;
+    fail_allocation = scenario == "implicit-linear-allocation-fails";
+    if (!fail_allocation) unfilterable_modifier = DRM_FORMAT_MOD_LINEAR;
   } else {
     importable_modifier = tiled;
   }
@@ -354,7 +472,8 @@ void test_shared_modifier(dmabuf_t &capture, zwlr_screencopy_frame_v1 &frame, st
   assert(submissions == 1 && legacy_attempts == 1 && tiled_attempts == 1);
   const auto &sd = capture.next.sd;
   if (scenario == "implicit-tile-only" || scenario == "implicit-linear-not-importable" ||
-      scenario == "implicit-linear-allocation-fails" || scenario == "implicit-tile-copy-rejected") {
+      scenario == "implicit-linear-allocation-fails" || scenario == "implicit-tile-copy-rejected" ||
+      scenario == "implicit-unfilterable-linear") {
     assert(linear_attempts == (scenario == "implicit-linear-allocation-fails" ? 1 : 0));
     assert(sd.modifier == tiled && submitted.modifier == tiled);
     assert(sd.offsets[0] == 4096 && submitted.offset == 4096);
@@ -388,12 +507,22 @@ int main(int argc, const char **argv) {
   }
   constexpr std::uint32_t other_fourcc = 0x34325258;
   const bool timeout = scenario.starts_with("timeout-");
-  const bool allow_linear = scenario == "implicit-linear-allocation-fails" ||
-                            scenario == "implicit-linear-not-importable" ||
+  const bool test_rejection = scenario == "implicit-tile-copy-rejected-with-linear" ||
+                              scenario == "implicit-tile-params-rejected" || scenario == "implicit-linear-rejected";
+  const bool allow_linear = test_rejection || scenario == "implicit-unfilterable-linear" ||
+                            scenario == "implicit-linear-allocation-fails" || scenario == "implicit-linear-not-importable" ||
                             (!scenario.starts_with("implicit-") && scenario != "tiled-offset-no-linear" &&
                              scenario != "unadvertised" && !timeout);
   announce_modifier(capture.capture, allow_linear ? ab24 : other_fourcc, DRM_FORMAT_MOD_LINEAR);
   announce_modifier(capture.capture, scenario == "CompositorLinearOnly" ? other_fourcc : ab24, tiled);
+  if (scenario.starts_with("default-linear-")) {
+    test_default_linear(capture, frame, scenario);
+    return 0;
+  }
+  if (test_rejection) {
+    test_rejected_modifier(capture, frame, scenario == "implicit-tile-copy-rejected-with-linear" ? "implicit-tile-copy-rejected" : scenario);
+    return 0;
+  }
   if (scenario.starts_with("implicit-")) {
     announce_modifier(capture.capture, ab24, implicit);
     test_shared_modifier(capture, frame, scenario);
@@ -447,7 +576,8 @@ int main(int argc, const char **argv) {
   if (scenario.starts_with("early-")) {
     capture.failed(&frame);
     assert(params[0].destroyed && frame.destroyed && capture.status == dmabuf_t::REINIT);
-    assert(!capture.linear_bo_rejected && !capture.explicit_bo_rejected && copies == 0 && descriptor_destroys == 1);
+    assert(!capture.linear_bo_rejected && !capture.explicit_bo_rejected && capture.rejected_modifiers.empty());
+    assert(copies == 0 && descriptor_destroys == 1);
     zwlr_screencopy_frame_v1 replacement {&capture};
     start(capture, replacement);
     if (scenario == "early-created") deliver_created(params[0]);
@@ -511,7 +641,8 @@ class WlgrabDmabufTest(unittest.TestCase):
         for signature in (
             "bool dmabuf_t::keep_default_bo(", "bool dmabuf_t::finish_params(", "void dmabuf_t::abandon_frame(",
             "bool interface_t::supports_dmabuf_modifier(", "bool interface_t::supports_linear_dmabuf(",
-            "std::optional<bool> dmabuf_t::probed_modifier_support(",
+            "std::optional<bool> dmabuf_t::probed_modifier_support(", "bool dmabuf_t::modifier_rejected(",
+            "void dmabuf_t::reject_current_modifier(",
         ):
             if signature in source:
                 methods.append(method(source, signature))
@@ -523,11 +654,23 @@ class WlgrabDmabufTest(unittest.TestCase):
         grabber = (source_root / "src/platform/linux/wlgrab.cpp").read_text()
         snapshot = method(grabber, "platf::capture_e snapshot(")
         methods.append(snapshot.replace("snapshot(", "wlr_t::snapshot(", 1).replace("std::chrono::steady_clock::now()", "test_clock::now()"))
+        diagnostics = (source_root / "src/platform/linux/pyrowave_import_diagnostics.h").read_text()
+        sampling_helper = method(diagnostics, "inline bool supports_linear_sampling(") if "inline bool supports_linear_sampling(" in diagnostics else ""
+        probe = method(importer, "void core_t::remember_capture_modifiers(")
+        # Run the production probe's plane/feature gate with fake modifier data.
+        probe_filter = probe.split("if (mod.drmFormatModifierPlaneCount", 1)[1].split(") {", 1)[0]
+        probe_filter = "!(mod.drmFormatModifierPlaneCount" + probe_filter + ")"
+        encoder = (source_root / "src/platform/linux/pyrowave_encode.cpp").read_text()
+        encode_failure = method(encoder, "if (!core->encode(")
+        skip_queued = "if (img->wayland_linear_retry && img->wayland_linear_retry->load())"
+        skip_queued_frame = method(encoder, skip_queued) if skip_queued in encoder else ""
         tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(tmp.cleanup)
         fixture = Path(tmp.name) / "fixture.cpp"
         cls.binary = Path(tmp.name) / "fixture"
-        fixture.write_text(PROGRAM.replace("@METHODS@", "\n".join(methods)).replace("@CREATE@", create))
+        fixture.write_text(PROGRAM.replace("@METHODS@", "\n".join(methods)).replace("@CREATE@", create)
+                           .replace("@SAMPLING_HELPER@", sampling_helper).replace("@PROBE_FILTER@", probe_filter)
+                           .replace("@ENCODE_FAILURE@", encode_failure).replace("@SKIP_QUEUED_FRAME@", skip_queued_frame))
         subprocess.run([
             os.environ.get("WLGRAB_TEST_CXX", "c++"), "-std=c++23", "-DSUNSHINE_ENABLE_PYROWAVE", "-I", root,
             fixture, "-o", cls.binary,
@@ -597,3 +740,24 @@ class WlgrabDmabufTest(unittest.TestCase):
 
     def test_tiled_offset_without_linear_advertised(self):
         self.exercise("tiled-offset-no-linear")
+
+    def test_default_linear_unfilterable_tile(self):
+        self.exercise("default-linear-unfilterable-tile")
+
+    def test_implicit_unfilterable_linear(self):
+        self.exercise("implicit-unfilterable-linear")
+
+    def test_default_linear_import_fails(self):
+        self.exercise("default-linear-import-fails")
+
+    def test_default_linear_cpu_fails(self):
+        self.exercise("default-linear-cpu-fails")
+
+    def test_implicit_tile_params_rejected(self):
+        self.exercise("implicit-tile-params-rejected")
+
+    def test_implicit_tile_copy_rejected(self):
+        self.exercise("implicit-tile-copy-rejected-with-linear")
+
+    def test_implicit_linear_rejected(self):
+        self.exercise("implicit-linear-rejected")
