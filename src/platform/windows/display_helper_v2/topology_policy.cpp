@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <boost/algorithm/string/predicate.hpp>
 #include <display_device/mode_verification.h>
 
 namespace display_helper::v2::topology {
@@ -85,6 +86,34 @@ namespace display_helper::v2::topology {
       return initial_topology;
     }
   }  // namespace
+
+  bool contains_device(const ActiveTopology &topology, const std::string &device_id) {
+    return std::ranges::any_of(topology, [&](const auto &group) {
+      return std::ranges::any_of(group, [&](const auto &id) { return boost::iequals(id, device_id); });
+    });
+  }
+
+  void add_returned_devices(ActiveTopology &live, const ActiveTopology &candidate, const std::set<std::string> &admitted) {
+    for (const auto &group : candidate) {
+      std::vector<std::string> missing;
+      std::ranges::copy_if(group, std::back_inserter(missing), [&](const auto &id) {
+        return admitted.contains(id) && !contains_device(live, id);
+      });
+      if (missing.empty()) {
+        continue;
+      }
+      const auto peer = std::ranges::find_if(live, [&](const auto &live_group) {
+        return std::ranges::any_of(live_group, [&](const auto &id) {
+          return std::ranges::any_of(group, [&](const auto &other) { return boost::iequals(id, other); });
+        });
+      });
+      if (peer == live.end()) {
+        live.push_back(std::move(missing));
+      } else {
+        peer->insert(peer->end(), missing.begin(), missing.end());
+      }
+    }
+  }
 
   bool equal_display_modes(const display_device::DeviceDisplayModeMap &lhs,
                            const display_device::DeviceDisplayModeMap &rhs) {

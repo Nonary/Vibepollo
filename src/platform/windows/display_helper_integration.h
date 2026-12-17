@@ -243,6 +243,9 @@ namespace display_helper_integration {
   // Returns a very large value if no apply has ever been performed.
   int64_t ms_since_last_apply();
 
+  // Relinquish live repair authority on an existing helper connection.
+  void notify_stream_owner_idle();
+
   // Start a lightweight watchdog during active streams that pings the helper periodically
   // and restarts/re-handshakes if it crashes. No-ops if already running.
   void start_watchdog();

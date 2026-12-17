@@ -171,7 +171,8 @@ namespace platf::display_helper_client {
   bool send_ping_fast(
     int timeout_ms,
     std::chrono::steady_clock::time_point operation_deadline =
-      std::chrono::steady_clock::time_point::max());
+      std::chrono::steady_clock::time_point::max(),
+    std::optional<bool> stream_owner_active = std::nullopt);
 
   // Reset the cached connection so the next send will reconnect.
   void reset_connection();

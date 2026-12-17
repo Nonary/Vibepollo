@@ -21,6 +21,9 @@ namespace display_helper::v2::topology {
   bool equal_snapshot(const Snapshot &lhs, const Snapshot &rhs);
   bool equal_initial(const InitialState &lhs, const InitialState &rhs);
 
+  bool contains_device(const ActiveTopology &topology, const std::string &device_id);
+  void add_returned_devices(ActiveTopology &live, const ActiveTopology &candidate, const std::set<std::string> &admitted);
+
   std::optional<InitialState> compute_initial_state(
     const std::optional<InitialState> &previous_state,
     const ActiveTopology &topology_before_changes,

@@ -1,6 +1,7 @@
 #include "src/platform/windows/display_helper_v2/state_machine.h"
 
 #include "src/platform/windows/display_helper_v2/diagnostics.h"
+#include "src/platform/windows/display_helper_v2/topology_policy.h"
 
 #include <algorithm>
 #include <array>
@@ -222,7 +223,8 @@ namespace display_helper::v2 {
     const std::string &virtual_device_id,
     const std::vector<std::string> &exclusions,
     std::set<std::string> &observed_absent_devices,
-    std::set<std::string> &observed_disabled_devices) {
+    std::set<std::string> &observed_disabled_devices,
+    std::set<std::string> *admitted_devices) {
     display_device::EnumeratedDeviceList devices;
     ActiveTopology active_topology;
     try {
@@ -339,6 +341,10 @@ namespace display_helper::v2 {
         });
       if (missing_group.empty()) {
         continue;
+      }
+
+      if (admitted_devices) {
+        admitted_devices->insert(missing_group.begin(), missing_group.end());
       }
 
       auto destination = std::find_if(candidate.begin(), candidate.end(), [&contains_id, &active_group](const auto &live_group) {
@@ -949,6 +955,25 @@ namespace display_helper::v2 {
     return current_request_;
   }
 
+  ApplyRequest StateMachine::physical_return_request() const {
+    auto request = current_request_;
+    request.deadline = baseline_topology_repair_deadline_;
+    request.physical_return_devices = admitted_physical_returns_;
+    request.physical_return_owner = [
+      epoch = current_connection_epoch_,
+      connection = connection_epoch_provider_,
+      owner = stream_owner_provider_
+    ] {
+      return (!epoch || !connection || connection() == epoch) && (!owner || owner(epoch));
+    };
+    return request;
+  }
+
+  bool StateMachine::physical_return_owner_active() const {
+    return !is_stale_connection(current_connection_epoch_) &&
+           (!stream_owner_provider_ || stream_owner_provider_(current_connection_epoch_));
+  }
+
   ApplyRequest StateMachine::transient_disconnect_verification_request() const {
     auto request = verification_request();
     if (transient_disconnect_rollback_verification_) {
@@ -1041,6 +1066,10 @@ namespace display_helper::v2 {
 
   void StateMachine::set_connection_epoch_provider(std::function<std::uint64_t()> provider) {
     connection_epoch_provider_ = std::move(provider);
+  }
+
+  void StateMachine::set_stream_owner_provider(std::function<bool(std::uint64_t)> provider) {
+    stream_owner_provider_ = std::move(provider);
   }
 
   void StateMachine::set_snapshot_blacklist(std::set<std::string> blacklist) {
@@ -1276,9 +1305,12 @@ namespace display_helper::v2 {
       return;
     }
 
+    using Prep = SingleDisplayConfiguration::DevicePreparation;
+    const auto prep = current_request_.configuration->m_device_prep;
     baseline_topology_repair_available_ =
       current_request_.virtual_layout.has_value() &&
-      !boost::iequals(*current_request_.virtual_layout, "exclusive");
+      !is_exclusive_request(current_request_) &&
+      (prep == Prep::EnsureActive || prep == Prep::EnsurePrimary);
 
     last_apply_started_ = system_.now();
 
@@ -1877,10 +1909,7 @@ namespace display_helper::v2 {
       if (!baseline_topology_repair && is_exclusive_request(current_request_)) {
         verification_topology = current_request_.topology;
       }
-      auto request = verification_request();
-      if (baseline_topology_repair) {
-        request.deadline = baseline_topology_repair_deadline_;
-      }
+      auto request = baseline_topology_repair ? physical_return_request() : verification_request();
       apply_.dispatch_verification(
         request,
         verification_topology,
@@ -1983,11 +2012,19 @@ namespace display_helper::v2 {
                                             transient_disconnect_final_check;
     const bool baseline_topology_admission_check = completed.purpose == VerificationPurpose::BaselineTopologyReturn;
     const bool baseline_topology_repair_check = completed.purpose == VerificationPurpose::BaselineTopologyRepair;
-    if ((baseline_topology_admission_check || baseline_topology_repair_check) &&
-        is_stale_connection(current_connection_epoch_)) {
-      expected_topology_.reset();
-      enter_steady_state();
-      return;
+    if (baseline_topology_admission_check || baseline_topology_repair_check) {
+      if (!expected_topology_ || state_ != State::Verification) {
+        return;
+      }
+      if (!physical_return_owner_active() || system_.now() >= baseline_topology_repair_deadline_) {
+        expected_topology_.reset();
+        enter_steady_state();
+        return;
+      }
+      if (baseline_topology_admission_check && staged_state_reset_pending_) {
+        deferred_physical_return_check_ = completed;
+        return;
+      }
     }
     if (transient_disconnect_check && (!transient_disconnect_settlement_requested_ || !transient_disconnect_check_pending_)) {
       BOOST_LOG(debug) << "Display helper: ignoring superseded transient disconnect verification completion.";
@@ -2050,8 +2087,12 @@ namespace display_helper::v2 {
 
     if (completed.success) {
       if (baseline_topology_admission_check || baseline_topology_repair_check) {
-        if (expected_topology_) {
-          current_request_.topology = *expected_topology_;
+        auto live = snapshots_.capture().m_topology;
+        if (topology::contains_device(live, current_request_.configuration->m_device_id) &&
+            std::ranges::all_of(admitted_physical_returns_, [&](const auto &id) {
+              return topology::contains_device(live, id);
+            })) {
+          current_request_.topology = std::move(live);
         }
         expected_topology_.reset();
         BOOST_LOG(info) << "Display helper: active physical baseline topology verified; committing it to the live session contract.";
@@ -2106,8 +2147,7 @@ namespace display_helper::v2 {
       verification_reapply_available_ = false;
       baseline_topology_repair_in_flight_ = true;
       transition(State::InProgress, ApplyAction::Apply, ApplyStatus::VerificationFailed);
-      auto repair_request = current_request_;
-      repair_request.deadline = baseline_topology_repair_deadline_;
+      auto repair_request = physical_return_request();
       repair_request.topology = expected_topology_;
       // SettingsManager must adopt the enlarged physical topology instead of
       // rebuilding this repair from its cached, monitor-missing initial state.
@@ -2202,6 +2242,12 @@ namespace display_helper::v2 {
       return;
     }
     resume_transient_disconnect_settlement_after_staged_reset();
+    if (!staged_state_reset_pending_ && deferred_physical_return_check_) {
+      const auto check = std::exchange(deferred_physical_return_check_, std::nullopt);
+      if (!mutation_worker_active() && !transient_disconnect_settlement_requested_) {
+        handle_verification_completed(*check);
+      }
+    }
   }
 
   void StateMachine::handle_refresh_rate_completed(const RefreshRateCompleted &completed) {
@@ -2425,17 +2471,19 @@ namespace display_helper::v2 {
                                          event.event == DisplayEvent::DeviceRemoval;
     if (state_ == State::VirtualDisplayMonitoring &&
         baseline_topology_repair_available_ &&
-        !is_stale_connection(current_connection_epoch_) &&
+        physical_return_owner_active() &&
         topology_evidence_event &&
         current_request_.configuration &&
         current_request_.virtual_layout &&
         !mutation_worker_active() &&
         !staged_state_reset_pending_) {
+      admitted_physical_returns_.clear();
       if (auto repaired_topology = snapshots_.topology_with_returned_baseline_devices(
             current_request_.configuration->m_device_id,
             exclusions_vector(),
             observed_absent_baseline_devices_,
-            observed_disabled_baseline_devices_)) {
+            observed_disabled_baseline_devices_,
+            &admitted_physical_returns_)) {
         BOOST_LOG(info) << "Display helper: a returned physical baseline device is missing from the live topology; admitting one bounded topology repair.";
         // The exact virtual configuration remains the capture target. Only the
         // live topology contract is extended, and one admission per explicit
@@ -2446,12 +2494,10 @@ namespace display_helper::v2 {
         // Share one budget across the check, repair and readback. The original
         // request still carries the client startup deadline.
         baseline_topology_repair_deadline_ = system_.now() + kBaselineTopologyRepairBudget;
-        auto request = verification_request();
-        request.deadline = baseline_topology_repair_deadline_;
         verification_reapply_available_ = false;
         transition(State::Verification, ApplyAction::Apply);
         apply_.dispatch_verification(
-          request,
+          physical_return_request(),
           expected_topology_,
           resolved_target_,
           std::chrono::milliseconds(0),

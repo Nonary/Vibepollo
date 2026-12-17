@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <set>
 #include <string>
@@ -164,6 +165,10 @@ namespace display_helper::v2 {
     /// Internal serialized operation that restores exclusive_pre_apply_topology
     /// after the bounded verification retry fails.
     bool exclusive_topology_rollback_only = false;
+    // Internal physical-return work. Only these admitted devices may be added
+    // to the topology observed by the worker.
+    std::set<std::string> physical_return_devices;
+    std::function<bool()> physical_return_owner;
   };
 
   struct SnapshotCommandPayload {

@@ -19,6 +19,27 @@ namespace display_helper::v2 {
              boost::iequals(topology.front().front(), device_id);
     }
 
+    bool physical_return_cancelled(const ApplyRequest &request) {
+      return request.physical_return_owner && !request.physical_return_owner();
+    }
+
+    std::optional<ActiveTopology> read_physical_return_topology(
+      IDisplaySettings &display, const ApplyRequest &request
+    ) {
+      const auto available = display.try_enumerate(display_device::DeviceEnumerationDetail::Minimal);
+      auto live = display.capture_topology();
+      if (!available || !topology::contains_device(live, request.configuration->m_device_id)) {
+        return std::nullopt;
+      }
+      for (const auto &id : request.physical_return_devices) {
+        if (!topology::contains_device(live, id) &&
+            !std::ranges::any_of(*available, [&](const auto &device) { return boost::iequals(id, device.m_device_id); })) {
+          return std::nullopt;
+        }
+      }
+      return live;
+    }
+
     bool restore_exclusive_topology(IDisplaySettings &display, const ActiveTopology &topology) {
       if (topology.empty() || display.apply_topology(topology) != ApplyStatus::Ok) {
         return false;
@@ -380,11 +401,42 @@ namespace display_helper::v2 {
       return outcome;
     }
 
+    const bool physical_return = !request.physical_return_devices.empty();
+    const auto cancelled = [&] {
+      return token.is_cancelled() || clock_.now() >= request.deadline || physical_return_cancelled(request);
+    };
+    auto staged_topology = request.topology;
+    const auto reconcile_physical_return = [&] {
+      if (cancelled()) {
+        return ApplyStatus::Fatal;
+      }
+      auto live = read_physical_return_topology(display_, request);
+      if (!live) {
+        return ApplyStatus::Retryable;
+      }
+      auto candidate = *live;
+      topology::add_returned_devices(candidate, *request.topology, request.physical_return_devices);
+      staged_topology = candidate == *live ? std::nullopt : std::optional {std::move(candidate)};
+      return ApplyStatus::Ok;
+    };
+    if (physical_return) {
+      using Prep = SingleDisplayConfiguration::DevicePreparation;
+      const auto prep = request.configuration->m_device_prep;
+      if (exclusive || !request.topology || (prep != Prep::EnsureActive && prep != Prep::EnsurePrimary)) {
+        outcome.status = ApplyStatus::InvalidRequest;
+        return outcome;
+      }
+      outcome.status = reconcile_physical_return();
+      if (outcome.status != ApplyStatus::Ok || !staged_topology) {
+        return outcome;
+      }
+    }
+
     // Match the legacy helper's ordinary APPLY lane: one cheap preflight
     // against the supplied staging topology and no global display-stack
     // recovery. Recovery belongs to REVERT, where a broad topology jog is
     // intentional; doing it here destabilizes DWM immediately before capture.
-    const auto &preflight_topology = exclusive ? exclusive_contract : request.topology;
+    const auto &preflight_topology = exclusive ? exclusive_contract : staged_topology;
     auto preflight = display_.preflight_apply(*request.configuration, preflight_topology);
     if (preflight.status != ApplyStatus::Ok || !preflight.plan) {
       BOOST_LOG(error) << "Display helper v2: configuration failed the non-mutating APPLY preflight.";
@@ -405,7 +457,7 @@ namespace display_helper::v2 {
       };
     }
 
-    if ((token.is_cancelled() || clock_.now() >= request.deadline)) {
+    if (cancelled()) {
       outcome.status = ApplyStatus::Fatal;
       return outcome;
     }
@@ -422,12 +474,12 @@ namespace display_helper::v2 {
       }
     }
 
-    if (request.refresh_settings_baseline && request.topology &&
+    if (request.refresh_settings_baseline && staged_topology &&
         request.configuration->m_device_prep != SingleDisplayConfiguration::DevicePreparation::EnsureOnlyDisplay) {
       // A staged live topology cannot override SettingsManager's cached initial
       // topology. Reset only that transaction; durable restore snapshots belong
       // to the separate snapshot store and must retain the session baseline.
-      if (!display_.reset_staged_apply_state()) {
+      if (cancelled() || !display_.reset_staged_apply_state()) {
         BOOST_LOG(error) << "Display helper v2: could not refresh the enlarged physical settings baseline.";
         outcome.status = ApplyStatus::Fatal;
         return outcome;
@@ -444,7 +496,7 @@ namespace display_helper::v2 {
       }
     }
 
-    if ((token.is_cancelled() || clock_.now() >= request.deadline)) {
+    if (cancelled()) {
       outcome.status = ApplyStatus::Fatal;
       return outcome;
     }
@@ -453,11 +505,30 @@ namespace display_helper::v2 {
     // Exclusive lets EnsureOnlyDisplay apply its singleton inside the
     // SettingsManager transaction, preserving the true pre-APPLY rollback
     // topology captured above.
-    if (!exclusive && request.topology && display_.topology_is_valid(*request.topology)) {
-      outcome.display_may_have_changed = true;
-      (void) display_.apply_topology(*request.topology);
+    if (physical_return) {
+      // Preflight, persistence reset and task registration may all take time.
+      // Use the latest groups before staging so an omitted peer stays active.
+      outcome.status = reconcile_physical_return();
+      if (outcome.status != ApplyStatus::Ok || !staged_topology) {
+        return outcome;
+      }
     }
-    if ((token.is_cancelled() || clock_.now() >= request.deadline)) {
+    if (!exclusive && staged_topology && display_.topology_is_valid(*staged_topology)) {
+      if (cancelled()) {
+        outcome.status = ApplyStatus::Fatal;
+        return outcome;
+      }
+      outcome.display_may_have_changed = true;
+      const auto status = display_.apply_topology(*staged_topology);
+      if (physical_return && status != ApplyStatus::Ok) {
+        outcome.status = status;
+        return outcome;
+      }
+    } else if (physical_return) {
+      outcome.status = ApplyStatus::InvalidRequest;
+      return outcome;
+    }
+    if (cancelled()) {
       outcome.status = ApplyStatus::Fatal;
       return outcome;
     }
@@ -468,7 +539,7 @@ namespace display_helper::v2 {
     outcome.staged_state_prepared = true;
     outcome.status = display_.apply(*request.configuration);
 
-    if ((token.is_cancelled() || clock_.now() >= request.deadline)) {
+    if (cancelled()) {
       outcome.status = ApplyStatus::Fatal;
       if (exclusive && !restore_exclusive_topology(display_, *outcome.exclusive_pre_apply_topology)) {
         BOOST_LOG(error) << "Display helper v2: failed to restore pre-APPLY Exclusive topology after cancellation.";
@@ -481,12 +552,11 @@ namespace display_helper::v2 {
       apply_refresh_rate_overrides(request, token);
     }
 
-    if ((token.is_cancelled() || clock_.now() >= request.deadline)) {
+    if (cancelled()) {
       outcome.status = ApplyStatus::Fatal;
     }
 
     if (outcome.status == ApplyStatus::Ok && request.hdr_blank && !request.settings_only_repair) {
-      const auto cancelled = [&] { return token.is_cancelled() || clock_.now() >= request.deadline; };
       if (cancelled() || !display_.blank_hdr_states(std::chrono::milliseconds(1000), cancelled)) {
         outcome.status = cancelled() ? ApplyStatus::Fatal : ApplyStatus::HdrStateFailed;
       }
@@ -666,7 +736,10 @@ namespace display_helper::v2 {
     const std::optional<ActiveTopology> &expected_topology,
     const std::optional<ResolvedConfigurationTarget> &resolved_target,
     const CancellationToken &token) {
-    if ((token.is_cancelled() || clock_.now() >= request.deadline)) {
+    const auto cancelled = [&] {
+      return token.is_cancelled() || clock_.now() >= request.deadline || physical_return_cancelled(request);
+    };
+    if (cancelled()) {
       return false;
     }
 
@@ -696,7 +769,14 @@ namespace display_helper::v2 {
         current_topology = display_.capture_topology();
       }
       if (topology_contract) {
-        if (!current_topology || (exclusive_contract && current_topology->empty()) || !display_.is_topology_same(*topology_contract, *current_topology)) {
+        if (!exclusive_contract && !request.physical_return_devices.empty()) {
+          if (!request.configuration || !topology::contains_device(*current_topology, request.configuration->m_device_id) ||
+              !std::ranges::all_of(request.physical_return_devices, [&](const auto &id) {
+                return topology::contains_device(*current_topology, id);
+              })) {
+            return false;
+          }
+        } else if ((exclusive_contract && current_topology->empty()) || !display_.is_topology_same(*topology_contract, *current_topology)) {
           return false;
         }
       }
@@ -717,7 +797,7 @@ namespace display_helper::v2 {
     }
 
     clock_.sleep_for(std::chrono::milliseconds(250));
-    return !(token.is_cancelled() || clock_.now() >= request.deadline) && matches_requested_state();
+    return !cancelled() && matches_requested_state();
   }
 
   RecoveryOperation::RecoveryOperation(

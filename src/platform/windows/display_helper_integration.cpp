@@ -3647,6 +3647,12 @@ namespace display_helper_integration {
     return display_device::toJson(*devices);
   }
 
+  void notify_stream_owner_idle() {
+    if (!use_legacy_helper_engine() && !stream_is_active_or_pending() && !rtsp_stream::has_pending_launch_or_startup()) {
+      (void) platf::display_helper_client::send_ping_fast(100, std::chrono::steady_clock::time_point::max(), false);
+    }
+  }
+
   void start_watchdog() {
     std::uint64_t stop_epoch_at_start = 0;
     {

@@ -3793,6 +3793,10 @@ namespace stream {
                         << retiring_recovery_clients.size()
                         << " paused normal-game monitor(s) at the final capture boundary.";
       }
+
+      if (!capture_runtime_owned && topology.physical_display_restore_allowed()) {
+        display_helper_integration::notify_stream_owner_idle();
+      }
 #endif
 
 #ifdef __linux__

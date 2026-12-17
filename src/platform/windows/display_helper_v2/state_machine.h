@@ -288,7 +288,8 @@ namespace display_helper::v2 {
       const std::string &virtual_device_id,
       const std::vector<std::string> &exclusions,
       std::set<std::string> &observed_absent_devices,
-      std::set<std::string> &observed_disabled_devices);
+      std::set<std::string> &observed_disabled_devices,
+      std::set<std::string> *admitted_devices = nullptr);
 
     /// Read-only presence of physical members in the first retained restore
     /// baseline. Connected inactive members count: restore owns their saved
@@ -353,6 +354,7 @@ namespace display_helper::v2 {
     /// Commands tagged by an older connection are discarded before they can
     /// mutate the long-lived helper state.
     void set_connection_epoch_provider(std::function<std::uint64_t()> provider);
+    void set_stream_owner_provider(std::function<bool(std::uint64_t)> provider);
     void set_snapshot_blacklist(std::set<std::string> blacklist);
 
     void handle_message(const Message &message);
@@ -400,6 +402,8 @@ namespace display_helper::v2 {
 
     void retarget_virtual_display_device_id_if_needed(const std::string &resolved_device_id);
     ApplyRequest verification_request() const;
+    ApplyRequest physical_return_request() const;
+    bool physical_return_owner_active() const;
 
     void handle_apply_command(const ApplyCommand &command);
     void handle_revert_command(const RevertCommand &command);
@@ -531,6 +535,8 @@ namespace display_helper::v2 {
     // Candidate physical-return topology. It remains separate from the
     // authoritative current request until the exact topology verifies.
     std::optional<ActiveTopology> expected_topology_;
+    std::set<std::string> admitted_physical_returns_;
+    std::optional<VerificationCompleted> deferred_physical_return_check_;
     std::chrono::steady_clock::time_point baseline_topology_repair_deadline_ {};
     std::optional<Snapshot> recovery_snapshot_;
     std::optional<std::chrono::steady_clock::time_point> recovery_event_feedback_quiet_until_;
@@ -584,5 +590,6 @@ namespace display_helper::v2 {
     std::optional<std::tuple<std::uint64_t, RecoveryStatus, std::uint64_t, std::uint64_t>> last_recovery_notification_;
     std::function<void(int)> exit_callback_;
     std::function<std::uint64_t()> connection_epoch_provider_;
+    std::function<bool(std::uint64_t)> stream_owner_provider_;
   };
 }  // namespace display_helper::v2

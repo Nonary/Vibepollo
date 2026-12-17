@@ -2257,7 +2257,8 @@ namespace platf::display_helper_client {
 
   bool send_ping_fast(
     int timeout_ms,
-    const std::chrono::steady_clock::time_point operation_deadline) {
+    const std::chrono::steady_clock::time_point operation_deadline,
+    std::optional<bool> stream_owner_active) {
     if (timeout_ms <= 0) {
       return false;
     }
@@ -2267,6 +2268,9 @@ namespace platf::display_helper_client {
     );
     const auto session = cached_connected_session_within(deadline);
     std::vector<uint8_t> payload;
+    if (stream_owner_active.has_value()) {
+      payload.push_back(*stream_owner_active ? 1u : 0u);
+    }
     return send_serialized_within(session, MsgType::Ping, payload, deadline);
   }
   namespace {

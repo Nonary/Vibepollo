@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <thread>
 #include <utility>
 
@@ -392,6 +393,22 @@ namespace display_helper::v2 {
     std::chrono::steady_clock::time_point window_until_ {};
     std::chrono::steady_clock::time_point next_allowed_ {};
     std::size_t backoff_index_ = 0;
+  };
+
+  class StreamOwner {
+  public:
+    void observe_ping(std::uint64_t epoch, std::span<const std::uint8_t> payload) {
+      if (payload.size() == 1 && payload.front() <= 1) {
+        active_epoch_.store(payload.front() == 1 ? epoch : 0, std::memory_order_release);
+      }
+    }
+
+    bool active(std::uint64_t epoch) const {
+      return epoch != 0 && active_epoch_.load(std::memory_order_acquire) == epoch;
+    }
+
+  private:
+    std::atomic<std::uint64_t> active_epoch_ {0};
   };
 
   class HeartbeatMonitor {
