@@ -83,7 +83,7 @@ using GUID = std::array<std::uint8_t, 16>;
 struct Uuid { std::uint8_t b8[16] {}; };
 namespace fake {
   int dispatches = 0, removals = 0, platform_starts = 0, platform_stops = 0;
-  int config_applies = 0, pending_clears = 0;
+  int config_applies = 0, pending_clears = 0, idle_notifications = 0;
   bool dispatch_ok = true, rtsp_pending = false, webrtc_active = false, webrtc_capture = false;
   unsigned rtsp_sessions = 0, webrtc_teardown = 0;
 }
@@ -133,6 +133,7 @@ namespace display_helper_integration {
   unsigned cleanup_cancellations = 0;
   void cancel_final_restore_display_removal() { ++cleanup_cancellations; }
   void clear_pending_apply() { ++fake::pending_clears; }
+  void notify_stream_owner_idle() { ++fake::idle_notifications; }
   bool revert(bool, bool = false, bool = false, void * = nullptr,
               RevertOwnershipPolicy policy = RevertOwnershipPolicy::AllOwnersMustRelease,
               FinalRestoreDisplayPolicy retention = FinalRestoreDisplayPolicy::Retain) {
@@ -185,7 +186,7 @@ namespace nvhttp {
 }
 void reset() {
   fake::dispatches = fake::removals = fake::platform_starts = fake::platform_stops = 0;
-  fake::config_applies = fake::pending_clears = 0;
+  fake::config_applies = fake::pending_clears = fake::idle_notifications = 0;
   fake::dispatch_ok = true; fake::rtsp_pending = fake::webrtc_active = fake::webrtc_capture = false;
   fake::rtsp_sessions = fake::webrtc_teardown = 0;
   remote_display_topology::topology = {};
@@ -264,6 +265,9 @@ int main() {
     }
     assert(!finalize_shared_runtime_if_idle("blocked", {}));
     assert(fake::dispatches == 0 && fake::removals == 0 && fake::platform_stops == 0);
+    // Revert disabled retains the display but relinquishes live repair authority.
+    // Every other gate represents a live, pending or tearing-down owner.
+    assert(fake::idle_notifications == (gate == 0 ? 1 : 0));
   }
   // The ending transport may exclude its own teardown reservation, while any
   // other tearing-down owner must still block physical restoration.

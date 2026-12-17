@@ -27,8 +27,16 @@ namespace display_helper::v2 {
       IDisplaySettings &display, const ApplyRequest &request
     ) {
       const auto available = display.try_enumerate(display_device::DeviceEnumerationDetail::Minimal);
+      if (!available) {
+        return std::nullopt;
+      }
       auto live = display.capture_topology();
-      if (!available || !topology::contains_device(live, request.configuration->m_device_id)) {
+      // The active-path query can omit an output whose identity lookup failed.
+      // Staging that incomplete topology would disable the omitted output.
+      if (!topology::contains_device(live, request.configuration->m_device_id) ||
+          std::ranges::any_of(*available, [&](const auto &device) {
+            return device.m_info && (device.m_device_id.empty() || !topology::contains_device(live, device.m_device_id));
+          })) {
         return std::nullopt;
       }
       for (const auto &id : request.physical_return_devices) {
@@ -402,7 +410,7 @@ namespace display_helper::v2 {
     }
 
     const bool physical_return = !request.physical_return_devices.empty();
-    const auto cancelled = [&] {
+    const std::function<bool()> cancelled = [&] {
       return token.is_cancelled() || clock_.now() >= request.deadline || physical_return_cancelled(request);
     };
     auto staged_topology = request.topology;
@@ -411,6 +419,12 @@ namespace display_helper::v2 {
         return ApplyStatus::Fatal;
       }
       auto live = read_physical_return_topology(display_, request);
+      if (!live && !cancelled()) {
+        live = read_physical_return_topology(display_, request);
+      }
+      if (cancelled()) {
+        return ApplyStatus::Fatal;
+      }
       if (!live) {
         return ApplyStatus::Retryable;
       }
@@ -548,8 +562,8 @@ namespace display_helper::v2 {
     }
 
     if (outcome.status == ApplyStatus::Ok) {
-      apply_monitor_positions(request, token);
-      apply_refresh_rate_overrides(request, token);
+      apply_monitor_positions(request, cancelled);
+      apply_refresh_rate_overrides(request, cancelled);
     }
 
     if (cancelled()) {
@@ -571,7 +585,7 @@ namespace display_helper::v2 {
     return outcome;
   }
 
-  void ApplyOperation::apply_monitor_positions(const ApplyRequest &request, const CancellationToken &token) {
+  void ApplyOperation::apply_monitor_positions(const ApplyRequest &request, const std::function<bool()> &cancelled) {
     if (request.monitor_positions.empty()) {
       return;
     }
@@ -591,7 +605,7 @@ namespace display_helper::v2 {
     int retry_attempt = 0;
 
     while (!pending_overrides.empty()) {
-      if (token.is_cancelled()) {
+      if (cancelled()) {
         return;
       }
       ++retry_attempt;
@@ -607,9 +621,6 @@ namespace display_helper::v2 {
       const auto repositionable_displays = display_.get_repositionable_display_resolutions(pending_device_ids);
 
       for (const auto &[device_id, origin] : pending_overrides) {
-        if (token.is_cancelled()) {
-          return;
-        }
         if (device_id.empty()) {
           continue;
         }
@@ -632,6 +643,9 @@ namespace display_helper::v2 {
           BOOST_LOG(warning) << "Display helper: clamped monitor position override for device_id=" << device_id
                              << " from (" << origin.m_x << "," << origin.m_y << ") to ("
                              << clamped_origin.m_x << "," << clamped_origin.m_y << ")";
+        }
+        if (cancelled()) {
+          return;
         }
         const bool ok_origin = display_.set_display_origin(device_id, clamped_origin);
         if (!ok_origin) {
@@ -663,7 +677,7 @@ namespace display_helper::v2 {
                     << (pending_overrides.empty() ? "true" : "false");
   }
 
-  void ApplyOperation::apply_refresh_rate_overrides(const ApplyRequest &request, const CancellationToken &token) {
+  void ApplyOperation::apply_refresh_rate_overrides(const ApplyRequest &request, const std::function<bool()> &cancelled) {
     if (request.refresh_rate_overrides.empty()) {
       return;
     }
@@ -674,7 +688,7 @@ namespace display_helper::v2 {
     std::vector<std::pair<std::string, std::pair<unsigned int, unsigned int>>> valid_overrides;
     valid_overrides.reserve(request.refresh_rate_overrides.size());
     for (const auto &[device_id, rate] : request.refresh_rate_overrides) {
-      if (token.is_cancelled()) {
+      if (cancelled()) {
         return;
       }
       if (device_id.empty() || rate.first == 0 || rate.second == 0) {
@@ -687,7 +701,7 @@ namespace display_helper::v2 {
       valid_overrides.emplace_back(device_id, rate);
     }
 
-    if (token.is_cancelled()) {
+    if (cancelled()) {
       return;
     }
     const auto applied = display_.set_device_refresh_rates(valid_overrides);

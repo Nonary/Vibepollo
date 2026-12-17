@@ -959,6 +959,16 @@ namespace display_helper::v2 {
     auto request = current_request_;
     request.deadline = baseline_topology_repair_deadline_;
     request.physical_return_devices = admitted_physical_returns_;
+    // Startup overrides describe the old desktop. Retain overrides only for
+    // the stream target and the physical outputs admitted for this repair.
+    const auto unrelated_override = [&](const auto &entry) {
+      return !boost::iequals(entry.first, request.configuration->m_device_id) &&
+             !std::ranges::any_of(admitted_physical_returns_, [&](const auto &id) {
+               return boost::iequals(entry.first, id);
+             });
+    };
+    std::erase_if(request.monitor_positions, unrelated_override);
+    std::erase_if(request.refresh_rate_overrides, unrelated_override);
     request.physical_return_owner = [
       epoch = current_connection_epoch_,
       connection = connection_epoch_provider_,
@@ -2471,19 +2481,21 @@ namespace display_helper::v2 {
                                          event.event == DisplayEvent::DeviceRemoval;
     if (state_ == State::VirtualDisplayMonitoring &&
         baseline_topology_repair_available_ &&
-        physical_return_owner_active() &&
+        !is_stale_connection(current_connection_epoch_) &&
         topology_evidence_event &&
         current_request_.configuration &&
         current_request_.virtual_layout &&
         !mutation_worker_active() &&
         !staged_state_reset_pending_) {
+      // A healthy return can clear absence evidence before the first owner ping.
       admitted_physical_returns_.clear();
       if (auto repaired_topology = snapshots_.topology_with_returned_baseline_devices(
             current_request_.configuration->m_device_id,
             exclusions_vector(),
             observed_absent_baseline_devices_,
             observed_disabled_baseline_devices_,
-            &admitted_physical_returns_)) {
+            &admitted_physical_returns_);
+          repaired_topology && physical_return_owner_active()) {
         BOOST_LOG(info) << "Display helper: a returned physical baseline device is missing from the live topology; admitting one bounded topology repair.";
         // The exact virtual configuration remains the capture target. Only the
         // live topology contract is extended, and one admission per explicit

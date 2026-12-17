@@ -178,8 +178,8 @@ namespace display_helper::v2 {
     bool reset_staged_apply_state();
 
   private:
-    void apply_monitor_positions(const ApplyRequest &request, const CancellationToken &token);
-    void apply_refresh_rate_overrides(const ApplyRequest &request, const CancellationToken &token);
+    void apply_monitor_positions(const ApplyRequest &request, const std::function<bool()> &cancelled);
+    void apply_refresh_rate_overrides(const ApplyRequest &request, const std::function<bool()> &cancelled);
 
     IDisplaySettings &display_;
     IClock &clock_;
