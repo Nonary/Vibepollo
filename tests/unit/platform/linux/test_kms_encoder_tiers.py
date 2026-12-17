@@ -21,6 +21,8 @@ root = Path(sys.argv[1]).resolve()
 platform = root / "src/platform/linux"
 read = lambda name: (platform / name).read_text()
 graphics = method(read("graphics.cpp"), "std::optional<rgb_t> rgb_import_t::prepare")
+retry = "\n".join(method(read("graphics.h"), signature) for signature in (
+    "bool wayland_layout_retry_pending(", "bool request_wayland_layout_retry("))
 vulkan = method(read("vulkan_encode.cpp"), "bool prepare_source(")
 pyro = method(read("pyrowave_core.cpp"), "Vulkan::ImageHandle prepare_surface(")
 
@@ -33,7 +35,7 @@ for name, file, owner in [
     ("vaapi", "vaapi.cpp", "class va_vram_t"),
 ]:
     convert = method(read(file).split(owner, 1)[1], "int convert(")
-    start = convert.index("if (descriptor.sequence == 0)")
+    start = convert.index("converted_frame = {}")
     end = convert.index("sws.load_vram(", start)
     methods.append(f"int {name}() {{ {convert[start:end]} return rgb; }}")
 
@@ -45,6 +47,7 @@ assert "snapshot_device.copy(snapshot, snapshot_render_device, frame, import)" i
 
 program = r"""
 #include "src/platform/linux/dmabuf_surface.h"
+#include <atomic>
 #include <cassert>
 #include <fcntl.h>
 #include <functional>
@@ -98,7 +101,13 @@ struct Gl {
   Handle display, gbm;
   int img = 0, rgb = 0;
   unsigned sequence = 0;
-  struct { Surface sd; unsigned sequence = 0; } descriptor;
+  struct { bool repeats_previous = false; } converted_frame;
+  struct {
+    Surface sd;
+    unsigned sequence = 0;
+    std::shared_ptr<std::atomic_bool> wayland_layout_retry;
+    @RETRY@
+  } descriptor;
   @METHODS@
   int ram() {
     struct { Surface &sd; } surface {descriptor.sd};
@@ -154,11 +163,26 @@ int main() {
     assert(uploaded == (image && *image == 3));
     return image ? *image : -1;
   });
+  auto exercise_recovery = [&](auto run) {
+    auto &signal = gl.descriptor.wayland_layout_retry;
+    signal = std::make_shared<std::atomic_bool>(false);
+    tier = 3; s.modifier = 42; ++gl.descriptor.sequence; calls.clear();
+    assert(run() == 0 && calls == "DGI" && gl.converted_frame.repeats_previous && signal->load());
+    ++gl.descriptor.sequence; calls.clear();
+    assert(run() == 0 && calls.empty() && gl.converted_frame.repeats_previous);
+    signal.reset();
+    tier = 1; s.modifier = 0; ++gl.descriptor.sequence;
+    assert(run() == 1 && calls == "D" && !gl.converted_frame.repeats_previous);
+  };
+  exercise_recovery([&] { return gl.nvenc(); });
+  exercise_recovery([&] { return gl.ffmpeg_cuda(); });
+  exercise_recovery([&] { return gl.vaapi(); });
+  std::cout << "Three EGL consumers passed layout retry, queued frame skip, and resumed conversion\n";
   close(s.fds[0]);
 }
 """
 program = "#include <memory>\n#include <tuple>\n" + program
-for key, value in dict(GRAPHICS=graphics, METHODS="\n".join(methods), RAM=ram, VULKAN=vulkan, PYRO=pyro).items():
+for key, value in dict(GRAPHICS=graphics, RETRY=retry, METHODS="\n".join(methods), RAM=ram, VULKAN=vulkan, PYRO=pyro).items():
     program = program.replace("@" + key + "@", value)
 with tempfile.TemporaryDirectory() as tmp:
     source = Path(tmp) / "routes.cpp"

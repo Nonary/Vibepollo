@@ -268,13 +268,17 @@ struct dmabuf_t {
   interface_t capture {dmabuf_interface};
   const interface_t *capture_interface = &capture;
   bool using_linear_bo = false, linear_bo_rejected = false;
-  bool using_explicit_bo = false, explicit_bo_rejected = false;
+  bool using_explicit_bo = false, explicit_bo_rejected = false, using_compatible_default = false;
   std::vector<std::pair<std::uint32_t, std::uint64_t>> rejected_modifiers;
   enum class modifier_state_e { ready, retrying, rejected };
   std::map<std::pair<std::uint32_t, std::uint64_t>, modifier_state_e> modifier_states;
   std::optional<platf::mem_type_e> egl_consumer;
   std::map<std::uint32_t, std::optional<std::vector<std::uint64_t>>> egl_modifiers;
   std::map<std::uint32_t, std::shared_ptr<std::atomic_bool>> linear_retries;
+  struct layout_retries_t {
+    std::shared_ptr<std::atomic_bool> linear, gbm_default;
+  };
+  std::map<std::uint32_t, layout_retries_t> layout_retries;
   struct { uint32_t width = 64, height = 32, format = ab24; } dmabuf_info;
   struct frame_data_t {
     egl::surface_descriptor_t sd;
@@ -312,6 +316,8 @@ const zwp_linux_buffer_params_v1_listener params_listener {
   dmabuf_t::buffer_params_created,
   dmabuf_t::buffer_params_failed,
 };
+
+namespace egl { int create_blank(int) { return 0; } }
 
 namespace platf {
   enum class capture_e { timeout, reinit, ok };
@@ -405,10 +411,13 @@ void announce_modifier(interface_t &interface, std::uint32_t fourcc, std::uint64
   dmabuf_modifier_event(&interface, interface.dmabuf_interface, fourcc, modifier >> 32, modifier & 0xffffffff);
 }
 
+struct retry_signal_t {
+  std::shared_ptr<std::atomic_bool> wayland_linear_retry;
+  @RETRY_METHODS@
+};
+
 struct encode_fixture_t {
-  struct {
-    std::shared_ptr<std::atomic_bool> wayland_linear_retry;
-  } image;
+  retry_signal_t image;
   struct {
     int bytes_per_frame() const { return 100; }
   } budget;
@@ -543,7 +552,8 @@ void test_implicit_recapture(dmabuf_t &capture, zwlr_screencopy_frame_v1 &first,
   assert(encoder.encode(*capture.current_frame) == (fail_allocation && !implicit_snapshot_succeeds ? -1 : 0));
   assert(cpu_uploads == (fail_allocation ? 0 : 1));
   if (implicit_snapshot_succeeds) assert(encoder.encoder.snapshots == 2);
-  assert(submissions == 2 && !capture.current_frame->linear_retry);
+  assert(submissions == 2);
+  assert(!capture.current_frame->linear_retry || !capture.current_frame->linear_retry->load());
 }
 
 void test_mixed(dmabuf_t &capture, zwlr_screencopy_frame_v1 &frame, std::string_view scenario) {
@@ -564,6 +574,143 @@ void test_mixed(dmabuf_t &capture, zwlr_screencopy_frame_v1 &frame, std::string_
     expect_direct_import(sd, 13);
   }
   assert(egl_queries == (empty_inventory ? 1 : 2));
+}
+
+void test_first_failure(dmabuf_t &capture, zwlr_screencopy_frame_v1 &first, std::string_view scenario) {
+  legacy.modifier = tiled;
+  importable_modifier = tiled;
+  cpu_fails = scenario != "first-persistent";
+  start(capture, first);
+  assert(submitted.fd == legacy.fd);
+  zwlr_screencopy_frame_v1 second {&capture};
+  auto *retry = &first;
+  if (scenario == "first-params") {
+    deliver_failed(params[0]);
+    assert(!first.destroyed);
+  } else {
+    deliver_created(params[0]);
+    capture.failed(&first);
+    assert(capture.status == dmabuf_t::RETRY);
+    start(capture, second);
+    retry = &second;
+  }
+  assert(submitted.fd == legacy.fd && submitted.modifier == tiled && submissions == 2);
+  if (scenario == "first-persistent") {
+    deliver_failed(params[1]);
+    assert(submitted.modifier == DRM_FORMAT_MOD_LINEAR && submissions == 3);
+    deliver_created(params[2]);
+    capture.ready(retry, 0, 0, 0);
+    assert(encode_fixture_t {}.encode(*capture.current_frame) == 0 && cpu_uploads == 1);
+  } else {
+    deliver_created(params[1]);
+    capture.ready(retry, 0, 0, 0);
+    expect_direct_import(capture.current_frame->sd, legacy.fd);
+    assert(linear_attempts == 0 && cpu_uploads == 0);
+  }
+}
+
+void test_gbm_recovery(dmabuf_t &capture, zwlr_screencopy_frame_v1 &first, std::string_view scenario) {
+  importable_modifier = tiled;
+  tile_import_fails = scenario != "gbm-direct-tile";
+  implicit_snapshot_succeeds = scenario != "gbm-default-fails";
+  cpu_fails = scenario != "gbm-linear-ok";
+  const bool linear_available = scenario == "gbm-linear-ok" || scenario == "gbm-linear-mmap-fails";
+  start(capture, first);
+  assert(submitted.modifier == tiled);
+  deliver_created(params[0]);
+  capture.ready(&first, 0, 0, 0);
+  encode_fixture_t encoder;
+  const int status = encoder.encode(*capture.current_frame);
+  if (!tile_import_fails) {
+    assert(status == 0 && encoder.encoder.snapshots == 0 && submissions == 1);
+    return;
+  }
+  assert(status == 1 && encoder.encoder.snapshots == 1);
+  assert(encoder.encode(*capture.current_frame) == 1 && encoder.encoder.snapshots == 1);
+  zwlr_screencopy_frame_v1 retry {&capture};
+  start(capture, retry);
+  assert(submitted.modifier == (linear_available ? DRM_FORMAT_MOD_LINEAR : implicit));
+  deliver_created(params[1]);
+  capture.ready(&retry, 0, 0, 0);
+  if (linear_available) {
+    assert(encoder.encode(*capture.current_frame) == (cpu_fails ? 1 : 0) && cpu_uploads == 1);
+    if (!cpu_fails) return;
+    zwlr_screencopy_frame_v1 last {&capture};
+    start(capture, last);
+    assert(submitted.modifier == implicit && submissions == 3);
+    deliver_created(params[2]);
+    capture.ready(&last, 0, 0, 0);
+  }
+  assert(!capture.current_frame->linear_retry && tiled_attempts == 1);
+  assert(encoder.encode(*capture.current_frame) == (implicit_snapshot_succeeds ? 0 : -1));
+  assert(encoder.encoder.snapshots == (linear_available ? 3 : 2));
+}
+
+struct egl_converter_t {
+  struct { int *get() const { return nullptr; } } display, gbm;
+  struct {
+    int attempts = 0;
+    bool fail_tiled = false;
+    std::optional<int> prepare(int *, int *, const egl::surface_descriptor_t &sd) {
+      ++attempts;
+      const bool direct = sd.modifier == tiled ? egl_tiled && !fail_tiled : egl_linear;
+      return direct || (sd.modifier == DRM_FORMAT_MOD_LINEAR && !cpu_fails) ? std::optional(1) : std::nullopt;
+    }
+  } rgb_import;
+  int rgb = 0, img = 0;
+  unsigned sequence = 0;
+  struct { bool repeats_previous = false; } converted_frame;
+  struct : retry_signal_t {
+    egl::surface_descriptor_t sd;
+    unsigned sequence = 0;
+  } descriptor;
+  @EGL_CONVERT@
+
+  int convert(const dmabuf_t::frame_data_t &frame) {
+    ++descriptor.sequence;
+    descriptor.sd = frame.sd;
+    descriptor.wayland_linear_retry = frame.linear_retry;
+    return convert_frame();
+  }
+};
+
+void test_shared_conversion(dmabuf_t &capture, zwlr_screencopy_frame_v1 &first, std::string_view scenario) {
+  const bool runtime = scenario.starts_with("shared-runtime-");
+  const bool failed = scenario == "shared-runtime-fail";
+  const bool shared_linear = scenario == "shared-linear";
+  capture.egl_consumer = platf::mem_type_e::vaapi;
+  if (runtime) {
+    legacy.modifier = DRM_FORMAT_MOD_LINEAR;
+    importable_modifier = tiled;
+  } else {
+    imports_both = true;
+    egl_linear = shared_linear;
+    cpu_fails = scenario != "shared-tile-mappable";
+  }
+  start(capture, first);
+  assert(submitted.modifier == (shared_linear ? DRM_FORMAT_MOD_LINEAR : tiled));
+  deliver_created(params[0]);
+  capture.ready(&first, 0, 0, 0);
+  encode_fixture_t pyro;
+  egl_converter_t egl;
+  egl.rgb_import.fail_tiled = failed;
+  assert(pyro.encode(*capture.current_frame) == 0 && pyro.encoder.snapshots == 0);
+  assert(egl.convert(*capture.current_frame) == 0 && egl.converted_frame.repeats_previous == failed);
+  if (!failed) {
+    assert(submissions == 1 && !egl.converted_frame.repeats_previous);
+    return;
+  }
+
+  // A queued frame with the same retry signal must skip conversion too.
+  assert(egl.convert(*capture.current_frame) == 0 && egl.converted_frame.repeats_previous);
+  assert(egl.rgb_import.attempts == 1 && pyro.encode(*capture.current_frame) == 1);
+  zwlr_screencopy_frame_v1 retry {&capture};
+  start(capture, retry);
+  assert(submitted.fd == legacy.fd && submitted.modifier == DRM_FORMAT_MOD_LINEAR && submissions == 2);
+  deliver_created(params[1]);
+  capture.ready(&retry, 0, 0, 0);
+  assert(egl.convert(*capture.current_frame) == 0 && !egl.converted_frame.repeats_previous);
+  assert(pyro.encode(*capture.current_frame) == 0 && cpu_uploads == 1);
 }
 
 void test_rejected_modifier(dmabuf_t &capture, zwlr_screencopy_frame_v1 &frame, std::string_view scenario) {
@@ -650,9 +797,22 @@ int main(int argc, const char **argv) {
   const bool allow_linear = test_rejection || scenario == "implicit-unfilterable-linear" ||
                             scenario == "implicit-linear-allocation-fails" || scenario == "implicit-linear-not-importable" ||
                             (!scenario.starts_with("implicit-") && scenario != "tiled-offset-no-linear" &&
-                             scenario != "unadvertised" && !timeout);
+                             scenario != "unadvertised" && !timeout && (!scenario.starts_with("gbm-") ||
+                             scenario == "gbm-linear-ok" || scenario == "gbm-linear-mmap-fails"));
   announce_modifier(capture.capture, allow_linear ? ab24 : other_fourcc, DRM_FORMAT_MOD_LINEAR);
   announce_modifier(capture.capture, scenario == "CompositorLinearOnly" ? other_fourcc : ab24, tiled);
+  if (scenario.starts_with("first-")) {
+    test_first_failure(capture, frame, scenario);
+    return 0;
+  }
+  if (scenario.starts_with("gbm-")) {
+    test_gbm_recovery(capture, frame, scenario);
+    return 0;
+  }
+  if (scenario.starts_with("shared-")) {
+    test_shared_conversion(capture, frame, scenario);
+    return 0;
+  }
   if (scenario.starts_with("transient-")) {
     test_transient(capture, frame, scenario);
     return 0;
@@ -814,16 +974,30 @@ class WlgrabDmabufTest(unittest.TestCase):
         encoder = (source_root / "src/platform/linux/pyrowave_encode.cpp").read_text()
         encode_failure = method(encoder, "if (!core->encode(")
         skip_queued = "if (img->wayland_linear_retry && img->wayland_linear_retry->load())"
+        if "if (img->wayland_layout_retry_pending())" in encoder:
+            skip_queued = "if (img->wayland_layout_retry_pending())"
         skip_queued_frame = method(encoder, skip_queued) if skip_queued in encoder else ""
+        descriptor = (source_root / "src/platform/linux/graphics.h").read_text()
+        retry_methods = "\n".join(
+            method(descriptor, signature).replace("wayland_layout_retry &&", "wayland_linear_retry &&")
+            .replace("wayland_layout_retry->", "wayland_linear_retry->").replace("!wayland_layout_retry)", "!wayland_linear_retry)")
+            for signature in ("bool wayland_layout_retry_pending(", "bool request_wayland_layout_retry(")
+            if signature in descriptor
+        )
+        vaapi = (source_root / "src/platform/linux/vaapi.cpp").read_text().split("class va_vram_t:", 1)[1]
+        convert = method(vaapi, "int convert(")
+        start = convert.index("converted_frame = {}") if "converted_frame = {}" in convert else convert.index("if (descriptor.sequence == 0)")
+        egl_convert = "int convert_frame() {" + convert[start:convert.index("sws.load_vram(")] + "return 0; }"
         tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(tmp.cleanup)
         fixture = Path(tmp.name) / "fixture.cpp"
         cls.binary = Path(tmp.name) / "fixture"
         keep_const = "const" if "bool dmabuf_t::keep_default_bo(gbm_bo *bo) const" in source else ""
-        fixture.write_text(PROGRAM.replace("@METHODS@", "\n".join(methods)).replace("@CREATE@", create)
+        fixture.write_text(PROGRAM.replace("@METHODS@", "\n".join(methods).replace("->layout_retry", "->linear_retry").replace("    layout_retry.reset();", "    linear_retry.reset();")).replace("@CREATE@", create)
                            .replace("@KEEP_CONST@", keep_const)
                            .replace("@SAMPLING_HELPER@", sampling_helper).replace("@PROBE_FILTER@", probe_filter)
-                           .replace("@ENCODE_FAILURE@", encode_failure).replace("@SKIP_QUEUED_FRAME@", skip_queued_frame))
+                           .replace("@ENCODE_FAILURE@", encode_failure).replace("@SKIP_QUEUED_FRAME@", skip_queued_frame)
+                           .replace("@RETRY_METHODS@", retry_methods).replace("@EGL_CONVERT@", egl_convert))
         subprocess.run([
             os.environ.get("WLGRAB_TEST_CXX", "c++"), "-std=c++23", "-DSUNSHINE_ENABLE_PYROWAVE", "-I", root,
             fixture, "-o", cls.binary,
@@ -953,3 +1127,42 @@ class WlgrabDmabufTest(unittest.TestCase):
 
     def test_mixed_egl_empty_modifier_list(self):
         self.exercise("mixed-no-modifiers")
+
+    def test_first_params(self):
+        self.exercise("first-params")
+
+    def test_first_copy(self):
+        self.exercise("first-copy")
+
+    def test_first_persistent(self):
+        self.exercise("first-persistent")
+
+    def test_tile_no_linear(self):
+        self.exercise("gbm-tile-only")
+
+    def test_linear_mmap_fails(self):
+        self.exercise("gbm-linear-mmap-fails")
+
+    def test_default_is_unusable(self):
+        self.exercise("gbm-default-fails")
+
+    def test_direct_tile(self):
+        self.exercise("gbm-direct-tile")
+
+    def test_linear_upload_ok(self):
+        self.exercise("gbm-linear-ok")
+
+    def test_shared_tile(self):
+        self.exercise("shared-tile")
+
+    def test_shared_tile_mappable(self):
+        self.exercise("shared-tile-mappable")
+
+    def test_shared_linear(self):
+        self.exercise("shared-linear")
+
+    def test_mixed_runtime_fail(self):
+        self.exercise("shared-runtime-fail")
+
+    def test_mixed_tile_ok(self):
+        self.exercise("shared-runtime-ok")

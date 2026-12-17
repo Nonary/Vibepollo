@@ -325,13 +325,25 @@ namespace egl {
 
     void reset() {
       reset_surface(sd);
-      wayland_linear_retry.reset();
+      wayland_layout_retry.reset();
     }
 
     surface_descriptor_t sd;
     std::string capture_render_device;
-    // wlgrab sets this for tiled frames when capture can retry in linear.
-    std::shared_ptr<std::atomic_bool> wayland_linear_retry;
+    // Shared by queued wlgrab frames that can request another capture layout.
+    std::shared_ptr<std::atomic_bool> wayland_layout_retry;
+
+    bool wayland_layout_retry_pending() const {
+      return wayland_layout_retry && wayland_layout_retry->load();
+    }
+
+    bool request_wayland_layout_retry() const {
+      if (!wayland_layout_retry) {
+        return false;
+      }
+      wayland_layout_retry->store(true);
+      return true;
+    }
     int capture_offset_x = 0;
     int capture_offset_y = 0;
 

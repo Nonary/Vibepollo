@@ -69,9 +69,8 @@ namespace video {
 
   // The shared capture must be restarted when a consumer joins that needs
   // something the running capture was not set up for: a different pace, or
-  // stable images for PyroWave. A PyroWave consumer leaving needs no restart;
-  // the copy path it forced stays correct for the consumers that remain, and
-  // the next restart goes back to whatever the remaining demand allows.
+  // stable images for PyroWave. Backends that negotiate a shared layout
+  // also restart when an EGL consumer requires a different layout.
   template<class Config>
   bool same_capture_demand(const Config &running, const Config &demand, const capture_pacing_context_t &context = {}) {
     if constexpr (requires { demand.shared_capture_pyrowave; }) {
@@ -80,7 +79,7 @@ namespace video {
       }
     }
     if constexpr (requires { demand.shared_capture_pyrowave; demand.shared_capture_other_codec; }) {
-      if (context.track_codec_mix && demand.shared_capture_pyrowave &&
+      if (context.track_codec_mix && (running.shared_capture_pyrowave || demand.shared_capture_pyrowave) &&
           demand.shared_capture_other_codec != running.shared_capture_other_codec) {
         return false;
       }

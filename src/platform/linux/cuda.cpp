@@ -501,13 +501,20 @@ namespace cuda {
 
       auto &descriptor = (egl::img_descriptor_t &) img;
 
+      converted_frame = {};
+      if (descriptor.wayland_layout_retry_pending()) {
+        converted_frame.repeats_previous = true;
+        return 0;
+      }
+
       if (descriptor.sequence == 0) {
         // For dummy images, use a blank RGB texture instead of importing a DMA-BUF
         rgb = egl::create_blank(img);
       } else if (descriptor.sequence > sequence) {
         auto rgb_opt = rgb_import.prepare(display.get(), gbm.get(), descriptor.sd);
         if (!rgb_opt) {
-          return -1;
+          converted_frame.repeats_previous = descriptor.request_wayland_layout_retry();
+          return converted_frame.repeats_previous ? 0 : -1;
         }
 
         rgb = std::move(*rgb_opt);
@@ -817,12 +824,19 @@ namespace cuda {
       }
 
       auto &descriptor = static_cast<egl::img_descriptor_t &>(img);
+      converted_frame = {};
+      if (descriptor.wayland_layout_retry_pending()) {
+        converted_frame.repeats_previous = true;
+        return 0;
+      }
+
       if (descriptor.sequence == 0) {
         rgb = egl::create_blank(img);
       } else if (descriptor.sequence > sequence) {
         auto imported = rgb_import.prepare(display.get(), gbm.get(), descriptor.sd);
         if (!imported) {
-          return -1;
+          converted_frame.repeats_previous = descriptor.request_wayland_layout_retry();
+          return converted_frame.repeats_previous ? 0 : -1;
         }
         rgb = std::move(*imported);
         sequence = descriptor.sequence;

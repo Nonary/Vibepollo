@@ -38,7 +38,7 @@ namespace wl {
     void destroy();
 
     egl::surface_descriptor_t sd;
-    std::shared_ptr<std::atomic_bool> linear_retry;
+    std::shared_ptr<std::atomic_bool> layout_retry;
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
   };
 
@@ -99,11 +99,16 @@ namespace wl {
 
     const interface_t *capture_interface {nullptr};
     bool using_explicit_bo = false;
+    bool using_compatible_default = false;
     enum class modifier_state_e { ready, retrying, rejected };
     std::map<std::pair<std::uint32_t, std::uint64_t>, modifier_state_e> modifier_states;
     std::optional<platf::mem_type_e> egl_consumer;
     std::map<std::uint32_t, std::optional<std::vector<std::uint64_t>>> egl_modifiers;
-    std::map<std::uint32_t, std::shared_ptr<std::atomic_bool>> linear_retries;
+    struct layout_retries_t {
+      std::shared_ptr<std::atomic_bool> linear;
+      std::shared_ptr<std::atomic_bool> gbm_default;
+    };
+    std::map<std::uint32_t, layout_retries_t> layout_retries;
 
     struct {
       bool supported {false};

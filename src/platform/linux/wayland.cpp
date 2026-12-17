@@ -471,8 +471,7 @@ namespace wl {
   }
 
   std::optional<bool> dmabuf_t::egl_modifier_support(std::uint64_t modifier) {
-    // EGL consumers can also upload an explicitly linear frame.
-    if (!egl_consumer || modifier == DRM_FORMAT_MOD_LINEAR) {
+    if (!egl_consumer) {
       return true;
     }
     auto [entry, inserted] = egl_modifiers.try_emplace(dmabuf_info.format);
@@ -500,7 +499,9 @@ namespace wl {
 
   void dmabuf_t::reject_current_modifier() {
     const auto key = std::pair {dmabuf_info.format, get_next_frame()->sd.modifier};
-    auto [state, first_failure] = modifier_states.try_emplace(key, modifier_state_e::rejected);
+    auto [state, first_failure] = modifier_states.try_emplace(
+      key, using_compatible_default ? modifier_state_e::retrying : modifier_state_e::rejected
+    );
     if (!first_failure) {
       // Screencopy can fail transiently. Give a previously working layout one retry.
       state->second = state->second == modifier_state_e::ready ? modifier_state_e::retrying : modifier_state_e::rejected;
@@ -522,12 +523,15 @@ namespace wl {
     const auto advertised = capture_interface->advertised_dmabuf_modifiers();
     const bool linear_allowed = capture_interface->supports_dmabuf_modifier(dmabuf_info.format, linear) && !modifier_rejected(linear);
     const bool default_linear = fd >= 0 && gbm_bo_get_modifier(current_bo) == linear && gbm_bo_get_plane_count(current_bo) == 1;
-    const auto retry = linear_retries.find(dmabuf_info.format);
-    const bool recover_linear = linear_allowed && retry != linear_retries.end() && retry->second->load();
-    const bool compatible_default = fd >= 0 && !advertised.empty() &&
+    const auto retry = layout_retries.find(dmabuf_info.format);
+    const bool recover_linear = retry != layout_retries.end() && retry->second.linear && retry->second.linear->load();
+    const bool recover_default = retry != layout_retries.end() && retry->second.gbm_default && retry->second.gbm_default->load();
+    const bool has_default = fd >= 0;
+    const bool compatible_default = has_default && !recover_default && !advertised.empty() &&
                                     !modifier_rejected(gbm_bo_get_modifier(current_bo)) && keep_default_bo(current_bo);
-    using_explicit_bo = recover_linear ? default_linear : compatible_default;
-    if (!advertised.empty() && !using_explicit_bo) {
+    bool allocated_explicit = false;
+    using_explicit_bo = !recover_default && (recover_linear ? (linear_allowed && default_linear) : compatible_default);
+    if (!recover_default && !advertised.empty() && !using_explicit_bo) {
       auto try_modifier = [&](std::uint64_t modifier) {
         std::unique_ptr<gbm_bo, decltype(&gbm_bo_destroy)> candidate {
           gbm_bo_create_with_modifiers2(gbm_device, dmabuf_info.width, dmabuf_info.height, dmabuf_info.format, &modifier, 1, GBM_BO_USE_RENDERING),
@@ -546,13 +550,14 @@ namespace wl {
         cleanup_gbm();
         current_bo = candidate.release();
         fd = candidate_fd;
+        allocated_explicit = true;
         return true;
       };
 
-      const bool try_linear_first = linear_allowed && (recover_linear || probed_modifier_support(linear).value_or(false));
+      const bool try_linear_first = linear_allowed && (recover_linear ||
+        (probed_modifier_support(linear).value_or(false) && egl_modifier_support(linear).value_or(false)));
       using_explicit_bo = try_linear_first && try_modifier(linear);
-      // If recapturing linear fails to allocate, a compatible default can
-      // still be used. This frame cannot request the same recovery again.
+      // A failed linear allocation leaves the plain GBM buffer available.
       using_explicit_bo = using_explicit_bo || compatible_default;
       if (!using_explicit_bo && !recover_linear) {
         for (const auto &[format, modifier] : advertised) {
@@ -570,6 +575,7 @@ namespace wl {
         using_explicit_bo = default_linear || (!try_linear_first && try_modifier(linear));
       }
     }
+    using_compatible_default = using_explicit_bo && !allocated_explicit && compatible_default;
     if (fd < 0) {
       BOOST_LOG(error) << "Failed to allocate or export GBM buffer"sv;
       cancel_frame();
@@ -587,13 +593,16 @@ namespace wl {
     next_frame->sd.pitches[0] = stride;
     next_frame->sd.offsets[0] = offset;
     next_frame->sd.modifier = modifier;
-    next_frame->linear_retry.reset();
-    if (using_explicit_bo && modifier != linear && linear_allowed && !recover_linear) {
-      auto &retry_state = linear_retries[dmabuf_info.format];
+    next_frame->layout_retry.reset();
+    const bool can_retry_linear = using_explicit_bo && modifier != linear && linear_allowed && !recover_linear;
+    // Queue at most two layout changes: linear if available, then plain GBM.
+    if (can_retry_linear || (allocated_explicit && has_default)) {
+      auto &retries = layout_retries[dmabuf_info.format];
+      auto &retry_state = can_retry_linear ? retries.linear : retries.gbm_default;
       if (!retry_state) {
         retry_state = std::make_shared<std::atomic_bool>(false);
       }
-      next_frame->linear_retry = retry_state;
+      next_frame->layout_retry = retry_state;
     }
 
     // Create linux-dmabuf buffer
@@ -730,7 +739,7 @@ namespace wl {
   ) {};
 
   void frame_t::destroy() {
-    linear_retry.reset();
+    layout_retry.reset();
     for (auto x = 0; x < 4; ++x) {
       if (sd.fds[x] >= 0) {
         close(sd.fds[x]);

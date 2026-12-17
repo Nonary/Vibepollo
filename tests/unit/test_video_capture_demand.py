@@ -334,8 +334,18 @@ int main() {
           "last EGL departure restores standalone demand");
     check(platf::peak_active == 1, "codec transitions do not overlap capture producers");
   }
+  {
+    run_t run(false);
+    auto pyro = run.add(60, 0, pyrowave::protocol::BITSTREAM_FORMAT); run.start();
+    auto egl = run.add(60);
+    pyro->stop(); run.tick();
+    check(platf::generations == 2 && !run.producer_config.shared_capture_pyrowave &&
+          run.producer_config.shared_capture_other_codec, "same-rate EGL replacement retires the standalone PyroWave producer");
+    run.tick();
+    check(platf::generations == 2 && platf::peak_active == 1, "EGL replacement keeps one producer");
+  }
   check(platf::active == 0, "final producer released");
-  if (!failures) std::cout << "PASS: 27 source-derived scenarios; codec demand, pending admission, Windows pacing and single producer checked\n";
+  if (!failures) std::cout << "PASS: 28 source-derived scenarios; codec demand, pending admission, Windows pacing and single producer checked\n";
   return failures ? 1 : 0;
 }
 '''
