@@ -83,7 +83,7 @@ using GUID = std::array<std::uint8_t, 16>;
 struct Uuid { std::uint8_t b8[16] {}; };
 namespace fake {
   int dispatches = 0, removals = 0, platform_starts = 0, platform_stops = 0;
-  int config_applies = 0, pending_clears = 0, idle_notifications = 0;
+  int config_applies = 0, pending_clears = 0, idle_notifications = 0, owner_refreshes = 0;
   bool dispatch_ok = true, rtsp_pending = false, webrtc_active = false, webrtc_capture = false;
   unsigned rtsp_sessions = 0, webrtc_teardown = 0;
 }
@@ -134,6 +134,7 @@ namespace display_helper_integration {
   void cancel_final_restore_display_removal() { ++cleanup_cancellations; }
   void clear_pending_apply() { ++fake::pending_clears; }
   void notify_stream_owner_idle() { ++fake::idle_notifications; }
+  void refresh_watchdog_owner() { ++fake::owner_refreshes; }
   bool revert(bool, bool = false, bool = false, void * = nullptr,
               RevertOwnershipPolicy policy = RevertOwnershipPolicy::AllOwnersMustRelease,
               FinalRestoreDisplayPolicy retention = FinalRestoreDisplayPolicy::Retain) {
@@ -186,7 +187,7 @@ namespace nvhttp {
 }
 void reset() {
   fake::dispatches = fake::removals = fake::platform_starts = fake::platform_stops = 0;
-  fake::config_applies = fake::pending_clears = fake::idle_notifications = 0;
+  fake::config_applies = fake::pending_clears = fake::idle_notifications = fake::owner_refreshes = 0;
   fake::dispatch_ok = true; fake::rtsp_pending = fake::webrtc_active = fake::webrtc_capture = false;
   fake::rtsp_sessions = fake::webrtc_teardown = 0;
   remote_display_topology::topology = {};
@@ -235,7 +236,8 @@ int main() {
   assert(remote_display_topology::topology.identities == 1 && shared_runtime_cleanup_armed);
   assert(!finalize_shared_runtime_if_idle("retry", {}));
   assert(fake::dispatches == 1);
-  start_shared_platform_if_needed(); // Resume re-arms only the next idle boundary.
+  start_shared_platform_if_needed();
+  assert(fake::owner_refreshes == 1 && fake::platform_starts == 0);
   assert(!finalize_shared_runtime_if_idle("pause-again", {}));
   assert(fake::dispatches == 2);
   reset(); fake::dispatch_ok = false;

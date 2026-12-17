@@ -2269,6 +2269,7 @@ namespace {
 
   // Reserve an order before reading stream ownership or waiting on the pipe.
   static std::atomic<std::uint64_t> stream_owner_sample {0};
+  static std::atomic_bool watchdog_owner_refresh_requested {false};
 
   static void watchdog_proc(std::stop_token st) {
     using namespace std::chrono_literals;
@@ -2278,6 +2279,9 @@ namespace {
 
     auto sleep_interruptible = [&st](std::chrono::milliseconds interval) {
       for (auto slept = 0ms; slept < interval && !st.stop_requested(); slept += 100ms) {
+        if (watchdog_owner_refresh_requested.exchange(false, std::memory_order_acq_rel)) {
+          break;
+        }
         std::this_thread::sleep_for(100ms);
       }
     };
@@ -3659,6 +3663,10 @@ namespace display_helper_integration {
     }
   }
 
+  void refresh_watchdog_owner() {
+    watchdog_owner_refresh_requested.store(true, std::memory_order_release);
+  }
+
   void start_watchdog() {
     std::uint64_t stop_epoch_at_start = 0;
     {
@@ -3680,6 +3688,7 @@ namespace display_helper_integration {
             g_watchdog_session_generation = active_generation;
             g_watchdog_teardown_completed = false;
           }
+          refresh_watchdog_owner();
           return;
         }
 

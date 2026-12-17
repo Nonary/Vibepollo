@@ -3742,6 +3742,9 @@ namespace stream {
       arm_shared_runtime_cleanup();
       shared_runtime_paused_restore_dispatched = false;
       if (shared_platform_started) {
+#ifdef _WIN32
+        display_helper_integration::refresh_watchdog_owner();
+#endif
         return;
       }
 

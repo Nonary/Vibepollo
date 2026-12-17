@@ -15,6 +15,7 @@ namespace display_helper::v2 {
     VerificationOutcome(bool verified = false) : success(verified) {}
     bool success;
     std::optional<ActiveTopology> topology;
+    std::set<std::string> healthy_returns;
   };
 
   class IAsyncDispatcher {

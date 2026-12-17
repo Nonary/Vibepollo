@@ -13,10 +13,6 @@
 namespace display_helper::v2 {
   namespace {
     constexpr auto kRecoveryFeedbackQuietPeriod = std::chrono::milliseconds(1000);
-    bool stream_owner_active(StreamOwnership owner) {
-      return owner == StreamOwnership::Active || owner == StreamOwnership::ActiveAfterIdle;
-    }
-
     constexpr auto kBaselineTopologyRepairBudget = std::chrono::seconds(15);
     constexpr std::size_t kMaxVirtualIdentityDiscoveriesPerSession = 2;
     constexpr std::size_t kMaxVirtualIdentityRepairsPerSession = 2;
@@ -228,7 +224,11 @@ namespace display_helper::v2 {
     const std::vector<std::string> &exclusions,
     std::set<std::string> &observed_absent_devices,
     std::set<std::string> &observed_disabled_devices,
-    std::set<std::string> *admitted_devices) {
+    std::set<std::string> *admitted_devices,
+    bool *observation_available) {
+    if (observation_available) {
+      *observation_available = false;
+    }
     display_device::EnumeratedDeviceList devices;
     ActiveTopology active_topology;
     try {
@@ -269,6 +269,10 @@ namespace display_helper::v2 {
           return std::nullopt;
         }
       }
+    }
+
+    if (observation_available) {
+      *observation_available = true;
     }
 
     const auto excluded = [&exclusions](const std::string &needle) {
@@ -966,17 +970,27 @@ namespace display_helper::v2 {
     request.physical_return_devices = admitted_physical_returns_;
     request.physical_return_owner = [
       epoch = current_connection_epoch_,
+      idle_generation = physical_return_idle_generation_,
       connection = connection_epoch_provider_,
       owner = stream_owner_provider_
     ] {
-      return (!epoch || !connection || connection() == epoch) && (!owner || stream_owner_active(owner(epoch)));
+      if (epoch && connection && connection() != epoch) {
+        return false;
+      }
+      const auto state = owner ? owner(epoch) : StreamOwnerState {StreamOwnership::Active};
+      return state.ownership == StreamOwnership::Active && state.idle_generation == idle_generation;
     };
     return request;
   }
 
-  bool StateMachine::physical_return_owner_active() const {
+  StreamOwnerState StateMachine::stream_owner_state() const {
+    return stream_owner_provider_ ? stream_owner_provider_(current_connection_epoch_) : StreamOwnerState {StreamOwnership::Active};
+  }
+
+  bool StateMachine::owns_physical_return() const {
+    const auto owner = stream_owner_state();
     return !is_stale_connection(current_connection_epoch_) &&
-           (!stream_owner_provider_ || stream_owner_active(stream_owner_provider_(current_connection_epoch_)));
+           owner.ownership == StreamOwnership::Active && owner.idle_generation == physical_return_idle_generation_;
   }
 
   ApplyRequest StateMachine::transient_disconnect_verification_request() const {
@@ -1073,7 +1087,7 @@ namespace display_helper::v2 {
     connection_epoch_provider_ = std::move(provider);
   }
 
-  void StateMachine::set_stream_owner_provider(std::function<StreamOwnership(std::uint64_t)> provider) {
+  void StateMachine::set_stream_owner_provider(std::function<StreamOwnerState(std::uint64_t)> provider) {
     stream_owner_provider_ = std::move(provider);
   }
 
@@ -1284,6 +1298,9 @@ namespace display_helper::v2 {
     session_was_verified_ = false;
     current_request_ = command.request;
     current_connection_epoch_ = command.connection_epoch;
+    const auto owner = stream_owner_state();
+    awaiting_owner_after_apply_ = owner.ownership == StreamOwnership::Active ?
+                                   std::nullopt : std::optional {owner.idle_generation};
     resolved_target_.reset();
     reset_apply_verification_state();
     baseline_topology_repair_available_ = false;
@@ -2027,7 +2044,7 @@ namespace display_helper::v2 {
       if (!expected_topology_ || state_ != State::Verification) {
         return;
       }
-      if (!physical_return_owner_active() || system_.now() >= baseline_topology_repair_deadline_) {
+      if (!owns_physical_return() || system_.now() >= baseline_topology_repair_deadline_) {
         expected_topology_.reset();
         enter_steady_state();
         return;
@@ -2150,6 +2167,14 @@ namespace display_helper::v2 {
     }
 
     if (baseline_topology_admission_check) {
+      for (const auto &id : completed.healthy_returns) {
+        admitted_physical_returns_.erase(id);
+      }
+      if (admitted_physical_returns_.empty()) {
+        expected_topology_.reset();
+        enter_steady_state();
+        return;
+      }
       BOOST_LOG(warning) << "Display helper: active physical baseline topology is not applied; running the admitted full topology repair once.";
       verification_reapply_available_ = false;
       baseline_topology_repair_in_flight_ = true;
@@ -2456,30 +2481,45 @@ namespace display_helper::v2 {
       return false;
     }
 
-    const auto owner = stream_owner_provider_ ?
-                         stream_owner_provider_(current_connection_epoch_) : StreamOwnership::Active;
+    const auto owner_at_read = stream_owner_state();
+    if (owner_at_read.ownership == StreamOwnership::Active ||
+        awaiting_owner_after_apply_ != owner_at_read.idle_generation) {
+      awaiting_owner_after_apply_.reset();
+    }
+
+    bool observation_available = false;
     admitted_physical_returns_.clear();
     auto candidate = snapshots_.topology_with_returned_baseline_devices(
       current_request_.configuration->m_device_id,
       exclusions_vector(),
       observed_absent_baseline_devices_,
       observed_disabled_baseline_devices_,
-      &admitted_physical_returns_);
-    if (!candidate || owner == StreamOwnership::Inactive) {
+      &admitted_physical_returns_,
+      &observation_available);
+    const auto owner = stream_owner_state();
+    if (is_stale_connection(current_connection_epoch_) || owner.idle_generation != owner_at_read.idle_generation ||
+        (pending_physical_return_ && system_.now() >= pending_physical_return_->expires)) {
       pending_physical_return_.reset();
       return false;
     }
-    if (owner == StreamOwnership::Unknown) {
-      if (!pending_physical_return_) {
+    if (!observation_available) {
+      return false;
+    }
+    if (!candidate) {
+      pending_physical_return_.reset();
+      return false;
+    }
+    if (owner_at_read.ownership != StreamOwnership::Active || owner.ownership != StreamOwnership::Active) {
+      if (awaiting_owner_after_apply_ == owner.idle_generation && !pending_physical_return_) {
         pending_physical_return_ = PendingPhysicalReturn {
-          system_.current_generation(), current_connection_epoch_, system_.now() + kBaselineTopologyRepairBudget};
+          system_.current_generation(), current_connection_epoch_, owner.idle_generation,
+          system_.now() + kBaselineTopologyRepairBudget};
       }
       return false;
     }
     pending_physical_return_.reset();
-    if (!physical_return_owner_active()) {
-      return false;
-    }
+    awaiting_owner_after_apply_.reset();
+    physical_return_idle_generation_ = owner.idle_generation;
 
     BOOST_LOG(info) << "Display helper: admitting one bounded repair for a returned physical output.";
     baseline_topology_repair_available_ = false;
@@ -2798,13 +2838,12 @@ namespace display_helper::v2 {
   void StateMachine::handle_tick() {
     if (pending_physical_return_) {
       const auto &pending = *pending_physical_return_;
-      const auto owner = stream_owner_provider_ ? stream_owner_provider_(pending.epoch) : StreamOwnership::Active;
+      const auto owner = stream_owner_state();
       if (state_ != State::VirtualDisplayMonitoring || is_stale(pending.generation) ||
           is_stale_connection(pending.epoch) || pending.epoch != current_connection_epoch_ ||
-          system_.now() >= pending.expires ||
-          owner == StreamOwnership::Inactive || owner == StreamOwnership::ActiveAfterIdle) {
+          system_.now() >= pending.expires || owner.idle_generation != pending.idle_generation) {
         pending_physical_return_.reset();
-      } else if (owner == StreamOwnership::Active) {
+      } else if (owner.ownership == StreamOwnership::Active) {
         // Re-observe the desktop instead of replaying a topology captured before ownership.
         (void) observe_physical_return();
       }

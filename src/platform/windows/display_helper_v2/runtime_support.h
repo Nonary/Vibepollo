@@ -395,20 +395,24 @@ namespace display_helper::v2 {
     std::size_t backoff_index_ = 0;
   };
 
-  enum class StreamOwnership { Unknown, Inactive, Active, ActiveAfterIdle };
+  enum class StreamOwnership { Unknown, Inactive, Active };
+
+  struct StreamOwnerState {
+    StreamOwnership ownership = StreamOwnership::Unknown;
+    std::uint64_t idle_generation = 0;
+  };
 
   class StreamOwner {
   public:
-    // Only the connection's pipe reader records pings. The FSM and workers
-    // read the most recent accepted owner state together with its epoch.
     void observe_ping(std::uint64_t epoch, std::span<const std::uint8_t> payload) {
+      std::lock_guard lock(mutex_);
       if ((payload.size() != 1 && payload.size() != 9) || payload.front() > 1 || epoch < last_epoch_) {
         return;
       }
       if (epoch != last_epoch_) {
         last_epoch_ = epoch;
         last_sample_ = 0;
-        observed_idle_ = false;
+        state_ = {};
       }
       if (payload.size() == 9) {
         std::uint64_t sample = 0;
@@ -422,25 +426,23 @@ namespace display_helper::v2 {
       } else if (last_sample_ != 0) {
         return;
       }
-      observed_idle_ = observed_idle_ || payload.front() == 0;
-      const auto status = payload.front() == 0 ? StreamOwnership::Inactive :
-                          observed_idle_ ? StreamOwnership::ActiveAfterIdle : StreamOwnership::Active;
-      owner_.store((epoch << 2) | static_cast<std::uint64_t>(status), std::memory_order_release);
+      const auto ownership = payload.front() == 0 ? StreamOwnership::Inactive : StreamOwnership::Active;
+      if (ownership == StreamOwnership::Inactive && state_.ownership != StreamOwnership::Inactive) {
+        ++state_.idle_generation;
+      }
+      state_.ownership = ownership;
     }
 
-    StreamOwnership state(std::uint64_t epoch) const {
-      const auto owner = owner_.load(std::memory_order_acquire);
-      if (epoch == 0 || (owner >> 2) != epoch) {
-        return StreamOwnership::Unknown;
-      }
-      return static_cast<StreamOwnership>(owner & 3);
+    StreamOwnerState state(std::uint64_t epoch) const {
+      std::lock_guard lock(mutex_);
+      return epoch != 0 && epoch == last_epoch_ ? state_ : StreamOwnerState {};
     }
 
   private:
-    std::atomic<std::uint64_t> owner_ {0};
+    mutable std::mutex mutex_;
+    StreamOwnerState state_;
     std::uint64_t last_epoch_ = 0;
     std::uint64_t last_sample_ = 0;
-    bool observed_idle_ = false;
   };
 
   class HeartbeatMonitor {

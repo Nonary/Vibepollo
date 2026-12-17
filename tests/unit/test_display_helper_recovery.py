@@ -49,6 +49,11 @@ def function(source, signature):
 
 
 integration_source = integration_path.read_text()
+watchdog = function(integration_source, "static void watchdog_proc(std::stop_token st)")
+watchdog_wait = function(watchdog, "auto sleep_interruptible = [&st]").replace("std::this_thread::sleep_for", "record_sleep")
+start_watchdog = function(integration_source, "void start_watchdog()")
+reuse_watchdog = function(start_watchdog, "if (g_watchdog_state == watchdog_state_e::running)")
+refresh_watchdog = function(integration_source, "void refresh_watchdog_owner()") if "void refresh_watchdog_owner()" in integration_source else ''
 integration = function(integration_source, "bool revert(const bool prefer_golden_if_current_missing, const bool override_managed_ownership")
 legacy = function(legacy_path.read_text(), "void attempt_revert_after_disconnect(ServiceState &state, std::atomic<bool> &running, uint64_t connection_epoch)")
 legacy_source = legacy_path.read_text()
@@ -665,6 +670,31 @@ static void test_ping_wire_format_keeps_plain_probes_unowned() {
   assert(last_payload.size() == 1 && last_payload[0] == 1);
 }
 
+namespace watchdog_resume {
+  using namespace std::chrono_literals;
+  enum class watchdog_state_e { running };
+  watchdog_state_e g_watchdog_state = watchdog_state_e::running;
+  std::optional<std::uint64_t> g_watchdog_session_generation = 1;
+  bool g_watchdog_teardown_completed = true;
+  std::atomic_bool watchdog_owner_refresh_requested {false};
+  int sleep_slices = 0;
+  std::optional<std::uint64_t> active_session_generation() { return 2; }
+  void record_sleep(std::chrono::milliseconds) { ++sleep_slices; }
+''' + refresh_watchdog + r'''
+  void resume() {
+''' + reuse_watchdog + r'''
+  }
+  void test_resume_interrupts_paused_wait() {
+    std::stop_token st;
+''' + watchdog_wait + r''';
+    resume();
+    sleep_interruptible(20s);
+    assert(sleep_slices == 0);
+    sleep_interruptible(100ms);
+    assert(sleep_slices == 1);
+  }
+}
+
 static void test_ping_does_not_clear_an_explicit_restore_request() {
   ServiceState state;
   state.heartbeat_monitor_active.store(true);
@@ -700,6 +730,7 @@ int main() {
   test_repeated_disconnect_preserves_original_settlement_deadline();
   test_ping_does_not_clear_an_explicit_restore_request();
   test_ping_wire_format_keeps_plain_probes_unowned();
+  watchdog_resume::test_resume_interrupts_paused_wait();
 #if HAS_ORDERED_OWNER_PING
   test_owner_ping_preserves_order_on_both_send_paths();
 #endif

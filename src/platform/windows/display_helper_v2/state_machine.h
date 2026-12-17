@@ -150,6 +150,7 @@ namespace display_helper::v2 {
           completed.purpose = purpose;
           completed.generation = generation;
           completed.verified_topology = std::move(outcome.topology);
+          completed.healthy_returns = std::move(outcome.healthy_returns);
           enqueue(std::move(completed));
       };
       if (delay > std::chrono::milliseconds::zero()) {
@@ -291,7 +292,8 @@ namespace display_helper::v2 {
       const std::vector<std::string> &exclusions,
       std::set<std::string> &observed_absent_devices,
       std::set<std::string> &observed_disabled_devices,
-      std::set<std::string> *admitted_devices = nullptr);
+      std::set<std::string> *admitted_devices = nullptr,
+      bool *observation_available = nullptr);
 
     /// Read-only presence of physical members in the first retained restore
     /// baseline. Connected inactive members count: restore owns their saved
@@ -356,7 +358,7 @@ namespace display_helper::v2 {
     /// Commands tagged by an older connection are discarded before they can
     /// mutate the long-lived helper state.
     void set_connection_epoch_provider(std::function<std::uint64_t()> provider);
-    void set_stream_owner_provider(std::function<StreamOwnership(std::uint64_t)> provider);
+    void set_stream_owner_provider(std::function<StreamOwnerState(std::uint64_t)> provider);
     void set_snapshot_blacklist(std::set<std::string> blacklist);
 
     void handle_message(const Message &message);
@@ -405,7 +407,8 @@ namespace display_helper::v2 {
     void retarget_virtual_display_device_id_if_needed(const std::string &resolved_device_id);
     ApplyRequest verification_request() const;
     ApplyRequest physical_return_request() const;
-    bool physical_return_owner_active() const;
+    StreamOwnerState stream_owner_state() const;
+    bool owns_physical_return() const;
     bool observe_physical_return();
 
     void handle_apply_command(const ApplyCommand &command);
@@ -543,9 +546,12 @@ namespace display_helper::v2 {
     struct PendingPhysicalReturn {
       std::uint64_t generation;
       std::uint64_t epoch;
+      std::uint64_t idle_generation;
       std::chrono::steady_clock::time_point expires;
     };
     std::optional<PendingPhysicalReturn> pending_physical_return_;
+    std::optional<std::uint64_t> awaiting_owner_after_apply_;
+    std::uint64_t physical_return_idle_generation_ = 0;
     std::chrono::steady_clock::time_point baseline_topology_repair_deadline_ {};
     std::optional<Snapshot> recovery_snapshot_;
     std::optional<std::chrono::steady_clock::time_point> recovery_event_feedback_quiet_until_;
@@ -599,6 +605,6 @@ namespace display_helper::v2 {
     std::optional<std::tuple<std::uint64_t, RecoveryStatus, std::uint64_t, std::uint64_t>> last_recovery_notification_;
     std::function<void(int)> exit_callback_;
     std::function<std::uint64_t()> connection_epoch_provider_;
-    std::function<StreamOwnership(std::uint64_t)> stream_owner_provider_;
+    std::function<StreamOwnerState(std::uint64_t)> stream_owner_provider_;
   };
 }  // namespace display_helper::v2

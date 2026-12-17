@@ -181,7 +181,7 @@ namespace display_helper::v2 {
       completion = std::move(completion)
     ]() mutable {
       VerificationOutcome outcome;
-      outcome.success = verification_operation_.run(request, expected_topology, resolved_target, token, &outcome.topology);
+      outcome.success = verification_operation_.run(request, expected_topology, resolved_target, token, &outcome.topology, &outcome.healthy_returns);
       completion(std::move(outcome));
     });
   }
@@ -224,7 +224,7 @@ namespace display_helper::v2 {
         completion = std::move(completion)
       ]() mutable {
         VerificationOutcome outcome;
-        outcome.success = verification_operation_.run(request, expected_topology, resolved_target, token, &outcome.topology);
+        outcome.success = verification_operation_.run(request, expected_topology, resolved_target, token, &outcome.topology, &outcome.healthy_returns);
         completion(std::move(outcome));
       });
     });

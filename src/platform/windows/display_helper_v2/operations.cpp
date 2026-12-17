@@ -23,10 +23,24 @@ namespace display_helper::v2 {
       return request.physical_return_owner && !request.physical_return_owner();
     }
 
-    bool contains_topology_devices(const ActiveTopology &live, const ActiveTopology &required) {
-      return std::ranges::all_of(required, [&](const auto &group) {
-        return std::ranges::all_of(group, [&](const auto &id) { return topology::contains_device(live, id); });
-      });
+    bool preserves_topology_groups(const ActiveTopology &live, const ActiveTopology &required) {
+      const auto contains = [](const auto &group, const std::string &id) {
+        return std::ranges::any_of(group, [&](const auto &member) { return boost::iequals(member, id); });
+      };
+      std::set<std::size_t> matched_groups;
+      for (const auto &group : required) {
+        if (group.empty()) {
+          return false;
+        }
+        const auto match = std::ranges::find_if(live, [&](const auto &live_group) {
+          return contains(live_group, group.front());
+        });
+        if (match == live.end() || !matched_groups.insert(static_cast<std::size_t>(match - live.begin())).second ||
+            !std::ranges::all_of(group, [&](const auto &id) { return contains(*match, id); })) {
+          return false;
+        }
+      }
+      return true;
     }
 
     bool can_restore_missing_active_device(
@@ -797,7 +811,8 @@ namespace display_helper::v2 {
     const std::optional<ActiveTopology> &expected_topology,
     const std::optional<ResolvedConfigurationTarget> &resolved_target,
     const CancellationToken &token,
-    std::optional<ActiveTopology> *verified_topology) {
+    std::optional<ActiveTopology> *verified_topology,
+    std::set<std::string> *healthy_returns) {
     const auto cancelled = [&] {
       return token.is_cancelled() || clock_.now() >= request.deadline || physical_return_cancelled(request);
     };
@@ -831,11 +846,27 @@ namespace display_helper::v2 {
       if (physical_return) {
         const auto available = display_.try_enumerate(display_device::DeviceEnumerationDetail::Minimal);
         auto live = display_.capture_topology();
-        if (!available || !topology_contract || !contains_topology_devices(live, *topology_contract) ||
-            !contains_topology_devices(live, physical_sample) ||
+        if (!available || !topology_contract || !request.configuration ||
+            !topology::contains_device(live, request.configuration->m_device_id) ||
             std::ranges::any_of(*available, [&](const auto &device) {
               return device.m_info && (device.m_device_id.empty() || !topology::contains_device(live, device.m_device_id));
             })) {
+          return false;
+        }
+
+        // An output can recover even if its peers or the overall layout do
+        // not verify. Carry that evidence across failure to avoid re-enabling
+        // an output that the user disables after a good read.
+        if (healthy_returns) {
+          for (const auto &id : request.physical_return_devices) {
+            if (std::ranges::any_of(*available, [&](const auto &device) {
+                  return device.m_info && boost::iequals(device.m_device_id, id);
+                })) {
+              healthy_returns->insert(id);
+            }
+          }
+        }
+        if (!preserves_topology_groups(live, *topology_contract) || !preserves_topology_groups(live, physical_sample)) {
           return false;
         }
         physical_sample = std::move(live);

@@ -196,7 +196,8 @@ namespace display_helper::v2 {
       const std::optional<ActiveTopology> &expected_topology,
       const std::optional<ResolvedConfigurationTarget> &resolved_target,
       const CancellationToken &token,
-      std::optional<ActiveTopology> *verified_topology = nullptr);
+      std::optional<ActiveTopology> *verified_topology = nullptr,
+      std::set<std::string> *healthy_returns = nullptr);
 
   private:
     IDisplaySettings &display_;
