@@ -23,8 +23,34 @@ namespace display_helper::v2 {
       return request.physical_return_owner && !request.physical_return_owner();
     }
 
+    bool contains_topology_devices(const ActiveTopology &live, const ActiveTopology &required) {
+      return std::ranges::all_of(required, [&](const auto &group) {
+        return std::ranges::all_of(group, [&](const auto &id) { return topology::contains_device(live, id); });
+      });
+    }
+
+    bool can_restore_missing_active_device(
+      const EnumeratedDeviceList &devices, const EnumeratedDeviceList::value_type &missing,
+      const ActiveTopology &intent, const std::set<std::string> &remaining
+    ) {
+      if (!std::ranges::any_of(remaining, [&](const auto &id) { return boost::iequals(id, missing.m_device_id); }) ||
+          !std::ranges::any_of(intent, [&](const auto &group) {
+            return group.size() == 1 && boost::iequals(group.front(), missing.m_device_id);
+          })) {
+        return false;
+      }
+      // A matching origin indicates a possible clone whose membership the
+      // incomplete path query cannot establish. Do not split that group.
+      const auto &origin = missing.m_info->m_origin_point;
+      return std::ranges::none_of(devices, [&](const auto &peer) {
+        return &peer != &missing && peer.m_info &&
+               peer.m_info->m_origin_point.m_x == origin.m_x && peer.m_info->m_origin_point.m_y == origin.m_y;
+      });
+    }
+
     std::optional<ActiveTopology> read_physical_return_topology(
-      IDisplaySettings &display, const ApplyRequest &request
+      IDisplaySettings &display, const ApplyRequest &request,
+      const std::set<std::string> &remaining, bool allow_missing_return
     ) {
       const auto available = display.try_enumerate(display_device::DeviceEnumerationDetail::Minimal);
       if (!available) {
@@ -35,11 +61,15 @@ namespace display_helper::v2 {
       // Staging that incomplete topology would disable the omitted output.
       if (!topology::contains_device(live, request.configuration->m_device_id) ||
           std::ranges::any_of(*available, [&](const auto &device) {
-            return device.m_info && (device.m_device_id.empty() || !topology::contains_device(live, device.m_device_id));
+            if (!device.m_info || (!device.m_device_id.empty() && topology::contains_device(live, device.m_device_id))) {
+              return false;
+            }
+            return !allow_missing_return || device.m_device_id.empty() ||
+                   !can_restore_missing_active_device(*available, device, *request.topology, remaining);
           })) {
         return std::nullopt;
       }
-      for (const auto &id : request.physical_return_devices) {
+      for (const auto &id : remaining) {
         if (!topology::contains_device(live, id) &&
             !std::ranges::any_of(*available, [&](const auto &device) { return boost::iequals(id, device.m_device_id); })) {
           return std::nullopt;
@@ -414,13 +444,14 @@ namespace display_helper::v2 {
       return token.is_cancelled() || clock_.now() >= request.deadline || physical_return_cancelled(request);
     };
     auto staged_topology = request.topology;
+    auto remaining_returns = request.physical_return_devices;
     const auto reconcile_physical_return = [&] {
       if (cancelled()) {
         return ApplyStatus::Fatal;
       }
-      auto live = read_physical_return_topology(display_, request);
+      auto live = read_physical_return_topology(display_, request, remaining_returns, false);
       if (!live && !cancelled()) {
-        live = read_physical_return_topology(display_, request);
+        live = read_physical_return_topology(display_, request, remaining_returns, true);
       }
       if (cancelled()) {
         return ApplyStatus::Fatal;
@@ -428,9 +459,13 @@ namespace display_helper::v2 {
       if (!live) {
         return ApplyStatus::Retryable;
       }
+      // A self-recovered device no longer belongs to this repair, even if
+      // the user disables it before the next read.
+      std::erase_if(remaining_returns, [&](const auto &id) { return topology::contains_device(*live, id); });
       auto candidate = *live;
-      topology::add_returned_devices(candidate, *request.topology, request.physical_return_devices);
-      staged_topology = candidate == *live ? std::nullopt : std::optional {std::move(candidate)};
+      topology::add_returned_devices(candidate, *request.topology, remaining_returns);
+      staged_topology = candidate == *live ? std::nullopt : std::optional {candidate};
+      outcome.physical_return_topology = std::move(candidate);
       return ApplyStatus::Ok;
     };
     if (physical_return) {
@@ -562,8 +597,20 @@ namespace display_helper::v2 {
     }
 
     if (outcome.status == ApplyStatus::Ok) {
-      apply_monitor_positions(request, cancelled);
-      apply_refresh_rate_overrides(request, cancelled);
+      if (physical_return) {
+        auto overrides = request;
+        const auto unrelated = [&](const auto &entry) {
+          return !boost::iequals(entry.first, request.configuration->m_device_id) &&
+                 !std::ranges::any_of(remaining_returns, [&](const auto &id) { return boost::iequals(entry.first, id); });
+        };
+        std::erase_if(overrides.monitor_positions, unrelated);
+        std::erase_if(overrides.refresh_rate_overrides, unrelated);
+        apply_monitor_positions(overrides, cancelled);
+        apply_refresh_rate_overrides(overrides, cancelled);
+      } else {
+        apply_monitor_positions(request, cancelled);
+        apply_refresh_rate_overrides(request, cancelled);
+      }
     }
 
     if (cancelled()) {
@@ -749,7 +796,8 @@ namespace display_helper::v2 {
     const ApplyRequest &request,
     const std::optional<ActiveTopology> &expected_topology,
     const std::optional<ResolvedConfigurationTarget> &resolved_target,
-    const CancellationToken &token) {
+    const CancellationToken &token,
+    std::optional<ActiveTopology> *verified_topology) {
     const auto cancelled = [&] {
       return token.is_cancelled() || clock_.now() >= request.deadline || physical_return_cancelled(request);
     };
@@ -768,6 +816,8 @@ namespace display_helper::v2 {
       }
     }
     const auto &topology_contract = exclusive_contract ? exclusive_contract : expected_topology;
+    const bool physical_return = !exclusive_contract && !request.physical_return_devices.empty();
+    ActiveTopology physical_sample;
 
     // Observe immediately, then confirm the same target 250 ms later. This is
     // the legacy helper's capture-readiness boundary; sleeping before the first
@@ -778,19 +828,20 @@ namespace display_helper::v2 {
     // paths may be adjusted while a sleeping monitor comes online. Exclusive
     // APPLY supplies its requested singleton as an exact contract.
     const auto matches_requested_state = [&]() {
-      std::optional<ActiveTopology> current_topology;
-      if (topology_contract) {
-        current_topology = display_.capture_topology();
-      }
-      if (topology_contract) {
-        if (!exclusive_contract && !request.physical_return_devices.empty()) {
-          if (!request.configuration || !topology::contains_device(*current_topology, request.configuration->m_device_id) ||
-              !std::ranges::all_of(request.physical_return_devices, [&](const auto &id) {
-                return topology::contains_device(*current_topology, id);
-              })) {
-            return false;
-          }
-        } else if ((exclusive_contract && current_topology->empty()) || !display_.is_topology_same(*topology_contract, *current_topology)) {
+      if (physical_return) {
+        const auto available = display_.try_enumerate(display_device::DeviceEnumerationDetail::Minimal);
+        auto live = display_.capture_topology();
+        if (!available || !topology_contract || !contains_topology_devices(live, *topology_contract) ||
+            !contains_topology_devices(live, physical_sample) ||
+            std::ranges::any_of(*available, [&](const auto &device) {
+              return device.m_info && (device.m_device_id.empty() || !topology::contains_device(live, device.m_device_id));
+            })) {
+          return false;
+        }
+        physical_sample = std::move(live);
+      } else if (topology_contract) {
+        const auto live = display_.capture_topology();
+        if ((exclusive_contract && live.empty()) || !display_.is_topology_same(*topology_contract, live)) {
           return false;
         }
       }
@@ -811,7 +862,13 @@ namespace display_helper::v2 {
     }
 
     clock_.sleep_for(std::chrono::milliseconds(250));
-    return !cancelled() && matches_requested_state();
+    if (cancelled() || !matches_requested_state() || cancelled()) {
+      return false;
+    }
+    if (physical_return && verified_topology) {
+      *verified_topology = std::move(physical_sample);
+    }
+    return true;
   }
 
   RecoveryOperation::RecoveryOperation(

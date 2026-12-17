@@ -174,6 +174,9 @@ namespace platf::display_helper_client {
       std::chrono::steady_clock::time_point::max(),
     std::optional<bool> stream_owner_active = std::nullopt);
 
+  // V2 owner samples carry their order even when another sender gets the pipe first.
+  bool send_stream_owner_ping(bool active, std::uint64_t sample, std::optional<int> cached_timeout_ms = std::nullopt);
+
   // Reset the cached connection so the next send will reconnect.
   void reset_connection();
 

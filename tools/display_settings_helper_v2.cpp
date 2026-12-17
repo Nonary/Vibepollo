@@ -806,7 +806,7 @@ int run_v2_helper(int argc, char *argv[]) {
   });
 
   state_machine.set_stream_owner_provider([&stream_owner](std::uint64_t epoch) {
-    return stream_owner.active(epoch);
+    return stream_owner.state(epoch);
   });
 
   int exit_code = 0;

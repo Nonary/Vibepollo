@@ -395,20 +395,52 @@ namespace display_helper::v2 {
     std::size_t backoff_index_ = 0;
   };
 
+  enum class StreamOwnership { Unknown, Inactive, Active, ActiveAfterIdle };
+
   class StreamOwner {
   public:
+    // Only the connection's pipe reader records pings. The FSM and workers
+    // read the most recent accepted owner state together with its epoch.
     void observe_ping(std::uint64_t epoch, std::span<const std::uint8_t> payload) {
-      if (payload.size() == 1 && payload.front() <= 1) {
-        active_epoch_.store(payload.front() == 1 ? epoch : 0, std::memory_order_release);
+      if ((payload.size() != 1 && payload.size() != 9) || payload.front() > 1 || epoch < last_epoch_) {
+        return;
       }
+      if (epoch != last_epoch_) {
+        last_epoch_ = epoch;
+        last_sample_ = 0;
+        observed_idle_ = false;
+      }
+      if (payload.size() == 9) {
+        std::uint64_t sample = 0;
+        for (unsigned i = 0; i < 8; ++i) {
+          sample |= std::uint64_t {payload[i + 1]} << (8 * i);
+        }
+        if (sample <= last_sample_) {
+          return;
+        }
+        last_sample_ = sample;
+      } else if (last_sample_ != 0) {
+        return;
+      }
+      observed_idle_ = observed_idle_ || payload.front() == 0;
+      const auto status = payload.front() == 0 ? StreamOwnership::Inactive :
+                          observed_idle_ ? StreamOwnership::ActiveAfterIdle : StreamOwnership::Active;
+      owner_.store((epoch << 2) | static_cast<std::uint64_t>(status), std::memory_order_release);
     }
 
-    bool active(std::uint64_t epoch) const {
-      return epoch != 0 && active_epoch_.load(std::memory_order_acquire) == epoch;
+    StreamOwnership state(std::uint64_t epoch) const {
+      const auto owner = owner_.load(std::memory_order_acquire);
+      if (epoch == 0 || (owner >> 2) != epoch) {
+        return StreamOwnership::Unknown;
+      }
+      return static_cast<StreamOwnership>(owner & 3);
     }
 
   private:
-    std::atomic<std::uint64_t> active_epoch_ {0};
+    std::atomic<std::uint64_t> owner_ {0};
+    std::uint64_t last_epoch_ = 0;
+    std::uint64_t last_sample_ = 0;
+    bool observed_idle_ = false;
   };
 
   class HeartbeatMonitor {

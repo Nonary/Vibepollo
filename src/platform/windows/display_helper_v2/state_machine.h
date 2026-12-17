@@ -127,6 +127,7 @@ namespace display_helper::v2 {
           completed.staged_state_prepared = outcome.staged_state_prepared;
           completed.exclusive_pre_apply_topology = outcome.exclusive_pre_apply_topology;
           completed.exclusive_rollback_only = outcome.exclusive_rollback_only;
+          completed.physical_return_topology = outcome.physical_return_topology;
           completed.generation = generation;
           enqueue(completed);
         }
@@ -143,12 +144,13 @@ namespace display_helper::v2 {
       const auto token = system_.token();
       const auto generation = token.generation();
 
-      const auto completion = [enqueue = enqueue_, generation, purpose](bool success) {
+      const auto completion = [enqueue = enqueue_, generation, purpose](VerificationOutcome outcome) {
           VerificationCompleted completed;
-          completed.success = success;
+          completed.success = outcome.success;
           completed.purpose = purpose;
           completed.generation = generation;
-          enqueue(completed);
+          completed.verified_topology = std::move(outcome.topology);
+          enqueue(std::move(completed));
       };
       if (delay > std::chrono::milliseconds::zero()) {
         dispatcher_.dispatch_verification_after(request, expected_topology, resolved_target, token, delay, completion);
@@ -354,7 +356,7 @@ namespace display_helper::v2 {
     /// Commands tagged by an older connection are discarded before they can
     /// mutate the long-lived helper state.
     void set_connection_epoch_provider(std::function<std::uint64_t()> provider);
-    void set_stream_owner_provider(std::function<bool(std::uint64_t)> provider);
+    void set_stream_owner_provider(std::function<StreamOwnership(std::uint64_t)> provider);
     void set_snapshot_blacklist(std::set<std::string> blacklist);
 
     void handle_message(const Message &message);
@@ -404,6 +406,7 @@ namespace display_helper::v2 {
     ApplyRequest verification_request() const;
     ApplyRequest physical_return_request() const;
     bool physical_return_owner_active() const;
+    bool observe_physical_return();
 
     void handle_apply_command(const ApplyCommand &command);
     void handle_revert_command(const RevertCommand &command);
@@ -537,6 +540,12 @@ namespace display_helper::v2 {
     std::optional<ActiveTopology> expected_topology_;
     std::set<std::string> admitted_physical_returns_;
     std::optional<VerificationCompleted> deferred_physical_return_check_;
+    struct PendingPhysicalReturn {
+      std::uint64_t generation;
+      std::uint64_t epoch;
+      std::chrono::steady_clock::time_point expires;
+    };
+    std::optional<PendingPhysicalReturn> pending_physical_return_;
     std::chrono::steady_clock::time_point baseline_topology_repair_deadline_ {};
     std::optional<Snapshot> recovery_snapshot_;
     std::optional<std::chrono::steady_clock::time_point> recovery_event_feedback_quiet_until_;
@@ -590,6 +599,6 @@ namespace display_helper::v2 {
     std::optional<std::tuple<std::uint64_t, RecoveryStatus, std::uint64_t, std::uint64_t>> last_recovery_notification_;
     std::function<void(int)> exit_callback_;
     std::function<std::uint64_t()> connection_epoch_provider_;
-    std::function<bool(std::uint64_t)> stream_owner_provider_;
+    std::function<StreamOwnership(std::uint64_t)> stream_owner_provider_;
   };
 }  // namespace display_helper::v2

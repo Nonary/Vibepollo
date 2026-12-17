@@ -75,7 +75,10 @@ has_preserve = preserve_signature in legacy_source
 preserve_settlement = function(legacy_source, preserve_signature) if has_preserve else ""
 clear_settlement = function(legacy_source, "void clear_disconnect_settlement()") if "void clear_disconnect_settlement()" in legacy_source else ""
 stop_restore_polling = function(legacy_source, "void stop_restore_polling()")
-ping_send = function(ipc_path.read_text(), "bool send_ping(std::optional<bool> stream_owner_active)")
+ipc_source = ipc_path.read_text()
+ping_send = function(ipc_source, "bool send_ping(std::optional<bool> stream_owner_active)")
+owner_ping_send = function(ipc_source, "bool send_stream_owner_ping(") if "bool send_stream_owner_ping(" in ipc_source else ""
+append_u64 = function(ipc_source, "void append_u64_le(") if owner_ping_send else ''
 config_source = (root / "src/config.cpp").read_text()
 # The caller sits inside native apply_config_now; retain its wiring guard while the
 # disabled-recovery behavior is checked through the production integration function.
@@ -620,14 +623,37 @@ namespace ping_wire_fake {
   std::vector<std::uint8_t> last_payload;
   Session *connected_session() { static Session session; return &session; }
   bool send_serialized(Session *, MsgType, const std::vector<std::uint8_t> &payload) { last_payload = payload; return true; }
+  bool cached_send = false;
+  Session *cached_connected_session_within(std::chrono::steady_clock::time_point) { return connected_session(); }
+  bool send_serialized_within(Session *, MsgType, const std::vector<std::uint8_t> &payload, std::chrono::steady_clock::time_point) {
+    cached_send = true;
+    last_payload = payload;
+    return true;
+  }
 }
 namespace platf::display_helper_client {
   using ping_wire_fake::MsgType;
   using ping_wire_fake::Session;
   using ping_wire_fake::connected_session;
   using ping_wire_fake::send_serialized;
-''' + ping_send + r'''
+  using ping_wire_fake::cached_connected_session_within;
+  using ping_wire_fake::send_serialized_within;
+''' + append_u64 + "\n" + ping_send + "\n" + owner_ping_send + r'''
 }
+
+#if HAS_ORDERED_OWNER_PING
+static void test_owner_ping_preserves_order_on_both_send_paths() {
+  using namespace ping_wire_fake;
+  using platf::display_helper_client::send_stream_owner_ping;
+  assert(send_stream_owner_ping(false, 0x0102030405060709, 100));
+  assert(cached_send);
+  assert((last_payload == std::vector<std::uint8_t> {0, 9, 7, 6, 5, 4, 3, 2, 1}));
+  cached_send = false;
+  assert(send_stream_owner_ping(true, 0x0102030405060708, std::nullopt));
+  assert(!cached_send);
+  assert((last_payload == std::vector<std::uint8_t> {1, 8, 7, 6, 5, 4, 3, 2, 1}));
+}
+#endif
 
 static void test_ping_wire_format_keeps_plain_probes_unowned() {
   using namespace ping_wire_fake;
@@ -674,6 +700,9 @@ int main() {
   test_repeated_disconnect_preserves_original_settlement_deadline();
   test_ping_does_not_clear_an_explicit_restore_request();
   test_ping_wire_format_keeps_plain_probes_unowned();
+#if HAS_ORDERED_OWNER_PING
+  test_owner_ping_preserves_order_on_both_send_paths();
+#endif
   std::cout << "display-helper recovery cases passed\n";
 }
 '''
@@ -686,5 +715,5 @@ with tempfile.TemporaryDirectory(prefix="display-helper-recovery-") as temporary
         retained_source.parent.mkdir(parents=True, exist_ok=True)
         retained_source.write_text(program)
     binary = directory / "test"
-    subprocess.run([compiler, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", f"-DHAS_SETTLEMENT={int(has_settlement)}", f"-DHAS_OWNERSHIP_POLICY={int(has_ownership_policy_parameter)}", f"-DHAS_FINAL_RESTORE_POLICY={int(has_final_restore_policy_parameter)}", f"-DHAS_DISABLED_RECOVERY={int(has_disabled_recovery_parameter)}", f"-DHAS_RECOVERY_TICKET={int(has_recovery_ticket_parameter)}", f"-DHAS_PRESERVE={int(has_preserve)}", "-I", str(root), str(source), "-o", str(binary)], check=True)
+    subprocess.run([compiler, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", f"-DHAS_SETTLEMENT={int(has_settlement)}", f"-DHAS_OWNERSHIP_POLICY={int(has_ownership_policy_parameter)}", f"-DHAS_FINAL_RESTORE_POLICY={int(has_final_restore_policy_parameter)}", f"-DHAS_DISABLED_RECOVERY={int(has_disabled_recovery_parameter)}", f"-DHAS_RECOVERY_TICKET={int(has_recovery_ticket_parameter)}", f"-DHAS_PRESERVE={int(has_preserve)}", f"-DHAS_ORDERED_OWNER_PING={int(bool(owner_ping_send))}", "-I", str(root), str(source), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)

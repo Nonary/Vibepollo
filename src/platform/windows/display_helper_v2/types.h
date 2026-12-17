@@ -275,6 +275,7 @@ namespace display_helper::v2 {
     bool staged_state_prepared = false;
     std::optional<ActiveTopology> exclusive_pre_apply_topology;
     bool exclusive_rollback_only = false;
+    std::optional<ActiveTopology> physical_return_topology;
     std::uint64_t generation = 0;
   };
 
@@ -293,6 +294,7 @@ namespace display_helper::v2 {
     bool success = false;
     VerificationPurpose purpose = VerificationPurpose::Initial;
     std::uint64_t generation = 0;
+    std::optional<ActiveTopology> verified_topology;
   };
 
   struct ResetCompleted {

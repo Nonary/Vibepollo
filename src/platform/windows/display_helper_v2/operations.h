@@ -83,6 +83,7 @@ namespace display_helper::v2 {
     /// Original topology retained for Exclusive rollback after apply or gate failure.
     std::optional<ActiveTopology> exclusive_pre_apply_topology;
     bool exclusive_rollback_only = false;
+    std::optional<ActiveTopology> physical_return_topology;
   };
 
   struct RecoveryOutcome {
@@ -194,7 +195,8 @@ namespace display_helper::v2 {
       const ApplyRequest &request,
       const std::optional<ActiveTopology> &expected_topology,
       const std::optional<ResolvedConfigurationTarget> &resolved_target,
-      const CancellationToken &token);
+      const CancellationToken &token,
+      std::optional<ActiveTopology> *verified_topology = nullptr);
 
   private:
     IDisplaySettings &display_;
