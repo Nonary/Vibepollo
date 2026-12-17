@@ -430,11 +430,12 @@ namespace va {
         auto rgb_opt = rgb_import.prepare(display.get(), gbm.get(), descriptor.sd);
 
         if (!rgb_opt) {
-          converted_frame.repeats_previous = descriptor.request_wayland_layout_retry();
+          converted_frame.repeats_previous = rgb_import.can_retry_layout() && descriptor.request_wayland_layout_retry();
           return converted_frame.repeats_previous ? 0 : -1;
         }
 
         rgb = std::move(*rgb_opt);
+        descriptor.mark_wayland_layout_working();
         sequence = descriptor.sequence;
       }
 

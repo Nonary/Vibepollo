@@ -493,17 +493,39 @@ namespace wl {
            probed_modifier_support(modifier).value_or(true) && egl_modifier_support(modifier).value_or(true);
   }
 
-  bool dmabuf_t::modifier_rejected(std::uint64_t modifier) const {
+  bool dmabuf_t::modifier_rejected(std::uint64_t modifier, bool check_consumers) const {
     const auto state = modifier_states.find({dmabuf_info.format, modifier});
     if (state != modifier_states.end() && state->second == modifier_state_e::rejected) {
       return true;
     }
-    const auto format = consumer_layout_failures.find(dmabuf_info.format);
-    if (format == consumer_layout_failures.end()) {
+    const auto format = consumer_layouts.find(dmabuf_info.format);
+    if (!check_consumers || format == consumer_layouts.end()) {
       return false;
     }
     const auto failure = format->second.find(modifier);
-    return failure != format->second.end() && failure->second->load();
+    return failure != format->second.end() && failure->second.signal->failed.load();
+  }
+
+  bool dmabuf_t::use_compatible_default(gbm_bo *bo) {
+    const auto modifier = gbm_bo_get_modifier(bo);
+    if (modifier_rejected(modifier, false) || !keep_default_bo(bo)) {
+      return false;
+    }
+
+    if (!modifier_rejected(modifier)) {
+      return true;
+    }
+
+    auto &layout = consumer_layouts.at(dmabuf_info.format).at(modifier);
+    if (!layout.used_default || layout.retried_default || !layout.signal->worked.load()) {
+      return false;
+    }
+
+    // Queued frames retain the old failed signal. Only this fresh allocation
+    // and subsequent frames with this layout can use the new signal.
+    layout.signal = std::make_shared<egl::wayland_layout_retry_t>();
+    layout.retried_default = true;
+    return true;
   }
 
   void dmabuf_t::reject_current_modifier() {
@@ -532,13 +554,19 @@ namespace wl {
     const auto advertised = capture_interface->advertised_dmabuf_modifiers();
     const bool linear_allowed = capture_interface->supports_dmabuf_modifier(dmabuf_info.format, linear) && !modifier_rejected(linear);
     const bool default_linear = fd >= 0 && gbm_bo_get_modifier(current_bo) == linear && gbm_bo_get_plane_count(current_bo) == 1;
-    const auto failures = consumer_layout_failures.find(dmabuf_info.format);
-    const bool recovering = failures != consumer_layout_failures.end() &&
-                            std::ranges::any_of(failures->second, [](const auto &entry) { return entry.second->load(); });
-    const bool compatible_default = fd >= 0 && !advertised.empty() &&
-                                    !modifier_rejected(gbm_bo_get_modifier(current_bo)) && keep_default_bo(current_bo);
+    const auto layouts = consumer_layouts.find(dmabuf_info.format);
+    const bool recovering = layouts != consumer_layouts.end() &&
+                            std::ranges::any_of(layouts->second, [](const auto &entry) {
+                              return entry.second.retried_default || entry.second.signal->failed.load();
+                            });
+    const bool has_default = fd >= 0;
+    const bool compatible_default = has_default && !advertised.empty() && use_compatible_default(current_bo);
+    auto can_try_direct = [&](std::uint64_t modifier) {
+      return !modifier_rejected(modifier) && probed_modifier_support(modifier).value_or(false) &&
+             egl_modifier_support(modifier).value_or(false);
+    };
     bool allocated_explicit = false;
-    using_explicit_bo = recovering ? (linear_allowed && default_linear) : compatible_default;
+    using_explicit_bo = compatible_default;
     if (!advertised.empty() && !using_explicit_bo) {
       auto try_modifier = [&](std::uint64_t modifier) {
         std::unique_ptr<gbm_bo, decltype(&gbm_bo_destroy)> candidate {
@@ -562,16 +590,12 @@ namespace wl {
         return true;
       };
 
-      const bool try_linear_first = linear_allowed && (recovering ||
-        (probed_modifier_support(linear).value_or(false) && egl_modifier_support(linear).value_or(false)));
+      const bool try_linear_first = linear_allowed && can_try_direct(linear);
       using_explicit_bo = try_linear_first && try_modifier(linear);
-      // A failed linear allocation leaves the plain GBM buffer available.
-      using_explicit_bo = using_explicit_bo || compatible_default;
       if (!using_explicit_bo) {
         for (const auto &[format, modifier] : advertised) {
           if (format == dmabuf_info.format && modifier != linear && modifier != DRM_FORMAT_MOD_INVALID &&
-              !modifier_rejected(modifier) && probed_modifier_support(modifier).value_or(false) &&
-              egl_modifier_support(modifier).value_or(false) && try_modifier(modifier)) {
+              can_try_direct(modifier) && try_modifier(modifier)) {
             using_explicit_bo = true;
             break;
           }
@@ -587,7 +611,8 @@ namespace wl {
     if (fd < 0) {
       BOOST_LOG(error) << "Failed to allocate or export GBM buffer"sv;
       cancel_frame();
-      status = REINIT;
+      // Recreating the display here would forget the rejected layouts.
+      status = recovering ? ERROR : REINIT;
       return;
     }
 
@@ -602,14 +627,17 @@ namespace wl {
     next_frame->sd.offsets[0] = offset;
     next_frame->sd.modifier = modifier;
     next_frame->layout_retry.reset();
-    // Each selected modifier can fail once per FourCC. The final plain GBM
-    // fallback has no signal, so a failed fallback ends the attempt.
-    if (using_explicit_bo) {
-      auto &retry_state = consumer_layout_failures[dmabuf_info.format][modifier];
-      if (!retry_state) {
-        retry_state = std::make_shared<std::atomic_bool>(false);
+    if (using_explicit_bo && (has_default || (linear_allowed && modifier != linear) ||
+        std::ranges::any_of(advertised, [&](const auto &entry) {
+          return entry.first == dmabuf_info.format && entry.second != modifier &&
+                 entry.second != DRM_FORMAT_MOD_INVALID && can_try_direct(entry.second);
+        }))) {
+      auto &layout = consumer_layouts[dmabuf_info.format][modifier];
+      if (!layout.signal) {
+        layout.signal = std::make_shared<egl::wayland_layout_retry_t>();
       }
-      next_frame->layout_retry = retry_state;
+      layout.used_default = layout.used_default || using_compatible_default;
+      next_frame->layout_retry = layout.signal;
     }
 
     // Create linux-dmabuf buffer

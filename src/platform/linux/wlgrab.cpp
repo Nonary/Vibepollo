@@ -156,6 +156,10 @@ namespace wl {
         return platf::capture_e::timeout;
       }
 
+      if (dmabuf.status == dmabuf_t::ERROR) {
+        return platf::capture_e::error;
+      }
+
       auto current_frame = dmabuf.current_frame;
 
       if (

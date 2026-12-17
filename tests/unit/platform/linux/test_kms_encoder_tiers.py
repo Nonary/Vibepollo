@@ -21,8 +21,12 @@ root = Path(sys.argv[1]).resolve()
 platform = root / "src/platform/linux"
 read = lambda name: (platform / name).read_text()
 graphics = method(read("graphics.cpp"), "std::optional<rgb_t> rgb_import_t::prepare")
-retry = "\n".join(method(read("graphics.h"), signature) for signature in (
-    "bool wayland_layout_retry_pending(", "bool request_wayland_layout_retry("))
+header = read("graphics.h")
+retry = "\n".join(method(header, signature) for signature in (
+    "bool wayland_layout_retry_pending(", "bool request_wayland_layout_retry(", "void mark_wayland_layout_working(")
+    if signature in header)
+if "struct wayland_layout_retry_t" not in header:
+    retry = retry.replace("->load()", "->failed.load()").replace("->store(true)", "->failed.store(true)")
 vulkan = method(read("vulkan_encode.cpp"), "bool prepare_source(")
 pyro = method(read("pyrowave_core.cpp"), "Vulkan::ImageHandle prepare_surface(")
 
@@ -74,18 +78,27 @@ int upload(const Surface &s) { assert(&s == original); calls += 'C'; return 3; }
 struct Handle { int *get() const { return nullptr; } };
 namespace gbm { using device = int; }
 namespace gl { struct { void Finish() {} } ctx; }
-int eglGetCurrentContext() { return 1; }
-int eglQueryAPI() { return 1; }
+int current_context = 1, current_api = 1;
+bool lose_context = false, lose_api = false;
+int eglGetCurrentContext() { return current_context; }
+int eglQueryAPI() { return current_api; }
 #define BOOST_LOG(level) std::clog
 namespace egl {
   struct display_t { using pointer = int*; };
   using rgb_t = int;
   struct rgb_import_t {
     struct { bool has_output() { return false; }
-      bool copy(int*, int*, const Surface &s, const auto &accept) { return snapshot_copy(s, accept); }
+      bool copy(int*, int*, const Surface &s, const auto &accept) {
+        const bool result = snapshot_copy(s, accept);
+        if (lose_context) current_context = 0;
+        if (lose_api) current_api = 0;
+        return result;
+      }
     } snapshot;
     bool snapshot_logged = false;
     bool direct_logged = false;
+    bool context_restored = true;
+    bool can_retry_layout() const { return context_restored; }
     std::optional<int> prepare(int*, int*, const Surface&);
   };
   std::optional<int> import_source(int*, const Surface &s) {
@@ -96,6 +109,7 @@ namespace egl {
   int create_blank(int) { return 0; }
   @GRAPHICS@
 }
+struct retry_state_t { std::atomic_bool failed {false}, worked {false}; };
 struct Gl {
   egl::rgb_import_t rgb_import;
   Handle display, gbm;
@@ -105,7 +119,7 @@ struct Gl {
   struct {
     Surface sd;
     unsigned sequence = 0;
-    std::shared_ptr<std::atomic_bool> wayland_layout_retry;
+    std::shared_ptr<struct retry_state_t> wayland_layout_retry;
     @RETRY@
   } descriptor;
   @METHODS@
@@ -163,21 +177,39 @@ int main() {
     assert(uploaded == (image && *image == 3));
     return image ? *image : -1;
   });
-  auto exercise_recovery = [&](auto run) {
+  auto test_layout_retry_with_restored_context = [&](auto run) {
     auto &signal = gl.descriptor.wayland_layout_retry;
-    signal = std::make_shared<std::atomic_bool>(false);
+    signal = std::make_shared<retry_state_t>();
     tier = 3; s.modifier = 42; ++gl.descriptor.sequence; calls.clear();
-    assert(run() == 0 && calls == "DGI" && gl.converted_frame.repeats_previous && signal->load());
+    assert(run() == 0 && calls == "DGI" && gl.converted_frame.repeats_previous && signal->failed.load());
     ++gl.descriptor.sequence; calls.clear();
     assert(run() == 0 && calls.empty() && gl.converted_frame.repeats_previous);
     signal.reset();
     tier = 1; s.modifier = 0; ++gl.descriptor.sequence;
     assert(run() == 1 && calls == "D" && !gl.converted_frame.repeats_previous);
   };
-  exercise_recovery([&] { return gl.nvenc(); });
-  exercise_recovery([&] { return gl.ffmpeg_cuda(); });
-  exercise_recovery([&] { return gl.vaapi(); });
+  test_layout_retry_with_restored_context([&] { return gl.nvenc(); });
+  test_layout_retry_with_restored_context([&] { return gl.ffmpeg_cuda(); });
+  test_layout_retry_with_restored_context([&] { return gl.vaapi(); });
   std::cout << "Three EGL consumers passed layout retry, queued frame skip, and resumed conversion\n";
+  auto test_snapshot_restore_failure = [&](auto run) {
+    auto &signal = gl.descriptor.wayland_layout_retry;
+    for (bool context_failure : {false, true}) {
+      signal = std::make_shared<retry_state_t>();
+      lose_context = context_failure;
+      lose_api = !context_failure;
+      // Use linear to check that an invalid context prevents CPU upload too.
+      tier = 3; s.modifier = 0; ++gl.descriptor.sequence; calls.clear();
+      assert(run() == -1 && calls == "DGI" && !gl.converted_frame.repeats_previous && !signal->failed.load());
+      lose_context = lose_api = false;
+      current_context = current_api = 1;
+    }
+    signal.reset();
+  };
+  test_snapshot_restore_failure([&] { return gl.nvenc(); });
+  test_snapshot_restore_failure([&] { return gl.ffmpeg_cuda(); });
+  test_snapshot_restore_failure([&] { return gl.vaapi(); });
+  std::cout << "Three EGL consumers terminated on context or API restore failure\n";
   close(s.fds[0]);
 }
 """

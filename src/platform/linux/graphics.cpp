@@ -687,7 +687,7 @@ namespace egl {
 #endif
 
   std::optional<rgb_t> rgb_import_t::prepare(display_t::pointer display, gbm::device *device, const surface_descriptor_t &surface) {
-    bool context_restored = true;
+    context_restored = true;
     auto copy_source = [&](const auto &input) -> std::optional<rgb_t> {
 #if defined(__linux__)
       // Don't overwrite a snapshot still sampled by the previous conversion.

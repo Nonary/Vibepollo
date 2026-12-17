@@ -38,7 +38,7 @@ namespace wl {
     void destroy();
 
     egl::surface_descriptor_t sd;
-    std::shared_ptr<std::atomic_bool> layout_retry;
+    std::shared_ptr<egl::wayland_layout_retry_t> layout_retry;
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
   };
 
@@ -51,6 +51,7 @@ namespace wl {
       READY,  ///< Frame is ready
       RETRY,  ///< Start another frame with a different GBM layout
       REINIT,  ///< Reinitialize the frame
+      ERROR,  ///< Capture recovery is exhausted
     };
 
     dmabuf_t();
@@ -93,7 +94,8 @@ namespace wl {
     bool keep_default_bo(struct gbm_bo *bo);
     std::optional<bool> egl_modifier_support(std::uint64_t modifier);
     std::optional<std::vector<std::uint64_t>> query_egl_modifiers();
-    bool modifier_rejected(std::uint64_t modifier) const;
+    bool modifier_rejected(std::uint64_t modifier, bool check_consumers = true) const;
+    bool use_compatible_default(struct gbm_bo *bo);
     void reject_current_modifier();
     void create_and_copy_dmabuf();
 
@@ -104,7 +106,12 @@ namespace wl {
     std::map<std::pair<std::uint32_t, std::uint64_t>, modifier_state_e> modifier_states;
     std::optional<platf::mem_type_e> egl_consumer;
     std::map<std::uint32_t, std::optional<std::vector<std::uint64_t>>> egl_modifiers;
-    std::map<std::uint32_t, std::map<std::uint64_t, std::shared_ptr<std::atomic_bool>>> consumer_layout_failures;
+    struct consumer_layout_t {
+      std::shared_ptr<egl::wayland_layout_retry_t> signal;
+      bool used_default = false;
+      bool retried_default = false;
+    };
+    std::map<std::uint32_t, std::map<std::uint64_t, consumer_layout_t>> consumer_layouts;
 
     struct {
       bool supported {false};

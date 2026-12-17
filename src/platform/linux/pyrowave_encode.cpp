@@ -142,6 +142,9 @@ namespace pyrowave::host {
           BOOST_LOG(error) << "PyroWave: " << detail;
           return -1;
         }
+        if (img) {
+          img->mark_wayland_layout_working();
+        }
         if (records) {
           if (packets.size() != 1) {
             return -1;

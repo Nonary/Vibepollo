@@ -277,8 +277,10 @@ namespace egl {
   class rgb_import_t {
   public:
     std::optional<rgb_t> prepare(display_t::pointer display, gbm::device *device, const surface_descriptor_t &surface);
+    bool can_retry_layout() const { return context_restored; }
 
   private:
+    bool context_restored = true;
 #if defined(__linux__)
     gpu_snapshot_t snapshot;
     bool snapshot_logged = false;
@@ -316,6 +318,11 @@ namespace egl {
     std::vector<std::uint8_t> buffer;
   };
 
+  struct wayland_layout_retry_t {
+    std::atomic_bool failed {false};
+    std::atomic_bool worked {false};
+  };
+
   // Allow cursor and the underlying image to be kept together
   class img_descriptor_t: public cursor_t {
   public:
@@ -331,19 +338,25 @@ namespace egl {
     surface_descriptor_t sd;
     std::string capture_render_device;
     // Shared by queued wlgrab frames that can request another capture layout.
-    std::shared_ptr<std::atomic_bool> wayland_layout_retry;
+    std::shared_ptr<wayland_layout_retry_t> wayland_layout_retry;
 
     bool wayland_layout_retry_pending() const {
-      return wayland_layout_retry && wayland_layout_retry->load();
+      return wayland_layout_retry && wayland_layout_retry->failed.load();
     }
 
     bool request_wayland_layout_retry() const {
       if (!wayland_layout_retry) {
         return false;
       }
-      wayland_layout_retry->store(true);
+      wayland_layout_retry->failed.store(true);
       return true;
     }
+    void mark_wayland_layout_working() const {
+      if (wayland_layout_retry) {
+        wayland_layout_retry->worked.store(true);
+      }
+    }
+
     int capture_offset_x = 0;
     int capture_offset_y = 0;
 
