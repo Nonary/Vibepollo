@@ -12,6 +12,7 @@
 namespace display_helper::v2 {
   namespace {
     constexpr auto kRecoveryFeedbackQuietPeriod = std::chrono::milliseconds(1000);
+    constexpr auto kBaselineTopologyRepairBudget = std::chrono::seconds(15);
     constexpr std::size_t kMaxVirtualIdentityDiscoveriesPerSession = 2;
     constexpr std::size_t kMaxVirtualIdentityRepairsPerSession = 2;
 
@@ -1876,8 +1877,12 @@ namespace display_helper::v2 {
       if (!baseline_topology_repair && is_exclusive_request(current_request_)) {
         verification_topology = current_request_.topology;
       }
+      auto request = verification_request();
+      if (baseline_topology_repair) {
+        request.deadline = baseline_topology_repair_deadline_;
+      }
       apply_.dispatch_verification(
-        verification_request(),
+        request,
         verification_topology,
         resolved_target_,
         std::chrono::milliseconds(0),
@@ -1978,6 +1983,12 @@ namespace display_helper::v2 {
                                             transient_disconnect_final_check;
     const bool baseline_topology_admission_check = completed.purpose == VerificationPurpose::BaselineTopologyReturn;
     const bool baseline_topology_repair_check = completed.purpose == VerificationPurpose::BaselineTopologyRepair;
+    if ((baseline_topology_admission_check || baseline_topology_repair_check) &&
+        is_stale_connection(current_connection_epoch_)) {
+      expected_topology_.reset();
+      enter_steady_state();
+      return;
+    }
     if (transient_disconnect_check && (!transient_disconnect_settlement_requested_ || !transient_disconnect_check_pending_)) {
       BOOST_LOG(debug) << "Display helper: ignoring superseded transient disconnect verification completion.";
       return;
@@ -2096,6 +2107,7 @@ namespace display_helper::v2 {
       baseline_topology_repair_in_flight_ = true;
       transition(State::InProgress, ApplyAction::Apply, ApplyStatus::VerificationFailed);
       auto repair_request = current_request_;
+      repair_request.deadline = baseline_topology_repair_deadline_;
       repair_request.topology = expected_topology_;
       // SettingsManager must adopt the enlarged physical topology instead of
       // rebuilding this repair from its cached, monitor-missing initial state.
@@ -2413,6 +2425,7 @@ namespace display_helper::v2 {
                                          event.event == DisplayEvent::DeviceRemoval;
     if (state_ == State::VirtualDisplayMonitoring &&
         baseline_topology_repair_available_ &&
+        !is_stale_connection(current_connection_epoch_) &&
         topology_evidence_event &&
         current_request_.configuration &&
         current_request_.virtual_layout &&
@@ -2430,10 +2443,15 @@ namespace display_helper::v2 {
         baseline_topology_repair_available_ = false;
         (void) recovery_status_policy_.observe_event();
         expected_topology_ = std::move(repaired_topology);
+        // Share one budget across the check, repair and readback. The original
+        // request still carries the client startup deadline.
+        baseline_topology_repair_deadline_ = system_.now() + kBaselineTopologyRepairBudget;
+        auto request = verification_request();
+        request.deadline = baseline_topology_repair_deadline_;
         verification_reapply_available_ = false;
         transition(State::Verification, ApplyAction::Apply);
         apply_.dispatch_verification(
-          verification_request(),
+          request,
           expected_topology_,
           resolved_target_,
           std::chrono::milliseconds(0),

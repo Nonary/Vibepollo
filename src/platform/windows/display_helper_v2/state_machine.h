@@ -531,6 +531,7 @@ namespace display_helper::v2 {
     // Candidate physical-return topology. It remains separate from the
     // authoritative current request until the exact topology verifies.
     std::optional<ActiveTopology> expected_topology_;
+    std::chrono::steady_clock::time_point baseline_topology_repair_deadline_ {};
     std::optional<Snapshot> recovery_snapshot_;
     std::optional<std::chrono::steady_clock::time_point> recovery_event_feedback_quiet_until_;
     // One post-settlement read can reconcile a return notification delivered
