@@ -11,6 +11,7 @@
 #include "src/logging.h"
 #include "src/platform/common.h"
 #include "src/video.h"
+#include "src/video_capture_source.h"
 #include "vaapi.h"
 #include "wayland.h"
 
@@ -48,7 +49,9 @@ namespace wl {
         return -1;
       }
 
-      interface.listen(display.registry());
+      const bool prefer_linear_dmabuf = mem_type != platf::mem_type_e::system &&
+        (config.shared_capture_pyrowave || ::video::consumer_is_pyrowave(config));
+      interface.listen(display.registry(), prefer_linear_dmabuf);
 
       display.roundtrip();
 
@@ -133,13 +136,17 @@ namespace wl {
       auto to = std::chrono::steady_clock::now() + timeout;
 
       // Dispatch events until we get a new frame or the timeout expires
-      dmabuf.listen(interface.screencopy_manager, interface.dmabuf_interface, output, cursor);
+      dmabuf.listen(interface, output, cursor);
       do {
         auto remaining_time_ms = std::chrono::duration_cast<std::chrono::milliseconds>(to - std::chrono::steady_clock::now());
         if (remaining_time_ms.count() < 0 || !display.dispatch(remaining_time_ms)) {
           return platf::capture_e::timeout;
         }
       } while (dmabuf.status == dmabuf_t::WAITING);
+
+      if (dmabuf.status == dmabuf_t::RETRY) {
+        return platf::capture_e::timeout;
+      }
 
       auto current_frame = dmabuf.current_frame;
 

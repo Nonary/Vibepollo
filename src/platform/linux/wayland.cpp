@@ -3,6 +3,7 @@
  * @brief Definitions for Wayland capture.
  */
 // standard includes
+#include <algorithm>
 #include <cstdlib>
 
 // platform includes
@@ -189,8 +190,13 @@ namespace wl {
       } {
   }
 
-  void interface_t::listen(wl_registry *registry) {
+  void interface_t::listen(wl_registry *registry, bool prefer_linear_dmabuf) {
+    this->prefer_linear_dmabuf = prefer_linear_dmabuf;
     wl_registry_add_listener(registry, &listener, this);
+  }
+
+  bool interface_t::supports_linear_dmabuf(std::uint32_t format) const {
+    return std::find(linear_dmabuf_formats.begin(), linear_dmabuf_formats.end(), format) != linear_dmabuf_formats.end();
   }
 
   void interface_t::add_interface(
@@ -220,7 +226,22 @@ namespace wl {
       this->interface[WLR_EXPORT_DMABUF] = true;
     } else if (!std::strcmp(interface, zwp_linux_dmabuf_v1_interface.name)) {
       BOOST_LOG(info) << "[wayland] Found interface: "sv << interface << '(' << id << ") version "sv << version;
-      dmabuf_interface = (zwp_linux_dmabuf_v1 *) wl_registry_bind(registry, id, &zwp_linux_dmabuf_v1_interface, version);
+      // Version 3 advertises format/modifier pairs directly. Capture creates
+      // off-screen buffers and has no wl_surface to request feedback for.
+      const bool listen_for_modifiers = prefer_linear_dmabuf && version >= ZWP_LINUX_DMABUF_V1_MODIFIER_SINCE_VERSION;
+      const auto bind_version = listen_for_modifiers ? ZWP_LINUX_DMABUF_V1_MODIFIER_SINCE_VERSION : version;
+      dmabuf_interface = (zwp_linux_dmabuf_v1 *) wl_registry_bind(registry, id, &zwp_linux_dmabuf_v1_interface, bind_version);
+      if (listen_for_modifiers) {
+        static const zwp_linux_dmabuf_v1_listener dmabuf_listener {
+          .format = [](void *, zwp_linux_dmabuf_v1 *, std::uint32_t) {},
+          .modifier = [](void *data, zwp_linux_dmabuf_v1 *, std::uint32_t format, std::uint32_t hi, std::uint32_t lo) {
+            if (((std::uint64_t {hi} << 32) | lo) == DRM_FORMAT_MOD_LINEAR) {
+              static_cast<interface_t *>(data)->linear_dmabuf_formats.push_back(format);
+            }
+          },
+        };
+        zwp_linux_dmabuf_v1_add_listener(dmabuf_interface, &dmabuf_listener, this);
+      }
 
       this->interface[LINUX_DMABUF] = true;
     }
@@ -283,19 +304,19 @@ namespace wl {
 
   // Start capture
   void dmabuf_t::listen(
-    zwlr_screencopy_manager_v1 *screencopy_manager,
-    zwp_linux_dmabuf_v1 *dmabuf_interface,
+    const interface_t &capture_interface,
     wl_output *output,
     bool blend_cursor
   ) {
-    this->dmabuf_interface = dmabuf_interface;
+    this->capture_interface = &capture_interface;
     // Reset state
+    using_linear_bo = false;
     shm_info.supported = false;
     dmabuf_info.supported = false;
 
     // Create new frame
     auto frame = zwlr_screencopy_manager_v1_capture_output(
-      screencopy_manager,
+      capture_interface.screencopy_manager,
       blend_cursor ? 1 : 0,
       output
     );
@@ -366,39 +387,49 @@ namespace wl {
       return;
     }
 
-    // Create GBM buffer
-    current_bo = gbm_bo_create(gbm_device, dmabuf_info.width, dmabuf_info.height, dmabuf_info.format, GBM_BO_USE_RENDERING);
-    if (!current_bo) {
-      BOOST_LOG(error) << "Failed to create GBM buffer"sv;
-      zwlr_screencopy_frame_v1_destroy(frame);
-      status = REINIT;
-      return;
+    // Request a layout that PyroWave can import or safely upload. Keep
+    // the single-plane contract and use the modifier GBM actually returned.
+    int fd = -1;
+    if (!linear_bo_rejected && capture_interface->supports_linear_dmabuf(dmabuf_info.format)) {
+      constexpr std::uint64_t linear = DRM_FORMAT_MOD_LINEAR;
+      current_bo = gbm_bo_create_with_modifiers2(gbm_device, dmabuf_info.width, dmabuf_info.height, dmabuf_info.format, &linear, 1, GBM_BO_USE_RENDERING);
+      if (current_bo && gbm_bo_get_modifier(current_bo) == linear && gbm_bo_get_plane_count(current_bo) == 1) {
+        fd = gbm_bo_get_fd(current_bo);
+      }
+      if (fd < 0) {
+        cleanup_gbm();
+      }
     }
 
-    // Get buffer info
-    int fd = gbm_bo_get_fd(current_bo);
-    if (fd < 0) {
-      BOOST_LOG(error) << "Failed to get buffer FD"sv;
-      gbm_bo_destroy(current_bo);
-      current_bo = nullptr;
-      zwlr_screencopy_frame_v1_destroy(frame);
-      status = REINIT;
-      return;
+    using_linear_bo = fd >= 0;
+    if (!using_linear_bo) {
+      current_bo = gbm_bo_create(gbm_device, dmabuf_info.width, dmabuf_info.height, dmabuf_info.format, GBM_BO_USE_RENDERING);
+      if (current_bo) {
+        fd = gbm_bo_get_fd(current_bo);
+      }
+      if (fd < 0) {
+        BOOST_LOG(error) << "Failed to allocate or export GBM buffer"sv;
+        cleanup_gbm();
+        zwlr_screencopy_frame_v1_destroy(frame);
+        status = REINIT;
+        return;
+      }
     }
 
-    uint32_t stride = gbm_bo_get_stride(current_bo);
-    uint64_t modifier = gbm_bo_get_modifier(current_bo);
+    const auto stride = gbm_bo_get_stride(current_bo);
+    const auto offset = using_linear_bo ? gbm_bo_get_offset(current_bo, 0) : 0;
+    const auto modifier = gbm_bo_get_modifier(current_bo);
 
     // Store in surface descriptor for later use
     auto next_frame = get_next_frame();
     next_frame->sd.fds[0] = fd;
     next_frame->sd.pitches[0] = stride;
-    next_frame->sd.offsets[0] = 0;
+    next_frame->sd.offsets[0] = offset;
     next_frame->sd.modifier = modifier;
 
     // Create linux-dmabuf buffer
-    auto params = zwp_linux_dmabuf_v1_create_params(dmabuf_interface);
-    zwp_linux_buffer_params_v1_add(params, fd, 0, 0, stride, modifier >> 32, modifier & 0xffffffff);
+    auto params = zwp_linux_dmabuf_v1_create_params(capture_interface->dmabuf_interface);
+    zwp_linux_buffer_params_v1_add(params, fd, 0, offset, stride, modifier >> 32, modifier & 0xffffffff);
 
     // Add listener for buffer creation
     zwp_linux_buffer_params_v1_add_listener(params, &params_listener, frame);
@@ -412,7 +443,7 @@ namespace wl {
     auto next_frame = get_next_frame();
 
     // Prefer DMA-BUF if supported
-    if (dmabuf_info.supported && dmabuf_interface) {
+    if (dmabuf_info.supported && capture_interface->dmabuf_interface) {
       // Store format info first
       next_frame->sd.fourcc = dmabuf_info.format;
       next_frame->sd.width = dmabuf_info.width;
@@ -457,10 +488,18 @@ namespace wl {
     auto frame = static_cast<zwlr_screencopy_frame_v1 *>(data);
     auto self = static_cast<dmabuf_t *>(zwlr_screencopy_frame_v1_get_user_data(frame));
 
-    BOOST_LOG(error) << "[wayland] Failed to create buffer from params"sv;
     self->cleanup_gbm();
-
+    self->get_next_frame()->destroy();
     zwp_linux_buffer_params_v1_destroy(params);
+
+    if (self->using_linear_bo) {
+      // The frame has not received a copy request yet and can still be used.
+      self->linear_bo_rejected = true;
+      self->create_and_copy_dmabuf(frame);
+      return;
+    }
+
+    BOOST_LOG(error) << "[wayland] Failed to create buffer from params"sv;
     zwlr_screencopy_frame_v1_destroy(frame);
     self->status = REINIT;
   }
@@ -496,14 +535,19 @@ namespace wl {
 
   // Failed callback
   void dmabuf_t::failed(zwlr_screencopy_frame_v1 *frame) {
-    BOOST_LOG(error) << "[wayland] Frame capture failed"sv;
-
     // Clean up resources
     cleanup_gbm();
-    auto next_frame = get_next_frame();
-    next_frame->destroy();
-
+    get_next_frame()->destroy();
     zwlr_screencopy_frame_v1_destroy(frame);
+
+    if (using_linear_bo) {
+      // A copy request can only be issued once per screencopy frame.
+      linear_bo_rejected = true;
+      status = RETRY;
+      return;
+    }
+
+    BOOST_LOG(error) << "[wayland] Frame capture failed"sv;
     status = REINIT;
   }
 
