@@ -25,8 +25,9 @@ header = read("graphics.h")
 retry = "\n".join(method(header, signature) for signature in (
     "bool wayland_layout_retry_pending(", "bool request_wayland_layout_retry(", "void mark_wayland_layout_working(")
     if signature in header)
-if "struct wayland_layout_retry_t" not in header:
-    retry = retry.replace("->load()", "->failed.load()").replace("->store(true)", "->failed.store(true)")
+if "failed_consumer" not in header:
+    retry = retry.replace("->failed.load()", "->failed_consumer.load()").replace("->failed.store(true)", "->failed_consumer.store(1)").replace(
+        "->worked.store(true)", "->successful_imports.fetch_add(1)")
 vulkan = method(read("vulkan_encode.cpp"), "bool prepare_source(")
 pyro = method(read("pyrowave_core.cpp"), "Vulkan::ImageHandle prepare_surface(")
 
@@ -99,6 +100,7 @@ namespace egl {
     bool direct_logged = false;
     bool context_restored = true;
     bool can_retry_layout() const { return context_restored; }
+    std::uint64_t layout_consumer_id() const { return 1; }
     std::optional<int> prepare(int*, int*, const Surface&);
   };
   std::optional<int> import_source(int*, const Surface &s) {
@@ -109,7 +111,11 @@ namespace egl {
   int create_blank(int) { return 0; }
   @GRAPHICS@
 }
-struct retry_state_t { std::atomic_bool failed {false}, worked {false}; };
+struct retry_state_t {
+  std::atomic_uint64_t failed_consumer {0};
+  std::atomic_uint64_t successful_imports {0};
+  const std::uint64_t consumer_to_confirm = 0;
+};
 struct Gl {
   egl::rgb_import_t rgb_import;
   Handle display, gbm;
@@ -119,7 +125,8 @@ struct Gl {
   struct {
     Surface sd;
     unsigned sequence = 0;
-    std::shared_ptr<struct retry_state_t> wayland_layout_retry;
+    std::shared_ptr<retry_state_t> wayland_layout_retry;
+    bool wayland_layout_retry_allowed = false;
     @RETRY@
   } descriptor;
   @METHODS@
@@ -180,8 +187,9 @@ int main() {
   auto test_layout_retry_with_restored_context = [&](auto run) {
     auto &signal = gl.descriptor.wayland_layout_retry;
     signal = std::make_shared<retry_state_t>();
+    gl.descriptor.wayland_layout_retry_allowed = true;
     tier = 3; s.modifier = 42; ++gl.descriptor.sequence; calls.clear();
-    assert(run() == 0 && calls == "DGI" && gl.converted_frame.repeats_previous && signal->failed.load());
+    assert(run() == 0 && calls == "DGI" && gl.converted_frame.repeats_previous && signal->failed_consumer.load());
     ++gl.descriptor.sequence; calls.clear();
     assert(run() == 0 && calls.empty() && gl.converted_frame.repeats_previous);
     signal.reset();
@@ -196,11 +204,12 @@ int main() {
     auto &signal = gl.descriptor.wayland_layout_retry;
     for (bool context_failure : {false, true}) {
       signal = std::make_shared<retry_state_t>();
+      gl.descriptor.wayland_layout_retry_allowed = true;
       lose_context = context_failure;
       lose_api = !context_failure;
       // Use linear to check that an invalid context prevents CPU upload too.
       tier = 3; s.modifier = 0; ++gl.descriptor.sequence; calls.clear();
-      assert(run() == -1 && calls == "DGI" && !gl.converted_frame.repeats_previous && !signal->failed.load());
+      assert(run() == -1 && calls == "DGI" && !gl.converted_frame.repeats_previous && !signal->failed_consumer.load());
       lose_context = lose_api = false;
       current_context = current_api = 1;
     }

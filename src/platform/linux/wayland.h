@@ -39,6 +39,7 @@ namespace wl {
 
     egl::surface_descriptor_t sd;
     std::shared_ptr<egl::wayland_layout_retry_t> layout_retry;
+    bool layout_retry_allowed = false;
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
   };
 
@@ -109,9 +110,18 @@ namespace wl {
     struct consumer_layout_t {
       std::shared_ptr<egl::wayland_layout_retry_t> signal;
       bool used_default = false;
-      bool retried_default = false;
+      bool failure_seen = false;
     };
-    std::map<std::uint32_t, std::map<std::uint64_t, consumer_layout_t>> consumer_layouts;
+    struct consumer_format_t {
+      std::map<std::uint64_t, consumer_layout_t> layouts;
+      std::shared_ptr<egl::wayland_layout_retry_t> replacement;
+      std::uint64_t replacement_imports = 0;
+      std::shared_ptr<egl::wayland_layout_retry_t> fallback;
+      bool recovering = false;
+      void update_recovery();
+      void note_ready(const std::shared_ptr<egl::wayland_layout_retry_t> &signal);
+    };
+    std::map<std::uint32_t, consumer_format_t> consumer_formats;
 
     struct {
       bool supported {false};

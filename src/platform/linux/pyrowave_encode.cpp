@@ -136,14 +136,14 @@ namespace pyrowave::host {
         auto boundary = records ? std::size_t(UINT32_MAX) : protocol::LENGTH_PREFIXED_PACKET_BOUNDARY;
         bool capture_import_failed = false;
         if (!core->encode(source, budget.bytes_per_frame(), boundary, scratch, packets, detail, &capture_import_failed)) {
-          if (capture_import_failed && img && img->request_wayland_layout_retry()) {
+          if (capture_import_failed && img && img->request_wayland_layout_retry(layout_consumer_id)) {
             return 1;
           }
           BOOST_LOG(error) << "PyroWave: " << detail;
           return -1;
         }
         if (img) {
-          img->mark_wayland_layout_working();
+          img->mark_wayland_layout_working(layout_consumer_id);
         }
         if (records) {
           if (packets.size() != 1) {
@@ -177,6 +177,7 @@ namespace pyrowave::host {
       std::string snapshot_render_device;
       egl::snapshot_device_t snapshot_device;
       egl::gpu_snapshot_t snapshot;
+      const std::uint64_t layout_consumer_id = egl::next_wayland_layout_consumer_id();
       std::unique_ptr<linux_gpu::core_t> core;
 #ifdef SUNSHINE_ENABLE_NV_TRUEHDR
       std::unique_ptr<platf::rtx_hdr::foreground_t> foreground;
