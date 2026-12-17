@@ -330,7 +330,7 @@ namespace egl {
 
     surface_descriptor_t sd;
     std::string capture_render_device;
-    // wlgrab advertises this only when a tiled replacement displaced a linear buffer.
+    // wlgrab sets this for tiled frames when capture can retry in linear.
     std::shared_ptr<std::atomic_bool> wayland_linear_retry;
     int capture_offset_x = 0;
     int capture_offset_y = 0;

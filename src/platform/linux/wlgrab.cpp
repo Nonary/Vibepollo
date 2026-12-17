@@ -51,6 +51,9 @@ namespace wl {
 
       const bool prefer_linear_dmabuf = mem_type != platf::mem_type_e::system &&
         (config.shared_capture_pyrowave || ::video::consumer_is_pyrowave(config));
+      if (prefer_linear_dmabuf && config.shared_capture_other_codec) {
+        dmabuf.require_egl_import(mem_type);
+      }
       interface.listen(display.registry(), prefer_linear_dmabuf);
 
       display.roundtrip();
@@ -126,6 +129,10 @@ namespace wl {
       BOOST_LOG(debug) << "[wlgrab] Logical Desktop Resolution: "sv << env_logical_width << 'x' << env_logical_height;
 
       return 0;
+    }
+
+    bool tracks_capture_codec_mix() const override {
+      return mem_type != platf::mem_type_e::system;
     }
 
     int dummy_img(platf::img_t *img) override {

@@ -3154,6 +3154,7 @@ namespace video {
 
     auto capture_pacing_for_display = [&]() {
       capture_pacing_context_t pacing;
+      pacing.track_codec_mix = disp && disp->tracks_capture_codec_mix();
 #ifdef _WIN32
       pacing.adjust_to_display = true;
       if (auto *windows_display = dynamic_cast<platf::dxgi::display_base_t *>(disp.get())) {

@@ -63,6 +63,7 @@ namespace wl {
 
     void listen(const interface_t &capture_interface, wl_output *output, bool blend_cursor = false);
     void abandon_frame();
+    void require_egl_import(platf::mem_type_e consumer) { egl_consumer = consumer; }
     const std::string &render_device() const { return render_path; }
     static void buffer_params_created(void *data, struct zwp_linux_buffer_params_v1 *params, struct wl_buffer *wl_buffer);
     static void buffer_params_failed(void *data, struct zwp_linux_buffer_params_v1 *params);
@@ -89,14 +90,19 @@ namespace wl {
     bool finish_params(zwp_linux_buffer_params_v1 *params);
     void cleanup_gbm();
     std::optional<bool> probed_modifier_support(std::uint64_t modifier) const;
-    bool keep_default_bo(struct gbm_bo *bo) const;
+    bool keep_default_bo(struct gbm_bo *bo);
+    std::optional<bool> egl_modifier_support(std::uint64_t modifier);
+    std::optional<std::vector<std::uint64_t>> query_egl_modifiers();
     bool modifier_rejected(std::uint64_t modifier) const;
     void reject_current_modifier();
     void create_and_copy_dmabuf();
 
     const interface_t *capture_interface {nullptr};
     bool using_explicit_bo = false;
-    std::vector<std::pair<std::uint32_t, std::uint64_t>> rejected_modifiers;
+    enum class modifier_state_e { ready, retrying, rejected };
+    std::map<std::pair<std::uint32_t, std::uint64_t>, modifier_state_e> modifier_states;
+    std::optional<platf::mem_type_e> egl_consumer;
+    std::map<std::uint32_t, std::optional<std::vector<std::uint64_t>>> egl_modifiers;
     std::map<std::uint32_t, std::shared_ptr<std::atomic_bool>> linear_retries;
 
     struct {

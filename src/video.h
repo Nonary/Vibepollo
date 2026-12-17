@@ -97,6 +97,7 @@ namespace video {
     // is PyroWave, which pins and reads each capture image's own texture and
     // keyed mutex, so the capture must give every image a stable copy.
     bool shared_capture_pyrowave = false;
+    bool shared_capture_other_codec = false;
   };
 
   platf::mem_type_e map_base_dev_type(AVHWDeviceType type);

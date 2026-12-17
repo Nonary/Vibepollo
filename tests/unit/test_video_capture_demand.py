@@ -91,11 +91,15 @@ struct config_t {
   int framerateX100 = 0;
   int encodingFramerate = 30000;
   int width = 1920;
+  int videoFormat = 0;
+  bool shared_capture_pyrowave = false;
+  bool shared_capture_other_codec = false;
   video::capture_source_e capture_source = video::capture_source_e::active_output;
 };
 namespace platf {
 struct img_t { int capture_id; };
 int active = 0, peak_active = 0, generations = 0;
+bool track_codec_mix = false;
 DXGI_RATIONAL desktop_refresh {0, 1};
 int desktop_refresh_rounded = 0;
 struct display_t {
@@ -111,6 +115,7 @@ struct display_t {
   }
   ~display_t() { --active; }
   void request_refresh() {}
+  bool tracks_capture_codec_mix() const { return track_codec_mix; }
   DXGI_RATIONAL rate() {
 ''' + rate_adjust + r'''
     return adjust_client_frame_rate();
@@ -145,9 +150,10 @@ struct run_t {
   int display_p = 0;
   bool event_driven_capture;
   bool artificial_reinit = false;
-  auto add(int fps, int x100 = 0) {
+  auto add(int fps, int x100 = 0, int codec = 0) {
     auto images = std::make_shared<image_event_t>();
     config_t config {fps, x100, fps * 1000};
+    config.videoFormat = codec;
     if (capture_ctxs.empty() && !disp) capture_ctxs.push_back({images, config});
     else check(capture_ctx_queue->try_raise(capture_ctx_t {images, config}), "admit consumer");
     return images;
@@ -314,8 +320,22 @@ int main() {
       check(run.at(24000, 1001) && platf::generations == 1, "equivalent fractional aliases avoid recreation");
     }
   }
+  {
+    platf::track_codec_mix = true;
+    run_t run(false);
+    auto pyro = run.add(60, 0, pyrowave::protocol::BITSTREAM_FORMAT); run.start();
+    auto egl = run.add(60); run.tick();
+    check(platf::generations == 2 && run.producer_config.shared_capture_other_codec,
+          "equal-rate EGL join recreates the PyroWave capture with mixed demand");
+    run.tick();
+    check(platf::generations == 2, "unchanged mixed demand retains the replacement");
+    egl->stop(); run.tick();
+    check(platf::generations == 3 && !run.producer_config.shared_capture_other_codec,
+          "last EGL departure restores standalone demand");
+    check(platf::peak_active == 1, "codec transitions do not overlap capture producers");
+  }
   check(platf::active == 0, "final producer released");
-  if (!failures) std::cout << "PASS: 26 source-derived scenarios; pending admission, effective Windows pacing and single producer checked\n";
+  if (!failures) std::cout << "PASS: 27 source-derived scenarios; codec demand, pending admission, Windows pacing and single producer checked\n";
   return failures ? 1 : 0;
 }
 '''

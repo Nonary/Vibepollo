@@ -18,6 +18,7 @@
 #include <xf86drm.h>
 
 // local includes
+#include "cuda.h"
 #include "graphics.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
@@ -428,19 +429,82 @@ namespace wl {
     return std::nullopt;
   }
 
-  bool dmabuf_t::keep_default_bo(gbm_bo *bo) const {
+  std::optional<std::vector<std::uint64_t>> dmabuf_t::query_egl_modifiers() {
+    auto *device = gbm_device;
+#ifdef SUNSHINE_BUILD_CUDA
+    file_t cuda_fd;
+    std::unique_ptr<struct gbm_device, decltype(&gbm_device_destroy)> cuda_gbm {nullptr, gbm_device_destroy};
+    if (egl_consumer == platf::mem_type_e::cuda) {
+      // Match the render node used by the GL-to-CUDA encoder.
+      if (cuda::init() || (cuda_fd = cuda::open_drm_fd_for_cuda_device(0)).el < 0) {
+        return std::nullopt;
+      }
+      cuda_gbm.reset(gbm_create_device(cuda_fd.el));
+      if (!cuda_gbm) {
+        return std::nullopt;
+      }
+      device = cuda_gbm.get();
+    }
+#endif
+    auto display = egl::make_display(reinterpret_cast<gbm::device *>(device));
+    EGLint count = 0;
+    if (!display || !eglQueryDmaBufModifiersEXT ||
+        !eglQueryDmaBufModifiersEXT(display.get(), dmabuf_info.format, 0, nullptr, nullptr, &count) || count < 0) {
+      return std::nullopt;
+    }
+    if (count == 0) {
+      return std::vector<std::uint64_t> {};
+    }
+    std::vector<EGLuint64KHR> modifiers(count);
+    std::vector<EGLBoolean> external_only(count);
+    if (!eglQueryDmaBufModifiersEXT(display.get(), dmabuf_info.format, count, modifiers.data(), external_only.data(), &count)) {
+      return std::nullopt;
+    }
+    std::vector<std::uint64_t> importable;
+    for (EGLint i = 0; i < count && static_cast<std::size_t>(i) < modifiers.size(); ++i) {
+      // The conversion binds a regular GL_TEXTURE_2D.
+      if (!external_only[i]) {
+        importable.push_back(modifiers[i]);
+      }
+    }
+    return importable;
+  }
+
+  std::optional<bool> dmabuf_t::egl_modifier_support(std::uint64_t modifier) {
+    // EGL consumers can also upload an explicitly linear frame.
+    if (!egl_consumer || modifier == DRM_FORMAT_MOD_LINEAR) {
+      return true;
+    }
+    auto [entry, inserted] = egl_modifiers.try_emplace(dmabuf_info.format);
+    if (inserted) {
+      entry->second = query_egl_modifiers();
+    }
+    if (!entry->second) {
+      return std::nullopt;
+    }
+    const auto &modifiers = *entry->second;
+    return std::ranges::find(modifiers, modifier) != modifiers.end();
+  }
+
+  bool dmabuf_t::keep_default_bo(gbm_bo *bo) {
     const auto modifier = gbm_bo_get_modifier(bo);
     return modifier != DRM_FORMAT_MOD_INVALID && gbm_bo_get_plane_count(bo) == 1 &&
            capture_interface->supports_dmabuf_modifier(dmabuf_info.format, modifier) &&
-           probed_modifier_support(modifier).value_or(true);
+           probed_modifier_support(modifier).value_or(true) && egl_modifier_support(modifier).value_or(true);
   }
 
   bool dmabuf_t::modifier_rejected(std::uint64_t modifier) const {
-    return std::ranges::find(rejected_modifiers, std::pair {dmabuf_info.format, modifier}) != rejected_modifiers.end();
+    const auto state = modifier_states.find({dmabuf_info.format, modifier});
+    return state != modifier_states.end() && state->second == modifier_state_e::rejected;
   }
 
   void dmabuf_t::reject_current_modifier() {
-    rejected_modifiers.emplace_back(dmabuf_info.format, get_next_frame()->sd.modifier);
+    const auto key = std::pair {dmabuf_info.format, get_next_frame()->sd.modifier};
+    auto [state, first_failure] = modifier_states.try_emplace(key, modifier_state_e::rejected);
+    if (!first_failure) {
+      // Screencopy can fail transiently. Give a previously working layout one retry.
+      state->second = state->second == modifier_state_e::ready ? modifier_state_e::retrying : modifier_state_e::rejected;
+    }
   }
 
   // DMA-BUF creation helper
@@ -490,10 +554,11 @@ namespace wl {
       // If recapturing linear fails to allocate, a compatible default can
       // still be used. This frame cannot request the same recovery again.
       using_explicit_bo = using_explicit_bo || compatible_default;
-      if (!using_explicit_bo) {
+      if (!using_explicit_bo && !recover_linear) {
         for (const auto &[format, modifier] : advertised) {
           if (format == dmabuf_info.format && modifier != linear && modifier != DRM_FORMAT_MOD_INVALID &&
-              !modifier_rejected(modifier) && probed_modifier_support(modifier).value_or(false) && try_modifier(modifier)) {
+              !modifier_rejected(modifier) && probed_modifier_support(modifier).value_or(false) &&
+              egl_modifier_support(modifier).value_or(false) && try_modifier(modifier)) {
             using_explicit_bo = true;
             break;
           }
@@ -523,7 +588,7 @@ namespace wl {
     next_frame->sd.offsets[0] = offset;
     next_frame->sd.modifier = modifier;
     next_frame->linear_retry.reset();
-    if (using_explicit_bo && modifier != linear && default_linear && linear_allowed && !recover_linear) {
+    if (using_explicit_bo && modifier != linear && linear_allowed && !recover_linear) {
       auto &retry_state = linear_retries[dmabuf_info.format];
       if (!retry_state) {
         retry_state = std::make_shared<std::atomic_bool>(false);
@@ -614,6 +679,9 @@ namespace wl {
     // Frame is ready for use, GBM buffer now contains screen content
     current_frame->destroy();
     current_frame = get_next_frame();
+    if (using_explicit_bo) {
+      modifier_states.insert_or_assign({current_frame->sd.fourcc, current_frame->sd.modifier}, modifier_state_e::ready);
+    }
 
     std::uint64_t sec = (std::uint64_t(tv_sec_hi) << 32) | tv_sec_lo;
     auto ready_ts = std::chrono::seconds(sec) + std::chrono::nanoseconds(tv_nsec);

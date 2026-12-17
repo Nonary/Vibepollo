@@ -135,6 +135,7 @@ namespace platf {
   struct display_t {
     std::uint64_t recovery_capture_instance = 0;
     virtual ~display_t() = default;
+    bool tracks_capture_codec_mix() const { return false; }
     virtual bool is_hdr() = 0;
     virtual bool get_hdr_metadata(SS_HDR_METADATA&) = 0;
     virtual capture_e capture(const push_captured_image_cb_t&, const pull_free_image_cb_t&, bool*) = 0;
@@ -238,7 +239,7 @@ namespace video {
     std::shared_ptr<safe::queue_t<std::shared_ptr<platf::img_t>>> images;
     safe::mail_raw_t::event_t<input::touch_port_t> touch_port_events;
   };
-  struct capture_pacing_context_t {};
+  struct capture_pacing_context_t { bool track_codec_mix = false; };
   bool display_cursor=false;
   std::shared_ptr<safe::queue_t<capture_ctx_t>> test_queue;
   config_t test_config;
