@@ -351,7 +351,7 @@ namespace wl {
   ) {
     this->capture_interface = &capture_interface;
     // Reset state
-    using_linear_bo = false;
+    using_explicit_bo = false;
     shm_info.supported = false;
     dmabuf_info.supported = false;
 
@@ -418,26 +418,21 @@ namespace wl {
     BOOST_LOG(verbose) << "Frame flags: "sv << flags << (y_invert ? " (y_invert)" : "");
   }
 
-  bool dmabuf_t::keep_default_bo(gbm_bo *bo) const {
-    if (!bo || gbm_bo_get_plane_count(bo) != 1 || gbm_bo_get_modifier(bo) == DRM_FORMAT_MOD_INVALID) {
-      return false;
-    }
-    const auto modifier = gbm_bo_get_modifier(bo);
-    if (!capture_interface->supports_dmabuf_modifier(dmabuf_info.format, modifier)) {
-      return false;
-    }
-    if (modifier == DRM_FORMAT_MOD_LINEAR) {
-      // A replacement linear allocation would offer the same import and upload paths.
-      return true;
-    }
+  std::optional<bool> dmabuf_t::probed_modifier_support(std::uint64_t modifier) const {
 #if defined(__linux__) && defined(SUNSHINE_ENABLE_PYROWAVE)
     if (render_node) {
       const auto &info = dmabuf_info;
-      return pyrowave::linux_gpu::core_t::supports_capture_modifier(*render_node, info.format, modifier, info.width, info.height).value_or(true);
+      return pyrowave::linux_gpu::core_t::supports_capture_modifier(*render_node, info.format, modifier, info.width, info.height);
     }
 #endif
-    // Preserve an explicit default when the selected node has no probe result.
-    return true;
+    return std::nullopt;
+  }
+
+  bool dmabuf_t::keep_default_bo(gbm_bo *bo) const {
+    const auto modifier = gbm_bo_get_modifier(bo);
+    return modifier != DRM_FORMAT_MOD_INVALID && gbm_bo_get_plane_count(bo) == 1 &&
+           capture_interface->supports_dmabuf_modifier(dmabuf_info.format, modifier) &&
+           probed_modifier_support(modifier).value_or(true);
   }
 
   // DMA-BUF creation helper
@@ -451,25 +446,48 @@ namespace wl {
 
     current_bo = gbm_bo_create(gbm_device, dmabuf_info.width, dmabuf_info.height, dmabuf_info.format, GBM_BO_USE_RENDERING);
     int fd = current_bo ? gbm_bo_get_fd(current_bo) : -1;
-    const bool linear_advertised = capture_interface->supports_dmabuf_modifier(dmabuf_info.format, DRM_FORMAT_MOD_LINEAR);
-    using_linear_bo = false;
-    if (linear_advertised && !linear_bo_rejected && (fd < 0 || !keep_default_bo(current_bo))) {
+    const auto advertised = capture_interface->advertised_dmabuf_modifiers();
+    using_explicit_bo = false;
+    if (!advertised.empty() && !explicit_bo_rejected && (fd < 0 || !keep_default_bo(current_bo))) {
+      auto try_modifier = [&](std::uint64_t modifier) {
+        std::unique_ptr<gbm_bo, decltype(&gbm_bo_destroy)> candidate {
+          gbm_bo_create_with_modifiers2(gbm_device, dmabuf_info.width, dmabuf_info.height, dmabuf_info.format, &modifier, 1, GBM_BO_USE_RENDERING),
+          gbm_bo_destroy
+        };
+        if (!candidate || gbm_bo_get_modifier(candidate.get()) != modifier || gbm_bo_get_plane_count(candidate.get()) != 1) {
+          return false;
+        }
+        const int candidate_fd = gbm_bo_get_fd(candidate.get());
+        if (candidate_fd < 0) {
+          return false;
+        }
+        if (fd >= 0) {
+          close(fd);
+        }
+        cleanup_gbm();
+        current_bo = candidate.release();
+        fd = candidate_fd;
+        return true;
+      };
+
       constexpr std::uint64_t linear = DRM_FORMAT_MOD_LINEAR;
-      auto *candidate = gbm_bo_create_with_modifiers2(gbm_device, dmabuf_info.width, dmabuf_info.height, dmabuf_info.format, &linear, 1, GBM_BO_USE_RENDERING);
-      if (candidate && gbm_bo_get_modifier(candidate) == linear && gbm_bo_get_plane_count(candidate) == 1) {
-        const int candidate_fd = gbm_bo_get_fd(candidate);
-        if (candidate_fd >= 0) {
-          if (fd >= 0) {
-            close(fd);
+      const bool linear_advertised = capture_interface->supports_dmabuf_modifier(dmabuf_info.format, linear);
+      const bool try_linear_first = linear_advertised && probed_modifier_support(linear).value_or(false);
+      using_explicit_bo = try_linear_first && try_modifier(linear);
+      if (!using_explicit_bo) {
+        for (const auto &[format, modifier] : advertised) {
+          if (format == dmabuf_info.format && modifier != linear && modifier != DRM_FORMAT_MOD_INVALID &&
+              probed_modifier_support(modifier).value_or(false) && try_modifier(modifier)) {
+            using_explicit_bo = true;
+            break;
           }
-          cleanup_gbm();
-          current_bo = candidate;
-          fd = candidate_fd;
-          using_linear_bo = true;
         }
       }
-      if (candidate && !using_linear_bo) {
-        gbm_bo_destroy(candidate);
+
+      // Preserve the linear upload fallback when no known direct layout works.
+      const bool default_linear = fd >= 0 && gbm_bo_get_modifier(current_bo) == linear && gbm_bo_get_plane_count(current_bo) == 1;
+      if (!using_explicit_bo && !try_linear_first && linear_advertised && !default_linear) {
+        using_explicit_bo = try_modifier(linear);
       }
     }
     if (fd < 0) {
@@ -481,7 +499,7 @@ namespace wl {
 
     const auto stride = gbm_bo_get_stride(current_bo);
     const auto modifier = gbm_bo_get_modifier(current_bo);
-    const auto offset = linear_advertised && modifier != DRM_FORMAT_MOD_INVALID ? gbm_bo_get_offset(current_bo, 0) : 0;
+    const auto offset = modifier != DRM_FORMAT_MOD_INVALID && gbm_bo_get_plane_count(current_bo) == 1 ? gbm_bo_get_offset(current_bo, 0) : 0;
 
     // Store in surface descriptor for later use
     auto next_frame = get_next_frame();
@@ -549,9 +567,9 @@ namespace wl {
     self->cleanup_gbm();
     self->get_next_frame()->destroy();
 
-    if (self->using_linear_bo) {
+    if (self->using_explicit_bo) {
       // The frame has not received a copy request yet and can still be used.
-      self->linear_bo_rejected = true;
+      self->explicit_bo_rejected = true;
       self->create_and_copy_dmabuf();
       return;
     }
@@ -593,12 +611,12 @@ namespace wl {
 
   // Failed callback
   void dmabuf_t::failed(zwlr_screencopy_frame_v1 *frame) {
-    const bool retry = using_linear_bo && current_wl_buffer;
+    const bool retry = using_explicit_bo && current_wl_buffer;
     cancel_frame();
 
     if (retry) {
       // A copy request can only be issued once per screencopy frame.
-      linear_bo_rejected = true;
+      explicit_bo_rejected = true;
       status = RETRY;
       return;
     }

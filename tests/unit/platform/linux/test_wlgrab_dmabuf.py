@@ -83,6 +83,9 @@ struct gbm_device {};
 struct gbm_bo { std::uint64_t modifier; int planes, fd; };
 gbm_bo legacy {implicit, 1, 11};
 gbm_bo linear {DRM_FORMAT_MOD_LINEAR, 1, 12};
+gbm_bo tiled_bo {tiled, 1, 13};
+uint32_t legacy_offset = 64;
+int tiled_attempts = 0, tiled_destroys = 0;
 bool fail_allocation = false;
 int linear_attempts = 0, legacy_attempts = 0, linear_destroys = 0, legacy_closes = 0;
 
@@ -94,18 +97,27 @@ gbm_bo *gbm_bo_create(gbm_device *, uint32_t w, uint32_t h, uint32_t format, uin
 gbm_bo *gbm_bo_create_with_modifiers2(gbm_device *, uint32_t w, uint32_t h, uint32_t format,
                                    const uint64_t *modifiers, unsigned count, uint32_t use) {
   assert(w == 64 && h == 32 && format == ab24 && use == GBM_BO_USE_RENDERING);
-  assert(count == 1 && modifiers[0] == DRM_FORMAT_MOD_LINEAR);
+  assert(count == 1);
+  if (modifiers[0] == tiled) {
+    ++tiled_attempts;
+    return &tiled_bo;
+  }
+  assert(modifiers[0] == DRM_FORMAT_MOD_LINEAR);
   ++linear_attempts;
   return fail_allocation ? nullptr : &linear;
 }
-void gbm_bo_destroy(gbm_bo *bo) { linear_destroys += bo == &linear; }
+void gbm_bo_destroy(gbm_bo *bo) {
+  linear_destroys += bo == &linear;
+  tiled_destroys += bo == &tiled_bo;
+}
 int gbm_bo_get_fd(gbm_bo *bo) { return bo->fd; }
 int gbm_bo_get_plane_count(gbm_bo *bo) { return bo->planes; }
 uint64_t gbm_bo_get_modifier(gbm_bo *bo) { return bo->modifier; }
 uint32_t gbm_bo_get_stride(gbm_bo *bo) { return bo == &linear ? 320 : 256; }
 uint32_t gbm_bo_get_offset(gbm_bo *bo, int plane) {
   assert(plane == 0);
-  return bo == &linear ? 128 : 64;
+  if (bo == &tiled_bo) return 4096;
+  return bo == &linear ? 128 : legacy_offset;
 }
 int close_export(int fd) { assert(fd == legacy.fd); ++legacy_closes; return 0; }
 #define close close_export
@@ -130,6 +142,7 @@ struct interface_t {
   std::vector<std::pair<std::uint32_t, std::uint64_t>> dmabuf_modifiers;
   bool supports_linear_dmabuf(std::uint32_t format) const;
   bool supports_dmabuf_modifier(std::uint32_t format, std::uint64_t modifier) const;
+  const auto &advertised_dmabuf_modifiers() const { return dmabuf_modifiers; }
 };
 struct submitted_plane_t {
   int fd {};
@@ -201,6 +214,7 @@ struct dmabuf_t {
   interface_t capture {dmabuf_interface};
   const interface_t *capture_interface = &capture;
   bool using_linear_bo = false, linear_bo_rejected = false;
+  bool using_explicit_bo = false, explicit_bo_rejected = false;
   struct { uint32_t width = 64, height = 32, format = ab24; } dmabuf_info;
   struct frame_data_t {
     egl::surface_descriptor_t sd;
@@ -217,9 +231,11 @@ struct dmabuf_t {
   void listen(const interface_t &, wl_output *output, bool) {
     current_capture = output->frame;
     using_linear_bo = false;
+    using_explicit_bo = false;
     status = WAITING;
   }
   void ready(zwlr_screencopy_frame_v1 *, std::uint32_t, std::uint32_t, std::uint32_t);
+  std::optional<bool> probed_modifier_support(std::uint64_t modifier) const;
   bool keep_default_bo(gbm_bo *) const;
   void create_and_copy_dmabuf(zwlr_screencopy_frame_v1 *);
   void create_and_copy_dmabuf();
@@ -259,6 +275,7 @@ struct test_clock {
 void start(dmabuf_t &capture, zwlr_screencopy_frame_v1 &frame) {
   capture.current_capture = &frame;
   capture.status = dmabuf_t::WAITING;
+  capture.next.sd.fourcc = capture.dmabuf_info.format;
   capture.next.sd.width = capture.dmabuf_info.width;
   capture.next.sd.height = capture.dmabuf_info.height;
   capture.@CREATE@;
@@ -322,6 +339,43 @@ void announce_modifier(interface_t &interface, std::uint32_t fourcc, std::uint64
   dmabuf_modifier_event(&interface, interface.dmabuf_interface, fourcc, modifier >> 32, modifier & 0xffffffff);
 }
 
+void test_shared_modifier(dmabuf_t &capture, zwlr_screencopy_frame_v1 &frame, std::string_view scenario) {
+  if (scenario == "implicit-linear-allocation-fails") {
+    imports_both = true;
+    fail_allocation = true;
+  } else {
+    importable_modifier = tiled;
+  }
+  if (scenario == "implicit-tile-wrong-modifier") tiled_bo.modifier = implicit;
+  if (scenario == "implicit-tile-multiplane") tiled_bo.planes = 2;
+  if (scenario == "implicit-tile-export-fails") tiled_bo.fd = -1;
+
+  start(capture, frame);
+  assert(submissions == 1 && legacy_attempts == 1 && tiled_attempts == 1);
+  const auto &sd = capture.next.sd;
+  if (scenario == "implicit-tile-only" || scenario == "implicit-linear-not-importable" ||
+      scenario == "implicit-linear-allocation-fails" || scenario == "implicit-tile-copy-rejected") {
+    assert(linear_attempts == (scenario == "implicit-linear-allocation-fails" ? 1 : 0));
+    assert(sd.modifier == tiled && submitted.modifier == tiled);
+    assert(sd.offsets[0] == 4096 && submitted.offset == 4096);
+    assert(sd.fds[0] == 13 && sd.fds[1] == -1 && submitted.fd == 13 && legacy_closes == 1);
+    expect_direct_import(sd, 13);
+    if (scenario == "implicit-tile-copy-rejected") {
+      deliver_created(params[0]);
+      assert(copies == 1);
+      capture.failed(&frame);
+      assert(capture.status == dmabuf_t::RETRY && params[0].buffer.destroys == 1);
+      zwlr_screencopy_frame_v1 retry {&capture};
+      start(capture, retry);
+      assert(submissions == 2 && tiled_attempts == 1 && sd.modifier == implicit && sd.fds[0] == 11);
+    }
+  } else {
+    assert(linear_attempts == 0 && tiled_destroys == 1 && legacy_closes == 0);
+    assert(sd.modifier == implicit && submitted.modifier == implicit);
+    assert(sd.fds[0] == 11 && sd.offsets[0] == 0 && submitted.offset == 0);
+  }
+}
+
 int main(int argc, const char **argv) {
   assert(argc == 2);
   const std::string_view scenario = argv[1];
@@ -334,8 +388,27 @@ int main(int argc, const char **argv) {
   }
   constexpr std::uint32_t other_fourcc = 0x34325258;
   const bool timeout = scenario.starts_with("timeout-");
-  announce_modifier(capture.capture, scenario == "unadvertised" || timeout ? other_fourcc : ab24, DRM_FORMAT_MOD_LINEAR);
+  const bool allow_linear = scenario == "implicit-linear-allocation-fails" ||
+                            scenario == "implicit-linear-not-importable" ||
+                            (!scenario.starts_with("implicit-") && scenario != "tiled-offset-no-linear" &&
+                             scenario != "unadvertised" && !timeout);
+  announce_modifier(capture.capture, allow_linear ? ab24 : other_fourcc, DRM_FORMAT_MOD_LINEAR);
   announce_modifier(capture.capture, scenario == "CompositorLinearOnly" ? other_fourcc : ab24, tiled);
+  if (scenario.starts_with("implicit-")) {
+    announce_modifier(capture.capture, ab24, implicit);
+    test_shared_modifier(capture, frame, scenario);
+    return 0;
+  }
+  if (scenario == "tiled-offset-no-linear") {
+    importable_modifier = tiled;
+    legacy.modifier = tiled;
+    legacy_offset = 4096;
+    start(capture, frame);
+    assert(capture.next.sd.offsets[0] == 4096 && submitted.offset == 4096);
+    assert(submitted.fd == 11 && submitted.modifier == tiled && tiled_attempts == 0 && linear_attempts == 0);
+    expect_direct_import(capture.next.sd, 11);
+    return 0;
+  }
   if (timeout) {
     test_timeout(capture, frame, scenario);
     return 0;
@@ -374,7 +447,7 @@ int main(int argc, const char **argv) {
   if (scenario.starts_with("early-")) {
     capture.failed(&frame);
     assert(params[0].destroyed && frame.destroyed && capture.status == dmabuf_t::REINIT);
-    assert(!capture.linear_bo_rejected && copies == 0 && descriptor_destroys == 1);
+    assert(!capture.linear_bo_rejected && !capture.explicit_bo_rejected && copies == 0 && descriptor_destroys == 1);
     zwlr_screencopy_frame_v1 replacement {&capture};
     start(capture, replacement);
     if (scenario == "early-created") deliver_created(params[0]);
@@ -438,6 +511,7 @@ class WlgrabDmabufTest(unittest.TestCase):
         for signature in (
             "bool dmabuf_t::keep_default_bo(", "bool dmabuf_t::finish_params(", "void dmabuf_t::abandon_frame(",
             "bool interface_t::supports_dmabuf_modifier(", "bool interface_t::supports_linear_dmabuf(",
+            "std::optional<bool> dmabuf_t::probed_modifier_support(",
         ):
             if signature in source:
                 methods.append(method(source, signature))
@@ -504,3 +578,22 @@ class WlgrabDmabufTest(unittest.TestCase):
 
     def test_preserves_tiled_default_when_both_accept_it(self):
         self.exercise("BothAcceptDefault")
+
+    def test_implicit_shared_tile_only(self):
+        self.exercise("implicit-tile-only")
+
+    def test_shared_tile_when_linear_cannot_provide_direct_import(self):
+        for scenario in ("implicit-linear-allocation-fails", "implicit-linear-not-importable"):
+            with self.subTest(scenario=scenario):
+                self.exercise(scenario)
+
+    def test_invalid_explicit_tile_preserves_implicit_fallback(self):
+        for scenario in ("implicit-tile-wrong-modifier", "implicit-tile-multiplane", "implicit-tile-export-fails"):
+            with self.subTest(scenario=scenario):
+                self.exercise(scenario)
+
+    def test_explicit_tiled_copy_rejection_retries_legacy(self):
+        self.exercise("implicit-tile-copy-rejected")
+
+    def test_tiled_offset_without_linear_advertised(self):
+        self.exercise("tiled-offset-no-linear")

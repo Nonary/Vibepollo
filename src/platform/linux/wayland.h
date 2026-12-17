@@ -8,6 +8,7 @@
 #include <bitset>
 #include <chrono>
 #include <functional>
+#include <span>
 #include <sys/types.h>
 #include <utility>
 #include <vector>
@@ -85,12 +86,13 @@ namespace wl {
     void cancel_frame();
     bool finish_params(zwp_linux_buffer_params_v1 *params);
     void cleanup_gbm();
+    std::optional<bool> probed_modifier_support(std::uint64_t modifier) const;
     bool keep_default_bo(struct gbm_bo *bo) const;
     void create_and_copy_dmabuf();
 
     const interface_t *capture_interface {nullptr};
-    bool using_linear_bo = false;
-    bool linear_bo_rejected = false;
+    bool using_explicit_bo = false;
+    bool explicit_bo_rejected = false;
 
     struct {
       bool supported {false};
@@ -174,6 +176,9 @@ namespace wl {
 
     void listen(wl_registry *registry, bool prefer_linear_dmabuf = false);
     bool supports_dmabuf_modifier(std::uint32_t format, std::uint64_t modifier) const;
+    std::span<const std::pair<std::uint32_t, std::uint64_t>> advertised_dmabuf_modifiers() const {
+      return dmabuf_modifiers;
+    }
 
     bool operator[](interface_e bit) const {
       return interface[bit];
