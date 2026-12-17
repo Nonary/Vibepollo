@@ -105,6 +105,22 @@ namespace display_helper::v2::topology {
     });
   }
 
+  bool matches_active_devices(const ActiveTopology &topology, const EnumeratedDeviceList &devices) {
+    return !topology.empty() && topology_devices_are_active(topology, devices) &&
+           std::ranges::none_of(devices, [&](const auto &device) {
+             return device.m_info && !contains_device(topology, device.m_device_id);
+           });
+  }
+
+  void prune_inactive_peers(ActiveTopology &saved, const ActiveTopology &live, const std::set<std::string> &incidental) {
+    for (auto &group : saved) {
+      std::erase_if(group, [&](const auto &id) {
+        return incidental.contains(id) && !contains_device(live, id);
+      });
+    }
+    std::erase_if(saved, [](const auto &group) { return group.empty(); });
+  }
+
   ActiveTopology retain_present_devices(ActiveTopology topology, const ActiveTopology &live) {
     for (auto &group : topology) {
       std::erase_if(group, [&](const auto &id) { return !contains_device(live, id); });

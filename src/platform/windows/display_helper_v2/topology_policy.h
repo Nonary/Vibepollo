@@ -24,6 +24,8 @@ namespace display_helper::v2::topology {
   bool contains_device(const ActiveTopology &topology, const std::string &device_id);
   bool is_active_device(const EnumeratedDeviceList &devices, const std::string &id);
   bool topology_devices_are_active(const ActiveTopology &topology, const EnumeratedDeviceList &devices);
+  bool matches_active_devices(const ActiveTopology &topology, const EnumeratedDeviceList &devices);
+  void prune_inactive_peers(ActiveTopology &saved, const ActiveTopology &live, const std::set<std::string> &incidental);
   ActiveTopology retain_present_devices(ActiveTopology topology, const ActiveTopology &live);
   void add_returned_devices(ActiveTopology &live, const ActiveTopology &candidate, const std::set<std::string> &admitted);
 

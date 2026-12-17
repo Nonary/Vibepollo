@@ -467,6 +467,7 @@ namespace display_helper::v2 {
     }
 
     const bool physical_return = request.physical_return_owner || !request.physical_return_devices.empty();
+    const bool replay_return = !exclusive && !physical_return && request.incidental_replay_peers.has_value();
     const std::function<bool()> cancelled = [&] {
       return token.is_cancelled() || clock_.now() >= request.deadline || physical_return_cancelled(request);
     };
@@ -604,6 +605,18 @@ namespace display_helper::v2 {
         return outcome;
       }
     }
+    if (replay_return && staged_topology && !request.incidental_replay_peers->empty()) {
+      // The last read at identity discovery can be stale by the time this
+      // worker runs. Reconcile after preflight and the staged-state reset.
+      const auto devices = display_.try_enumerate(display_device::DeviceEnumerationDetail::Minimal);
+      const auto live = display_.capture_topology();
+      if (cancelled() || !devices || !topology::matches_active_devices(live, *devices)) {
+        outcome.status = cancelled() ? ApplyStatus::Fatal : ApplyStatus::Retryable;
+        return outcome;
+      }
+      topology::prune_inactive_peers(*staged_topology, live, *request.incidental_replay_peers);
+      outcome.resolved_target = resolve_configuration_target(activation_target, *staged_topology);
+    }
     if (!exclusive && staged_topology && display_.topology_is_valid(*staged_topology)) {
       if (cancelled()) {
         outcome.status = ApplyStatus::Fatal;
@@ -611,11 +624,11 @@ namespace display_helper::v2 {
       }
       outcome.display_may_have_changed = true;
       const auto status = display_.apply_topology(*staged_topology);
-      if (physical_return && status != ApplyStatus::Ok) {
+      if ((physical_return || replay_return) && status != ApplyStatus::Ok) {
         outcome.status = status;
         return outcome;
       }
-    } else if (physical_return) {
+    } else if (physical_return || replay_return) {
       outcome.status = ApplyStatus::InvalidRequest;
       return outcome;
     }
@@ -685,8 +698,12 @@ namespace display_helper::v2 {
     }
     const auto &target = *outcome.resolved_target;
     const bool ensure_primary = config.m_device_prep == SingleDisplayConfiguration::DevicePreparation::EnsurePrimary;
-    const bool primary_matches = !ensure_primary || display_.is_primary(target.representative_device_id);
-    if (primary_matches && display_.configuration_matches(config, target)) {
+    const auto primary_matches = ensure_primary ? display_.is_primary(target.representative_device_id) : std::optional {true};
+    if (!primary_matches) {
+      outcome.status = ApplyStatus::Retryable;
+      return;
+    }
+    if (*primary_matches && display_.configuration_matches(config, target)) {
       return;
     }
 
@@ -743,7 +760,7 @@ namespace display_helper::v2 {
     if (config.m_hdr_state) {
       settings.m_hdr_states.emplace(target.representative_device_id, config.m_hdr_state);
     }
-    if (primary_matches && settings.m_modes.empty() && settings.m_hdr_states.empty()) {
+    if (*primary_matches && settings.m_modes.empty() && settings.m_hdr_states.empty()) {
       outcome.status = ApplyStatus::Retryable;
       return;
     }
@@ -760,13 +777,16 @@ namespace display_helper::v2 {
         return;
       }
     }
-    if (ensure_primary && !cancelled() && !display_.is_primary(target.representative_device_id)) {
-      if (cancelled()) {
+    if (ensure_primary && !cancelled()) {
+      const auto primary = display_.is_primary(target.representative_device_id);
+      if (!primary || cancelled()) {
         return;
       }
-      outcome.display_may_have_changed = true;
-      if (!display_.set_primary(target.representative_device_id, cancelled)) {
-        return;
+      if (!*primary) {
+        outcome.display_may_have_changed = true;
+        if (!display_.set_primary(target.representative_device_id, cancelled)) {
+          return;
+        }
       }
     }
     auto hdr_check = config;
@@ -975,6 +995,7 @@ namespace display_helper::v2 {
     const bool physical_return = !exclusive_contract &&
                                  (request.physical_return_owner || !request.physical_return_devices.empty());
     ActiveTopology physical_sample;
+    bool primary_verified = true;
     bool incomplete_read = false;
     bool unconfirmed_path = false;
 
@@ -1036,16 +1057,24 @@ namespace display_helper::v2 {
         return true;
       }
       const auto &target = physical_return ? live_target : resolved_target;
-      const bool wrong_primary = physical_return && live_target &&
-                                 request.configuration->m_device_prep == SingleDisplayConfiguration::DevicePreparation::EnsurePrimary &&
-                                 !display_.is_primary(live_target->representative_device_id);
-      if (wrong_primary || (target ?
+      if (target ?
             !display_.configuration_matches(*request.configuration, *target) :
-            !display_.configuration_matches(*request.configuration))) {
+            !display_.configuration_matches(*request.configuration)) {
         if (physical_return && virtual_settings_mismatch) {
           *virtual_settings_mismatch = true;
         }
         return false;
+      }
+      if (physical_return && live_target &&
+          request.configuration->m_device_prep == SingleDisplayConfiguration::DevicePreparation::EnsurePrimary) {
+        auto primary = display_.is_primary(live_target->representative_device_id);
+        if (!primary && !cancelled()) {
+          primary = display_.is_primary(live_target->representative_device_id);
+        }
+        primary_verified = primary_verified && primary.value_or(false);
+        if (primary && !*primary && virtual_settings_mismatch) {
+          *virtual_settings_mismatch = true;
+        }
       }
       return true;
     };
@@ -1078,7 +1107,7 @@ namespace display_helper::v2 {
     if (physical_return && verified_topology) {
       *verified_topology = std::move(physical_sample);
     }
-    return true;
+    return primary_verified;
   }
 
   RecoveryOperation::RecoveryOperation(

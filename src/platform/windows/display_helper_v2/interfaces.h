@@ -72,8 +72,12 @@ namespace display_helper::v2 {
       return true;
     }
 
-    virtual bool is_primary(const std::string &id) {
-      return capture_snapshot().m_primary_device == id;
+    virtual std::optional<bool> is_primary(const std::string &id) {
+      const auto primary = capture_snapshot().m_primary_device;
+      if (primary.empty()) {
+        return std::nullopt;
+      }
+      return primary == id;
     }
 
     virtual bool set_primary(const std::string &, const std::function<bool()> &) {

@@ -54,6 +54,7 @@ source = (args.stream_source or args.repo / "src/stream.cpp").read_text()
 functions = "\n".join(function(source, signature) for signature in [
     "bool has_capture_runtime_owner(const shared_runtime_finalize_context_t &context)",
     "void start_shared_platform_if_needed()",
+    "static void request_stop(session_t &session, const stop_reason_e reason)",
     "bool finalize_shared_runtime_if_idle(",
 ])
 nvhttp_source = (args.nvhttp_source or args.repo / "src/nvhttp.cpp").read_text()
@@ -91,6 +92,7 @@ namespace fake {
   int config_applies = 0, pending_clears = 0, idle_notifications = 0, owner_refreshes = 0;
   bool dispatch_ok = true, rtsp_pending = false, webrtc_active = false, webrtc_capture = false;
   unsigned rtsp_sessions = 0, webrtc_teardown = 0;
+  bool running_rtsp_input_only = false, pending_rtsp_input_only = false;
 }
 namespace config {
   struct DD { bool remove_virtual_display_after_restore = false; bool config_revert_on_disconnect = true; int paused_virtual_display_timeout_secs = 0; std::chrono::milliseconds config_revert_delay {}; };
@@ -138,7 +140,12 @@ namespace display_helper_integration {
   unsigned cleanup_cancellations = 0;
   void cancel_final_restore_display_removal() { ++cleanup_cancellations; }
   void clear_pending_apply() { ++fake::pending_clears; }
-  void notify_stream_owner_idle() { ++fake::idle_notifications; }
+  void notify_stream_owner_idle() {
+    const bool video = (fake::rtsp_sessions && !fake::running_rtsp_input_only) ||
+                       (fake::rtsp_pending && !fake::pending_rtsp_input_only) ||
+                       fake::webrtc_active;
+    if (!video) ++fake::idle_notifications;
+  }
   void refresh_watchdog_owner() { ++fake::owner_refreshes; }
   bool revert(bool, bool = false, bool = false, void * = nullptr,
               RevertOwnershipPolicy policy = RevertOwnershipPolicy::AllOwnersMustRelease,
@@ -163,7 +170,19 @@ namespace platf {
              std::optional<std::array<std::uint8_t,16>>, int) { ++fake::removals; return true; }
   }
 }
+namespace input { void reset(int) {} }
 namespace stream::session {
+  enum class state_e { RUNNING, STOPPING };
+  enum class stop_reason_e { none, abrupt };
+  void while_starting_do_nothing(const std::atomic<state_e> &) {}
+  struct session_t {
+    struct Event { void raise(bool) {} } event;
+    Event *shutdown_event = &event;
+    std::atomic<state_e> state {state_e::RUNNING};
+    std::atomic<stop_reason_e> stop_reason {stop_reason_e::none};
+    int input = 0;
+    bool input_only = false;
+  };
   struct shared_runtime_finalize_context_t {
     bool ignore_current_rtsp_teardown = false, ignore_current_webrtc_teardown = false;
     bool apply_deferred_config = true, force_display_revert_when_idle = false;
@@ -203,6 +222,7 @@ void reset() {
   fake::config_applies = fake::pending_clears = fake::idle_notifications = fake::owner_refreshes = 0;
   fake::dispatch_ok = true; fake::rtsp_pending = fake::webrtc_active = fake::webrtc_capture = false;
   fake::rtsp_sessions = fake::webrtc_teardown = 0;
+  fake::running_rtsp_input_only = fake::pending_rtsp_input_only = false;
   remote_display_topology::topology = {};
   config::video = {}; proc::proc.app_id = 1;
   stream::session::running_sessions = stream::session::teardown_sessions = 0;
@@ -213,6 +233,22 @@ void reset() {
 }
 int main() {
   using namespace stream::session;
+  for (int owner = 0; owner < 5; ++owner) {
+    reset();
+    config::video.dd.config_revert_on_disconnect = false;
+    switch (owner) {
+      case 0: fake::rtsp_sessions = 1; fake::running_rtsp_input_only = true; break;
+      case 1: fake::rtsp_pending = true; fake::pending_rtsp_input_only = true; break;
+      case 2: fake::rtsp_sessions = 1; break;
+      case 3: fake::rtsp_pending = true; break;
+      case 4: fake::webrtc_active = true; break;
+    }
+    session_t leaving_video;
+    request_stop(leaving_video, stop_reason_e::abrupt);
+    assert(leaving_video.state == state_e::STOPPING);
+    assert(fake::idle_notifications == (owner < 2 ? 1 : 0));
+    assert(fake::dispatches == 0 && fake::platform_stops == 0);
+  }
   {
     const display_target::descriptor_t target {
       display_target::platform_e::windows_device,
@@ -287,9 +323,9 @@ int main() {
     }
     assert(!finalize_shared_runtime_if_idle("blocked", {}));
     assert(fake::dispatches == 0 && fake::removals == 0 && fake::platform_stops == 0);
-    // Revert disabled retains the display but relinquishes live repair authority.
-    // Every other gate represents a live, pending or tearing-down owner.
-    assert(fake::idle_notifications == (gate == 0 ? 1 : 0));
+    // Running or pending video owns the display. The teardown and restore
+    // gates can hold shared resources after ownership has ended.
+    assert(fake::idle_notifications == (gate == 2 || gate == 3 || gate == 6 ? 0 : 1));
   }
   // The ending transport may exclude its own teardown reservation, while any
   // other tearing-down owner must still block physical restoration.

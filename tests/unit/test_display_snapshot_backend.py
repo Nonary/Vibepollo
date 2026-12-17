@@ -30,7 +30,7 @@ def program(root, windows_source=None):
     adapters = "\n".join(function(v2, signature) for signature in [
         "bool WinDisplaySettings::apply_snapshot_settings(const Snapshot &snapshot)",
         "bool WinDisplaySettings::apply_temporary_streaming_modes(",
-        "bool WinDisplaySettings::is_primary(",
+        "std::optional<bool> WinDisplaySettings::is_primary(",
         "bool WinDisplaySettings::set_primary(",
         "bool WinDisplaySettings::apply_snapshot_hdr_states(const Snapshot &snapshot)",
         "bool WinDisplaySettings::apply_snapshot_with_layouts(const Snapshot &snapshot, const codec::layout_rotation_map_t *layout_rotations)",
@@ -42,6 +42,7 @@ def program(root, windows_source=None):
 #include <cassert>
 #include <chrono>
 #include <functional>
+#include <boost/algorithm/string/predicate.hpp>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -70,6 +71,12 @@ namespace display_helper::borrow {
 }
 namespace display_device {
   using DeviceDisplayModeMap = std::map<std::string, int>;
+  enum class DeviceEnumerationDetail { Minimal };
+  struct EnumeratedDevice {
+    struct Info { bool m_primary; };
+    std::string m_device_id;
+    std::optional<Info> m_info;
+  };
   enum class DisplayRecoveryBehavior { Skip };
   struct DisplayRecoveryBehaviorGuard { explicit DisplayRecoveryBehaviorGuard(DisplayRecoveryBehavior) {} };
   struct DisplaySettingsSnapshot {
@@ -139,7 +146,15 @@ struct WinDisplaySettings {
   bool apply_layout_rotations(const layout_rotation_map_t &) { return display_device_->rotate(); }
   bool apply_snapshot_settings(const Snapshot &);
   bool apply_temporary_streaming_modes(const display_device::DeviceDisplayModeMap &, const std::function<bool()> &);
-  bool is_primary(const std::string &);
+  bool enumeration_available = true;
+  std::optional<std::vector<display_device::EnumeratedDevice>> try_enumerate(display_device::DeviceEnumerationDetail) {
+    if (!enumeration_available) return std::nullopt;
+    return std::vector<display_device::EnumeratedDevice> {
+      {"A", display_device::EnumeratedDevice::Info {display_device_->isPrimary("A")}},
+      {"B", display_device::EnumeratedDevice::Info {display_device_->isPrimary("B")}},
+    };
+  }
+  std::optional<bool> is_primary(const std::string &);
   bool set_primary(const std::string &, const std::function<bool()> &);
   bool apply_snapshot_hdr_states(const Snapshot &);
   bool apply_snapshot_with_layouts(const Snapshot &, const layout_rotation_map_t *);
@@ -230,9 +245,13 @@ int main() {
   split.display_device_->calls.clear();
   assert(!split.set_primary("B", [] { return true; }));
   assert(split.display_device_->calls.empty());
-  assert(split.is_primary("A"));
+  assert(split.is_primary("A") == true);
+  assert(split.is_primary("B") == false);
+  split.enumeration_available = false;
+  assert(!split.is_primary("B").has_value());
+  split.enumeration_available = true;
   assert(split.set_primary("B", live));
-  assert(split.is_primary("B"));
+  assert(split.is_primary("B") == true);
   assert((split.display_device_->calls == std::vector<std::string> {"primary"}));
   ++cases;
   std::cout << cases << " recording-controller adapter cases passed\n";

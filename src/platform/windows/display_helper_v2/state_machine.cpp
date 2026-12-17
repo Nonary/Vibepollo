@@ -226,10 +226,7 @@ namespace display_helper::v2 {
         return std::nullopt;
       }
       auto live = service_.capture_topology();
-      if (live.empty() || !topology::topology_devices_are_active(live, *devices) ||
-          std::ranges::any_of(*devices, [&](const auto &device) {
-            return device.m_info && !topology::contains_device(live, device.m_device_id);
-          })) {
+      if (!topology::matches_active_devices(live, *devices)) {
         return std::nullopt;
       }
       return live;
@@ -1050,21 +1047,22 @@ namespace display_helper::v2 {
       return false;
     }
 
-    if (current_request_.topology && !incidental_physical_peers_.empty()) {
-      const auto live = snapshots_.coherent_active_topology();
-      if (!live || is_stale_connection(current_connection_epoch_)) {
+    if (current_request_.topology && current_request_.incidental_replay_peers &&
+        !current_request_.incidental_replay_peers->empty()) {
+      const auto generation = system_.current_generation();
+      const auto can_replay = [&] {
+        return !is_stale(generation) && !is_stale_connection(current_connection_epoch_) &&
+               system_.now() < current_request_.deadline;
+      };
+      auto live = snapshots_.coherent_active_topology();
+      if (!live && can_replay()) {
+        live = snapshots_.coherent_active_topology();
+      }
+      if (!live || !can_replay()) {
         return false;
       }
-      // Keep required outputs even when Windows is still bringing up the
-      // replacement. An incidental peer is retained only while still active.
-      auto &saved = *current_request_.topology;
-      for (auto &group : saved) {
-        std::erase_if(group, [&](const auto &id) {
-          return incidental_physical_peers_.contains(codec::normalize_device_id(id)) &&
-                 !topology::contains_device(*live, id);
-        });
-      }
-      std::erase_if(saved, [](const auto &group) { return group.empty(); });
+      // Preserve required outputs while the replacement is coming online.
+      topology::prune_inactive_peers(*current_request_.topology, *live, *current_request_.incidental_replay_peers);
     }
 
     BOOST_LOG(info) << "Display helper: retargeting virtual display device_id from '"
@@ -1317,7 +1315,6 @@ namespace display_helper::v2 {
     deferred_apply_completion_.reset();
     virtual_identity_discoveries_remaining_ = kMaxVirtualIdentityDiscoveriesPerSession;
     pending_return_identity_probe_available_ = true;
-    incidental_physical_peers_.clear();
     virtual_identity_repairs_remaining_ = kMaxVirtualIdentityRepairsPerSession;
     BOOST_LOG(info) << "Display helper: received Apply command"
                     << (command.request.configuration ? " with configuration" : " without configuration")
@@ -2166,20 +2163,24 @@ namespace display_helper::v2 {
       return;
     }
 
+    if ((baseline_topology_admission_check || baseline_topology_repair_check) && completed.verified_topology) {
+      // The physical layout can be coherent even while EnsurePrimary is
+      // unavailable or mismatched. Keep it for the next full replacement.
+      auto &incidental = current_request_.incidental_replay_peers.emplace();
+      for (const auto &group : *completed.verified_topology) {
+        for (const auto &id : group) {
+          if (!topology::contains_device(*expected_topology_, id)) {
+            incidental.insert(id);
+          }
+        }
+      }
+      current_request_.topology = completed.verified_topology;
+      current_request_.refresh_settings_baseline = true;
+    }
+
     if (completed.success) {
       if (baseline_topology_admission_check || baseline_topology_repair_check) {
-        if (completed.verified_topology) {
-          incidental_physical_peers_.clear();
-          for (const auto &group : *completed.verified_topology) {
-            for (const auto &id : group) {
-              if (!topology::contains_device(*expected_topology_, id)) {
-                incidental_physical_peers_.insert(codec::normalize_device_id(id));
-              }
-            }
-          }
-          current_request_.topology = completed.verified_topology;
-        }
-        BOOST_LOG(info) << "Display helper: active physical baseline topology verified; committing it to the live session contract.";
+        BOOST_LOG(info) << "Display helper: active physical baseline topology and settings verified.";
         finish_physical_return();
         return;
       }

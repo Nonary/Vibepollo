@@ -40,7 +40,7 @@ namespace display_helper::v2 {
       const display_device::DeviceDisplayModeMap &modes, const std::function<bool()> &cancelled
     ) override;
     bool apply_snapshot_hdr_states(const Snapshot &snapshot) override;
-    bool is_primary(const std::string &id) override;
+    std::optional<bool> is_primary(const std::string &id) override;
     bool set_primary(const std::string &id, const std::function<bool()> &cancelled) override;
     bool snapshot_matches_current(const Snapshot &snapshot) override;
     bool configuration_matches(const SingleDisplayConfiguration &config) override;

@@ -545,7 +545,6 @@ namespace display_helper::v2 {
     // Candidate physical-return topology. It remains separate from the
     // authoritative current request until the exact topology verifies.
     std::optional<ActiveTopology> expected_topology_;
-    std::set<std::string> incidental_physical_peers_;
     std::set<std::string> admitted_physical_returns_;
     std::optional<VerificationCompleted> deferred_physical_return_check_;
     struct PendingPhysicalReturn {

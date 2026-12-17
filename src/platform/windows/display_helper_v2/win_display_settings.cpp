@@ -833,16 +833,18 @@ namespace display_helper::v2 {
     }
   }
 
-  bool WinDisplaySettings::is_primary(const std::string &id) {
-    if (!ensure_initialized()) {
-      return false;
+  std::optional<bool> WinDisplaySettings::is_primary(const std::string &id) {
+    const auto devices = try_enumerate(display_device::DeviceEnumerationDetail::Minimal);
+    if (!devices) {
+      return std::nullopt;
     }
-    display_device::DisplayRecoveryBehaviorGuard recovery_guard(display_device::DisplayRecoveryBehavior::Skip);
-    try {
-      return display_device_->isPrimary(id);
-    } catch (...) {
-      return false;
+    const auto target = std::ranges::find_if(*devices, [&](const auto &device) {
+      return device.m_info && boost::iequals(device.m_device_id, id);
+    });
+    if (target == devices->end()) {
+      return std::nullopt;
     }
+    return target->m_info->m_primary;
   }
 
   bool WinDisplaySettings::set_primary(const std::string &id, const std::function<bool()> &cancelled) {

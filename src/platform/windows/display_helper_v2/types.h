@@ -169,6 +169,8 @@ namespace display_helper::v2 {
     // to the topology observed by the worker.
     std::set<std::string> physical_return_devices;
     std::function<bool()> physical_return_owner;
+    // Present for full replacements replaying a coherently observed return.
+    std::optional<std::set<std::string>> incidental_replay_peers;
   };
 
   struct SnapshotCommandPayload {
