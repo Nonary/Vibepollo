@@ -179,6 +179,8 @@ namespace display_helper::v2 {
     bool reset_staged_apply_state();
 
   private:
+    void repair_recovered_virtual_settings(
+      const SingleDisplayConfiguration &config, const std::function<bool()> &cancelled, ApplyOutcome &outcome);
     void apply_monitor_positions(const ApplyRequest &request, const std::function<bool()> &cancelled);
     void apply_refresh_rate_overrides(const ApplyRequest &request, const std::function<bool()> &cancelled);
 
@@ -197,7 +199,8 @@ namespace display_helper::v2 {
       const std::optional<ResolvedConfigurationTarget> &resolved_target,
       const CancellationToken &token,
       std::optional<ActiveTopology> *verified_topology = nullptr,
-      std::set<std::string> *healthy_returns = nullptr);
+      std::set<std::string> *healthy_returns = nullptr,
+      bool *virtual_settings_mismatch = nullptr);
 
   private:
     IDisplaySettings &display_;

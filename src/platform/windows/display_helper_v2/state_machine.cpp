@@ -253,22 +253,21 @@ namespace display_helper::v2 {
         return contains_id(group, needle);
       });
     };
-    if (virtual_device_id.empty() ||
-        active_topology.empty() ||
-        !topology_contains(active_topology, virtual_device_id)) {
-      return std::nullopt;
-    }
-
-    // Require every captured active path, including the virtual target, to be
-    // represented before changing the session's observations.
-    for (const auto &group : active_topology) {
-      for (const auto &id : group) {
-        if (id.empty() || !std::any_of(devices.begin(), devices.end(), [&](const auto &device) {
-              return boost::iequals(device.m_device_id, id) && device.m_info.has_value();
-            })) {
-          return std::nullopt;
-        }
+    // A confirmed healthy monitor completes its power cycle even if a
+    // different path prevents us from using this topology for admission.
+    for (const auto &device : devices) {
+      const auto &id = device.m_device_id;
+      if (device.m_info && !id.empty() && !boost::iequals(id, virtual_device_id) &&
+          !contains_id(exclusions, id) && !codec::is_virtual_display_device(device) &&
+          topology_contains(active_topology, id)) {
+        const auto normalized = codec::normalize_device_id(id);
+        observed_absent_devices.erase(normalized);
+        observed_disabled_devices.erase(normalized);
       }
+    }
+    if (virtual_device_id.empty() || !topology_contains(active_topology, virtual_device_id) ||
+        !topology::topology_devices_are_active(active_topology, devices)) {
+      return std::nullopt;
     }
 
     if (observation_available) {
@@ -1925,8 +1924,8 @@ namespace display_helper::v2 {
       }
 
       transition(State::Verification, ApplyAction::Apply, completed.status);
-      if (baseline_topology_repair && completed.physical_return_topology) {
-        expected_topology_ = completed.physical_return_topology;
+      if (baseline_topology_repair && expected_topology_ && completed.physical_return_topology) {
+        expected_topology_ = topology::retain_present_devices(*expected_topology_, *completed.physical_return_topology);
       }
       auto verification_topology = baseline_topology_repair ? expected_topology_ : std::nullopt;
       if (!baseline_topology_repair && is_exclusive_request(current_request_)) {
@@ -2177,11 +2176,11 @@ namespace display_helper::v2 {
       for (const auto &id : completed.healthy_returns) {
         admitted_physical_returns_.erase(id);
       }
-      if (admitted_physical_returns_.empty()) {
+      if (admitted_physical_returns_.empty() && !completed.virtual_settings_mismatch) {
         finish_physical_return();
         return;
       }
-      BOOST_LOG(warning) << "Display helper: active physical baseline topology is not applied; running the admitted full topology repair once.";
+      BOOST_LOG(warning) << "Display helper: physical-return verification did not stick; running one bounded repair.";
       verification_reapply_available_ = false;
       baseline_topology_repair_in_flight_ = true;
       transition(State::InProgress, ApplyAction::Apply, ApplyStatus::VerificationFailed);

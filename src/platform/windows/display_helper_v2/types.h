@@ -296,6 +296,7 @@ namespace display_helper::v2 {
     std::uint64_t generation = 0;
     std::optional<ActiveTopology> verified_topology;
     std::set<std::string> healthy_returns;
+    bool virtual_settings_mismatch = false;
   };
 
   struct ResetCompleted {

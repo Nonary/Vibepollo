@@ -22,6 +22,9 @@ namespace display_helper::v2::topology {
   bool equal_initial(const InitialState &lhs, const InitialState &rhs);
 
   bool contains_device(const ActiveTopology &topology, const std::string &device_id);
+  bool is_active_device(const EnumeratedDeviceList &devices, const std::string &id);
+  bool topology_devices_are_active(const ActiveTopology &topology, const EnumeratedDeviceList &devices);
+  ActiveTopology retain_present_devices(ActiveTopology topology, const ActiveTopology &live);
   void add_returned_devices(ActiveTopology &live, const ActiveTopology &candidate, const std::set<std::string> &admitted);
 
   std::optional<InitialState> compute_initial_state(

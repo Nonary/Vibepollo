@@ -151,6 +151,7 @@ namespace display_helper::v2 {
           completed.generation = generation;
           completed.verified_topology = std::move(outcome.topology);
           completed.healthy_returns = std::move(outcome.healthy_returns);
+          completed.virtual_settings_mismatch = outcome.virtual_settings_mismatch;
           enqueue(std::move(completed));
       };
       if (delay > std::chrono::milliseconds::zero()) {

@@ -93,6 +93,26 @@ namespace display_helper::v2::topology {
     });
   }
 
+  bool is_active_device(const EnumeratedDeviceList &devices, const std::string &id) {
+    return !id.empty() && std::ranges::any_of(devices, [&](const auto &device) {
+      return device.m_info && boost::iequals(device.m_device_id, id);
+    });
+  }
+
+  bool topology_devices_are_active(const ActiveTopology &topology, const EnumeratedDeviceList &devices) {
+    return std::ranges::all_of(topology, [&](const auto &group) {
+      return std::ranges::all_of(group, [&](const auto &id) { return is_active_device(devices, id); });
+    });
+  }
+
+  ActiveTopology retain_present_devices(ActiveTopology topology, const ActiveTopology &live) {
+    for (auto &group : topology) {
+      std::erase_if(group, [&](const auto &id) { return !contains_device(live, id); });
+    }
+    std::erase_if(topology, [](const auto &group) { return group.empty(); });
+    return topology;
+  }
+
   void add_returned_devices(ActiveTopology &live, const ActiveTopology &candidate, const std::set<std::string> &admitted) {
     for (const auto &group : candidate) {
       std::vector<std::string> missing;

@@ -16,6 +16,7 @@ namespace display_helper::v2 {
     bool success;
     std::optional<ActiveTopology> topology;
     std::set<std::string> healthy_returns;
+    bool virtual_settings_mismatch = false;
   };
 
   class IAsyncDispatcher {

@@ -2,6 +2,9 @@
 #include "src/platform/windows/display_helper_v2/topology_policy.h"
 
 #include <algorithm>
+#include <cmath>
+#include <iterator>
+#include <limits>
 #include <sstream>
 
 #include <boost/algorithm/string/predicate.hpp>
@@ -65,10 +68,7 @@ namespace display_helper::v2 {
     bool observed_active_return(
       const EnumeratedDeviceList &devices, const ActiveTopology &live, const std::string &id
     ) {
-      return topology::contains_device(live, id) &&
-             std::ranges::any_of(devices, [&](const auto &device) {
-               return device.m_info && boost::iequals(device.m_device_id, id);
-             });
+      return topology::contains_device(live, id) && topology::is_active_device(devices, id);
     }
 
     std::optional<ActiveTopology> read_physical_return_topology(
@@ -86,6 +86,7 @@ namespace display_helper::v2 {
       // The active-path query can omit an output whose identity lookup failed.
       // Staging that incomplete topology would disable the omitted output.
       if (!topology::contains_device(live, request.configuration->m_device_id) ||
+          !topology::topology_devices_are_active(live, *available) ||
           std::ranges::any_of(*available, [&](const auto &device) {
             if (!device.m_info || (!device.m_device_id.empty() && topology::contains_device(live, device.m_device_id))) {
               return false;
@@ -465,12 +466,13 @@ namespace display_helper::v2 {
       return outcome;
     }
 
-    const bool physical_return = !request.physical_return_devices.empty();
+    const bool physical_return = request.physical_return_owner || !request.physical_return_devices.empty();
     const std::function<bool()> cancelled = [&] {
       return token.is_cancelled() || clock_.now() >= request.deadline || physical_return_cancelled(request);
     };
     auto staged_topology = request.topology;
     auto remaining_returns = request.physical_return_devices;
+    std::set<std::string> restored_returns;
     const auto reconcile_physical_return = [&] {
       if (cancelled()) {
         return ApplyStatus::Fatal;
@@ -489,14 +491,13 @@ namespace display_helper::v2 {
       topology::add_returned_devices(candidate, *request.topology, remaining_returns);
       // A recovered return that the user has since disabled may be absent.
       // The required outputs still present must keep their admitted grouping.
-      auto required = *request.topology;
-      for (auto &group : required) {
-        std::erase_if(group, [&](const auto &id) { return !topology::contains_device(candidate, id); });
-      }
-      std::erase_if(required, [](const auto &group) { return group.empty(); });
-      if (!preserves_topology_groups(candidate, required)) {
+      if (!preserves_topology_groups(candidate, topology::retain_present_devices(*request.topology, candidate))) {
         return ApplyStatus::Retryable;
       }
+      restored_returns.clear();
+      std::ranges::copy_if(remaining_returns, std::inserter(restored_returns, restored_returns.end()), [&](const auto &id) {
+        return topology::contains_device(candidate, id) && !topology::contains_device(*live, id);
+      });
       staged_topology = candidate == *live ? std::nullopt : std::optional {candidate};
       outcome.physical_return_topology = std::move(candidate);
       return ApplyStatus::Ok;
@@ -509,7 +510,11 @@ namespace display_helper::v2 {
         return outcome;
       }
       outcome.status = reconcile_physical_return();
-      if (outcome.status != ApplyStatus::Ok || !staged_topology) {
+      if (outcome.status != ApplyStatus::Ok) {
+        return outcome;
+      }
+      if (!staged_topology) {
+        repair_recovered_virtual_settings(*request.configuration, cancelled, outcome);
         return outcome;
       }
     }
@@ -591,7 +596,11 @@ namespace display_helper::v2 {
       // Preflight, persistence reset and task registration may all take time.
       // Use the latest groups before staging so an omitted peer stays active.
       outcome.status = reconcile_physical_return();
-      if (outcome.status != ApplyStatus::Ok || !staged_topology) {
+      if (outcome.status != ApplyStatus::Ok) {
+        return outcome;
+      }
+      if (!staged_topology) {
+        repair_recovered_virtual_settings(*request.configuration, cancelled, outcome);
         return outcome;
       }
     }
@@ -634,7 +643,7 @@ namespace display_helper::v2 {
         auto overrides = request;
         const auto unrelated = [&](const auto &entry) {
           return !boost::iequals(entry.first, request.configuration->m_device_id) &&
-                 !std::ranges::any_of(remaining_returns, [&](const auto &id) { return boost::iequals(entry.first, id); });
+                 !std::ranges::any_of(restored_returns, [&](const auto &id) { return boost::iequals(entry.first, id); });
         };
         std::erase_if(overrides.monitor_positions, unrelated);
         std::erase_if(overrides.refresh_rate_overrides, unrelated);
@@ -663,6 +672,91 @@ namespace display_helper::v2 {
     }
 
     return outcome;
+  }
+
+  void ApplyOperation::repair_recovered_virtual_settings(
+    const SingleDisplayConfiguration &config, const std::function<bool()> &cancelled, ApplyOutcome &outcome
+  ) {
+    outcome.resolved_target = resolve_configuration_target(
+      {DeviceTargetKind::ExplicitDevice, {config.m_device_id}}, *outcome.physical_return_topology);
+    if (!outcome.resolved_target || cancelled()) {
+      outcome.status = ApplyStatus::Retryable;
+      return;
+    }
+    const auto &target = *outcome.resolved_target;
+    if (display_.configuration_matches(config, target)) {
+      return;
+    }
+
+    // Apply only the live virtual target's modes and HDR. SettingsManager
+    // could rebuild the topology from its cached initial desktop.
+    Snapshot settings;
+    auto mode_check = config;
+    mode_check.m_hdr_state.reset();
+    if ((config.m_resolution || config.m_refresh_rate) && !display_.configuration_matches(mode_check, target)) {
+      const auto current = display_.capture_snapshot();
+      for (const auto &id : target.duplicate_device_ids) {
+        const auto found = current.m_modes.find(id);
+        if (found == current.m_modes.end()) {
+          outcome.status = ApplyStatus::Retryable;
+          return;
+        }
+        auto mode = found->second;
+        if (config.m_resolution) {
+          mode.m_resolution = *config.m_resolution;
+        }
+        if (config.m_refresh_rate && id == target.representative_device_id) {
+          const auto &rate = *config.m_refresh_rate;
+          if (const auto *rational = std::get_if<display_device::Rational>(&rate)) {
+            mode.m_refresh_rate = *rational;
+          } else {
+            constexpr unsigned int denominator = 10000;
+            const auto numerator = std::round(std::get<double>(rate) * denominator);
+            if (!std::isfinite(numerator) || numerator < 1 || numerator > (std::numeric_limits<unsigned int>::max)()) {
+              outcome.status = ApplyStatus::InvalidRequest;
+              return;
+            }
+            mode.m_refresh_rate = {static_cast<unsigned int>(numerator), denominator};
+          }
+        }
+        settings.m_modes.emplace(id, mode);
+      }
+    }
+    if (config.m_hdr_state) {
+      settings.m_hdr_states.emplace(target.representative_device_id, config.m_hdr_state);
+    }
+    if (settings.m_modes.empty() && settings.m_hdr_states.empty()) {
+      outcome.status = ApplyStatus::Retryable;
+      return;
+    }
+
+    // The verified session already holds its durable recovery lease.
+    outcome.durable_recovery_attempted = true;
+    outcome.status = ApplyStatus::Fatal;
+    if (!settings.m_modes.empty()) {
+      if (cancelled()) {
+        return;
+      }
+      outcome.display_may_have_changed = true;
+      if (!display_.apply_snapshot_settings(settings)) {
+        return;
+      }
+    }
+    auto hdr_check = config;
+    hdr_check.m_resolution.reset();
+    hdr_check.m_refresh_rate.reset();
+    if (!settings.m_hdr_states.empty() && !cancelled() && !display_.configuration_matches(hdr_check, target)) {
+      if (cancelled()) {
+        return;
+      }
+      outcome.display_may_have_changed = true;
+      if (!display_.apply_snapshot_hdr_states(settings)) {
+        return;
+      }
+    }
+    if (!cancelled()) {
+      outcome.status = ApplyStatus::Ok;
+    }
   }
 
   void ApplyOperation::apply_monitor_positions(const ApplyRequest &request, const std::function<bool()> &cancelled) {
@@ -831,7 +925,8 @@ namespace display_helper::v2 {
     const std::optional<ResolvedConfigurationTarget> &resolved_target,
     const CancellationToken &token,
     std::optional<ActiveTopology> *verified_topology,
-    std::set<std::string> *healthy_returns) {
+    std::set<std::string> *healthy_returns,
+    bool *virtual_settings_mismatch) {
     const auto cancelled = [&] {
       return token.is_cancelled() || clock_.now() >= request.deadline || physical_return_cancelled(request);
     };
@@ -850,9 +945,11 @@ namespace display_helper::v2 {
       }
     }
     const auto &topology_contract = exclusive_contract ? exclusive_contract : expected_topology;
-    const bool physical_return = !exclusive_contract && !request.physical_return_devices.empty();
+    const bool physical_return = !exclusive_contract &&
+                                 (request.physical_return_owner || !request.physical_return_devices.empty());
     ActiveTopology physical_sample;
     bool incomplete_read = false;
+    bool unconfirmed_path = false;
 
     // Observe immediately, then confirm the same target 250 ms later. This is
     // the legacy helper's capture-readiness boundary; sleeping before the first
@@ -863,7 +960,9 @@ namespace display_helper::v2 {
     // paths may be adjusted while a sleeping monitor comes online. Exclusive
     // APPLY supplies its requested singleton as an exact contract.
     const auto matches_requested_state = [&]() {
+      std::optional<ResolvedConfigurationTarget> live_target;
       incomplete_read = false;
+      unconfirmed_path = false;
       if (physical_return) {
         const auto available = display_.try_enumerate(display_device::DeviceEnumerationDetail::Minimal);
         auto live = display_.capture_topology();
@@ -880,7 +979,8 @@ namespace display_helper::v2 {
         if (!topology_contract || !request.configuration) {
           return false;
         }
-        incomplete_read = !available ||
+        unconfirmed_path = available && !topology::topology_devices_are_active(live, *available);
+        incomplete_read = !available || unconfirmed_path ||
                           !topology::contains_device(live, request.configuration->m_device_id) ||
                           std::ranges::any_of(*available, [&](const auto &device) {
                             return device.m_info && (device.m_device_id.empty() || !topology::contains_device(live, device.m_device_id));
@@ -888,9 +988,14 @@ namespace display_helper::v2 {
         if (incomplete_read) {
           return false;
         }
-        if (!preserves_topology_groups(live, *topology_contract) || !preserves_topology_groups(live, physical_sample)) {
+        // Peers outside the admitted contract may disconnect normally
+        // between samples. Keep the grouping of every peer still present.
+        if (!preserves_topology_groups(live, *topology_contract) ||
+            !preserves_topology_groups(live, topology::retain_present_devices(physical_sample, live))) {
           return false;
         }
+        live_target = resolve_configuration_target(
+          {DeviceTargetKind::ExplicitDevice, {request.configuration->m_device_id}}, live);
         physical_sample = std::move(live);
       } else if (topology_contract) {
         const auto live = display_.capture_topology();
@@ -902,9 +1007,13 @@ namespace display_helper::v2 {
       if (!request.configuration) {
         return true;
       }
-      if (resolved_target ?
-            !display_.configuration_matches(*request.configuration, *resolved_target) :
+      const auto &target = physical_return ? live_target : resolved_target;
+      if (target ?
+            !display_.configuration_matches(*request.configuration, *target) :
             !display_.configuration_matches(*request.configuration)) {
+        if (physical_return && virtual_settings_mismatch) {
+          *virtual_settings_mismatch = true;
+        }
         return false;
       }
       return true;
@@ -918,14 +1027,15 @@ namespace display_helper::v2 {
       if (matches_requested_state()) {
         return !cancelled();
       }
-      if (!incomplete_read || retried_incomplete_read || !healthy_returns ||
-          !std::ranges::all_of(request.physical_return_devices, [&](const auto &id) { return healthy_returns->contains(id); })) {
+      if (!incomplete_read || retried_incomplete_read) {
         return false;
       }
-      // Windows already recovered all admitted outputs. Give a partial
-      // read one more chance within the same budget, with no mutation.
+      // A wake can race the two queries. Give an inconsistent observation
+      // one more chance within the same budget, with no mutation.
       retried_incomplete_read = true;
-      clock_.sleep_for(std::chrono::milliseconds(250));
+      if (!unconfirmed_path) {
+        clock_.sleep_for(std::chrono::milliseconds(250));
+      }
       return !cancelled() && matches_requested_state() && !cancelled();
     };
     if (!take_sample()) {
