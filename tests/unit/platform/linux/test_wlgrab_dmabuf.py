@@ -21,11 +21,14 @@ def method(source, signature):
 PROGRAM = r"""
 #include "src/platform/linux/dmabuf_surface.h"
 #include <cassert>
+#include <chrono>
 #include <functional>
 #include <iostream>
 #include <memory>
 #include <optional>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 using namespace std::literals;
 #define BOOST_LOG(level) std::clog
@@ -35,16 +38,17 @@ constexpr std::uint64_t DRM_FORMAT_MOD_LINEAR = 0;
 constexpr std::uint32_t GBM_BO_USE_RENDERING = 4;
 constexpr auto implicit = egl::IMPLICIT_DMA_BUF_MODIFIER;
 constexpr auto DRM_FORMAT_MOD_INVALID = implicit;
-constexpr std::uint64_t tiled = 42;
+constexpr std::uint64_t tiled = 0x120000000000002a;
 constexpr dev_t capture_node = 128;
 std::optional<std::uint64_t> importable_modifier = DRM_FORMAT_MOD_LINEAR;
+bool imports_both = false;
 
 namespace pyrowave::linux_gpu {
   struct core_t {
     static std::optional<bool> supports_capture_modifier(dev_t node, uint32_t format, uint64_t modifier, uint32_t width, uint32_t height) {
       assert(node == capture_node && format == ab24 && width == 64 && height == 32);
       if (!importable_modifier) return std::nullopt;
-      return modifier == *importable_modifier;
+      return modifier == *importable_modifier || (imports_both && modifier == tiled);
     }
   };
 }
@@ -62,7 +66,7 @@ struct source_t {
 struct consumer_t {
   Vulkan::ImageHandle import(const egl::surface_descriptor_t &sd, std::string &, bool &ready) {
     ready = true;
-    if (sd.modifier != implicit && sd.fds[0] >= 0 && sd.modifier == importable_modifier) {
+    if (sd.modifier != implicit && sd.fds[0] >= 0 && (sd.modifier == importable_modifier || (imports_both && sd.modifier == tiled))) {
       return std::make_unique<int>(sd.fds[0]);
     }
     return {};
@@ -108,7 +112,7 @@ int close_export(int fd) { assert(fd == legacy.fd); ++legacy_closes; return 0; }
 
 struct zwp_linux_dmabuf_v1 {};
 struct zwlr_screencopy_frame_v1 { void *data; bool destroyed = false; };
-struct wl_buffer {};
+struct wl_buffer { int copies = 0, destroys = 0; };
 struct zwp_linux_buffer_params_v1;
 struct zwp_linux_buffer_params_v1_listener {
   void (*created)(void *, zwp_linux_buffer_params_v1 *, wl_buffer *);
@@ -118,11 +122,14 @@ struct zwp_linux_buffer_params_v1 {
   bool destroyed = false;
   const zwp_linux_buffer_params_v1_listener *listener = nullptr;
   void *data = nullptr;
+  wl_buffer buffer;
 };
 struct interface_t {
   zwp_linux_dmabuf_v1 *dmabuf_interface {};
-  std::uint32_t linear_format = ab24;
-  bool supports_linear_dmabuf(std::uint32_t format) const { return linear_format == format; }
+  std::vector<std::uint32_t> linear_dmabuf_formats;
+  std::vector<std::pair<std::uint32_t, std::uint64_t>> dmabuf_modifiers;
+  bool supports_linear_dmabuf(std::uint32_t format) const;
+  bool supports_dmabuf_modifier(std::uint32_t format, std::uint64_t modifier) const;
 };
 struct submitted_plane_t {
   int fd {};
@@ -130,7 +137,6 @@ struct submitted_plane_t {
   uint64_t modifier {};
 } submitted;
 std::array<zwp_linux_buffer_params_v1, 3> params;
-wl_buffer buffer;
 int submissions = 0, frame_destroys = 0, descriptor_destroys = 0, copies = 0;
 extern const zwp_linux_buffer_params_v1_listener params_listener;
 
@@ -154,7 +160,7 @@ void zwp_linux_buffer_params_v1_add_listener(zwp_linux_buffer_params_v1 *params,
 void zwp_linux_buffer_params_v1_destroy(zwp_linux_buffer_params_v1 *params) { params->destroyed = true; }
 void deliver_created(zwp_linux_buffer_params_v1 &params) {
   if (!params.destroyed) {
-    params.listener->created(params.data, &params, &buffer);
+    params.listener->created(params.data, &params, &params.buffer);
   }
 }
 void deliver_failed(zwp_linux_buffer_params_v1 &params) {
@@ -171,11 +177,14 @@ void zwlr_screencopy_frame_v1_destroy(zwlr_screencopy_frame_v1 *frame) {
   frame->destroyed = true;
   ++frame_destroys;
 }
-void zwlr_screencopy_frame_v1_copy(zwlr_screencopy_frame_v1 *frame, wl_buffer *) {
-  assert(!frame->destroyed);
+void zwlr_screencopy_frame_v1_copy(zwlr_screencopy_frame_v1 *frame, wl_buffer *buffer) {
+  assert(frame && !frame->destroyed && buffer->destroys == 0);
+  ++buffer->copies;
   ++copies;
 }
-void wl_buffer_destroy(wl_buffer *) {}
+void wl_buffer_destroy(wl_buffer *buffer) { ++buffer->destroys; }
+
+struct wl_output { zwlr_screencopy_frame_v1 *frame; };
 
 struct dmabuf_t {
   enum { WAITING, READY, REINIT, RETRY } status = WAITING;
@@ -185,6 +194,7 @@ struct dmabuf_t {
   wl_buffer *current_wl_buffer {};
   zwlr_screencopy_frame_v1 *current_capture {};
   zwp_linux_buffer_params_v1 *pending_params {};
+  std::vector<zwp_linux_buffer_params_v1 *> abandoned_params;
   std::optional<dev_t> render_node = capture_node;
   zwp_linux_dmabuf_v1 dmabuf;
   zwp_linux_dmabuf_v1 *dmabuf_interface = &dmabuf;
@@ -192,14 +202,24 @@ struct dmabuf_t {
   const interface_t *capture_interface = &capture;
   bool using_linear_bo = false, linear_bo_rejected = false;
   struct { uint32_t width = 64, height = 32, format = ab24; } dmabuf_info;
-  struct {
+  struct frame_data_t {
     egl::surface_descriptor_t sd;
+    std::chrono::steady_clock::time_point frame_timestamp;
     void destroy() { descriptor_destroys += sd.fds[0] >= 0; sd.fds[0] = -1; }
-  } next;
+  } previous, next;
+  frame_data_t *current_frame = &previous;
   bool init_gbm() { return true; }
   auto get_next_frame() { return &next; }
   void cleanup_gbm();
   void cancel_frame();
+  void abandon_frame();
+  bool finish_params(zwp_linux_buffer_params_v1 *);
+  void listen(const interface_t &, wl_output *output, bool) {
+    current_capture = output->frame;
+    using_linear_bo = false;
+    status = WAITING;
+  }
+  void ready(zwlr_screencopy_frame_v1 *, std::uint32_t, std::uint32_t, std::uint32_t);
   bool keep_default_bo(gbm_bo *) const;
   void create_and_copy_dmabuf(zwlr_screencopy_frame_v1 *);
   void create_and_copy_dmabuf();
@@ -212,11 +232,35 @@ const zwp_linux_buffer_params_v1_listener params_listener {
   dmabuf_t::buffer_params_failed,
 };
 
+namespace platf {
+  enum class capture_e { timeout, reinit, ok };
+  struct img_t {};
+}
+using pull_free_image_cb_t = int;
+
+struct wlr_t {
+  dmabuf_t &dmabuf;
+  const interface_t &interface;
+  wl_output *output;
+  int width = 64, height = 32;
+  struct {
+    std::function<bool()> next_event;
+    bool dispatch(std::chrono::milliseconds) { return next_event(); }
+  } display;
+  platf::capture_e snapshot(const pull_free_image_cb_t &, std::shared_ptr<platf::img_t> &, std::chrono::milliseconds, bool);
+};
+
+struct test_clock {
+  static std::chrono::steady_clock::time_point now() { return {}; }
+};
+
 @METHODS@
 
 void start(dmabuf_t &capture, zwlr_screencopy_frame_v1 &frame) {
   capture.current_capture = &frame;
   capture.status = dmabuf_t::WAITING;
+  capture.next.sd.width = capture.dmabuf_info.width;
+  capture.next.sd.height = capture.dmabuf_info.height;
   capture.@CREATE@;
 }
 
@@ -228,6 +272,56 @@ void expect_direct_import(const egl::surface_descriptor_t &descriptor, int expec
   auto image = consumer_t {}.prepare_surface(source, error, uploaded);
   assert(image && *image == expected_fd && snapshots == 0 && !uploaded);
 }
+void test_timeout(dmabuf_t &capture, zwlr_screencopy_frame_v1 &frame, std::string_view scenario) {
+  wl_output output {&frame};
+  wlr_t grab {capture, capture.capture, &output};
+  std::shared_ptr<platf::img_t> image;
+  grab.display.next_event = [&] {
+    if (submissions == 0) {
+      start(capture, frame);
+      return true;
+    }
+    return false;
+  };
+  assert(grab.snapshot(0, image, 1s, false) == platf::capture_e::timeout);
+  assert(frame.destroyed && capture.pending_params == nullptr && copies == 0);
+  assert(capture.next.sd.fds[0] == -1 && descriptor_destroys == 1);
+
+  auto deliver_old_reply = [&] {
+    if (scenario == "timeout-failed") {
+      assert(!params[0].destroyed);
+      deliver_failed(params[0]);
+      assert(params[0].destroyed && params[0].buffer.destroys == 0);
+    } else {
+      deliver_created(params[0]);
+      assert(params[0].destroyed && params[0].buffer.destroys == 1);
+    }
+    assert(params[0].buffer.copies == 0);
+  };
+  if (scenario == "timeout-before") deliver_old_reply();
+
+  zwlr_screencopy_frame_v1 replacement {&capture};
+  output.frame = &replacement;
+  grab.display.next_event = [&] {
+    start(capture, replacement);
+    assert(capture.pending_params == &params[1]);
+    if (scenario != "timeout-before") deliver_old_reply();
+    assert(capture.pending_params == &params[1] && capture.status == dmabuf_t::WAITING);
+    assert(capture.current_capture == &replacement && !replacement.destroyed && capture.next.sd.fds[0] == 11);
+    deliver_created(params[1]);
+    assert(params[1].buffer.copies == 1 && params[1].buffer.destroys == 0 && copies == 1);
+    capture.ready(&replacement, 0, 0, 0);
+    return true;
+  };
+  assert(grab.snapshot(0, image, 1s, false) == platf::capture_e::ok);
+  assert(replacement.destroyed && params[1].destroyed && params[1].buffer.destroys == 1);
+  assert(capture.abandoned_params.empty());
+}
+
+void announce_modifier(interface_t &interface, std::uint32_t fourcc, std::uint64_t modifier) {
+  dmabuf_modifier_event(&interface, interface.dmabuf_interface, fourcc, modifier >> 32, modifier & 0xffffffff);
+}
+
 int main(int argc, const char **argv) {
   assert(argc == 2);
   const std::string_view scenario = argv[1];
@@ -238,7 +332,32 @@ int main(int argc, const char **argv) {
     if (scenario == "tiled-only") importable_modifier = tiled;
     if (scenario == "unknown") importable_modifier.reset();
   }
-  if (scenario == "unadvertised") capture.capture.linear_format = 0x34325258;
+  constexpr std::uint32_t other_fourcc = 0x34325258;
+  const bool timeout = scenario.starts_with("timeout-");
+  announce_modifier(capture.capture, scenario == "unadvertised" || timeout ? other_fourcc : ab24, DRM_FORMAT_MOD_LINEAR);
+  announce_modifier(capture.capture, scenario == "CompositorLinearOnly" ? other_fourcc : ab24, tiled);
+  if (timeout) {
+    test_timeout(capture, frame, scenario);
+    return 0;
+  }
+  if (scenario == "CompositorLinearOnly" || scenario == "BothAcceptDefault") {
+    imports_both = true;
+    legacy.modifier = tiled;
+    start(capture, frame);
+    if (scenario == "CompositorLinearOnly" && submitted.modifier != DRM_FORMAT_MOD_LINEAR) {
+      deliver_failed(params[0]);
+    } else {
+      deliver_created(params[0]);
+    }
+    assert(copies == 1 && capture.status == dmabuf_t::WAITING);
+    const bool use_linear = scenario == "CompositorLinearOnly";
+    assert(linear_attempts == (use_linear ? 1 : 0));
+    assert(submitted.modifier == (use_linear ? DRM_FORMAT_MOD_LINEAR : tiled));
+    expect_direct_import(capture.next.sd, use_linear ? 12 : 11);
+    capture.ready(&frame, 0, 0, 0);
+    assert(params[0].buffer.destroys == 1 && capture.status == dmabuf_t::READY);
+    return 0;
+  }
   if (scenario == "allocation") fail_allocation = true;
   if (scenario == "wrong-modifier") linear.modifier = implicit;
   if (scenario == "multi-plane") linear.planes = 2;
@@ -314,14 +433,22 @@ class WlgrabDmabufTest(unittest.TestCase):
         source = (source_root / "src/platform/linux/wayland.cpp").read_text()
         methods = [
             method(source, f"void dmabuf_t::{name}(")
-            for name in ("cleanup_gbm", "create_and_copy_dmabuf", "buffer_params_created", "buffer_params_failed", "failed")
+            for name in ("cleanup_gbm", "create_and_copy_dmabuf", "buffer_params_created", "buffer_params_failed", "failed", "ready", "cancel_frame")
         ]
-        for signature in ("void dmabuf_t::cancel_frame(", "bool dmabuf_t::keep_default_bo("):
+        for signature in (
+            "bool dmabuf_t::keep_default_bo(", "bool dmabuf_t::finish_params(", "void dmabuf_t::abandon_frame(",
+            "bool interface_t::supports_dmabuf_modifier(", "bool interface_t::supports_linear_dmabuf(",
+        ):
             if signature in source:
                 methods.append(method(source, signature))
         create = "create_and_copy_dmabuf()" if "void dmabuf_t::create_and_copy_dmabuf()" in source else "create_and_copy_dmabuf(&frame)"
         importer = (source_root / "src/platform/linux/pyrowave_core.cpp").read_text()
         methods.append(method(importer, "Vulkan::ImageHandle prepare_surface(").replace("prepare_surface(", "consumer_t::prepare_surface(", 1))
+        modifier_event = method(source, ".modifier = [](").removeprefix(".modifier = ")
+        methods.append(f"const auto dmabuf_modifier_event = {modifier_event};")
+        grabber = (source_root / "src/platform/linux/wlgrab.cpp").read_text()
+        snapshot = method(grabber, "platf::capture_e snapshot(")
+        methods.append(snapshot.replace("snapshot(", "wlr_t::snapshot(", 1).replace("std::chrono::steady_clock::now()", "test_clock::now()"))
         tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(tmp.cleanup)
         fixture = Path(tmp.name) / "fixture.cpp"
@@ -366,3 +493,14 @@ class WlgrabDmabufTest(unittest.TestCase):
         for scenario in ("early-created", "early-failed"):
             with self.subTest(scenario=scenario):
                 self.exercise(scenario)
+
+    def test_releases_late_buffers_across_capture_timeouts(self):
+        for scenario in ("timeout-before", "timeout-after", "timeout-failed"):
+            with self.subTest(scenario=scenario):
+                self.exercise(scenario)
+
+    def test_uses_linear_when_compositor_rejects_tiled_default(self):
+        self.exercise("CompositorLinearOnly")
+
+    def test_preserves_tiled_default_when_both_accept_it(self):
+        self.exercise("BothAcceptDefault")

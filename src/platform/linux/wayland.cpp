@@ -199,8 +199,8 @@ namespace wl {
     wl_registry_add_listener(registry, &listener, this);
   }
 
-  bool interface_t::supports_linear_dmabuf(std::uint32_t format) const {
-    return std::find(linear_dmabuf_formats.begin(), linear_dmabuf_formats.end(), format) != linear_dmabuf_formats.end();
+  bool interface_t::supports_dmabuf_modifier(std::uint32_t format, std::uint64_t modifier) const {
+    return std::ranges::find(dmabuf_modifiers, std::pair {format, modifier}) != dmabuf_modifiers.end();
   }
 
   void interface_t::add_interface(
@@ -239,9 +239,7 @@ namespace wl {
         static const zwp_linux_dmabuf_v1_listener dmabuf_listener {
           .format = [](void *, zwp_linux_dmabuf_v1 *, std::uint32_t) {},
           .modifier = [](void *data, zwp_linux_dmabuf_v1 *, std::uint32_t format, std::uint32_t hi, std::uint32_t lo) {
-            if (((std::uint64_t {hi} << 32) | lo) == DRM_FORMAT_MOD_LINEAR) {
-              static_cast<interface_t *>(data)->linear_dmabuf_formats.push_back(format);
-            }
+            static_cast<interface_t *>(data)->dmabuf_modifiers.emplace_back(format, (std::uint64_t {hi} << 32) | lo);
           },
         };
         zwp_linux_dmabuf_v1_add_listener(dmabuf_interface, &dmabuf_listener, this);
@@ -280,6 +278,26 @@ namespace wl {
       render_node = node.st_rdev;
     }
     return true;
+  }
+
+  void dmabuf_t::abandon_frame() {
+    // A create request may already have produced a wl_buffer. Keep receiving
+    // its reply on this connection so we can destroy that buffer.
+    if (pending_params) {
+      abandoned_params.push_back(std::exchange(pending_params, nullptr));
+    }
+    cancel_frame();
+  }
+
+  bool dmabuf_t::finish_params(zwp_linux_buffer_params_v1 *params) {
+    const bool active = params == pending_params;
+    if (active) {
+      pending_params = nullptr;
+    } else {
+      std::erase(abandoned_params, params);
+    }
+    zwp_linux_buffer_params_v1_destroy(params);
+    return active;
   }
 
   void dmabuf_t::cancel_frame() {
@@ -351,6 +369,9 @@ namespace wl {
 
   dmabuf_t::~dmabuf_t() {
     cancel_frame();
+    for (auto *params : abandoned_params) {
+      zwp_linux_buffer_params_v1_destroy(params);
+    }
 
     for (auto &frame : frames) {
       frame.destroy();
@@ -402,6 +423,9 @@ namespace wl {
       return false;
     }
     const auto modifier = gbm_bo_get_modifier(bo);
+    if (!capture_interface->supports_dmabuf_modifier(dmabuf_info.format, modifier)) {
+      return false;
+    }
     if (modifier == DRM_FORMAT_MOD_LINEAR) {
       // A replacement linear allocation would offer the same import and upload paths.
       return true;
@@ -427,7 +451,7 @@ namespace wl {
 
     current_bo = gbm_bo_create(gbm_device, dmabuf_info.width, dmabuf_info.height, dmabuf_info.format, GBM_BO_USE_RENDERING);
     int fd = current_bo ? gbm_bo_get_fd(current_bo) : -1;
-    const bool linear_advertised = capture_interface->supports_linear_dmabuf(dmabuf_info.format);
+    const bool linear_advertised = capture_interface->supports_dmabuf_modifier(dmabuf_info.format, DRM_FORMAT_MOD_LINEAR);
     using_linear_bo = false;
     if (linear_advertised && !linear_bo_rejected && (fd < 0 || !keep_default_bo(current_bo))) {
       constexpr std::uint64_t linear = DRM_FORMAT_MOD_LINEAR;
@@ -505,8 +529,10 @@ namespace wl {
     struct wl_buffer *buffer
   ) {
     auto self = static_cast<dmabuf_t *>(data);
-    self->pending_params = nullptr;
-    zwp_linux_buffer_params_v1_destroy(params);
+    if (!self->finish_params(params)) {
+      wl_buffer_destroy(buffer);
+      return;
+    }
     self->current_wl_buffer = buffer;
     zwlr_screencopy_frame_v1_copy(self->current_capture, buffer);
   }
@@ -517,8 +543,9 @@ namespace wl {
     struct zwp_linux_buffer_params_v1 *params
   ) {
     auto self = static_cast<dmabuf_t *>(data);
-    self->pending_params = nullptr;
-    zwp_linux_buffer_params_v1_destroy(params);
+    if (!self->finish_params(params)) {
+      return;
+    }
     self->cleanup_gbm();
     self->get_next_frame()->destroy();
 

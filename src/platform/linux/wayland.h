@@ -9,6 +9,7 @@
 #include <chrono>
 #include <functional>
 #include <sys/types.h>
+#include <utility>
 #include <vector>
 
 #ifdef SUNSHINE_BUILD_WAYLAND
@@ -58,7 +59,7 @@ namespace wl {
     dmabuf_t &operator=(dmabuf_t &&) = delete;
 
     void listen(const interface_t &capture_interface, wl_output *output, bool blend_cursor = false);
-    void cancel_frame();
+    void abandon_frame();
     const std::string &render_device() const { return render_path; }
     static void buffer_params_created(void *data, struct zwp_linux_buffer_params_v1 *params, struct wl_buffer *wl_buffer);
     static void buffer_params_failed(void *data, struct zwp_linux_buffer_params_v1 *params);
@@ -81,6 +82,8 @@ namespace wl {
 
   private:
     bool init_gbm();
+    void cancel_frame();
+    bool finish_params(zwp_linux_buffer_params_v1 *params);
     void cleanup_gbm();
     bool keep_default_bo(struct gbm_bo *bo) const;
     void create_and_copy_dmabuf();
@@ -108,6 +111,7 @@ namespace wl {
     std::optional<dev_t> render_node;
     zwlr_screencopy_frame_v1 *current_capture {nullptr};
     zwp_linux_buffer_params_v1 *pending_params {nullptr};
+    std::vector<zwp_linux_buffer_params_v1 *> abandoned_params;
     struct gbm_device *gbm_device {nullptr};
     struct gbm_bo *current_bo {nullptr};
     struct wl_buffer *current_wl_buffer {nullptr};
@@ -169,7 +173,7 @@ namespace wl {
     interface_t &operator=(interface_t &&) = delete;
 
     void listen(wl_registry *registry, bool prefer_linear_dmabuf = false);
-    bool supports_linear_dmabuf(std::uint32_t format) const;
+    bool supports_dmabuf_modifier(std::uint32_t format, std::uint64_t modifier) const;
 
     bool operator[](interface_e bit) const {
       return interface[bit];
@@ -185,7 +189,7 @@ namespace wl {
     void del_interface(wl_registry *registry, uint32_t id);
 
     bool prefer_linear_dmabuf = false;
-    std::vector<std::uint32_t> linear_dmabuf_formats;
+    std::vector<std::pair<std::uint32_t, std::uint64_t>> dmabuf_modifiers;
     std::bitset<MAX_INTERFACES> interface;
     wl_registry_listener listener;
   };
