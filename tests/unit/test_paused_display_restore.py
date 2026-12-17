@@ -3,7 +3,7 @@
 The actual capture-owner predicate and finalizer are compiled. Windows IPC,
 app/config state, and topology ownership are controlled boundaries. Coordinator
 role/refcount behavior is separately exercised by test_remote_display_topology.
---stream-source permits a before-fix negative control without changing files.
+Source overrides permit before-fix controls without changing the checkout.
 """
 import argparse
 from pathlib import Path
@@ -14,6 +14,7 @@ import tempfile
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[2])
 parser.add_argument("--stream-source", type=Path)
+parser.add_argument("--nvhttp-source", type=Path)
 parser.add_argument("--compiler", default="g++")
 args = parser.parse_args()
 
@@ -55,7 +56,11 @@ functions = "\n".join(function(source, signature) for signature in [
     "void start_shared_platform_if_needed()",
     "bool finalize_shared_runtime_if_idle(",
 ])
-retry = function((args.repo / "src/nvhttp.cpp").read_text(), "void cleanup_virtual_display_if_idle_locked()")
+nvhttp_source = (args.nvhttp_source or args.repo / "src/nvhttp.cpp").read_text()
+retry = function(nvhttp_source, "void cleanup_virtual_display_if_idle_locked()")
+admission_start = nvhttp_source.index("    if (!session_admitted) {")
+admission_end = nvhttp_source.index("#if defined(_WIN32) || defined(__linux__)", admission_start)
+resume_admission = nvhttp_source[admission_start:admission_end]
 program = r'''
 #include <algorithm>
 #include <array>
@@ -183,7 +188,15 @@ namespace nvhttp {
   }
   void cleanup_virtual_display_state(bool) { ++fake::removals; }
 ''' + retry + r'''
-
+  void complete_resume_admission(bool session_admitted, [[maybe_unused]] bool no_active_sessions,
+                                 [[maybe_unused]] bool retained_game_output_ready, [[maybe_unused]] bool is_input_only) {
+    struct Response {
+      void put(const char *, int) {}
+      void put(const char *, const char *) {}
+    } tree;
+    const bool retained_recovery_pending = false;
+''' + resume_admission + r'''
+  }
 }
 void reset() {
   fake::dispatches = fake::removals = fake::platform_starts = fake::platform_stops = 0;
@@ -238,6 +251,13 @@ int main() {
   assert(fake::dispatches == 1);
   start_shared_platform_if_needed();
   assert(fake::owner_refreshes == 1 && fake::platform_starts == 0);
+  nvhttp::complete_resume_admission(false, true, true, false);
+  nvhttp::complete_resume_admission(true, false, true, false);
+  nvhttp::complete_resume_admission(true, true, false, false);
+  nvhttp::complete_resume_admission(true, true, true, true);
+  assert(fake::owner_refreshes == 1);
+  nvhttp::complete_resume_admission(true, true, true, false);
+  assert(fake::owner_refreshes == 2);
   assert(!finalize_shared_runtime_if_idle("pause-again", {}));
   assert(fake::dispatches == 2);
   reset(); fake::dispatch_ok = false;

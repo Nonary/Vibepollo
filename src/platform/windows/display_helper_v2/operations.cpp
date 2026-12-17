@@ -62,15 +62,27 @@ namespace display_helper::v2 {
       });
     }
 
+    bool observed_active_return(
+      const EnumeratedDeviceList &devices, const ActiveTopology &live, const std::string &id
+    ) {
+      return topology::contains_device(live, id) &&
+             std::ranges::any_of(devices, [&](const auto &device) {
+               return device.m_info && boost::iequals(device.m_device_id, id);
+             });
+    }
+
     std::optional<ActiveTopology> read_physical_return_topology(
       IDisplaySettings &display, const ApplyRequest &request,
-      const std::set<std::string> &remaining, bool allow_missing_return
+      std::set<std::string> &remaining, bool allow_missing_return
     ) {
       const auto available = display.try_enumerate(display_device::DeviceEnumerationDetail::Minimal);
       if (!available) {
         return std::nullopt;
       }
       auto live = display.capture_topology();
+      // Retire a return confirmed by both queries even if another output
+      // makes this topology unsuitable for staging.
+      std::erase_if(remaining, [&](const auto &id) { return observed_active_return(*available, live, id); });
       // The active-path query can omit an output whose identity lookup failed.
       // Staging that incomplete topology would disable the omitted output.
       if (!topology::contains_device(live, request.configuration->m_device_id) ||
@@ -473,11 +485,18 @@ namespace display_helper::v2 {
       if (!live) {
         return ApplyStatus::Retryable;
       }
-      // A self-recovered device no longer belongs to this repair, even if
-      // the user disables it before the next read.
-      std::erase_if(remaining_returns, [&](const auto &id) { return topology::contains_device(*live, id); });
       auto candidate = *live;
       topology::add_returned_devices(candidate, *request.topology, remaining_returns);
+      // A recovered return that the user has since disabled may be absent.
+      // The required outputs still present must keep their admitted grouping.
+      auto required = *request.topology;
+      for (auto &group : required) {
+        std::erase_if(group, [&](const auto &id) { return !topology::contains_device(candidate, id); });
+      }
+      std::erase_if(required, [](const auto &group) { return group.empty(); });
+      if (!preserves_topology_groups(candidate, required)) {
+        return ApplyStatus::Retryable;
+      }
       staged_topology = candidate == *live ? std::nullopt : std::optional {candidate};
       outcome.physical_return_topology = std::move(candidate);
       return ApplyStatus::Ok;
@@ -833,6 +852,7 @@ namespace display_helper::v2 {
     const auto &topology_contract = exclusive_contract ? exclusive_contract : expected_topology;
     const bool physical_return = !exclusive_contract && !request.physical_return_devices.empty();
     ActiveTopology physical_sample;
+    bool incomplete_read = false;
 
     // Observe immediately, then confirm the same target 250 ms later. This is
     // the legacy helper's capture-readiness boundary; sleeping before the first
@@ -843,28 +863,30 @@ namespace display_helper::v2 {
     // paths may be adjusted while a sleeping monitor comes online. Exclusive
     // APPLY supplies its requested singleton as an exact contract.
     const auto matches_requested_state = [&]() {
+      incomplete_read = false;
       if (physical_return) {
         const auto available = display_.try_enumerate(display_device::DeviceEnumerationDetail::Minimal);
         auto live = display_.capture_topology();
-        if (!available || !topology_contract || !request.configuration ||
-            !topology::contains_device(live, request.configuration->m_device_id) ||
-            std::ranges::any_of(*available, [&](const auto &device) {
-              return device.m_info && (device.m_device_id.empty() || !topology::contains_device(live, device.m_device_id));
-            })) {
-          return false;
-        }
-
-        // An output can recover even if its peers or the overall layout do
-        // not verify. Carry that evidence across failure to avoid re-enabling
-        // an output that the user disables after a good read.
-        if (healthy_returns) {
+        // The two queries can agree about a returned monitor even if an
+        // unrelated output is omitted. Keep that evidence out of the
+        // topology contract until the entire read is coherent.
+        if (available && healthy_returns) {
           for (const auto &id : request.physical_return_devices) {
-            if (std::ranges::any_of(*available, [&](const auto &device) {
-                  return device.m_info && boost::iequals(device.m_device_id, id);
-                })) {
+            if (observed_active_return(*available, live, id)) {
               healthy_returns->insert(id);
             }
           }
+        }
+        if (!topology_contract || !request.configuration) {
+          return false;
+        }
+        incomplete_read = !available ||
+                          !topology::contains_device(live, request.configuration->m_device_id) ||
+                          std::ranges::any_of(*available, [&](const auto &device) {
+                            return device.m_info && (device.m_device_id.empty() || !topology::contains_device(live, device.m_device_id));
+                          });
+        if (incomplete_read) {
+          return false;
         }
         if (!preserves_topology_groups(live, *topology_contract) || !preserves_topology_groups(live, physical_sample)) {
           return false;
@@ -888,12 +910,30 @@ namespace display_helper::v2 {
       return true;
     };
 
-    if (!matches_requested_state()) {
+    bool retried_incomplete_read = false;
+    const auto take_sample = [&] {
+      if (cancelled()) {
+        return false;
+      }
+      if (matches_requested_state()) {
+        return !cancelled();
+      }
+      if (!incomplete_read || retried_incomplete_read || !healthy_returns ||
+          !std::ranges::all_of(request.physical_return_devices, [&](const auto &id) { return healthy_returns->contains(id); })) {
+        return false;
+      }
+      // Windows already recovered all admitted outputs. Give a partial
+      // read one more chance within the same budget, with no mutation.
+      retried_incomplete_read = true;
+      clock_.sleep_for(std::chrono::milliseconds(250));
+      return !cancelled() && matches_requested_state() && !cancelled();
+    };
+    if (!take_sample()) {
       return false;
     }
 
     clock_.sleep_for(std::chrono::milliseconds(250));
-    if (cancelled() || !matches_requested_state() || cancelled()) {
+    if (!take_sample()) {
       return false;
     }
     if (physical_return && verified_topology) {

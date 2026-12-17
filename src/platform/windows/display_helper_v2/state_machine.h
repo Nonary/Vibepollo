@@ -424,6 +424,7 @@ namespace display_helper::v2 {
     void handle_recovery_status_command(const RecoveryStatusCommand &command);
     void handle_apply_completed(const ApplyCompleted &completed);
     void finish_apply_completed(const ApplyCompleted &completed);
+    void finish_physical_return();
     void handle_verification_completed(const VerificationCompleted &completed);
     void handle_reset_completed(const ResetCompleted &completed);
     void handle_refresh_rate_completed(const RefreshRateCompleted &completed);
@@ -550,7 +551,6 @@ namespace display_helper::v2 {
       std::chrono::steady_clock::time_point expires;
     };
     std::optional<PendingPhysicalReturn> pending_physical_return_;
-    std::optional<std::uint64_t> awaiting_owner_after_apply_;
     std::uint64_t physical_return_idle_generation_ = 0;
     std::chrono::steady_clock::time_point baseline_topology_repair_deadline_ {};
     std::optional<Snapshot> recovery_snapshot_;

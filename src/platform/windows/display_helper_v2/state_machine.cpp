@@ -1298,9 +1298,6 @@ namespace display_helper::v2 {
     session_was_verified_ = false;
     current_request_ = command.request;
     current_connection_epoch_ = command.connection_epoch;
-    const auto owner = stream_owner_state();
-    awaiting_owner_after_apply_ = owner.ownership == StreamOwnership::Active ?
-                                   std::nullopt : std::optional {owner.idle_generation};
     resolved_target_.reset();
     reset_apply_verification_state();
     baseline_topology_repair_available_ = false;
@@ -1889,10 +1886,8 @@ namespace display_helper::v2 {
     }
 
     if (baseline_topology_repair && completed.status != ApplyStatus::Ok) {
-      expected_topology_.reset();
       BOOST_LOG(warning) << "Display helper: bounded physical baseline topology repair failed; preserving the last verified virtual-session topology.";
-      enter_steady_state();
-      drain_deferred_mutation_commands();
+      finish_physical_return();
       return;
     }
 
@@ -2030,6 +2025,20 @@ namespace display_helper::v2 {
     drain_deferred_mutation_commands();
   }
 
+  void StateMachine::finish_physical_return() {
+    expected_topology_.reset();
+    enter_steady_state();
+    drain_deferred_mutation_commands();
+    if (!transient_disconnect_settlement_requested_ || mutation_worker_active()) {
+      return;
+    }
+    if (staged_state_reset_pending_) {
+      defer_transient_disconnect_settlement_for_staged_reset();
+      return;
+    }
+    (void) dispatch_next_transient_disconnect_verification();
+  }
+
   void StateMachine::handle_verification_completed(const VerificationCompleted &completed) {
     if (is_stale(completed.generation)) {
       return;
@@ -2045,8 +2054,7 @@ namespace display_helper::v2 {
         return;
       }
       if (!owns_physical_return() || system_.now() >= baseline_topology_repair_deadline_) {
-        expected_topology_.reset();
-        enter_steady_state();
+        finish_physical_return();
         return;
       }
       if (baseline_topology_admission_check && staged_state_reset_pending_) {
@@ -2118,9 +2126,8 @@ namespace display_helper::v2 {
         if (completed.verified_topology) {
           current_request_.topology = completed.verified_topology;
         }
-        expected_topology_.reset();
         BOOST_LOG(info) << "Display helper: active physical baseline topology verified; committing it to the live session contract.";
-        enter_steady_state();
+        finish_physical_return();
         return;
       }
 
@@ -2171,8 +2178,7 @@ namespace display_helper::v2 {
         admitted_physical_returns_.erase(id);
       }
       if (admitted_physical_returns_.empty()) {
-        expected_topology_.reset();
-        enter_steady_state();
+        finish_physical_return();
         return;
       }
       BOOST_LOG(warning) << "Display helper: active physical baseline topology is not applied; running the admitted full topology repair once.";
@@ -2189,9 +2195,8 @@ namespace display_helper::v2 {
     }
 
     if (baseline_topology_repair_check) {
-      expected_topology_.reset();
       BOOST_LOG(warning) << "Display helper: bounded physical baseline topology repair did not verify; preserving the exact active virtual session without retrying.";
-      enter_steady_state();
+      finish_physical_return();
       return;
     }
 
@@ -2482,10 +2487,6 @@ namespace display_helper::v2 {
     }
 
     const auto owner_at_read = stream_owner_state();
-    if (owner_at_read.ownership == StreamOwnership::Active ||
-        awaiting_owner_after_apply_ != owner_at_read.idle_generation) {
-      awaiting_owner_after_apply_.reset();
-    }
 
     bool observation_available = false;
     admitted_physical_returns_.clear();
@@ -2510,7 +2511,9 @@ namespace display_helper::v2 {
       return false;
     }
     if (owner_at_read.ownership != StreamOwnership::Active || owner.ownership != StreamOwnership::Active) {
-      if (awaiting_owner_after_apply_ == owner.idle_generation && !pending_physical_return_) {
+      // A retained game can resume without APPLY. Remember only this wake's
+      // observation window and require fresh active ownership and readback.
+      if (!pending_physical_return_ || pending_physical_return_->idle_generation != owner.idle_generation) {
         pending_physical_return_ = PendingPhysicalReturn {
           system_.current_generation(), current_connection_epoch_, owner.idle_generation,
           system_.now() + kBaselineTopologyRepairBudget};
@@ -2518,7 +2521,6 @@ namespace display_helper::v2 {
       return false;
     }
     pending_physical_return_.reset();
-    awaiting_owner_after_apply_.reset();
     physical_return_idle_generation_ = owner.idle_generation;
 
     BOOST_LOG(info) << "Display helper: admitting one bounded repair for a returned physical output.";
