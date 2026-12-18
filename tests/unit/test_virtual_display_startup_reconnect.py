@@ -55,6 +55,7 @@ common = r'''
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 using namespace std::chrono_literals;
 using Time = std::chrono::steady_clock::time_point;
@@ -851,6 +852,7 @@ namespace VDISPLAY::policy { using retained_resume_recovery_rearm_t = int; }
 namespace rtsp_stream {
   struct launch_session_t {
     bool input_only = false, display_config_preapply_attempted = false, display_config_preapplied = false;
+    bool stream_audio = true, stream_audio_inherited = false;
     std::shared_ptr<void> audio_context_guard;
   };
 }
@@ -898,6 +900,9 @@ void production_ordinary_launch_entry(int appid, const std::string &appuuid_str)
   audio::display_change_hold_t request_audio_hold {[] { return std::shared_ptr<void>{}; }};
   int host_audio = 0, args = 0, verified_client = 0, request_client_identity = 0, request = 0, trace_id = 0;
   bool no_active_sessions = true;
+  // In production these collaborators are prepared before the extracted entry.
+  const std::optional<bool> request_stream_audio {true};
+  const std::unordered_map<std::string, std::string> requested_runtime_overrides;
   [[maybe_unused]] bool revert_display_configuration = false;
 """ + classification + r"""
   entry_input_only = is_input_only;
