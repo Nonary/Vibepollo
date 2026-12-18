@@ -257,23 +257,27 @@ int main() {
 
   // Run the timer between callbacks at a non-integral multiple of the cap.
   // Its copies and immediate copies must spend the same budget.
-  reset(240); replay::Manager fast;
-  for (int i = 0; i < 10000; ++i) {
-    const auto now = 1s + i * 1ms;
-    if (fast._deferred_due && fast._deferred_due->time_since_epoch() < now) {
-      ReplayClock::time = fast._deferred_due->time_since_epoch();
-      fast.flush_deferred_frame();
-      check(fast.admitted.back().pixels == i - 1, "timer always takes the most recent callback");
+  // Repeated timestamps must not refill that budget twice on recovery.
+  for (int group : {1, 2, 3, 4}) {
+    reset(240); replay::Manager fast;
+    for (int i = 0; i < 10000; ++i) {
+      const auto now = 1s + i * 1ms;
+      if (fast._deferred_due && fast._deferred_due->time_since_epoch() < now) {
+        ReplayClock::time = fast._deferred_due->time_since_epoch();
+        fast.flush_deferred_frame();
+        check(fast.admitted.back().pixels == i - 1, "timer always takes the most recent callback");
+      }
+      const auto source = 10'000'000 + (i / group) * group * 10'000;
+      submit(fast, source, std::chrono::duration_cast<std::chrono::nanoseconds>(now).count(), i);
     }
-    submit(fast, 10'000'000 + i * 10'000, std::chrono::duration_cast<std::chrono::nanoseconds>(now).count(), i);
+    check(fast.admitted.size() >= 2400 && fast.admitted.size() <= 2404,
+          "timer and callback together respect sustained desktop copy budget");
+    fast._shutting_down = true;
+    ReplayClock::time += 1s;
+    auto before_stop = fast.admitted.size();
+    fast.flush_deferred_frame();
+    check(fast.admitted.size() == before_stop, "shutdown prevents delayed copy");
   }
-  check(fast.admitted.size() >= 2400 && fast.admitted.size() <= 2404,
-        "timer and callback together respect sustained desktop copy budget");
-  fast._shutting_down = true;
-  ReplayClock::time += 1s;
-  auto before_stop = fast.admitted.size();
-  fast.flush_deferred_frame();
-  check(fast.admitted.size() == before_stop, "shutdown prevents delayed copy");
 
   reset(); replay::Manager unchanged;
   for (int index = 0; index < 60; ++index)
@@ -301,7 +305,8 @@ int main() {
   check(!submit(recovery, 10'166'666, 1'002'000'000), "missing timestamp cannot refill budget");
   check(submit(recovery, 10'333'333, 1'003'000'000), "advancing source recovers after missing timestamp");
   check(!submit(recovery, 1, 1'004'000'000), "backwards timestamp does not reset budget");
-  check(submit(recovery, 166'668, 1'005'000'000), "reset timeline recovers source-based admission");
+  check(!submit(recovery, 166'668, 1'005'000'000), "first advancing stamp only reanchors after a reset");
+  check(submit(recovery, 333'335, 1'006'000'000), "reset timeline recovers source-based admission");
 
   reset(); replay::Manager backwards;
   for (int index = 0; index < 1000; ++index)

@@ -292,9 +292,13 @@ namespace platf::dxgi::wgc_policy {
       // Absorb about 1/60 s of bunching, with at least a pair of frames
       // even at low rates. At 240 fps this permits four copies up front.
       const auto capacity = _interval * (std::max)(2, fps / 60);
+      const bool advancing = source_100ns > 0 && source_100ns > _last_source;
       if (_initialized) {
         auto elapsed = callback_time - _last_callback;
-        if (_last_source > 0 && source_100ns > _last_source) {
+        // A first advancing timestamp after a repeat or reset can include
+        // time already paid back by the callback clock. Use it as an anchor
+        // and resume source deltas on the next advancing observation.
+        if (_source_anchored && advancing) {
           // Cap before converting to avoid overflow on a timestamp jump.
           const auto ticks = source_100ns - _last_source;
           elapsed = ticks > _work.count() / 100 ? _work : duration {ticks * 100};
@@ -305,6 +309,7 @@ namespace platf::dxgi::wgc_policy {
         _work = (std::min)(_work, capacity);
       }
       _initialized = true;
+      _source_anchored = advancing;
       _last_source = source_100ns;
       _last_callback = callback_time;
 
@@ -326,6 +331,7 @@ namespace platf::dxgi::wgc_policy {
 
   private:
     bool _initialized = false;
+    bool _source_anchored = false;
     std::int64_t _last_source = 0;
     duration _last_callback {};
     duration _interval {};
