@@ -287,7 +287,7 @@ constexpr bool fixture_admitted_runtime_holds = true;
 namespace rtsp_stream {
 struct fixture_pending_registry_t {
   std::mutex _launch_sessions_mutex;
-  struct entry_t { std::shared_ptr<launch_session_t> session; std::chrono::steady_clock::time_point expires_at; };
+  struct entry_t { std::shared_ptr<launch_session_t> session; std::chrono::steady_clock::time_point expires_at; bool startup_started = false; };
   std::vector<entry_t> _launch_sessions;
 """ + retain + r"""
 };

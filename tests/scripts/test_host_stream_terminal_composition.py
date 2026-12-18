@@ -24,6 +24,7 @@ def body(s, signature, indent):
     start=s.index(signature); end=s.index('\n'+indent+'}',start)+len('\n'+indent+'}')
     return s[start:end]
 fragments={
+'LAUNCH_ENTRY':body(rtsp,'    struct launch_session_entry_t {','    ')+';',
 'CLAIM_STARTUP':body(rtsp,'    bool claim_launch_startup(','    '),
 'RELEASE_CLAIM':body(rtsp,'    void release_launch_startup_claim(','    '),
 'AUDIO_PARAMS':body(audio_header,'  struct stream_params_t {','  ')+';',

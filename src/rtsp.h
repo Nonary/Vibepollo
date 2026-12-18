@@ -339,7 +339,8 @@ namespace rtsp_stream {
   // Returns false when the per-launch admission registry rejects the request.
   // Encrypted launches are independent; plaintext remains one pending launch
   // per source address because it has no cryptographic routing identity.
-  bool launch_session_raise(std::shared_ptr<launch_session_t> launch_session);
+  // A fresh game execution retires pending encrypted routes for that app.
+  bool launch_session_raise(std::shared_ptr<launch_session_t> launch_session, bool new_game_execution = false);
 
   // Surface the actual plaintext admission warning in the topology UI without
   // giving that UI a second, divergent notion of RTSP routing state.

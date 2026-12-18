@@ -5928,7 +5928,7 @@ launch_session->exact_target_hold.reset();
         tree.put("root.<xmlattr>.status_message", "Paired client authorization was revoked before stream admission");
         return;
       }
-      if (!rtsp_stream::launch_session_raise(launch_session)) {
+      if (!rtsp_stream::launch_session_raise(launch_session, app_started_here && !is_input_only)) {
         if (app_started_here) proc::proc.terminate(false, true, false, true, true);
         tree.put("root.<xmlattr>.status_code", 409);
         tree.put("root.<xmlattr>.status_message", "RTSP pending session admission was rejected");

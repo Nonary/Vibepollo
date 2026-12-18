@@ -915,7 +915,7 @@ namespace rtsp_stream {
      *       the session will be discarded.
      * @param launch_session Streaming session information.
      */
-    bool session_raise(std::shared_ptr<launch_session_t> launch_session) {
+    bool session_raise(std::shared_ptr<launch_session_t> launch_session, bool new_game_execution = false) {
       host_stream_control::activity_guard_t activity;
       if (!activity) return false;
       if (!launch_session || launch_session->id == 0) {
@@ -926,6 +926,7 @@ namespace rtsp_stream {
       std::vector<std::array<std::uint8_t, 16>> expired_guids;
       std::vector<pending_policy::pending_owner_t> expired_owners;
       std::vector<std::shared_ptr<launch_session_t>> expired_sessions;
+      std::vector<std::shared_ptr<launch_session_t>> superseded_sessions;
       bool pending_launches_remain = false;
       {
         std::lock_guard<std::mutex> lock(_launch_sessions_mutex);
@@ -934,6 +935,20 @@ namespace rtsp_stream {
         const bool duplicate_id = std::any_of(_launch_sessions.begin(), _launch_sessions.end(), [launch_session_id](const launch_session_entry_t &entry) {
           return entry.session && entry.session->id == launch_session_id;
         });
+        if (!duplicate_id && new_game_execution && launch_session->rtsp_cipher) {
+          // NVHTTP holds the lifecycle gate and has just executed the app.
+          // Its older routes must not authenticate against this execution.
+          superseded_sessions.reserve(_launch_sessions.size());
+          std::erase_if(_launch_sessions, [&](const launch_session_entry_t &entry) {
+            const auto &pending = entry.session;
+            if (!pending || !pending->rtsp_cipher || pending->role != remote_session::role_e::game ||
+                pending->appid != launch_session->appid) {
+              return false;
+            }
+            superseded_sessions.push_back(pending);
+            return true;
+          });
+        }
         const bool duplicate_plaintext =
           !launch_session->rtsp_cipher &&
           std::any_of(_launch_sessions.begin(), _launch_sessions.end(), [&launch_session, now](const launch_session_entry_t &entry) {
@@ -955,10 +970,20 @@ namespace rtsp_stream {
           BOOST_LOG(error) << "RTSP pending-launch ID collision for " << launch_session_id;
         } else if (retry != _launch_sessions.end()) {
           auto &pending = *retry->session;
-          if (retry->accepted &&
-              (pending.iv != launch_session->iv || pending.fps != launch_session->fps ||
-               pending.enable_hdr != launch_session->enable_hdr || pending.prefer_sdr_10bit != launch_session->prefer_sdr_10bit ||
-               pending.force_sdr != launch_session->force_sdr || pending.client_vrr_requested != launch_session->client_vrr_requested)) {
+          const bool changed_transport =
+            pending.iv != launch_session->iv || pending.fps != launch_session->fps ||
+            pending.enable_hdr != launch_session->enable_hdr || pending.prefer_sdr_10bit != launch_session->prefer_sdr_10bit ||
+            pending.force_sdr != launch_session->force_sdr || pending.client_vrr_requested != launch_session->client_vrr_requested;
+          const bool changed_preferences =
+            pending.gcpersist != launch_session->gcpersist ||
+            pending.guide_button.key != launch_session->guide_button.key ||
+            pending.guide_button.controller != launch_session->guide_button.controller ||
+            pending.host_audio != launch_session->host_audio ||
+            pending.surround_params != launch_session->surround_params ||
+            pending.continuous_audio != launch_session->continuous_audio ||
+            pending.client_display_mode_override != launch_session->client_display_mode_override ||
+            pending.client_display_refresh_millihz != launch_session->client_display_refresh_millihz;
+          if (retry->accepted && (changed_transport || (!retry->startup_claimed && changed_preferences))) {
             BOOST_LOG(warning) << "RTSP retry changed transport settings for a reserved launch " << pending.id;
           } else {
             // Unbound sockets use only the cipher. Refresh these fields before
@@ -969,6 +994,7 @@ namespace rtsp_stream {
               pending.client_display_refresh_millihz = launch_session->client_display_refresh_millihz;
               pending.gcpersist = launch_session->gcpersist;
               pending.guide_button = launch_session->guide_button;
+              pending.host_audio = launch_session->host_audio;
               pending.surround_params = std::move(launch_session->surround_params);
               pending.continuous_audio = launch_session->continuous_audio;
               pending.enable_hdr = launch_session->enable_hdr;
@@ -979,7 +1005,11 @@ namespace rtsp_stream {
             }
             if (retry->startup_claimed) {
               // Keep the original startup deadline while the worker owns the claim.
-              retry->retry_expires_at = now + config::stream.ping_timeout;
+              retry->retry = launch_session_entry_t::retry_t {
+                .expires_at = now + config::stream.ping_timeout,
+                .client_do_cmds = std::move(launch_session->client_do_cmds),
+                .client_undo_cmds = std::move(launch_session->client_undo_cmds),
+              };
             } else {
               pending.client_do_cmds = std::move(launch_session->client_do_cmds);
               pending.client_undo_cmds = std::move(launch_session->client_undo_cmds);
@@ -1007,6 +1037,9 @@ namespace rtsp_stream {
         pending_launches_remain = !_launch_sessions.empty();
       }
 
+      for (const auto &pending : superseded_sessions) {
+        release_pending_runtime_holds(pending);
+      }
       finalize_expired_launch_sessions(expired_guids, pending_launches_remain, expired_owners, expired_sessions);
 
       if (accepted) {
@@ -1042,9 +1075,10 @@ namespace rtsp_stream {
     bool retain_pending_runtime_holds(const std::shared_ptr<launch_session_t> &snapshot) {
       std::lock_guard lock {_launch_sessions_mutex};
       const auto now = std::chrono::steady_clock::now();
-      for (const auto &entry : _launch_sessions) {
+      for (auto &entry : _launch_sessions) {
         if (entry.session && entry.session->id == snapshot->id &&
             entry.session->unique_id == snapshot->unique_id && entry.expires_at > now) {
+          entry.startup_started = true;
           audio::copy_launch_audio_guard(*entry.session, *snapshot);
           snapshot->display_power_guard = entry.session->display_power_guard;
           snapshot->exact_target_hold = entry.session->exact_target_hold;
@@ -1245,11 +1279,15 @@ namespace rtsp_stream {
             entry.session->id == id &&
             entry.session->unique_id == unique_id &&
             entry.startup_claimed) {
-          if (failed_before_control_registration && entry.retry_expires_at) {
-            entry.expires_at = *entry.retry_expires_at;
+          if (failed_before_control_registration && entry.retry &&
+              entry.retry->expires_at > std::chrono::steady_clock::now()) {
+            entry.expires_at = std::max(entry.expires_at, entry.retry->expires_at);
+            entry.session->client_do_cmds = std::move(entry.retry->client_do_cmds);
+            entry.session->client_undo_cmds = std::move(entry.retry->client_undo_cmds);
           }
-          entry.retry_expires_at.reset();
+          entry.retry.reset();
           entry.startup_claimed = false;
+          entry.startup_started = false;
           return;
         }
       }
@@ -1671,12 +1709,25 @@ namespace rtsp_stream {
 
   private:
     struct launch_session_entry_t {
+      struct retry_t {
+        std::chrono::steady_clock::time_point expires_at;
+        decltype(launch_session_t::client_do_cmds) client_do_cmds;
+        decltype(launch_session_t::client_undo_cmds) client_undo_cmds;
+      };
+
       std::shared_ptr<launch_session_t> session;
       std::chrono::steady_clock::time_point expires_at;
       bool accepted = false;
       bool startup_claimed = false;
-      std::optional<std::chrono::steady_clock::time_point> retry_expires_at;
+      bool startup_started = false;
+      std::optional<retry_t> retry;
       std::string remote_address;
+
+      // A queued worker may still reject its expired claim. Keep its retry
+      // alive until it does, without extending the worker's own deadline.
+      std::chrono::steady_clock::time_point removal_deadline() const {
+        return !startup_started && retry ? std::max(expires_at, retry->expires_at) : expires_at;
+      }
     };
 
     struct route_candidates_t {
@@ -1732,12 +1783,13 @@ namespace rtsp_stream {
       bool pending_launches_remain = false;
       {
         std::lock_guard<std::mutex> lock(_launch_sessions_mutex);
+        const auto now = std::chrono::steady_clock::now();
         expired_guids = expire_launch_sessions_locked(
-          std::chrono::steady_clock::now(),
+          now,
           &expired_owners, &expired_sessions
         );
         for (const auto &entry : _launch_sessions) {
-          if (!entry.session) {
+          if (!entry.session || entry.expires_at <= now) {
             continue;
           }
           if (entry.session->rtsp_cipher) {
@@ -1826,12 +1878,13 @@ namespace rtsp_stream {
       bool pending_launches_remain = false;
       {
         std::lock_guard<std::mutex> lock(_launch_sessions_mutex);
+        const auto now = std::chrono::steady_clock::now();
         expired_guids = expire_launch_sessions_locked(
-          std::chrono::steady_clock::now(),
+          now,
           &expired_owners, &expired_sessions
         );
         for (const auto &entry : _launch_sessions) {
-          if (entry.session && entry.session->rtsp_cipher) {
+          if (entry.session && entry.expires_at > now && entry.session->rtsp_cipher) {
             candidates.push_back(entry.session);
           }
         }
@@ -1907,7 +1960,7 @@ namespace rtsp_stream {
     ) {
       std::vector<std::array<std::uint8_t, 16>> expired_guids;
       for (auto it = _launch_sessions.begin(); it != _launch_sessions.end();) {
-        if (it->expires_at > now) {
+        if (it->removal_deadline() > now) {
           ++it;
           continue;
         }
@@ -1935,15 +1988,19 @@ namespace rtsp_stream {
         return;
       }
 
-      const auto next_expiry = std::min_element(
+      const auto now = std::chrono::steady_clock::now();
+      const auto deadline = [now](const launch_session_entry_t &entry) {
+        return entry.expires_at > now ? entry.expires_at : entry.removal_deadline();
+      };
+      const auto next = std::min_element(
         _launch_sessions.begin(),
         _launch_sessions.end(),
-        [](const launch_session_entry_t &lhs, const launch_session_entry_t &rhs) {
-          return lhs.expires_at < rhs.expires_at;
+        [&](const launch_session_entry_t &lhs, const launch_session_entry_t &rhs) {
+          return deadline(lhs) < deadline(rhs);
         }
-      )->expires_at;
+      );
 
-      raised_timer.expires_at(next_expiry);
+      raised_timer.expires_at(deadline(*next));
       raised_timer.async_wait([this](const boost::system::error_code &ec) {
         if (!ec) {
           arm_launch_timer();
@@ -1977,8 +2034,8 @@ namespace rtsp_stream {
 
   rtsp_server_t server {};
 
-  bool launch_session_raise(std::shared_ptr<launch_session_t> launch_session) {
-    return server.session_raise(std::move(launch_session));
+  bool launch_session_raise(std::shared_ptr<launch_session_t> launch_session, bool new_game_execution) {
+    return server.session_raise(std::move(launch_session), new_game_execution);
   }
 
   std::string plaintext_route_warning() { return server.plaintext_warning(); }
@@ -2804,8 +2861,11 @@ namespace rtsp_stream {
         // display/config churn cannot stall the RTSP io_context.
         std::unique_lock<std::mutex> lifecycle_lock(nvhttp::stream_lifecycle_mutex());
         if (!admitted || !server->retain_pending_runtime_holds(launch_session)) {
-          // The launch may have timed out or been canceled while this worker
-          // waited for lifecycle ownership. Never resurrect that stale request.
+          // The worker never started. Only a live retry of this exact launch
+          // may take over, and a canceled host admission cannot promote one.
+          if (admitted && launch_session->role == remote_session::role_e::game) {
+            server->release_launch_startup_claim(launch_session->id, launch_session->unique_id, true);
+          }
           server->post([server, socket = std::move(socket), session = std::move(session), sequence_number, virtual_display_guid_bytes = launch_session->virtual_display_guid_bytes]() mutable {
             OPTION_ITEM completion_option {};
             completion_option.option = const_cast<char *>("CSeq");

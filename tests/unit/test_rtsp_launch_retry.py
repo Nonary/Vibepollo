@@ -26,6 +26,8 @@ class RtspLaunchRetry(unittest.TestCase):
             "route_candidates_t launch_route_candidates(",
             "std::shared_ptr<launch_session_t> reserve_encrypted_launch_session(",
             "bool claim_launch_startup(",
+            "bool retain_pending_runtime_holds(",
+            "void arm_launch_timer_locked(",
             "void release_launch_startup_claim(",
             "void retire_failed_monitor_start_locked(",
             "std::vector<std::array<std::uint8_t, 16>> expire_launch_sessions_locked(",
@@ -43,6 +45,10 @@ class RtspLaunchRetry(unittest.TestCase):
         cls.binary = work / "rtsp_launch_retry"
         start = source.index("        bool failed_before_control_registration", source.index("    const auto response_socket = socket;"))
         end = source.index("        // Ownership is published", start)
+        worker = source.index("        if (!admitted || !server->retain_pending_runtime_holds(")
+        worker_end = source.index("          server->post(", worker)
+        forward = extract(source, "bool launch_session_raise(", "  ").splitlines()[1]
+        forward = forward.replace("server.session_raise", "registry.session_raise")
         nvhttp = (root / "src/nvhttp.cpp").read_text()
         route = nvhttp.index("      const auto configured_apps = remote_configured_catalogue", nvhttp.index("    void launch("))
         begin = nvhttp.rindex("      auto appid_str =", 0, route)
@@ -68,16 +74,20 @@ class RtspLaunchRetry(unittest.TestCase):
         app_end = nvhttp.index('      tree.put("root.<xmlattr>.status_code", 200);', app_start)
         admission = nvhttp.index("      if (!paired_client_uuid_enabled(", app_end)
         admission_end = nvhttp.index("#if", admission)
+        host_audio = nvhttp.index('      host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));', selection)
         cpp.write_text(template.replace("@ENTRIES@", entries).replace("@METHODS@", methods)
                        .replace("@STARTUP_RESULT@", source[start:end]).replace("@CACHED_TARGET@", cached_target)
                        .replace("@RESUME_HANDOFF@", handoff).replace("@RESUME_ARGS@", args)
                        .replace("@CACHED_LOOKUP@", lookup)
                        .replace("@APP_SELECTION@", nvhttp[selection:selection_end].rstrip())
                        .replace("@APP_START@", nvhttp[app_start:app_end].strip("\n"))
-                       .replace("@APP_ADMISSION@", nvhttp[admission:admission_end].rstrip()))
+                       .replace("@APP_ADMISSION@", nvhttp[admission:admission_end].rstrip())
+                       .replace("@WORKER_ADMISSION@", source[worker:worker_end].rstrip())
+                       .replace("@RAISE_FORWARD@", forward)
+                       .replace("@HOST_AUDIO@", nvhttp[host_audio:nvhttp.index("\n", host_audio)]))
         subprocess.run([
             os.environ.get("CXX", "c++"), "-std=c++23", "-pthread", "-I", str(root),
-            str(cpp), "-o", str(cls.binary),
+            str(cpp), str(root / "src/audio_policy.cpp"), "-o", str(cls.binary),
         ], check=True)
 
     def test_retry_reuses_prepared_launch_past_original_deadline(self):
@@ -127,3 +137,33 @@ class RtspLaunchRetry(unittest.TestCase):
 
     def test_changed_limiter_override(self):
         subprocess.run([str(self.binary), "limiter"], check=True, timeout=10)
+
+    def test_queued_past_original_deadline(self):
+        subprocess.run([str(self.binary), "queued-expiry"], check=True, timeout=10)
+
+    def test_expiry_before_worker(self):
+        subprocess.run([str(self.binary), "expiry-first"], check=True, timeout=10)
+
+    def test_canceled_launch(self):
+        subprocess.run([str(self.binary), "canceled"], check=True, timeout=10)
+
+    def test_filtered_commands_before_failure(self):
+        subprocess.run([str(self.binary), "filtered-commands"], check=True, timeout=10)
+
+    def test_commands_unchanged_on_recovery(self):
+        subprocess.run([str(self.binary), "same-commands"], check=True, timeout=10)
+
+    def test_no_failure_keeps_original_snapshot(self):
+        subprocess.run([str(self.binary), "keep-commands"], check=True, timeout=10)
+
+    def test_relaunch_after_exit(self):
+        subprocess.run([str(self.binary), "relaunch"], check=True, timeout=10)
+
+    def test_options_only(self):
+        subprocess.run([str(self.binary), "options"], check=True, timeout=10)
+
+    def test_alias_host_audio(self):
+        subprocess.run([str(self.binary), "host-audio"], check=True, timeout=10)
+
+    def test_unchanged_host_audio(self):
+        subprocess.run([str(self.binary), "same-host-audio"], check=True, timeout=10)
