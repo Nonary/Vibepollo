@@ -5,11 +5,11 @@
 // standard includes
 #include <bitset>
 #include <optional>
+#include <regex>
 #include <sstream>
 #include <thread>
 
 // lib includes
-#include <boost/regex.hpp>
 #include <gio/gio.h>
 #include <pulse/error.h>
 #include <pulse/pulseaudio.h>
@@ -147,6 +147,36 @@ namespace platf {
       return result;
     }
 
+    auto query_session_audio(const std::vector<std::string> &command, std::chrono::steady_clock::time_point deadline) {
+      auto arguments = command;
+      arguments.insert(arguments.begin(), session_exec_path);
+      return audio_sink_status::query_until(arguments, deadline);
+    }
+
+    std::optional<std::string> configured_session_sink(std::chrono::steady_clock::time_point deadline) {
+      const auto result = query_session_audio({"audio-default-preference"}, deadline);
+      std::istringstream lines {result.stdout_text};
+      std::string line;
+      if (!result.success || !std::getline(lines, line) || !line.starts_with("Found \"default\" metadata ")) {
+        return std::nullopt;
+      }
+      if (!std::getline(lines, line)) {
+        // The metadata object exists and has no configured audio sink.
+        return std::string {};
+      }
+
+      // Accept the single-name value emitted by PipeWire and WirePlumber,
+      // using the same sink-name alphabet as the broker.
+      static const std::regex entry {
+        R"pw(^update: id:0 key:'default\.configured\.audio\.sink' value:'\{\s*"name"\s*:\s*"([A-Za-z0-9_.@-]{1,127})"\s*\}' type:'Spa:String:JSON'$)pw"
+      };
+      std::smatch match;
+      if (!std::regex_match(line, match, entry)) {
+        return std::nullopt;
+      }
+      return match.str(1);
+    }
+
     std::optional<std::string> session_channel_mapping(const std::uint8_t *mapping, const int channels) {
       if (!mapping || channels <= 0 || channels > static_cast<int>(std::size(position_mapping))) {
         return std::nullopt;
@@ -206,12 +236,63 @@ namespace platf {
     class session_audio_control_t final: public audio_control_t {
     public:
       int set_sink(const std::string &sink) override {
-        const auto result = run_session_command({"audio-set-default", sink});
-        if (!result.success) {
-          BOOST_LOG(error) << "Couldn't set session default sink [" << sink << "]: " << result.stderr_text;
+        const auto deadline = std::chrono::steady_clock::now() + audio_sink_status::query_budget;
+        const auto server = query_session_audio({"audio-server-info"}, deadline);
+        std::optional<std::string> preference;
+        if (server.success && server.stdout_text.find("\nServer Name: PulseAudio (on PipeWire ") != std::string::npos) {
+          // The configured output can survive a display transition even when
+          // the effective default has already changed to auto_null.
+          preference = configured_session_sink(deadline);
+          if (preference == "auto_null") {
+            preference = std::string {};
+          }
+        }
+
+        if (write_default_sink(sink) != 0) {
           return -1;
         }
+        configured_before_ = std::move(preference);
+        assigned_sink_ = sink;
         return 0;
+      }
+
+      int restore_sink(const std::string &sink) override {
+        if (assigned_sink_.empty()) {
+          return 0;
+        }
+        if (configured_before_) {
+          const auto current = configured_session_sink(std::chrono::steady_clock::now() + audio_sink_status::query_budget);
+          if (!current || *current != assigned_sink_ || *current == *configured_before_) {
+            return 0;
+          }
+
+          // Restore the preference even if its node is absent. WirePlumber
+          // can select that output when it reappears.
+          const auto result = run_session_command({"audio-default-preference", *configured_before_});
+          if (!result.success) {
+            BOOST_LOG(error) << "Couldn't restore the session's configured audio output: " << result.stderr_text;
+            return -1;
+          }
+          return 0;
+        }
+
+        // PulseAudio and older brokers only expose the effective default.
+        if (sink.empty() || sink == "auto_null") {
+          return 0;
+        }
+        const auto current = run_session_command({"audio-get-default"});
+        if (!current.success || trim_session_output(current.stdout_text) != assigned_sink_) {
+          return 0;
+        }
+        return write_default_sink(sink);
+      }
+
+      void reset_default_device(const std::string &sink) override {
+        if (sink.empty()) {
+          // The shared context skips restore_sink when it has no effective
+          // default to pass. We can still restore a configured preference.
+          restore_sink(sink);
+        }
       }
 
       std::unique_ptr<mic_t> microphone(
@@ -229,12 +310,7 @@ namespace platf {
         }
         // Capture below uses @DEFAULT_MONITOR@ in the selected session. Read
         // that session's actual sink without changing the user's audio policy.
-        audio_sink_status::inspect_session_capture(
-          [](const std::vector<std::string> &command, auto deadline) {
-            auto arguments = command;
-            arguments.insert(arguments.begin(), session_exec_path);
-            return audio_sink_status::query_until(arguments, deadline);
-          }, warn_silent_capture_sink);
+        audio_sink_status::inspect_session_capture(query_session_audio, warn_silent_capture_sink);
         std::vector<std::string> owned_argv {
           session_exec_path,
           "audio-capture",
@@ -319,6 +395,18 @@ namespace platf {
       }
 
     private:
+      std::optional<std::string> configured_before_;
+      std::string assigned_sink_;
+
+      int write_default_sink(const std::string &sink) {
+        const auto result = run_session_command({"audio-set-default", sink});
+        if (!result.success) {
+          BOOST_LOG(error) << "Couldn't set session default sink [" << sink << "]: " << result.stderr_text;
+          return -1;
+        }
+        return 0;
+      }
+
       struct {
         std::optional<std::uint32_t> stereo;
         std::optional<std::uint32_t> surround51;

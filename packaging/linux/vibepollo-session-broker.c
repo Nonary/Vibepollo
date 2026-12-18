@@ -1342,7 +1342,7 @@ static int execute_request(int argc, char **argv,
   if (argc < 2) return 2;
   enum operation {
     DISPLAY_QUERY, DISPLAY_APPLY, DISPLAY_OBSERVE, DISPLAY_POWER, DISPLAY_WAKE, DISPLAY_INHIBIT, DISPLAY_RETAIN, TOUCH_MAP, AUDIO_GET_DEFAULT, AUDIO_LIST_SINKS, AUDIO_SET_DEFAULT,
-    AUDIO_CREATE_NULL, AUDIO_REMOVE_NULL, AUDIO_CAPTURE, STEAM, STEAM_BIG_PICTURE, STEAM_DIRECT, GLOBAL_LIMITER, LUTRIS, LUTRIS_WAYLAND_HDR, MANAGED_FOCUS,
+    AUDIO_SERVER_INFO, AUDIO_DEFAULT_PREFERENCE, AUDIO_CREATE_NULL, AUDIO_REMOVE_NULL, AUDIO_CAPTURE, STEAM, STEAM_BIG_PICTURE, STEAM_DIRECT, GLOBAL_LIMITER, LUTRIS, LUTRIS_WAYLAND_HDR, MANAGED_FOCUS,
     PROVIDER_STEAM_SCAN, PROVIDER_LUTRIS_SCAN, PROVIDER_STEAM_ARTWORK, PROVIDER_LUTRIS_ARTWORK, RTX_HDR_FOREGROUND, APP, APP_WAYLAND_HDR
   } operation;
   unsigned long first_number = 0, second_number = 0, third_number = 0;
@@ -1371,6 +1371,9 @@ static int execute_request(int argc, char **argv,
            touch_map_arguments_are_safe(argv[2], argv[3])) operation = TOUCH_MAP;
   else if (!strcmp(argv[1], "display-apply") && display_apply_arguments_are_safe(argc, argv)) operation = DISPLAY_APPLY;
   else if (!strcmp(argv[1], "audio-get-default") && argc == 2) operation = AUDIO_GET_DEFAULT;
+  else if (!strcmp(argv[1], "audio-server-info") && argc == 2) operation = AUDIO_SERVER_INFO;
+  else if (!strcmp(argv[1], "audio-default-preference") &&
+           (argc == 2 || (argc == 3 && (!argv[2][0] || sink_name_is_safe(argv[2]))))) operation = AUDIO_DEFAULT_PREFERENCE;
   else if (!strcmp(argv[1], "audio-list-sinks") &&
            (argc == 2 || (argc == 3 && !strcmp(argv[2], "details")))) operation = AUDIO_LIST_SINKS;
   else if (!strcmp(argv[1], "audio-set-default") && argc == 3 && sink_name_is_safe(argv[2])) operation = AUDIO_SET_DEFAULT;
@@ -1481,6 +1484,28 @@ static int execute_request(int argc, char **argv,
     case AUDIO_GET_DEFAULT: {
       char *const arguments[] = {"pactl", "get-default-sink", NULL};
       execv("/usr/bin/pactl", arguments);
+      break;
+    }
+    case AUDIO_SERVER_INFO: {
+      char *const arguments[] = {"pactl", "info", NULL};
+      execv("/usr/bin/pactl", arguments);
+      break;
+    }
+    case AUDIO_DEFAULT_PREFERENCE: {
+      const char *key = "default.configured.audio.sink";
+      char value[160];
+      if (argc == 3 && argv[2][0]) {
+        // sink_name_is_safe restricts the value to literal JSON string bytes.
+        if (snprintf(value, sizeof(value), "{\"name\":\"%s\"}", argv[2]) >= (int) sizeof(value)) return 126;
+        char *const arguments[] = {"pw-metadata", "0", (char *) key, value, "Spa:String:JSON", NULL};
+        execv("/usr/bin/pw-metadata", arguments);
+      } else if (argc == 3) {
+        char *const arguments[] = {"pw-metadata", "-d", "0", (char *) key, NULL};
+        execv("/usr/bin/pw-metadata", arguments);
+      } else {
+        char *const arguments[] = {"pw-metadata", "0", (char *) key, NULL};
+        execv("/usr/bin/pw-metadata", arguments);
+      }
       break;
     }
     case AUDIO_LIST_SINKS: {
