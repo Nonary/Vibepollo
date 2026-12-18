@@ -1471,6 +1471,7 @@ namespace display_helper::v2 {
     const auto grace = command.immediate ? std::chrono::milliseconds(0) : std::chrono::milliseconds(5000);
     recovery_baseline_present_devices_.reset();
     recovery_virtual_retry_used_ = false;
+    recovery_device_retry_used_ = false;
     recovery_resume_retry_used_ = false;
     scheduler_.arm_primary(system_.now(), grace);
     start_recovery(grace, ApplyAction::Revert);
@@ -2295,7 +2296,7 @@ namespace display_helper::v2 {
     active_mutation_worker_.reset();
     // A fallback activated by this worker is not an independent wake.
     if (const auto fallback = restore_state_.pending_session_fallback()) {
-      for (const auto &id : codec::topology_device_set(fallback->topology)) {
+      for (const auto &id : codec::topology_device_set(fallback->snapshot.m_topology)) {
         recovery_baseline_active_devices_.insert(codec::normalize_device_id(id));
       }
     }
@@ -2631,6 +2632,7 @@ namespace display_helper::v2 {
       pending.topology_sampled = previous->topology_sampled;
       pending.fallback_lost = previous->fallback_lost;
       if (event.event != DisplayEvent::DeviceRemoval) {
+        pending.message.device_replug |= previous->message.device_replug;
         pending.provisional_arrival_outputs = std::move(previous->provisional_arrival_outputs);
       }
       // Each first arrival or unused wake can require fresh mapping.
@@ -2743,6 +2745,7 @@ namespace display_helper::v2 {
     golden_health_.reset_request_tracking();
     recovery_baseline_present_devices_.reset();
     recovery_virtual_retry_used_ = false;
+    recovery_device_retry_used_ = false;
     recovery_resume_retry_used_ = false;
     scheduler_.arm_primary(system_.now(), std::chrono::milliseconds(5000));
     start_recovery(std::chrono::milliseconds(5000), ApplyAction::Revert);
@@ -2810,6 +2813,11 @@ namespace display_helper::v2 {
       return remember_recovery_return(std::move(pending.verified_active_outputs), true);
     };
     const bool topology_retry_available = !pending.possible_feedback && !recovery_virtual_retry_used_;
+    // A removal and arrival can share one debounce interval, leaving the
+    // checked device IDs unchanged even though activation can now succeed.
+    const bool device_event = pending.message.device_arrival || pending.message.event == DisplayEvent::DeviceRemoval;
+    const bool device_signal = !pending.possible_feedback && !recovery_device_retry_used_ &&
+      ((pending.message.device_replug && recovery_baseline_present_devices_) || (device_event && pending.fallback_lost));
     const bool first_topology_check = pending.message.topology_change && !pending.topology_sampled;
     pending.topology_sampled |= pending.message.topology_change;
     if (!observation) {
@@ -2819,7 +2827,7 @@ namespace display_helper::v2 {
       if (topology_retry_available && first_topology_check) {
         pending.rechecks = 0;
       }
-      if (!(known_absence || pending.message.power_resume || topology_signal) || !schedule_recheck()) {
+      if (!(known_absence || pending.message.power_resume || topology_signal || device_signal) || !schedule_recheck()) {
         remember_active_outputs();
         deferred_recovery_display_event_.reset();
       }
@@ -2839,11 +2847,10 @@ namespace display_helper::v2 {
     const bool resume_restore = eligible_repair && !physical_return && event.power_resume && !recovery_resume_retry_used_;
     // An independent topology change can make activation possible even if
     // neither the display IDs nor the last confirmed desktop changed.
-    const bool device_event = event.device_arrival || event.event == DisplayEvent::DeviceRemoval;
-    const bool topology_evidence = event.topology_change || (device_event && pending.fallback_lost);
-    const bool topology_retry = eligible_repair && !physical_return && !resume_restore &&
-                                topology_retry_available && topology_evidence;
-    const bool reopen = (physical_return || resume_restore || topology_retry) && scheduler_.armed();
+    const bool retry_activation = eligible_repair && !physical_return && !resume_restore;
+    const bool topology_retry = retry_activation && topology_retry_available && event.topology_change;
+    const bool device_retry = retry_activation && !topology_retry && device_signal;
+    const bool reopen = (physical_return || resume_restore || topology_retry || device_retry) && scheduler_.armed();
     const auto active_outputs = [&](const std::set<std::string> &eligible) {
       std::set<std::string> active;
       std::set_intersection(observation->active_physical.begin(), observation->active_physical.end(),
@@ -2871,16 +2878,18 @@ namespace display_helper::v2 {
     deferred_recovery_display_event_.reset();
     const bool late_topology_hint = !possible_feedback &&
       (event.event == DisplayEvent::DisplayChange || event.event == DisplayEvent::DeviceArrival);
+    // Activating a fallback can itself emit a monitor power notification.
+    // Keep Golden armed unless there is independent evidence of a wake.
+    const bool wake_hint = event.power_resume && (!possible_feedback || !restore_state_.pending_session_fallback());
     // Parking would interrupt a wake restore while there is still no
     // physical desktop for the host's orphan cleanup to preserve.
     if (!retained_active_hint && !observation->without_physical_desktop &&
-        (physical_return || event.power_resume || late_topology_hint)) {
+        (physical_return || wake_hint || late_topology_hint)) {
       (void) recovery_status_policy_.observe_event();
     }
     if (reopen) {
       if (observation->without_physical_desktop) {
-        remember_recovery_return(
-          resume_restore || topology_retry ? std::move(observation->restorable) : std::move(returned));
+        remember_recovery_return(physical_return ? std::move(returned) : std::move(observation->restorable));
       } else if (retained_active_hint && physical_return) {
         // Recovery can leave a newly returned output active in place of the
         // one that supplied the original hint. Reconfirm either at settlement.
@@ -2891,6 +2900,7 @@ namespace display_helper::v2 {
         pending_recovery_return_hint_->reads = 0;
       }
       recovery_virtual_retry_used_ |= topology_retry;
+      recovery_device_retry_used_ |= device_retry;
       recovery_resume_retry_used_ |= resume_restore;
       BOOST_LOG(info) << "Display helper: physical display recovery is actionable; reopening bounded recovery.";
       recovery_event_feedback_quiet_until_.reset();

@@ -27,6 +27,25 @@ namespace display_helper::v2 {
       return !restored.empty() && display.is_topology_same(topology, restored);
     }
 
+    bool matches_confirmed_fallback(const RestoreState::SessionFallback &fallback, Snapshot live, const Snapshot &current) {
+      // Windows may already have extended the intact physical desktop to the
+      // returning Current outputs. Ignore only additions we saw go missing.
+      if (fallback.current_attempt == RestoreState::CurrentAttempt::Retried &&
+          codec::canonical_topology(live.m_topology) == codec::canonical_topology(current.m_topology)) {
+        const auto original = codec::topology_device_set(fallback.snapshot.m_topology);
+        for (const auto &id : codec::topology_device_set(live.m_topology)) {
+          if (!original.contains(id)) {
+            if (!fallback.absent_current_devices.contains(codec::normalize_device_id(id))) {
+              return false;
+            }
+            live.m_modes.erase(id);
+          }
+        }
+        live.m_topology = fallback.snapshot.m_topology;
+      }
+      return codec::recovery_snapshot_matches(live, fallback.snapshot);
+    }
+
     const char *tier_to_string(SnapshotTier tier) {
       switch (tier) {
         case SnapshotTier::Current:
@@ -1308,7 +1327,7 @@ namespace display_helper::v2 {
     std::optional<RestoreState::SessionFallback> preserved_fallback;
     using CurrentAttempt = RestoreState::CurrentAttempt;
     auto current_attempt = CurrentAttempt::NotFailed;
-    bool fallback_untouched = false;
+    Snapshot live_fallback;
     std::optional<EnumeratedDeviceList> repair_observation;
 
     // Golden or a newly usable Current can be refused without changing a
@@ -1329,7 +1348,7 @@ namespace display_helper::v2 {
       }
       Snapshot after;
       if (have_before && !settings_attempted && !token.is_cancelled() &&
-          observe_fallback_desktop(before, fallback->topology) != FallbackDesktop::Lost &&
+          observe_fallback_desktop(before, fallback->snapshot.m_topology) != FallbackDesktop::Lost &&
           read_stable_snapshot(after, std::chrono::milliseconds(2000), std::chrono::milliseconds(150), token, true) &&
           codec::equal_snapshots_strict(before, after) &&
           topology::equal_origins(before.m_origins, after.m_origins) && !token.is_cancelled()) {
@@ -1390,7 +1409,7 @@ namespace display_helper::v2 {
       attempted = false;
       const bool exhausted_current = preserved_fallback && preserved_fallback->current_attempt == CurrentAttempt::Retried;
       auto loaded = exhausted_current ?
-                      (fallback_untouched ? load_returned_current(*preserved_fallback) : std::nullopt) :
+                      load_returned_current(*preserved_fallback) :
                       load_filtered(tier, label, repair_observation ? &*repair_observation : nullptr);
       if (!loaded) {
         BOOST_LOG(info) << label << " snapshot not available.";
@@ -1405,19 +1424,29 @@ namespace display_helper::v2 {
         return false;
       }
       if (preserved_fallback) {
+        const auto &previous = preserved_fallback->snapshot;
+        const auto &current = loaded->snapshot;
+        const bool same_modes = codec::canonical_topology(current.m_topology) == previous.m_topology &&
+                                topology::equal_display_modes(current.m_modes, previous.m_modes);
+        const bool untouched = matches_confirmed_fallback(*preserved_fallback, std::move(live_fallback), current);
+        // A transient load miss can leave an identical Current unattempted.
+        // Its later availability must not undo a local edit to Previous.
+        if (!untouched && same_modes) {
+          return false;
+        }
         if (preserved_fallback->current_attempt != CurrentAttempt::NotFailed) {
-          const bool changes_desktop = codec::canonical_topology(loaded->snapshot.m_topology) != preserved_fallback->topology ||
-                                       !topology::equal_display_modes(loaded->snapshot.m_modes, preserved_fallback->modes);
-          if (!fallback_untouched || !changes_desktop) {
+          const bool changes_hdr = std::any_of(current.m_hdr_states.begin(), current.m_hdr_states.end(), [&](const auto &entry) {
+            const auto saved = previous.m_hdr_states.find(entry.first);
+            return entry.second && (saved == previous.m_hdr_states.end() || saved->second != entry.second);
+          });
+          if (!untouched || (same_modes && !changes_hdr)) {
             return false;
           }
           current_attempt = CurrentAttempt::Retried;
         }
-      }
-      // Only an edited Previous desktop needs protection from replay.
-      // Untouched fallbacks keep the existing bounded Current retry policy.
-      if (fallback_untouched) {
-        preserved_fallback.reset();
+        if (untouched) {
+          preserved_fallback.reset();
+        }
       }
       bool preserve_live = false;
       if (auto live = live_desktop_to_preserve(loaded->snapshot)) {
@@ -1513,11 +1542,11 @@ namespace display_helper::v2 {
       const auto fallback = state_.pending_session_fallback();
       if (fallback && golden_restore_is_pending()) {
         auto live = display_.capture_snapshot();
-        auto observation = observe_fallback_desktop(live, fallback->topology);
+        auto observation = observe_fallback_desktop(live, fallback->snapshot.m_topology);
         const auto recheck = [&] {
           if (wait_with_cancel(std::chrono::milliseconds(150), token)) {
             live = display_.capture_snapshot();
-            observation = observe_fallback_desktop(live, fallback->topology);
+            observation = observe_fallback_desktop(live, fallback->snapshot.m_topology);
           }
         };
         if (observation == FallbackDesktop::Unavailable) {
@@ -1528,7 +1557,7 @@ namespace display_helper::v2 {
           // modes. Recheck a strict subset once, even after an unreadable
           // sample. A replacement or virtual extension still needs repair.
           const auto visible = codec::topology_device_set(live.m_topology);
-          const auto required = codec::topology_device_set(fallback->topology);
+          const auto required = codec::topology_device_set(fallback->snapshot.m_topology);
           if (!visible.empty() && visible.size() < required.size() &&
               std::includes(required.begin(), required.end(), visible.begin(), visible.end())) {
             recheck();
@@ -1547,8 +1576,7 @@ namespace display_helper::v2 {
         }
         if (observation == FallbackDesktop::Intact) {
           preserved_fallback = fallback;
-          fallback_untouched = codec::canonical_topology(live.m_topology) == fallback->topology &&
-                               topology::equal_display_modes(live.m_modes, fallback->modes);
+          live_fallback = std::move(live);
         }
       }
       if (!preserved_fallback) {
@@ -1560,10 +1588,10 @@ namespace display_helper::v2 {
       }
 
       if (golden_restore_is_pending()) {
+        restored->m_topology = codec::canonical_topology(std::move(restored->m_topology));
         state_.set_pending_session_fallback(RestoreState::SessionFallback {
           restored_session_tier,
-          codec::canonical_topology(restored->m_topology),
-          restored->m_modes,
+          std::move(*restored),
           current_attempt,
           {},
         });

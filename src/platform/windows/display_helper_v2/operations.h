@@ -110,8 +110,7 @@ namespace display_helper::v2 {
 
     struct SessionFallback {
       SnapshotTier tier;
-      ActiveTopology topology;
-      display_device::DeviceDisplayModeMap modes;
+      Snapshot snapshot;
       CurrentAttempt current_attempt = CurrentAttempt::NotFailed;
       std::set<std::string> absent_current_devices;
     };
@@ -161,7 +160,7 @@ namespace display_helper::v2 {
       if (!pending_session_fallback_) {
         return false;
       }
-      const auto required = codec::topology_device_set(pending_session_fallback_->topology);
+      const auto required = codec::topology_device_set(pending_session_fallback_->snapshot.m_topology);
       if (without_physical_desktop || std::any_of(required.begin(), required.end(), [&](const auto &id) {
             return !present.contains(codec::normalize_device_id(id));
           })) {

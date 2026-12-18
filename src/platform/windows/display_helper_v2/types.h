@@ -328,6 +328,7 @@ namespace display_helper::v2 {
     bool power_resume = false;
     bool device_arrival = false;
     bool topology_change = false;
+    bool device_replug = false;
   };
 
   struct HelperEventMessage {

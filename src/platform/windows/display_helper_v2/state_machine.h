@@ -560,6 +560,7 @@ namespace display_helper::v2 {
     std::set<std::string> recovery_baseline_active_devices_;
     bool recovery_baseline_missing_saved_display_ = false;
     bool recovery_virtual_retry_used_ = false;
+    bool recovery_device_retry_used_ = false;
     bool recovery_resume_retry_used_ = false;
     struct RecoveryReturnHint {
       std::uint64_t ticket;
