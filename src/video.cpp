@@ -3653,7 +3653,8 @@ namespace video {
     void *channel_data,
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp,
     std::optional<std::chrono::steady_clock::time_point> capture_timestamp,
-    std::optional<std::chrono::steady_clock::time_point> host_processing_timestamp
+    std::optional<std::chrono::steady_clock::time_point> host_processing_timestamp,
+    int64_t *latest_output_pts
   ) {
     auto &frame = session.device->frame;
     frame->pts = frame_nr;
@@ -3728,7 +3729,11 @@ namespace video {
         webrtc_stream::submit_video_packet(*packet);
       }
       packet->packet_enqueue_timestamp = std::chrono::steady_clock::now();
+      const auto output_pts = av_packet->pts;
       packets->raise(std::move(packet));
+      if (latest_output_pts) {
+        *latest_output_pts = std::max(*latest_output_pts, output_pts);
+      }
     }
 
     return 0;
@@ -3850,13 +3855,14 @@ namespace video {
     void *channel_data,
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp,
     std::optional<std::chrono::steady_clock::time_point> capture_timestamp,
-    std::optional<std::chrono::steady_clock::time_point> host_processing_timestamp
+    std::optional<std::chrono::steady_clock::time_point> host_processing_timestamp,
+    int64_t *latest_output_pts = nullptr
   ) {
     thread_local logging::min_max_avg_periodic_logger<double> encode_duration_logger(debug, "Video encode call duration", "ms");
     const auto encode_start = std::chrono::steady_clock::now();
     int result = -1;
     if (auto avcodec_session = dynamic_cast<avcodec_encode_session_t *>(&session)) {
-      result = encode_avcodec(frame_nr, *avcodec_session, packets, channel_data, frame_timestamp, capture_timestamp, host_processing_timestamp);
+      result = encode_avcodec(frame_nr, *avcodec_session, packets, channel_data, frame_timestamp, capture_timestamp, host_processing_timestamp, latest_output_pts);
     } else if (auto nvenc_session = dynamic_cast<nvenc_encode_session_t *>(&session)) {
       result = encode_nvenc(frame_nr, *nvenc_session, packets, channel_data, frame_timestamp, capture_timestamp, host_processing_timestamp);
     } else if (auto amf_session = dynamic_cast<amf_encode_session_t *>(&session)) {
@@ -5083,6 +5089,7 @@ namespace video {
     completed,
     native_nvenc_identity_failed,
     native_amf_failed,
+    vaapi_runtime_failed,
     temporarily_busy,
     initialization_failed,
   };
@@ -5102,9 +5109,11 @@ namespace video {
     std::chrono::steady_clock::time_point initialization_deadline,
     initialization_cancel_t initialization_cancelled,
     std::optional<hdr_info_raw_t> &last_hdr_info,
-    rtx_hdr_metadata_refresh_state_t &rtx_hdr_metadata_refresh
+    rtx_hdr_metadata_refresh_state_t &rtx_hdr_metadata_refresh,
+    int &consecutive_vaapi_failures
   ) {
     const encoder_t *session_encoder = &encoder;
+    const bool vaapi_session = encoder.platform_formats->dev_type == platf::mem_type_e::vaapi;
     const int effective_encoding_framerate_milli_fps = framerate_policy::effective_encoding_framerate_milli_fps(
       config.encodingFramerate,
       config.framerate
@@ -5365,7 +5374,7 @@ namespace video {
       // in a separate scope.
       auto dummy_img = disp->alloc_img();
       if (!dummy_img || disp->dummy_img(dummy_img.get()) || session->convert(*dummy_img)) {
-        return native_amf_failure();
+        return vaapi_session ? encode_run_result_e::initialization_failed : native_amf_failure();
       }
     }
 
@@ -5386,7 +5395,7 @@ namespace video {
       const auto dummy_frame_index = static_cast<uint64_t>(frame_nr++);
       if (encode(dummy_frame_index, *session, packets, channel_data, now, now, now)) {
         BOOST_LOG(error) << "Could not encode dummy video packet"sv;
-        return native_amf_failure();
+        return vaapi_session ? encode_run_result_e::vaapi_runtime_failed : native_amf_failure();
       }
 
       if (auto *amf_session = dynamic_cast<amf_encode_session_t *>(session.get())) {
@@ -5441,6 +5450,7 @@ namespace video {
     }
 
     std::optional<std::chrono::steady_clock::time_point> encode_frame_timestamp;
+    std::optional<int64_t> first_vaapi_capture_pts;
     encode_bootstrap_state_t bootstrap_state {.allow_placeholder_before_first_real = frame_nr <= 1};
 
     auto deliver_ready_amf_output = [&]() {
@@ -5640,6 +5650,9 @@ namespace video {
           }
           if (session->convert(*img)) {
             BOOST_LOG(error) << "Could not convert image"sv;
+            if (vaapi_session) {
+              return encode_run_result_e::vaapi_runtime_failed;
+            }
             native_amf_runtime_failed = native_amf_session;
             break;
           }
@@ -5711,8 +5724,23 @@ namespace video {
         continue;
       }
 
-      if (encode(frame_nr++, *session, packets, channel_data, frame_timestamp, capture_timestamp, host_processing_timestamp)) {
+      if (vaapi_session && !placeholder_input && !first_vaapi_capture_pts) {
+        first_vaapi_capture_pts = frame_nr;
+      }
+      int64_t output_pts = AV_NOPTS_VALUE;
+      const auto encode_error = encode(
+        frame_nr++, *session, packets, channel_data, frame_timestamp,
+        capture_timestamp, host_processing_timestamp, vaapi_session ? &output_pts : nullptr
+      );
+      // FFmpeg can accept input without output, or emit an earlier placeholder.
+      if (first_vaapi_capture_pts && output_pts >= *first_vaapi_capture_pts) {
+        consecutive_vaapi_failures = 0;
+      }
+      if (encode_error) {
         BOOST_LOG(error) << "Could not encode video packet"sv;
+        if (vaapi_session) {
+          return encode_run_result_e::vaapi_runtime_failed;
+        }
         native_amf_runtime_failed = native_amf_session;
         break;
       }
@@ -6629,6 +6657,7 @@ namespace video {
     rtx_hdr_metadata_refresh_state_t rtx_hdr_metadata_refresh;
 
     auto hdr_event = mail->event<hdr_info_t>(mail::hdr);
+    int consecutive_vaapi_failures = 0;
 #if defined(_WIN32) || (defined(__linux__) && defined(SUNSHINE_BUILD_CUDA))
     int consecutive_encoder_initialization_failures = 0;
 #endif
@@ -6815,13 +6844,30 @@ namespace video {
         initialization_deadline,
         initialization_cancelled,
         last_hdr_info,
-        rtx_hdr_metadata_refresh
+        rtx_hdr_metadata_refresh,
+        consecutive_vaapi_failures
       );
       if (encode_result == encode_run_result_e::native_nvenc_identity_failed) {
         // No replacement encoder may resume this client decoder after identity
         // was lost. The capture scope's guard stops images and signals shutdown.
         BOOST_LOG(error) << "NvEnc: ending stream after output picture identity failure"sv;
         return;
+      }
+      // Charge a failed rebuild to the same budget as a runtime failure.
+      if (session_encoder.platform_formats->dev_type == platf::mem_type_e::vaapi &&
+          (encode_result == encode_run_result_e::vaapi_runtime_failed ||
+           encode_result == encode_run_result_e::initialization_failed)) {
+        if (initialization_cancelled()) {
+          continue;
+        }
+        if (++consecutive_vaapi_failures >= 3) {
+          BOOST_LOG(error) << "VAAPI: ending stream after 3 consecutive failures without captured video output"sv;
+          return;
+        }
+        const auto retry_delay = consecutive_vaapi_failures == 1 ? 100ms : 200ms;
+        BOOST_LOG(warning) << "VAAPI: retrying encoder in " << retry_delay.count() << "ms"sv;
+        shutdown_event->view(retry_delay);
+        continue;
       }
 #ifdef _WIN32
       if (encode_result == encode_run_result_e::native_amf_failed && &session_encoder == &amdvce_experimental) {
