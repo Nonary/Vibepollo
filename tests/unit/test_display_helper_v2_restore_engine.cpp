@@ -1429,6 +1429,36 @@ TEST(DisplayHelperV2RecoveryEngine, EmptyModesRequireIndependentEvidenceOfFallba
   }
 }
 
+TEST(DisplayHelperV2RecoveryEngine, LostFallbackMustBeConfirmedAgainWhenNoTierWasUsable) {
+  using namespace display_helper::v2;
+  for (const bool checked : {false, true}) {
+    SCOPED_TRACE(checked);
+    RecoveryHarness harness;
+    harness.add_device("LG");
+    auto saved = make_snapshot({{"LG"}});
+    saved.m_modes.at("LG").m_resolution = {3840, 2160};
+    ASSERT_TRUE(harness.storage.save(SnapshotTier::Current, saved));
+    ASSERT_TRUE(harness.storage.save(SnapshotTier::Golden, make_snapshot({{"TV"}})));
+    harness.state.always_restore_from_golden.store(true);
+    harness.display.current = make_snapshot({{"VIRTUAL"}});
+    ASSERT_FALSE(harness.recovery.run(harness.cancellation.token()).success);
+    ASSERT_EQ(harness.display.apply_calls, 1);
+
+    harness.display.devices.clear();
+    harness.display.current = {};
+    harness.display.checked_enumeration_unavailable = !checked;
+    EXPECT_FALSE(harness.recovery.run(harness.cancellation.token()).success);
+    EXPECT_EQ(harness.display.apply_calls, 1);
+
+    harness.add_device("LG");
+    harness.display.current = make_snapshot({{"LG"}});
+    harness.display.checked_enumeration_unavailable = false;
+    EXPECT_FALSE(harness.recovery.run(harness.cancellation.token()).success);
+    EXPECT_EQ(harness.display.apply_calls, checked ? 2 : 1);
+    EXPECT_EQ(harness.display.current.m_modes.at("LG").m_resolution.m_width, checked ? 3840u : 1920u);
+  }
+}
+
 TEST(DisplayHelperV2RecoveryEngine, RequiredMonitorReturnRenewsExhaustedCurrentOnlyWithVerifiedAbsence) {
   using display_helper::v2::SnapshotTier;
   for (const bool verified_absence : {false, true}) {
@@ -1516,8 +1546,9 @@ TEST(DisplayHelperV2RecoveryEngine, UnreadableVirtualDesktopCanRestoreADifferent
 
 TEST(DisplayHelperV2RecoveryEngine, RefusedGoldenPreservesLocalModeUnlessItChangedTheDesktop) {
   using namespace display_helper::v2;
-  for (const bool partial_mutation : {false, true}) {
-    SCOPED_TRACE(partial_mutation);
+  for (const auto scenario : {0, 1, 2}) {
+    SCOPED_TRACE(scenario);
+    const bool partial_mutation = scenario == 1;
     RecoveryHarness harness;
     harness.add_device("LG");
     harness.state.always_restore_from_golden.store(true);
@@ -1531,6 +1562,10 @@ TEST(DisplayHelperV2RecoveryEngine, RefusedGoldenPreservesLocalModeUnlessItChang
 
     harness.display.current.m_modes.at("LG").m_resolution = {3840, 2160};
     harness.display.devices.push_back(make_device("TV", "", false));
+    if (scenario == 2) {
+      // The Golden eligibility check captures once before the before-image.
+      harness.display.captures_until_unavailable_modes = 2;
+    }
     harness.display.on_topology_request = [&](const ActiveTopology &requested) {
       if (codec::canonical_topology(requested) == codec::canonical_topology(golden.m_topology)) {
         if (partial_mutation) {

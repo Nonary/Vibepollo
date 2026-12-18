@@ -1327,6 +1327,13 @@ namespace display_helper::v2 {
       Snapshot before;
       if (fallback) {
         before = display_.capture_snapshot();
+        if ((before.m_topology.empty() || before.m_modes.empty()) &&
+            wait_with_cancel(std::chrono::milliseconds(150), token)) {
+          before = display_.capture_snapshot();
+        }
+        if (token.is_cancelled()) {
+          return false;
+        }
       }
       state_.set_pending_session_fallback(std::nullopt);
       bool settings_attempted = false;
@@ -1514,7 +1521,7 @@ namespace display_helper::v2 {
                                topology::equal_display_modes(live.m_modes, fallback->modes);
         }
       }
-      if (!preserved_fallback && !repair_observation) {
+      if (!preserved_fallback) {
         state_.set_pending_session_fallback(std::nullopt);
       }
 

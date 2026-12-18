@@ -387,6 +387,7 @@ namespace display_helper::v2 {
 
   private:
     bool reconcile_recovery_display_event(std::chrono::steady_clock::time_point now);
+    bool remember_recovery_return(std::set<std::string> devices, bool independently_active = false);
     void publish_pending_recovery_return(std::chrono::steady_clock::time_point now);
 
     struct VirtualDisplayRepairIntent {
@@ -547,6 +548,8 @@ namespace display_helper::v2 {
       DisplayEventMessage message;
       bool possible_feedback = false;
       bool sampled_during_window = false;
+      bool fallback_lost = false;
+      bool retained_active_hint = false;
       unsigned rechecks = 0;
       std::chrono::steady_clock::time_point recheck_after {};
     };
@@ -559,6 +562,7 @@ namespace display_helper::v2 {
       std::uint64_t ticket;
       std::uint64_t epoch;
       std::set<std::string> devices;
+      std::set<std::string> independently_active_devices;
       unsigned reads = 0;
       std::chrono::steady_clock::time_point recheck_after {};
     };

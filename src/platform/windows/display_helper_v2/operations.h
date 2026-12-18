@@ -5,6 +5,7 @@
 #include "src/platform/windows/display_helper_v2/runtime_support.h"
 #include "src/platform/windows/display_helper_v2/snapshot.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <functional>
@@ -153,12 +154,25 @@ namespace display_helper::v2 {
       pending_session_fallback_ = std::move(fallback);
     }
 
-    void record_missing_current_devices(const std::set<std::string> &missing) {
+    bool record_physical_observation(
+      const std::set<std::string> &present, bool without_physical_desktop, const std::set<std::string> &missing_current
+    ) {
       std::lock_guard<std::mutex> lock(mutex_);
-      if (pending_session_fallback_ && pending_session_fallback_->tier == SnapshotTier::Previous &&
-          pending_session_fallback_->current_attempt == CurrentAttempt::Retried) {
-        pending_session_fallback_->absent_current_devices.insert(missing.begin(), missing.end());
+      if (!pending_session_fallback_) {
+        return false;
       }
+      const auto required = codec::topology_device_set(pending_session_fallback_->topology);
+      if (without_physical_desktop || std::any_of(required.begin(), required.end(), [&](const auto &id) {
+            return !present.contains(codec::normalize_device_id(id));
+          })) {
+        pending_session_fallback_.reset();
+        return true;
+      }
+      if (pending_session_fallback_->tier == SnapshotTier::Previous &&
+          pending_session_fallback_->current_attempt == CurrentAttempt::Retried) {
+        pending_session_fallback_->absent_current_devices.insert(missing_current.begin(), missing_current.end());
+      }
+      return false;
     }
 
     void reset_request_progress() {

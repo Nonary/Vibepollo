@@ -168,6 +168,7 @@ namespace display_helper::v2 {
       std::uint64_t connection_epoch = 0;
       DisplayEvent event = DisplayEvent::DisplayChange;
       bool power_resume = false;
+      bool device_arrival = false;
     };
 
     explicit DebouncedTrigger(std::chrono::milliseconds delay)
@@ -187,6 +188,7 @@ namespace display_helper::v2 {
       const bool same_owner = pending_ && ticket_.generation == generation &&
                               ticket_.connection_epoch == connection_epoch;
       ticket_.power_resume = event == DisplayEvent::PowerResume || (same_owner && ticket_.power_resume);
+      ticket_.device_arrival = event == DisplayEvent::DeviceArrival || (same_owner && ticket_.device_arrival);
       const bool preserve_existing_device_event = same_owner && is_device_identity_event(ticket_.event) &&
                                                   !is_device_identity_event(event);
       if (!preserve_existing_device_event) {

@@ -901,6 +901,7 @@ int run_v2_helper(int argc, char *argv[]) {
         .generation = display_event->generation,
         .connection_epoch = display_event->connection_epoch,
         .power_resume = display_event->power_resume,
+        .device_arrival = display_event->device_arrival,
       });
     }
 

@@ -326,6 +326,7 @@ namespace display_helper::v2 {
     /// restore-mode/autonomous ownership.
     std::uint64_t connection_epoch = 0;
     bool power_resume = false;
+    bool device_arrival = false;
   };
 
   struct HelperEventMessage {
