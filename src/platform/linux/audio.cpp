@@ -230,35 +230,52 @@ namespace platf {
       unknown,
     };
 
+    sink_route_e port_availability(const nlohmann::json &port) {
+      if (port.contains("availability") && port["availability"].is_string()) {
+        const auto &availability = port["availability"];
+        if (availability == "not available") {
+          return sink_route_e::unavailable;
+        }
+        // WirePlumber can select a route whose availability is explicitly unknown.
+        if (availability == "available" || availability == "availability unknown") {
+          return sink_route_e::available;
+        }
+      }
+      return sink_route_e::unknown;
+    }
+
     sink_route_e active_sink_route(const nlohmann::json &entry) {
       if (!entry.contains("active_port") || !entry.contains("ports") || !entry["ports"].is_array()) {
         return sink_route_e::unknown;
       }
       const auto &active = entry["active_port"];
       const auto &ports = entry["ports"];
-      if (active.is_null() && ports.empty()) {
-        // Virtual sinks can be selected without a device port.
-        return sink_route_e::available;
+      if (active.is_null()) {
+        if (ports.empty()) {
+          // Virtual sinks can be selected without a device port.
+          return sink_route_e::available;
+        }
+        // Without a current route, WirePlumber considers the enumerated routes.
+        bool selectable = false;
+        for (const auto &port : ports) {
+          if (!port.is_object() || !port.contains("name") || !port["name"].is_string() || port["name"] == "") {
+            return sink_route_e::unknown;
+          }
+          const auto availability = port_availability(port);
+          if (availability == sink_route_e::unknown) {
+            return sink_route_e::unknown;
+          }
+          selectable = selectable || availability == sink_route_e::available;
+        }
+        return selectable ? sink_route_e::available : sink_route_e::unavailable;
       }
       if (!active.is_string()) {
         return sink_route_e::unknown;
       }
       for (const auto &port : ports) {
-        if (!port.is_object() || !port.contains("name") || !port["name"].is_string() ||
-            port["name"] != active) {
-          continue;
+        if (port.is_object() && port.contains("name") && port["name"].is_string() && port["name"] == active) {
+          return port_availability(port);
         }
-        if (port.contains("availability") && port["availability"].is_string()) {
-          if (port["availability"] == "not available") {
-            return sink_route_e::unavailable;
-          }
-          // WirePlumber can select a matching active route whose
-          // availability is explicitly unknown.
-          if (port["availability"] == "available" || port["availability"] == "availability unknown") {
-            return sink_route_e::available;
-          }
-        }
-        break;
       }
       return sink_route_e::unknown;
     }
