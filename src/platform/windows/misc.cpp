@@ -3223,10 +3223,15 @@ static std::string ensureCrLf(const std::string &utf8Str) {
 }
 
 static std::wstring getClipboardData() {
-  const auto read_text = [](auto &failure_log) -> std::optional<std::wstring> {
+  struct {
+    const char *operation;
+    DWORD code;
+  } failure {};
+
+  const auto read_text = [&failure]() -> std::optional<std::wstring> {
+    SetLastError(ERROR_SUCCESS);
     if (!OpenClipboard(nullptr)) {
-      const auto winerr = GetLastError();
-      BOOST_LOG(failure_log) << "OpenClipboard failed: " << winerr;
+      failure = {"OpenClipboard", GetLastError()};
       return std::nullopt;
     }
     auto close_clipboard = util::fail_guard([] {
@@ -3236,15 +3241,14 @@ static std::wstring getClipboardData() {
     SetLastError(ERROR_SUCCESS);
     HANDLE data = GetClipboardData(CF_UNICODETEXT);
     if (!data) {
-      const auto winerr = GetLastError();
-      BOOST_LOG(failure_log) << "GetClipboardData(CF_UNICODETEXT) failed: " << winerr;
+      failure = {"GetClipboardData(CF_UNICODETEXT)", GetLastError()};
       return std::nullopt;
     }
 
+    SetLastError(ERROR_SUCCESS);
     const auto *text = static_cast<const wchar_t *>(GlobalLock(data));
     if (!text) {
-      const auto winerr = GetLastError();
-      BOOST_LOG(failure_log) << "GlobalLock for clipboard text failed: " << winerr;
+      failure = {"GlobalLock for clipboard text", GetLastError()};
       return std::nullopt;
     }
     auto unlock_data = util::fail_guard([data] {
@@ -3253,11 +3257,25 @@ static std::wstring getClipboardData() {
     return std::wstring {text};
   };
 
-  if (auto text = read_text(debug)) {
+  const auto warn_read_failure = [&failure]() -> std::wstring {
+    BOOST_LOG(warning) << failure.operation << " failed: " << failure.code;
+    return {};
+  };
+
+  // A delayed-rendering owner can block the HTTPS I/O thread. Retry only
+  // prompt failures, since GetClipboardData can fail without a timeout code.
+  constexpr auto retry_budget_ms = 50ULL;
+  const auto started = GetTickCount64();
+  const auto retry_budget_exhausted = [started] {
+    return GetTickCount64() - started >= retry_budget_ms;
+  };
+
+  if (auto text = read_text()) {
     return std::move(*text);
   }
-  if (!platf::is_running_as_system()) {
-    return {};
+  if (failure.code == ERROR_TIMEOUT || failure.code == WAIT_TIMEOUT ||
+      retry_budget_exhausted() || !platf::is_running_as_system()) {
+    return warn_read_failure();
   }
 
   // The installer service runs this process as SYSTEM in the console session.
@@ -3265,17 +3283,19 @@ static std::wstring getClipboardData() {
   DWORD session_id;
   if (!ProcessIdToSessionId(GetCurrentProcessId(), &session_id)) {
     const auto winerr = GetLastError();
-    BOOST_LOG(warning) << "Could not determine the host session for clipboard read: " << winerr;
+    BOOST_LOG(warning) << failure.operation << " failed: " << failure.code
+                       << ". Could not determine the host session for clipboard read: " << winerr;
     return {};
   }
   if (session_id == 0) {
-    return {};
+    return warn_read_failure();
   }
 
   HANDLE user_token;
   if (!WTSQueryUserToken(session_id, &user_token)) {
     const auto winerr = GetLastError();
-    BOOST_LOG(warning) << "Could not get the host session user for clipboard read: " << winerr;
+    BOOST_LOG(warning) << failure.operation << " failed: " << failure.code
+                       << ". Could not get the host session user for clipboard read: " << winerr;
     return {};
   }
   auto close_token = util::fail_guard([user_token] {
@@ -3284,7 +3304,8 @@ static std::wstring getClipboardData() {
 
   if (!ImpersonateLoggedOnUser(user_token)) {
     const auto winerr = GetLastError();
-    BOOST_LOG(warning) << "Could not impersonate the host session user for clipboard read: " << winerr;
+    BOOST_LOG(warning) << failure.operation << " failed: " << failure.code
+                       << ". Could not impersonate the host session user for clipboard read: " << winerr;
     return {};
   }
   auto revert_user = util::fail_guard([] {
@@ -3295,7 +3316,12 @@ static std::wstring getClipboardData() {
     }
   });
 
-  return read_text(warning).value_or(std::wstring {});
+  if (!retry_budget_exhausted()) {
+    if (auto text = read_text()) {
+      return std::move(*text);
+    }
+  }
+  return warn_read_failure();
 }
 
 static int setClipboardData(const std::wstring &utf16Str) {

@@ -11,6 +11,7 @@ FAKES = r"""
 #include <cassert>
 #include <cstdlib>
 #include <exception>
+#include <iostream>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -20,7 +21,10 @@ FAKES = r"""
 using DWORD = unsigned long;
 using HANDLE = void *;
 constexpr unsigned CF_UNICODETEXT = 13;
-constexpr DWORD ERROR_SUCCESS = 0, ERROR_ACCESS_DENIED = 5;
+constexpr DWORD ERROR_SUCCESS = 0, ERROR_ACCESS_DENIED = 5, WAIT_TIMEOUT = 258, ERROR_TIMEOUT = 1460;
+unsigned long long ticks = 0;
+unsigned read_duration_ms = 0, impersonation_duration_ms = 0;
+DWORD session_id = 7, direct_error = ERROR_ACCESS_DENIED, lock_error = ERROR_SUCCESS;
 const std::wstring unicode_text = L"caf\u00e9 \u6c34\r\n";
 std::wstring text = unicode_text;
 bool system_user = true, deny_direct_read = false, has_text = true;
@@ -31,14 +35,22 @@ DWORD last_error = ERROR_SUCCESS;
 int token, data;
 enum class log_level { debug, warning, fatal };
 log_level debug = log_level::debug, warning = log_level::warning, fatal = log_level::fatal;
-std::ostringstream log_messages;
-std::ostream &log(log_level) { return log_messages; }
+unsigned warnings = 0;
+std::ostringstream warning_messages, other_messages;
+std::ostream &log(log_level level) {
+  if (level == log_level::warning) {
+    ++warnings;
+    return warning_messages;
+  }
+  return other_messages;
+}
 #define BOOST_LOG(level) log(level)
 
 namespace platf {
   bool is_running_as_system() { return system_user; }
 }
 
+unsigned long long GetTickCount64() { return ticks; }
 DWORD GetLastError() { return last_error; }
 void SetLastError(DWORD error) { last_error = error; }
 bool OpenClipboard(void *window) {
@@ -50,14 +62,21 @@ bool OpenClipboard(void *window) {
 HANDLE GetClipboardData(unsigned format) {
   assert(opened && format == CF_UNICODETEXT);
   ++reads;
+  ticks += read_duration_ms;
   if (deny_direct_read && !impersonating) {
-    last_error = ERROR_ACCESS_DENIED;
+    if (direct_error != ERROR_SUCCESS) {
+      last_error = direct_error;
+    }
     return nullptr;
   }
   return has_text ? &data : nullptr;
 }
 void *GlobalLock(HANDLE handle) {
   assert(opened && handle == &data && !locked);
+  if (lock_error != ERROR_SUCCESS) {
+    last_error = lock_error;
+    return nullptr;
+  }
   locked = true;
   return text.data();
 }
@@ -75,7 +94,7 @@ void CloseClipboard() {
 DWORD GetCurrentProcessId() { return 42; }
 bool ProcessIdToSessionId(DWORD pid, DWORD *session) {
   assert(pid == 42);
-  *session = 7;
+  *session = session_id;
   return true;
 }
 bool WTSQueryUserToken(DWORD session, HANDLE *result) {
@@ -90,6 +109,7 @@ bool WTSQueryUserToken(DWORD session, HANDLE *result) {
 }
 bool ImpersonateLoggedOnUser(HANDLE handle) {
   assert(handle == &token && token_open && !impersonating);
+  ticks += impersonation_duration_ms;
   impersonating = allow_impersonation;
   return impersonating;
 }
@@ -108,9 +128,28 @@ CHECKS = r"""
 int main(int argc, char **argv) {
   assert(argc == 2);
   const std::string_view mode = argv[1];
-  system_user = mode != "interactive-miss";
-  deny_direct_read = mode != "direct" && mode != "empty-text";
-  has_text = mode != "missing-format";
+  const bool interactive = mode == "interactive-miss" || mode == "interactive-lock";
+  const bool slow_owner = mode == "slow-owner";
+  const bool reported_timeout = mode == "reported-timeout" || mode == "reported-wait-timeout";
+  const bool late_setup = mode == "late-setup";
+  const bool recovered = mode == "retry" || mode == "retry-no-error";
+  const bool direct_success = mode == "direct" || mode == "empty-text";
+  system_user = !interactive;
+  deny_direct_read = !direct_success && mode != "interactive-lock";
+  has_text = mode != "missing-format" && !slow_owner && !reported_timeout;
+  session_id = mode == "session-zero" ? 0 : 7;
+  read_duration_ms = slow_owner ? 100 : 0;
+  impersonation_duration_ms = late_setup ? 100 : 0;
+  if (slow_owner || mode == "retry-no-error") {
+    direct_error = ERROR_SUCCESS;
+  } else if (mode == "reported-timeout") {
+    direct_error = ERROR_TIMEOUT;
+  } else if (mode == "reported-wait-timeout") {
+    direct_error = WAIT_TIMEOUT;
+  }
+  if (mode == "interactive-lock") {
+    lock_error = ERROR_ACCESS_DENIED;
+  }
   has_token = mode != "missing-token";
   allow_impersonation = mode != "impersonation-failed";
   allow_revert = mode != "revert-failed";
@@ -127,17 +166,22 @@ int main(int argc, char **argv) {
   const auto result = getClipboardData();
   assert(!opened && !locked && !token_open && !impersonating);
   assert(closes == reads);
-  if (mode == "direct" || mode == "empty-text" || mode == "interactive-miss") {
-    assert(reads == 1 && token_queries == 0);
-    assert(result == (mode == "direct" ? unicode_text : L""));
-  } else {
-    assert(result == (mode == "retry" ? unicode_text : L""));
-    assert(token_queries == 1);
-    assert(reads == (has_token && allow_impersonation ? 2u : 1u));
-    assert(log_messages.str().find("GetClipboardData(CF_UNICODETEXT) failed: 5") != std::string::npos);
-    if (mode == "missing-format") {
-      assert(log_messages.str().find("GetClipboardData(CF_UNICODETEXT) failed: 0") != std::string::npos);
-    }
+  const bool skip_user = direct_success || interactive || session_id == 0 || slow_owner || reported_timeout;
+  const bool read_as_user = !skip_user && has_token && allow_impersonation && !late_setup;
+  if (slow_owner) {
+    std::cerr << "Slow owner: " << reads << " read(s), " << ticks << " ms of simulated time\n";
+    assert(reads == 1 && ticks == 100);
+  }
+  assert(reads == (read_as_user ? 2u : 1u));
+  assert(token_queries == (skip_user ? 0u : 1u));
+  assert(result == (mode == "direct" || recovered ? unicode_text : L""));
+  const bool success = direct_success || recovered;
+  assert(warnings == (success ? 0u : 1u));
+  if (!success) {
+    const auto *operation = mode == "interactive-lock" ? "GlobalLock for clipboard text" : "GetClipboardData(CF_UNICODETEXT)";
+    const auto read_error = mode == "missing-format" ? ERROR_SUCCESS : direct_error;
+    const auto expected = std::string {operation} + " failed: " + std::to_string(lock_error ? lock_error : read_error);
+    assert(warning_messages.str().find(expected) != std::string::npos);
   }
 }
 """
@@ -166,10 +210,22 @@ class WindowsClipboardTest(unittest.TestCase):
         self.assertEqual(result.returncode, expected_exit, result.stderr)
 
     def test_system_read_retries_as_session_user(self):
-        self.run_scenario("retry")
+        for mode in ("retry", "retry-no-error"):
+            with self.subTest(mode=mode):
+                self.run_scenario(mode)
+
+    def test_timeout_or_exhausted_budget_skips_second_read(self):
+        for mode in ("slow-owner", "reported-timeout", "reported-wait-timeout", "late-setup"):
+            with self.subTest(mode=mode):
+                self.run_scenario(mode)
 
     def test_direct_reads_do_not_impersonate(self):
-        for mode in ("direct", "empty-text", "interactive-miss"):
+        for mode in ("direct", "empty-text"):
+            with self.subTest(mode=mode):
+                self.run_scenario(mode)
+
+    def test_terminal_direct_read_warns_once(self):
+        for mode in ("interactive-miss", "interactive-lock", "session-zero"):
             with self.subTest(mode=mode):
                 self.run_scenario(mode)
 
