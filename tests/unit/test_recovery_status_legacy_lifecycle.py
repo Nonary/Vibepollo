@@ -62,12 +62,13 @@ lifecycle = legacy[lifecycle_start:lifecycle_end]
 success_sequences = []
 for attempt in ("initial attempt", "polling attempt"):
     cleanup = legacy.index(f'run_restore_cleanup("{attempt}");')
-    begin = legacy.rindex("self->exit_after_revert.store(", 0, cleanup)
+    begin = legacy.rindex("self->defer_restore_exit(", 0, cleanup)
     publish = legacy.index("self->publish_restored_status(", cleanup)
     end = legacy.index("return;", publish) + len("return;")
     success_sequences.append(legacy[begin:end])
 exit_fields = block_after(legacy, "struct RestoreExit") + ";"
-defer_exit = function(legacy, "void defer_restore_exit(uint64_t generation, uint64_t epoch)")
+defer_exit = function(legacy, "void defer_restore_exit(uint64_t generation, uint64_t status_epoch)")
+cancel_restore = function(legacy, "void finish_cancelled_restore()")
 poll_exit = function(legacy, "void poll_restore_exit()")
 publish_restored = function(legacy, "void publish_restored_status(uint64_t ticket, uint64_t generation, uint64_t epoch)")
 
@@ -256,15 +257,16 @@ struct SuccessfulRestoreState {
   struct ShellRefresh { bool drained = false; bool idle() const { return drained; } } shell_refresh;
   std::mutex restore_event_mutex;
   std::condition_variable restore_event_cv;
-  std::atomic<std::uint64_t> restore_cancel_generation {9};
+  std::atomic<std::uint64_t> restore_cancel_generation {9}, restore_origin_epoch {3};
   std::atomic<bool> exit_after_revert {true};
   std::uint64_t epoch = 3;
   unsigned notices = 0;
   std::uint64_t current_connection_epoch() const { return epoch; }
 ''' + exit_fields + r'''
   std::optional<RestoreExit> pending_restore_exit;
+  std::optional<uint64_t> restore_disconnect_epoch;
   unsigned restore_publications_pending = 0;
-''' + defer_exit + poll_exit + publish_restored + r'''
+''' + defer_exit + poll_exit + cancel_restore + publish_restored + r'''
   void clear_restore_origin() {}
   void publish_recovery_status(display_helper::recovery_status::status value,
                                std::uint64_t ticket, std::uint64_t generation, std::uint64_t epoch) {

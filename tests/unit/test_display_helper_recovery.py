@@ -79,7 +79,9 @@ disconnect_restore_methods = "\n".join(
     function(legacy_source, signature)
     for signature in (
         "bool completed_restore_for_epoch_locked(uint64_t epoch) const",
-        "bool completed_restore_for_epoch(uint64_t epoch)",
+        "bool completed_restore_cleanup_pending_locked() const",
+        "bool handle_disconnect_after_restore_locked(uint64_t epoch)",
+        "bool handle_disconnect_after_restore(uint64_t epoch)",
         "bool request_disconnect_restore(uint64_t epoch)",
     )
     if signature in legacy_source
@@ -386,8 +388,9 @@ struct ServiceState {
   std::mutex disconnect_settlement_mutex;
   std::mutex restore_event_mutex;
   std::condition_variable restore_event_cv;
-  struct RestoreExit { std::uint64_t generation, epoch; bool exit_cancelled = false; };
+  struct RestoreExit { std::uint64_t generation, epoch; bool exit_cancelled = false, cleanup_pending = true; };
   std::optional<RestoreExit> pending_restore_exit;
+  std::optional<uint64_t> restore_disconnect_epoch;
   std::mutex recovery_status_mutex;
   struct RecoveryStatus {
     std::uint64_t ticket = 0, generation = 0, epoch = 0;

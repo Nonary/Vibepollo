@@ -2711,8 +2711,10 @@ namespace {
       uint64_t generation;
       uint64_t epoch;
       bool exit_cancelled = false;
+      bool cleanup_pending = true;
     };
     std::optional<RestoreExit> pending_restore_exit;  // protected by restore_event_mutex
+    std::optional<uint64_t> restore_disconnect_epoch;  // protected by restore_event_mutex
     unsigned restore_publications_pending = 0;  // protected by restore_event_mutex
     std::mutex recovery_status_mutex;
     std::function<void(std::uint64_t, display_helper::recovery_status::status, std::uint64_t)> recovery_notification;
@@ -3088,6 +3090,7 @@ namespace {
         std::lock_guard lock(restore_event_mutex);
         restore_cancel_generation.fetch_add(1, std::memory_order_acq_rel);
         pending_restore_exit.reset();
+        restore_disconnect_epoch.reset();
         deferred_physical_return.clear();
         deferred_physical_return_ready_ms.store(0, std::memory_order_release);
       }
@@ -4449,10 +4452,14 @@ namespace {
       reset_pending_golden_session_fallbacks();
     }
 
-    void defer_restore_exit(uint64_t generation, uint64_t epoch) {
+    void defer_restore_exit(uint64_t generation, uint64_t status_epoch) {
       std::lock_guard lock(restore_event_mutex);
       if (generation == restore_cancel_generation.load(std::memory_order_acquire)) {
-        pending_restore_exit = RestoreExit {generation, epoch};
+        // The status reply belongs to the original ticket. Exit follows a
+        // newer accepted disconnect only if it still owns this restore.
+        const auto origin = restore_origin_epoch.load(std::memory_order_acquire);
+        const auto exit_epoch = restore_disconnect_epoch == origin ? origin : status_epoch;
+        pending_restore_exit = RestoreExit {generation, exit_epoch};
       }
     }
 
@@ -4461,19 +4468,39 @@ namespace {
              pending_restore_exit->generation == restore_cancel_generation.load(std::memory_order_acquire);
     }
 
-    bool completed_restore_for_epoch(uint64_t epoch) {
+    bool completed_restore_cleanup_pending_locked() const {
+      return pending_restore_exit && pending_restore_exit->cleanup_pending &&
+             pending_restore_exit->generation == restore_cancel_generation.load(std::memory_order_acquire);
+    }
+
+    bool handle_disconnect_after_restore_locked(uint64_t epoch) {
+      if (completed_restore_for_epoch_locked(epoch)) {
+        return true;
+      }
+      // A newer disconnect during cleanup inherits the completed restore.
+      // An explicit REVERT or a different poller still owns its own request.
+      if (!completed_restore_cleanup_pending_locked() || pending_restore_exit->exit_cancelled) {
+        return false;
+      }
+      pending_restore_exit->epoch = epoch;
+      restore_origin_epoch.store(epoch, std::memory_order_release);
+      return true;
+    }
+
+    bool handle_disconnect_after_restore(uint64_t epoch) {
       std::lock_guard lock(restore_event_mutex);
-      return completed_restore_for_epoch_locked(epoch);
+      return is_connection_epoch_current(epoch) && handle_disconnect_after_restore_locked(epoch);
     }
 
     bool request_disconnect_restore(uint64_t epoch) {
       std::lock_guard lock(restore_event_mutex);
-      if (!is_connection_epoch_current(epoch) || completed_restore_for_epoch_locked(epoch)) {
+      if (!is_connection_epoch_current(epoch) || handle_disconnect_after_restore_locked(epoch)) {
         return false;
       }
       exit_after_revert.store(true, std::memory_order_release);
       restore_requested.store(true, std::memory_order_release);
       restore_origin_epoch.store(epoch, std::memory_order_release);
+      restore_disconnect_epoch = epoch;
       return true;
     }
 
@@ -4497,13 +4524,34 @@ namespace {
       }
     }
 
+    void finish_cancelled_restore() {
+      event_pump.stop();
+      event_pump_running.store(false, std::memory_order_release);
+      {
+        std::lock_guard lock(restore_event_mutex);
+        restore_active_until_ms.store(0, std::memory_order_release);
+        restore_active_window.store(RestoreWindow::Event, std::memory_order_release);
+        last_restore_event_ms.store(0, std::memory_order_release);
+        clear_restore_origin();
+        pending_restore_exit.reset();
+        restore_disconnect_epoch.reset();
+        restore_requested.store(false, std::memory_order_release);
+        restore_poll_active.store(false, std::memory_order_release);
+      }
+      restore_event_cv.notify_all();
+    }
+
     void publish_restored_status(uint64_t ticket, uint64_t generation, uint64_t epoch) {
       // A new poller may start once cleanup is done. Keep the pipe open
       // independently until all terminal success publications return.
       {
         std::lock_guard lock(restore_event_mutex);
         clear_restore_origin();
+        restore_disconnect_epoch.reset();
         restore_requested.store(false, std::memory_order_release);
+        if (pending_restore_exit) {
+          pending_restore_exit->cleanup_pending = false;
+        }
         ++restore_publications_pending;
         restore_poll_active.store(false, std::memory_order_release);
       }
@@ -4607,33 +4655,19 @@ namespace {
 
       if (initial_success) {
         if (cancelled()) {
-          self->event_pump.stop();
-          self->event_pump_running.store(false, std::memory_order_release);
-          self->restore_poll_active.store(false, std::memory_order_release);
-          self->restore_active_until_ms.store(0, std::memory_order_release);
-          self->restore_active_window.store(RestoreWindow::Event, std::memory_order_release);
-          self->last_restore_event_ms.store(0, std::memory_order_release);
-          self->restore_requested.store(false, std::memory_order_release);
-          self->clear_restore_origin();
+          self->finish_cancelled_restore();
           return;
         }
         self->reset_restore_backoff();
         self->retry_revert_on_topology.store(false, std::memory_order_release);
-        self->exit_after_revert.store(false, std::memory_order_release);
         // Record completion before waking the shell worker or releasing the
         // poller, so the disconnect path cannot replay this restore.
         self->defer_restore_exit(guard_generation, status_epoch);
+        self->exit_after_revert.store(false, std::memory_order_release);
         run_restore_cleanup("initial attempt");
 
         if (cancelled()) {
-          self->event_pump.stop();
-          self->event_pump_running.store(false, std::memory_order_release);
-          self->restore_poll_active.store(false, std::memory_order_release);
-          self->restore_active_until_ms.store(0, std::memory_order_release);
-          self->restore_active_window.store(RestoreWindow::Event, std::memory_order_release);
-          self->last_restore_event_ms.store(0, std::memory_order_release);
-          self->restore_requested.store(false, std::memory_order_release);
-          self->clear_restore_origin();
+          self->finish_cancelled_restore();
           return;
         }
 
@@ -4751,31 +4785,17 @@ namespace {
 
         if (success) {
           if (cancelled()) {
-            self->event_pump.stop();
-            self->event_pump_running.store(false, std::memory_order_release);
-            self->restore_poll_active.store(false, std::memory_order_release);
-            self->restore_active_until_ms.store(0, std::memory_order_release);
-            self->restore_active_window.store(RestoreWindow::Event, std::memory_order_release);
-            self->last_restore_event_ms.store(0, std::memory_order_release);
-            self->restore_requested.store(false, std::memory_order_release);
-            self->clear_restore_origin();
+            self->finish_cancelled_restore();
             return;
           }
           self->reset_restore_backoff();
           self->retry_revert_on_topology.store(false, std::memory_order_release);
-          self->exit_after_revert.store(false, std::memory_order_release);
           self->defer_restore_exit(guard_generation, status_epoch);
+          self->exit_after_revert.store(false, std::memory_order_release);
           run_restore_cleanup("polling attempt");
 
           if (cancelled()) {
-            self->event_pump.stop();
-            self->event_pump_running.store(false, std::memory_order_release);
-            self->restore_poll_active.store(false, std::memory_order_release);
-            self->restore_active_until_ms.store(0, std::memory_order_release);
-            self->restore_active_window.store(RestoreWindow::Event, std::memory_order_release);
-            self->last_restore_event_ms.store(0, std::memory_order_release);
-            self->restore_requested.store(false, std::memory_order_release);
-            self->clear_restore_origin();
+            self->finish_cancelled_restore();
             return;
           }
 
@@ -6077,10 +6097,10 @@ namespace {
       // Once the poller has confirmed a restore, let it clear its request
       // before arming the new REVERT. Publication itself can still overlap.
       state.restore_event_cv.wait(lock, [&] {
-        return !state.restore_poll_active.load(std::memory_order_acquire) ||
-               !state.completed_restore_for_epoch_locked(state.restore_origin_epoch.load(std::memory_order_acquire));
+        return !state.completed_restore_cleanup_pending_locked();
       });
       state.pending_restore_exit.reset();
+      state.restore_disconnect_epoch.reset();
       state.direct_revert_bypass_grace.store(true, std::memory_order_release);
       state.exit_after_revert.store(true, std::memory_order_release);
       if (revert_options.always_restore_from_golden.has_value()) {
@@ -6296,7 +6316,7 @@ namespace {
                       << ", current=" << state.current_connection_epoch() << ")";
       return;
     }
-    if (state.completed_restore_for_epoch(connection_epoch)) {
+    if (state.handle_disconnect_after_restore(connection_epoch)) {
       BOOST_LOG(debug) << "Client disconnected after a confirmed restore; letting shell refresh finish.";
       return;
     }

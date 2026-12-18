@@ -328,7 +328,10 @@ void refresh_shell_after_display_change() {
   if (block_refresh) release_refresh.wait();
 }
 
-void delete_restore_scheduled_task() {}
+std::function<void()> during_restore_cleanup;
+void delete_restore_scheduled_task() {
+  if (during_restore_cleanup) during_restore_cleanup();
+}
 
 // Report where the REVERT thread stops so the old cleanup can proceed
 // without a timed wait or a scheduling assumption.
@@ -346,11 +349,15 @@ struct RestoreMutex {
 struct RestoreEvent {
   std::condition_variable_any cv;
   std::function<void()> on_wait;
+  std::atomic<unsigned> notifications {0};
   void wait(std::unique_lock<RestoreMutex> &lock, auto ready) {
     if (!ready() && on_wait) on_wait();
     cv.wait(lock, ready);
   }
-  void notify_all() { cv.notify_all(); }
+  void notify_all() {
+    ++notifications;
+    cv.notify_all();
+  }
 };
 
 struct EventPump {
@@ -404,6 +411,7 @@ struct ServiceState {
   int snapshot_applications = 0;
   int desktop_mode = 144;
   std::function<void()> before_publication;
+  std::optional<uint64_t> expected_status_epoch;
   std::function<void()> before_restore_success;
   std::function<void()> after_origin_reset;
   std::function<void()> after_cancel_post_apply;
@@ -417,7 +425,9 @@ struct ServiceState {
   void publish_recovery_status(status value, uint64_t ticket, uint64_t generation, uint64_t origin) {
     if (before_publication) before_publication();
     const bool published = recovery_status.publish(value, ticket, generation, origin);
-    if (before_publication || after_cancel_post_apply) {
+    if (expected_status_epoch) {
+      assert(origin == *expected_status_epoch);
+    } else if (before_publication || after_cancel_post_apply) {
       assert(!published); // The superseding request invalidated the old ticket.
     } else {
       assert(published);
@@ -460,7 +470,7 @@ struct ServiceState {
   void signal_restore_event(const char *, RestoreWindow = RestoreWindow::Event, bool = false) {}
   void apply_snapshot() {
     ++snapshot_applications;
-    desktop_mode = *last_cfg;
+    desktop_mode = 60;  // The persisted snapshot is available without a prior APPLY.
   }
   void start_restore_poller() {
     ++replacement_pollers;
@@ -522,6 +532,65 @@ int main(int argc, char **argv) {
     state.direct_revert_bypass_grace = false;
     attempt_revert_after_disconnect(state, state.running, state.epoch);
     assert(state.replacement_pollers == 1 && state.snapshot_applications == 1);
+    return 0;
+  }
+
+  if (scenario.starts_with("cleanup-")) {
+    std::latch cleanup_started {1};
+    std::latch finish_cleanup {1};
+    std::latch revert_waiting {1};
+    const bool configured = scenario.starts_with("cleanup-configured-");
+    if (configured) {
+      state.expected_status_epoch = 1;
+    } else {
+      state.last_cfg.reset();
+    }
+    state.restore_event_cv.on_wait = [&] { revert_waiting.count_down(); };
+    during_restore_cleanup = [&] {
+      cleanup_started.count_down();
+      finish_cleanup.wait();
+    };
+
+    std::jthread poller([&] { ServiceState::restore_poll_proc({}, &state); });
+    cleanup_started.wait();
+    ++state.epoch;
+    std::jthread revert_worker([&] { handle_revert(state, state.running, {}); });
+    revert_waiting.wait();
+    const auto before = state.restore_event_cv.notifications.load();
+    attempt_revert_after_disconnect(state, state.running, state.epoch);
+    assert(state.restore_requested == configured);
+    finish_cleanup.count_down();
+    poller.join();
+    // The retiring poller must notify on its own. A spurious wake is not a fix.
+    assert(state.restore_event_cv.notifications.load() > before);
+    revert_worker.join();
+    state.drain_refresh();
+    assert(state.replacement_pollers == 1 && state.restore_poll_active);
+    return 0;
+  }
+
+  if (scenario.starts_with("epoch-")) {
+    const bool live = scenario.starts_with("epoch-live");
+    const bool drop_then_live = scenario.starts_with("epoch-drop-then-live");
+    const auto reconnect = [&] {
+      ++state.epoch;
+      if (scenario.starts_with("epoch-live-origin")) state.restore_origin_epoch = state.epoch;
+      if (!live) attempt_revert_after_disconnect(state, state.running, state.epoch);
+      if (drop_then_live) ++state.epoch;
+    };
+    if (scenario.starts_with("epoch-late") || drop_then_live) {
+      during_restore_cleanup = reconnect;
+    } else {
+      state.before_restore_success = reconnect;
+    }
+    state.expected_status_epoch = 1;
+    ServiceState::restore_poll_proc({}, &state);
+    assert(state.snapshot_applications == 1 && state.replacement_pollers == 0);
+    state.poll_restore_exit();
+    assert(state.running);
+    state.drain_refresh();
+    state.poll_restore_exit();
+    assert(state.running == (live || drop_then_live));
     return 0;
   }
 
@@ -754,6 +823,19 @@ class ApplyReplyTests(unittest.TestCase):
             for path in ("initial", "retry"):
                 with self.subTest(timing=timing, path=path):
                     self.run_case("restore", f"origin-{timing}-{path}")
+
+
+    def test_disconnect_wakes_revert_after_cleanup(self):
+        for display in ("no-apply", "configured"):
+            for path in ("initial", "retry"):
+                with self.subTest(display=display, path=path):
+                    self.run_case("restore", f"cleanup-{display}-{path}")
+
+    def test_restore_exit_follows_the_latest_disconnected_epoch(self):
+        for connection in ("lost", "late", "live", "live-origin", "drop-then-live"):
+            for path in ("initial", "retry"):
+                with self.subTest(connection=connection, path=path):
+                    self.run_case("restore", f"epoch-{connection}-{path}")
 
 
 if __name__ == "__main__":
