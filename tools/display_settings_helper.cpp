@@ -4261,20 +4261,21 @@ namespace {
       disconnect_settlement_pending.store(false, std::memory_order_release);
       disconnect_settlement_deadline_ms.store(0, std::memory_order_release);
       disconnect_settlement_origin_epoch = 0;
+      {
+        std::lock_guard lock(restore_event_mutex);
+        pending_restore_exit.reset();
+      }
       direct_revert_bypass_grace.store(true, std::memory_order_release);
     }
 
     bool begin_disconnect_settlement(uint64_t connection_epoch) {
       std::lock_guard settlement_lock(disconnect_settlement_mutex);
-      if (!is_connection_epoch_current(connection_epoch)) {
+      if (!request_disconnect_restore(connection_epoch)) {
         return false;
       }
 
       retry_apply_on_topology.store(false, std::memory_order_release);
-      restore_requested.store(true, std::memory_order_release);
-      restore_origin_epoch.store(connection_epoch, std::memory_order_release);
       disconnect_settlement_origin_epoch = connection_epoch;
-      exit_after_revert.store(true, std::memory_order_release);
       reset_golden_restore_request_tracking();
       disconnect_settlement_deadline_ms.store(steady_now_ms() + 30000, std::memory_order_release);
       disconnect_settlement_pending.store(true, std::memory_order_release);
@@ -4436,14 +4437,38 @@ namespace {
 
     void defer_restore_exit(uint64_t generation, uint64_t epoch) {
       std::lock_guard lock(restore_event_mutex);
-      pending_restore_exit = RestoreExit {generation, epoch};
+      if (generation == restore_cancel_generation.load(std::memory_order_acquire)) {
+        pending_restore_exit = RestoreExit {generation, epoch};
+      }
+    }
+
+    bool completed_restore_for_epoch_locked(uint64_t epoch) const {
+      return pending_restore_exit && pending_restore_exit->epoch == epoch &&
+             pending_restore_exit->generation == restore_cancel_generation.load(std::memory_order_acquire);
+    }
+
+    bool completed_restore_for_epoch(uint64_t epoch) {
+      std::lock_guard lock(restore_event_mutex);
+      return completed_restore_for_epoch_locked(epoch);
+    }
+
+    bool request_disconnect_restore(uint64_t epoch) {
+      std::lock_guard lock(restore_event_mutex);
+      if (!is_connection_epoch_current(epoch) || completed_restore_for_epoch_locked(epoch)) {
+        return false;
+      }
+      exit_after_revert.store(true, std::memory_order_release);
+      restore_requested.store(true, std::memory_order_release);
+      restore_origin_epoch.store(epoch, std::memory_order_release);
+      return true;
     }
 
     // The service loop keeps the pipe open while the cosmetic refresh drains.
     // APPLY and DISARM can cancel this exit without joining the shell worker.
     void poll_restore_exit() {
       std::lock_guard lock(restore_event_mutex);
-      if (!pending_restore_exit) {
+      // The poller still owns cleanup and the restored notification.
+      if (!pending_restore_exit || restore_poll_active.load(std::memory_order_acquire)) {
         return;
       }
       const auto [generation, epoch] = *pending_restore_exit;
@@ -4453,10 +4478,8 @@ namespace {
         pending_restore_exit.reset();
         return;
       }
-      if (shell_refresh.idle()) {
-        pending_restore_exit.reset();
+      if (shell_refresh.idle() && running_flag->exchange(false, std::memory_order_acq_rel)) {
         BOOST_LOG(info) << "Restore confirmed and shell refresh completed; exiting helper.";
-        running_flag->store(false, std::memory_order_release);
       }
     }
 
@@ -4565,6 +4588,9 @@ namespace {
         self->reset_restore_backoff();
         self->retry_revert_on_topology.store(false, std::memory_order_release);
         self->exit_after_revert.store(false, std::memory_order_release);
+        // Record completion before waking the shell worker or releasing the
+        // poller, so the disconnect path cannot replay this restore.
+        self->defer_restore_exit(guard_generation, status_epoch);
         run_restore_cleanup("initial attempt");
 
         if (cancelled()) {
@@ -4581,7 +4607,6 @@ namespace {
 
         self->event_pump.stop();
         self->event_pump_running.store(false, std::memory_order_release);
-        self->restore_poll_active.store(false, std::memory_order_release);
         self->restore_active_until_ms.store(0, std::memory_order_release);
         self->restore_active_window.store(RestoreWindow::Event, std::memory_order_release);
         self->last_restore_event_ms.store(0, std::memory_order_release);
@@ -4592,7 +4617,7 @@ namespace {
           last_attempt_ticket,
           guard_generation,
           status_epoch);
-        self->defer_restore_exit(guard_generation, status_epoch);
+        self->restore_poll_active.store(false, std::memory_order_release);
         return;
       }
 
@@ -4714,6 +4739,7 @@ namespace {
           self->reset_restore_backoff();
           self->retry_revert_on_topology.store(false, std::memory_order_release);
           self->exit_after_revert.store(false, std::memory_order_release);
+          self->defer_restore_exit(guard_generation, status_epoch);
           run_restore_cleanup("polling attempt");
 
           if (cancelled()) {
@@ -4730,7 +4756,6 @@ namespace {
 
           self->event_pump.stop();
           self->event_pump_running.store(false, std::memory_order_release);
-          self->restore_poll_active.store(false, std::memory_order_release);
           self->restore_active_until_ms.store(0, std::memory_order_release);
           self->restore_active_window.store(RestoreWindow::Event, std::memory_order_release);
           self->last_restore_event_ms.store(0, std::memory_order_release);
@@ -4741,7 +4766,7 @@ namespace {
             last_attempt_ticket,
             guard_generation,
             status_epoch);
-          self->defer_restore_exit(guard_generation, status_epoch);
+          self->restore_poll_active.store(false, std::memory_order_release);
           return;
         }
 
@@ -6243,9 +6268,10 @@ namespace {
                       << ", current=" << state.current_connection_epoch() << ")";
       return;
     }
-    auto still_current = [&]() {
-      return state.is_connection_epoch_current(connection_epoch);
-    };
+    if (state.completed_restore_for_epoch(connection_epoch)) {
+      BOOST_LOG(debug) << "Client disconnected after a confirmed restore; letting shell refresh finish.";
+      return;
+    }
     state.supersede_recovery_status();
     // Pipe broken -> Sunshine might have crashed. Begin autonomous restore.
     state.retry_apply_on_topology.store(false, std::memory_order_release);
@@ -6292,17 +6318,12 @@ namespace {
       }
     }
 
-    if (!still_current()) {
-      BOOST_LOG(info) << "Skipping restore after disconnect because a newer connection is active (epoch="
-                      << connection_epoch << ", current=" << state.current_connection_epoch() << ")";
+    if (!state.request_disconnect_restore(connection_epoch)) {
       return;
     }
 
     BOOST_LOG(info) << "Client disconnected; entering restore polling loop (3s interval) until successful.";
-    state.exit_after_revert.store(true, std::memory_order_release);
     state.reset_golden_restore_request_tracking();
-    state.restore_requested.store(true, std::memory_order_release);
-    state.restore_origin_epoch.store(connection_epoch, std::memory_order_release);
     state.arm_restore_grace(5000ms, "disconnect");
     state.ensure_restore_polling(ServiceState::RestoreWindow::Primary);
   }

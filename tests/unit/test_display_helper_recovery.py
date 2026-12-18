@@ -75,6 +75,15 @@ has_preserve = preserve_signature in legacy_source
 preserve_settlement = function(legacy_source, preserve_signature) if has_preserve else ""
 clear_settlement = function(legacy_source, "void clear_disconnect_settlement()") if "void clear_disconnect_settlement()" in legacy_source else ""
 stop_restore_polling = function(legacy_source, "void stop_restore_polling()")
+disconnect_restore_methods = "\n".join(
+    function(legacy_source, signature)
+    for signature in (
+        "bool completed_restore_for_epoch_locked(uint64_t epoch) const",
+        "bool completed_restore_for_epoch(uint64_t epoch)",
+        "bool request_disconnect_restore(uint64_t epoch)",
+    )
+    if signature in legacy_source
+)
 ping_send = function(ipc_path.read_text(), "bool send_ping(std::optional<bool> stream_owner_active)")
 config_source = (root / "src/config.cpp").read_text()
 # The caller sits inside native apply_config_now; retain its wiring guard while the
@@ -374,6 +383,9 @@ struct ServiceState {
   std::atomic<bool> disconnect_settlement_pending {false};
   std::atomic<long long> disconnect_settlement_deadline_ms {0};
   std::mutex disconnect_settlement_mutex;
+  std::mutex restore_event_mutex;
+  struct RestoreExit { std::uint64_t generation, epoch; };
+  std::optional<RestoreExit> pending_restore_exit;
   std::mutex recovery_status_mutex;
   struct RecoveryStatus {
     std::uint64_t ticket = 0, generation = 0, epoch = 0;
@@ -420,6 +432,7 @@ struct ServiceState {
     if (!disconnect_settlement_pending.load()) ++polling_starts;
   }
 ''' + heartbeat_ping + r'''
+''' + disconnect_restore_methods + r'''
 ''' + clear_settlement + r'''
 ''' + stop_restore_polling + r'''
 ''' + settlement_methods + r'''

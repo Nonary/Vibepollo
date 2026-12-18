@@ -60,12 +60,16 @@ lifecycle_end = legacy.index("    async_pipe.stop();", lifecycle_start) + len(" 
 lifecycle = legacy[lifecycle_start:lifecycle_end]
 
 success_sequences = []
-search_from = legacy.index("static void restore_poll_proc")
-for _ in range(2):
-    begin = legacy.index("const bool exit_helper = self->should_exit_after_restore();", search_from)
-    end = legacy.index("return;", begin) + len("return;")
+for attempt in ("initial attempt", "polling attempt"):
+    cleanup = legacy.index(f'run_restore_cleanup("{attempt}");')
+    begin = legacy.rindex("self->exit_after_revert.store(", 0, cleanup)
+    publish = legacy.index("self->publish_recovery_status(", cleanup)
+    end = legacy.index("return;", publish) + len("return;")
     success_sequences.append(legacy[begin:end])
-    search_from = end
+exit_fields = block_after(legacy, "struct RestoreExit") + ";"
+defer_exit = function(legacy, "void defer_restore_exit(uint64_t generation, uint64_t epoch)")
+poll_exit = function(legacy, "void poll_restore_exit()")
+
 
 program = r'''
 #include <atomic>
@@ -79,6 +83,7 @@ program = r'''
 #include <functional>
 #include <iterator>
 #include <mutex>
+#include <optional>
 #include <stop_token>
 #include <string>
 #include <thread>
@@ -237,6 +242,8 @@ static POWERBROADCAST_SETTING power_setting(DWORD data, DWORD length = sizeof(DW
 
 // Execute each production terminal success sequence with pipe retirement
 // modeled by running_flag. Both paths must publish while the pipe stays live.
+struct SuccessLog { template<class T> SuccessLog &operator<<(const T &) { return *this; } };
+#define BOOST_LOG(level) SuccessLog {}
 struct SuccessfulRestoreState {
   std::atomic<bool> running {true};
   std::atomic<bool> *running_flag {&running};
@@ -245,27 +252,41 @@ struct SuccessfulRestoreState {
   enum class RestoreWindow { Event };
   std::atomic<RestoreWindow> restore_active_window {RestoreWindow::Event};
   struct Pump { void stop() {} } event_pump;
-  bool should_exit = true;
+  struct ShellRefresh { bool drained = false; bool idle() const { return drained; } } shell_refresh;
+  std::mutex restore_event_mutex;
+  std::atomic<std::uint64_t> restore_cancel_generation {9};
+  std::atomic<bool> exit_after_revert {true};
+  std::uint64_t epoch = 3;
   unsigned notices = 0;
-  bool should_exit_after_restore() const { return should_exit; }
+  std::uint64_t current_connection_epoch() const { return epoch; }
+''' + exit_fields + r'''
+  std::optional<RestoreExit> pending_restore_exit;
+''' + defer_exit + poll_exit + r'''
   void clear_restore_origin() {}
   void publish_recovery_status(display_helper::recovery_status::status value,
                                std::uint64_t ticket, std::uint64_t generation, std::uint64_t epoch) {
-    assert(running.load() && !restore_poll_active.load() && !event_pump_running.load());
+    assert(running.load() && !restore_requested.load() && !event_pump_running.load());
     assert(value == display_helper::recovery_status::status::restored && ticket == 7 && generation == 9 && epoch == 3);
+    assert(pending_restore_exit && pending_restore_exit->generation == generation && pending_restore_exit->epoch == epoch);
+    shell_refresh.drained = true;
+    poll_restore_exit();
+    assert(running.load());  // A drained shell worker cannot retire the pipe mid-publication.
+    shell_refresh.drained = false;
     ++notices;
   }
 };
-struct SuccessLog { template<class T> SuccessLog &operator<<(const T &) { return *this; } };
-#define BOOST_LOG(level) SuccessLog {}
 void initial_restore_success(SuccessfulRestoreState *self) {
   using RestoreWindow = SuccessfulRestoreState::RestoreWindow;
   const std::uint64_t last_attempt_ticket = 7, guard_generation = 9, status_epoch = 3;
+  auto run_restore_cleanup = [](const char *) {};
+  auto cancelled = [] { return false; };
 ''' + success_sequences[0] + r'''
 }
 void retry_restore_success(SuccessfulRestoreState *self) {
   using RestoreWindow = SuccessfulRestoreState::RestoreWindow;
   const std::uint64_t last_attempt_ticket = 7, guard_generation = 9, status_epoch = 3;
+  auto run_restore_cleanup = [](const char *) {};
+  auto cancelled = [] { return false; };
 ''' + success_sequences[1] + r'''
 }
 
@@ -273,10 +294,27 @@ int main() {
   using namespace std::chrono_literals;
   for (const auto success : {initial_restore_success, retry_restore_success}) {
     SuccessfulRestoreState state;
-    success(&state); assert(state.notices == 1 && !state.running.load());
+    success(&state);
+    assert(state.notices == 1 && !state.restore_poll_active.load());
+    state.poll_restore_exit();
+    assert(state.running.load());
+    state.shell_refresh.drained = true;
+    state.poll_restore_exit();
+    assert(!state.running.load());
+
     SuccessfulRestoreState newer_connection;
-    newer_connection.should_exit = false;
-    success(&newer_connection); assert(newer_connection.notices == 1 && newer_connection.running.load());
+    success(&newer_connection);
+    newer_connection.epoch = 4;
+    newer_connection.shell_refresh.drained = true;
+    newer_connection.poll_restore_exit();
+    assert(newer_connection.notices == 1 && newer_connection.running.load());
+
+    SuccessfulRestoreState newer_generation;
+    success(&newer_generation);
+    newer_generation.restore_cancel_generation = 10;
+    newer_generation.shell_refresh.drained = true;
+    newer_generation.poll_restore_exit();
+    assert(newer_generation.notices == 1 && newer_generation.running.load());
   }
   {
     TerminalState state;
@@ -353,4 +391,5 @@ with tempfile.TemporaryDirectory(prefix="recovery-status-legacy-lifecycle-") as 
     source.write_text(program)
     subprocess.run([compiler, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-pthread",
                     "-I", str(root), str(source), "-o", str(binary)], check=True)
-    subprocess.run([str(binary)], check=True)
+    subprocess.run([str(binary)], check=True, timeout=10)
+    print("Legacy restore publication, deferred exit, observer and pipe teardown checks passed")

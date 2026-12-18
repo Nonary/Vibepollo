@@ -286,6 +286,7 @@ def restore_program():
     stop = section(LEGACY, "    void stop_restore_polling(", "    void clear_disconnect_settlement(")
     disarm = section(LEGACY, "    void disarm_restore_requests(", "    uint64_t begin_connection_epoch(")
     event_callback = section(LEGACY, "        event_pump.start([this]", "\n      }\n\n      bool expected")
+    disconnect = section(LEGACY, "  void attempt_revert_after_disconnect(", "  void process_incoming_frame(")
     policy_source = (ROOT / "src/platform/windows/display_helper_request_policy.cpp").read_text(encoding="utf-8")
     admission = section(policy_source, "  bool virtual_display_mutation_allowed(",
                         "  std::vector<std::vector<std::string>> merge_extended_topology(")
@@ -301,6 +302,7 @@ def restore_program():
 #include <filesystem>
 #include <functional>
 #include <latch>
+#include <optional>
 #include <sstream>
 #include <string_view>
 #include <thread>
@@ -345,6 +347,9 @@ struct ServiceState {
                     disconnect_settlement_pending {false}, restore_attempted_unconfirmed {true},
                     prefer_golden_if_current_missing {true};
   std::atomic<uint64_t> restore_cancel_generation {1}, restore_origin_epoch {1};
+  std::atomic<bool> restore_on_disconnect {true};
+  std::optional<int> last_cfg {60};
+  std::atomic<long long> last_apply_ms {0};
   std::atomic<long long> restore_active_until_ms {0}, last_restore_event_ms {0},
                          recovery_status_failed_at_ms {0}, disconnect_settlement_deadline_ms {0},
                          deferred_physical_return_ready_ms {0};
@@ -361,8 +366,11 @@ struct ServiceState {
   int restore_attempts = 0;
   int replacement_pollers = 0;
   int observed_events = 0;
+  int snapshot_applications = 0;
+  int desktop_mode = 144;
 
   uint64_t current_connection_epoch() const { return epoch; }
+  bool is_connection_epoch_current(uint64_t wanted) const { return epoch == wanted; }
   static long long steady_now_ms() { return 3000; }
   uint64_t current_recovery_ticket() { return 7; }
   void notify_recovery_status_locked() { ++observed_events; }
@@ -389,7 +397,9 @@ struct ServiceState {
   bool finish_restore_stage_reconciliation(uint64_t, bool) { return false; }
   bool try_restore_once_if_valid(std::stop_token, uint64_t) {
     ++restore_attempts;
-    return !fail && (!retry || restore_attempts == 2);
+    if (fail || (retry && restore_attempts == 1)) return false;
+    apply_snapshot();
+    return true;
   }
   bool wait_for_restore_event(std::stop_token, std::chrono::milliseconds) { return !fail; }
   bool reconcile_deferred_physical_return(uint64_t) { return false; }
@@ -397,7 +407,20 @@ struct ServiceState {
   void register_restore_failure() {}
   void register_unresolved_golden_restore_request(const char *) {}
   void signal_restore_event(const char *, RestoreWindow = RestoreWindow::Event) {}
-  void ensure_restore_polling(RestoreWindow, const char *, bool) { ++replacement_pollers; }
+  void apply_snapshot() {
+    ++snapshot_applications;
+    desktop_mode = *last_cfg;
+  }
+  void ensure_restore_polling(RestoreWindow, const char * = nullptr, bool = true) {
+    ++replacement_pollers;
+    apply_snapshot();  // Model what a replacement poller would do to the desktop.
+  }
+  bool preserve_pending_disconnect_settlement(uint64_t) { return false; }
+  bool begin_disconnect_settlement(uint64_t) { assert(false); return false; }
+  void arm_reconnect_exit_grace(const char *) {}
+  void arm_restore_grace(std::chrono::milliseconds, const char *) {}
+  void reset_golden_restore_request_tracking() {}
+  void supersede_recovery_status() { recovery_status.supersede(); }
 
   void enable_event_callback() {
 ''' + event_callback + "\n  }\n" + pending_exit + exit_methods + cancel + stop + disarm + poller + r'''
@@ -406,6 +429,9 @@ struct ServiceState {
     ''' + idle + r'''
   }
 };
+
+constexpr auto kApplyDisconnectGrace = 5s;
+''' + disconnect + r'''
 
 int main(int argc, char **argv) {
   assert(argc == 2);
@@ -426,6 +452,16 @@ int main(int argc, char **argv) {
   if (scenario == "cancel-teardown") {
     state.disarm_restore_requests();
     assert(state.replacement_pollers == 0 && !state.restore_requested);
+    return 0;
+  }
+
+  if (scenario == "disconnect-unconfirmed") {
+    state.restore_poll_active = false;
+    state.restore_requested = false;
+    state.exit_after_revert = false;
+    state.direct_revert_bypass_grace = false;
+    attempt_revert_after_disconnect(state, state.running, state.epoch);
+    assert(state.replacement_pollers == 1 && state.snapshot_applications == 1);
     return 0;
   }
 
@@ -464,10 +500,23 @@ int main(int argc, char **argv) {
     state.stop_restore_polling();  // The first step of APPLY.
   }
   if (scenario == "reconnect") state.epoch = 2;
+  if (scenario.starts_with("disconnect")) {
+    state.desktop_mode = 75;
+    const bool superseded = scenario == "disconnect-new-generation" || scenario == "disconnect-new-epoch";
+    if (scenario == "disconnect-new-generation") ++state.restore_cancel_generation;
+    if (scenario == "disconnect-new-epoch") ++state.epoch;
+    attempt_revert_after_disconnect(state, state.running, state.epoch);
+    assert(state.replacement_pollers == (superseded ? 1 : 0));
+    assert(state.snapshot_applications == (superseded ? 2 : 1));
+    assert(state.desktop_mode == (superseded ? 60 : 75));
+    assert(state.recovery_status.value() == (superseded ? status::unknown : status::restored));
+  }
   state.drain_refresh();
   state.poll_restore_exit();
   assert(pipe_reachable_while_refreshing);
-  assert(state.running == (scenario != "exit" && scenario != "boot"));
+  const bool terminal = scenario == "exit" || scenario == "boot" ||
+                        scenario == "disconnect-initial" || scenario == "disconnect-retry";
+  assert(state.running == !terminal);
 }
 '''
 
@@ -542,6 +591,17 @@ class ApplyReplyTests(unittest.TestCase):
 
     def test_failed_restore_retains_topology_observer_and_admission_guard(self):
         self.run_case("restore", "failed")
+
+
+    def test_disconnect_does_not_replay_confirmed_restore_during_refresh(self):
+        for path in ("initial", "retry"):
+            with self.subTest(path=path):
+                self.run_case("restore", f"disconnect-{path}")
+
+    def test_disconnect_still_restores_for_unconfirmed_or_superseded_session(self):
+        for scenario in ("disconnect-unconfirmed", "disconnect-new-generation", "disconnect-new-epoch"):
+            with self.subTest(scenario=scenario):
+                self.run_case("restore", scenario)
 
 
 if __name__ == "__main__":
