@@ -45,7 +45,7 @@ getter = function(config, "  std::chrono::milliseconds get_control_peer_timeout(
 publication = between(config, "    g_control_peer_timeout_ms.store(", "\n") + "\n"
 hot_policy = between(http, "    bool can_hot_apply_during_session(", "\n  }  // namespace")
 hot_entry = between(config, "  void apply_config_now(const display_transition::before_mutation_f &before_display_mutation) {", "    try {")
-hot_install = between(config, "      auto install_effective_configuration = [&] {", "        if (sunshine.session_history_enabled")
+hot_install = between(config, "      auto install_effective_configuration = [&] {", "        g_base_stream_audio.store(")
 default_stream = between(config, "    const stream_t default_stream =", "    const input_t default_input =")
 reset = function(config, "    void reset_runtime_config_to_defaults() {")
 apply_entry = between(config, "  void apply_config(std::unordered_map<std::string, std::string> &&vars) {", "    nv::normalize_split_encode_alias(vars);")
