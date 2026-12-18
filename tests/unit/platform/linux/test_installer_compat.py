@@ -112,11 +112,13 @@ if "$workdir/preflight"; then exit 1; fi
     # selector above remains broken, while the exact overriding guard runs
     # first and verifies real unit-property parsing before any removal step.
     removal_trace = base / "removal-trace"
+    admin_hooks = base / "admin-hooks"
+    admin_hooks.mkdir()
     run(f'''
 REMOVAL_TRACE={shlex.quote(str(removal_trace))}
 export REMOVAL_TRACE
 require_root() {{ return 0; }}
-pacman-conf() {{ printf '%s\\n' /etc/pacman.d/hooks; }}
+pacman-conf() {{ printf '%s\\n' {shlex.quote(str(admin_hooks))}; }}
 require_pacman() {{ return 0; }}
 run_checks() {{ die 'removal must not run installation checks'; }}
 install_kernel_headers() {{ die 'removal must not install headers'; }}
@@ -125,11 +127,7 @@ pacman() {{
     -Qp) printf '%s\\n' '{brand} 2.1.0-1' ;;
     -Q) printf '%s\\n' '{brand} 2.0.0-1' ;;
     -R)
-      shift
-      while [ "$1" != --hookdir ]; do shift; done
-      shift 2
-      while [ "$1" != --hookdir ]; do shift; done
-      hook_dir=$2
+      for arg; do [ "${{previous:-}}" != --hookdir ] || hook_dir=$arg; previous=$arg; done
       hook_file="$hook_dir/00-{brand}-incoming-quiesce.hook"
       [ -f "$hook_file" ] || hook_file="$hook_dir/00-{brand}-quiesce.hook"
       preflight=$(sed -n 's/^Exec = //p' "$hook_file") || return
@@ -148,19 +146,16 @@ REMOVAL_TRACE={shlex.quote(str(removal_trace))}
 : > "$REMOVAL_TRACE"
 export REMOVAL_TRACE FIXTURE_HOST_ACTIVE=1
 require_root() {{ return 0; }}
-pacman-conf() {{ printf '%s\\n' /etc/pacman.d/hooks; }}
+pacman-conf() {{ printf '%s\\n' {shlex.quote(str(admin_hooks))}; }}
 require_pacman() {{ return 0; }}
 pacman() {{
   case "$1" in
     -Qp) printf '%s\\n' '{brand} 2.1.0-1' ;;
     -Q) printf '%s\\n' '{brand} 2.0.0-1' ;;
     -R)
-      shift
-      while [ "$1" != --hookdir ]; do shift; done
-      shift 2
-      while [ "$1" != --hookdir ]; do shift; done
-      hook_file="$2/00-{brand}-incoming-quiesce.hook"
-      [ -f "$hook_file" ] || hook_file="$2/00-{brand}-quiesce.hook"
+      for arg; do [ "${{previous:-}}" != --hookdir ] || hook_dir=$arg; previous=$arg; done
+      hook_file="$hook_dir/00-{brand}-incoming-quiesce.hook"
+      [ -f "$hook_file" ] || hook_file="$hook_dir/00-{brand}-quiesce.hook"
       preflight=$(sed -n 's/^Exec = //p' "$hook_file") || return
       "$preflight" || return
       printf 'remove\\n' >> "$REMOVAL_TRACE"
@@ -173,7 +168,7 @@ if main --remove --yes --package {shlex.quote(str(candidate))}; then exit 1; fi
 ''')
     run(f'''
 require_root() {{ return 0; }}
-pacman-conf() {{ printf '%s\\n' /etc/pacman.d/hooks; }}
+pacman-conf() {{ printf '%s\\n' {shlex.quote(str(admin_hooks))}; }}
 require_pacman() {{ return 0; }}
 pacman() {{ [ "$1" = -Qp ] && printf '%s\\n' 'unrelated 2.1.0-1'; }}
 if (main --remove); then exit 1; fi

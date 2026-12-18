@@ -674,6 +674,8 @@ prepare_package_hook_dirs() {
       die "administrator hook $hook_dir/$guard_name conflicts with the required shutdown guard; no transaction started"
     hook_count=$((hook_count + 1))
     ((hook_count <= 256)) || die 'too many effective pacman hook directories'
+    # Pacman rejects a --hookdir that is missing; it would hold no hooks anyway.
+    [[ -d "$hook_dir" ]] || continue
     package_hook_args+=(--hookdir "$hook_dir")
   done <<< "$resolved_hooks"
   package_hook_args+=(--hookdir "$workdir/hooks")
