@@ -40,6 +40,17 @@ namespace stream {
 namespace rtsp_stream {
   constexpr auto RTSP_SETUP_PORT = 21;
 
+  struct game_execution_t {
+    int app_id {};
+    std::string app_uuid;
+    std::chrono::steady_clock::time_point started_at {};
+
+    bool same_app(const game_execution_t &other) const {
+      if (!app_uuid.empty() || !other.app_uuid.empty()) return app_uuid == other.app_uuid;
+      return app_id > 0 && app_id == other.app_id;
+    }
+  };
+
   struct launch_session_t {
     // Pending Linux launches must keep the display awake before capture and
     // until the active capture has acquired its own reference. Deliberately
@@ -83,6 +94,7 @@ namespace rtsp_stream {
     std::optional<std::string> hdr_profile;
     crypto::PERM perm;
     int appid;
+    game_execution_t game_execution;
 
     bool input_only;
     bool host_audio;
@@ -185,6 +197,7 @@ namespace rtsp_stream {
     std::optional<double> lossless_scaling_target_fps;
     std::optional<int> lossless_scaling_rtss_limit;
     bool lossless_scaling_fps_prepared = false;
+    bool lossless_scaling_rtss_limit_derived = false;
 
     std::optional<crypto::cipher::gcm_t> rtsp_cipher;
     std::string rtsp_url_scheme;

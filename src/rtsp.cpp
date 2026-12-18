@@ -25,6 +25,7 @@ extern "C" {
 #include <utility>
 
 // lib includes
+#include <boost/algorithm/string/predicate.hpp>
 #include <boost/asio.hpp>
 #include <boost/bind.hpp>
 #ifdef _WIN32
@@ -41,6 +42,7 @@ extern "C" {
 #include "logging.h"
 #include "network.h"
 #include "nvhttp.h"
+#include "process.h"
 #include "pyrowave_protocol.h"
 #include "pyrowave_bandwidth.h"
 #if defined(_WIN32)
@@ -922,6 +924,8 @@ namespace rtsp_stream {
         return false;
       }
       const auto launch_session_id = launch_session->id;
+      auto &game_execution = launch_session->game_execution;
+      if (game_execution.app_id <= 0) game_execution.app_id = launch_session->appid;
       bool accepted = false;
       std::vector<std::array<std::uint8_t, 16>> expired_guids;
       std::vector<pending_policy::pending_owner_t> expired_owners;
@@ -943,16 +947,16 @@ namespace rtsp_stream {
                    entry.expires_at > now &&
                    entry.session->rtsp_source_address == launch_session->rtsp_source_address;
           });
-        if (!duplicate_id && !duplicate_plaintext && new_game_execution) {
-          // NVHTTP holds the lifecycle gate and has just executed the app.
-          // Its older routes must not authenticate against this execution.
-          collect_superseded_game_launches_locked(launch_session->appid, superseded_sessions);
+        if (!duplicate_id && !duplicate_plaintext &&
+            (new_game_execution || game_execution.started_at != std::chrono::steady_clock::time_point {})) {
+          collect_superseded_game_launches_locked(game_execution, superseded_sessions);
         }
         const auto retry = std::find_if(_launch_sessions.begin(), _launch_sessions.end(), [&launch_session](const launch_session_entry_t &entry) {
           const auto &pending = entry.session;
           return pending && pending->rtsp_cipher && launch_session->rtsp_cipher &&
                  pending->role == remote_session::role_e::game && pending->role == launch_session->role &&
-                 pending->appid > 0 && pending->appid == launch_session->appid &&
+                 pending->game_execution.same_app(launch_session->game_execution) &&
+                 pending->game_execution.started_at == launch_session->game_execution.started_at &&
                  !pending->client_uuid.empty() && pending->client_uuid == launch_session->client_uuid &&
                  pending->input_only == launch_session->input_only &&
                  pending->gcm_key == launch_session->gcm_key;
@@ -961,12 +965,20 @@ namespace rtsp_stream {
                                             retry->session->host_audio : launch_session->host_audio;
         if (duplicate_id) {
           BOOST_LOG(error) << "RTSP pending-launch ID collision for " << launch_session_id;
+        } else if (retry != _launch_sessions.end() && retry->startup_started) {
+          // The lifecycle gate keeps admission behind the worker. A known
+          // pre-registration failure has already released its startup claim.
+          BOOST_LOG(warning) << "RTSP retry cannot replace a started launch " << retry->session->id;
         } else if (retry != _launch_sessions.end() && retry->session->perm != launch_session->perm) {
           BOOST_LOG(warning) << "RTSP retry changed permissions for pending launch " << retry->session->id;
         } else if (retry != _launch_sessions.end() && retry->session->lossless_scaling_fps_prepared &&
                    retry->session->fps != launch_session->fps) {
           BOOST_LOG(warning) << "RTSP retry changed FPS for a prepared Lossless Scaling launch " << retry->session->id;
-        } else if (retry != _launch_sessions.end() && retry->expires_at <= now && !retry->startup_started) {
+        } else if (retry != _launch_sessions.end() && launch_session->lossless_scaling_framegen &&
+                   boost::iequals(launch_session->frame_generation_provider, "lossless-scaling") &&
+                   configured_lossless_rtss_limit(*retry->session) != configured_lossless_rtss_limit(*launch_session)) {
+          BOOST_LOG(warning) << "RTSP retry changed the Lossless Scaling limit for pending launch " << retry->session->id;
+        } else if (retry != _launch_sessions.end() && retry->expires_at <= now) {
           // Replace the expired identity so the old worker and its sockets
           // cannot reserve the successor. Keep the display prepared for it.
           auto &pending = *retry->session;
@@ -980,8 +992,11 @@ namespace rtsp_stream {
           launch_session->host_audio = effective_host_audio;
           if (pending.lossless_scaling_fps_prepared) {
             launch_session->lossless_scaling_target_fps = pending.lossless_scaling_target_fps;
-            launch_session->lossless_scaling_rtss_limit = pending.lossless_scaling_rtss_limit;
             launch_session->lossless_scaling_fps_prepared = true;
+          }
+          if (pending.lossless_scaling_fps_prepared || pending.lossless_scaling_rtss_limit_derived) {
+            launch_session->lossless_scaling_rtss_limit = pending.lossless_scaling_rtss_limit;
+            launch_session->lossless_scaling_rtss_limit_derived = pending.lossless_scaling_rtss_limit_derived;
           }
           if (pending.display_power_guard) launch_session->display_power_guard.swap(pending.display_power_guard);
           if (pending.exact_target_hold) launch_session->exact_target_hold.swap(pending.exact_target_hold);
@@ -1078,12 +1093,12 @@ namespace rtsp_stream {
       return accepted;
     }
 
-    void retire_pending_game_launches(int appid) {
+    void retire_pending_game_launches(const game_execution_t &game_execution) {
       std::vector<std::shared_ptr<launch_session_t>> retired;
       bool pending_launches_remain = false;
       {
         std::lock_guard lock {_launch_sessions_mutex};
-        collect_superseded_game_launches_locked(appid, retired);
+        collect_superseded_game_launches_locked(game_execution, retired);
         if (retired.empty()) return;
         pending_launches_remain = !_launch_sessions.empty();
         arm_launch_timer_locked();
@@ -2051,11 +2066,21 @@ namespace rtsp_stream {
       return expired_guids;
     }
 
-    void collect_superseded_game_launches_locked(int appid, std::vector<std::shared_ptr<launch_session_t>> &retired) {
+    static std::optional<int> configured_lossless_rtss_limit(const launch_session_t &launch) {
+      if (launch.lossless_scaling_rtss_limit_derived || launch.lossless_scaling_rtss_limit.value_or(0) <= 0) {
+        return std::nullopt;
+      }
+      return launch.lossless_scaling_rtss_limit;
+    }
+
+    void collect_superseded_game_launches_locked(const game_execution_t &game_execution, std::vector<std::shared_ptr<launch_session_t>> &retired) {
       retired.reserve(_launch_sessions.size());
       std::erase_if(_launch_sessions, [&](const launch_session_entry_t &entry) {
         const auto &pending = entry.session;
-        if (!pending || !pending->rtsp_cipher || pending->role != remote_session::role_e::game || pending->appid != appid) {
+        if (!pending || !pending->rtsp_cipher || pending->role != remote_session::role_e::game ||
+            !pending->game_execution.same_app(game_execution) ||
+            (game_execution.started_at != std::chrono::steady_clock::time_point {} &&
+             pending->game_execution.started_at == game_execution.started_at)) {
           return false;
         }
         retired.push_back(pending);
@@ -2115,12 +2140,25 @@ namespace rtsp_stream {
 
   rtsp_server_t server {};
 
+  static game_execution_t active_game_execution(int fallback_appid) {
+    auto active_game = proc::proc.active_session_guard();
+    if (!active_game.has_active_app) return {.app_id = fallback_appid};
+    return {
+      .app_id = active_game.app_id,
+      .app_uuid = std::move(active_game.app_uuid),
+      .started_at = active_game.launch_started_at,
+    };
+  }
+
   bool launch_session_raise(std::shared_ptr<launch_session_t> launch_session, bool new_game_execution) {
+    if (launch_session && launch_session->role == remote_session::role_e::game && !launch_session->input_only) {
+      launch_session->game_execution = active_game_execution(launch_session->appid);
+    }
     return server.session_raise(std::move(launch_session), new_game_execution);
   }
 
   void retire_pending_game_launches(int appid) {
-    server.retire_pending_game_launches(appid);
+    server.retire_pending_game_launches(active_game_execution(appid));
   }
 
   std::string plaintext_route_warning() { return server.plaintext_warning(); }

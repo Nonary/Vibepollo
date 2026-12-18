@@ -26,6 +26,7 @@ class RtspLaunchRetry(unittest.TestCase):
             "route_candidates_t launch_route_candidates(",
             "std::shared_ptr<launch_session_t> reserve_encrypted_launch_session(",
             "bool claim_launch_startup(",
+            "void session_clear(",
             "bool retain_pending_runtime_holds(",
             "void arm_launch_timer_locked(",
             "void release_launch_startup_claim(",
@@ -33,7 +34,8 @@ class RtspLaunchRetry(unittest.TestCase):
             "void finalize_expired_launch_sessions(",
             "std::vector<std::array<std::uint8_t, 16>> expire_launch_sessions_locked(",
         ))
-        for signature in ("void collect_superseded_game_launches_locked(", "void retire_pending_game_launches("):
+        for signature in ("void collect_superseded_game_launches_locked(", "void retire_pending_game_launches(",
+                          "static std::optional<int> configured_lossless_rtss_limit("):
             if "    " + signature in source:
                 methods += "\n" + extract(source, signature)
         entries = "\n".join(extract(source, signature) + ";" for signature in (
@@ -51,8 +53,12 @@ class RtspLaunchRetry(unittest.TestCase):
         end = source.index("        // Ownership is published", start)
         worker = source.index("        if (!admitted || !server->retain_pending_runtime_holds(")
         worker_end = source.index("          server->post(", worker)
-        forward = extract(source, "bool launch_session_raise(", "  ").splitlines()[1]
+        forward = "\n".join(extract(source, "bool launch_session_raise(", "  ").splitlines()[1:-1])
         forward = forward.replace("server.session_raise", "registry.session_raise")
+        active_game_sig = "static game_execution_t active_game_execution("
+        active_game = extract(source, active_game_sig, "  ") if active_game_sig in source else ""
+        rtsp_header = (root / "src/rtsp.h").read_text()
+        game_identity = extract(rtsp_header, "struct game_execution_t {", "  ") + ";" if active_game else "struct game_execution_t {};"
         nvhttp = (root / "src/nvhttp.cpp").read_text()
         route = nvhttp.index("      const auto configured_apps = remote_configured_catalogue", nvhttp.index("    void launch("))
         begin = nvhttp.rindex("      auto appid_str =", 0, route)
@@ -128,6 +134,8 @@ class RtspLaunchRetry(unittest.TestCase):
                        .replace("@APP_ADMISSION@", nvhttp[admission:admission_end].rstrip())
                        .replace("@WORKER_ADMISSION@", source[worker:worker_end].rstrip())
                        .replace("@RAISE_FORWARD@", forward)
+                       .replace("@ACTIVE_GAME@", active_game)
+                       .replace("@GAME_IDENTITY@", game_identity)
                        .replace("@HOST_AUDIO@", playback_line)
                        .replace("@PLAYBACK_ARG@", nvhttp[playback_arg:nvhttp.index(",", playback_arg)])
                        .replace("@RESUME_AUDIO@", resume_audio)
@@ -313,5 +321,20 @@ class RtspLaunchRetry(unittest.TestCase):
 
     def test_recovered_retry_uses_new_name(self):
         for scenario in ("rename-alloc", "rename-pacing", "rename-timeout", "rename-success"):
+            with self.subTest(scenario=scenario):
+                subprocess.run([str(self.binary), scenario], check=True, timeout=10)
+
+    def test_published_startup_rejects_unusable_retries(self):
+        for scenario in ("published", "published-then-attached", "attached", "after-timeout", "distinct-key"):
+            with self.subTest(scenario=scenario):
+                subprocess.run([str(self.binary), scenario], check=True, timeout=10)
+
+    def test_active_game_identity_survives_catalog_changes(self):
+        for scenario in ("refreshed-art", "deleted-but-running", "web-art", "new-execution"):
+            with self.subTest(scenario=scenario):
+                subprocess.run([str(self.binary), scenario], check=True, timeout=10)
+
+    def test_changed_explicit_lossless_limit_conflicts(self):
+        for scenario in ("lossless-changed-limit", "lossless-reserved-limit", "lossless-removed-limit"):
             with self.subTest(scenario=scenario):
                 subprocess.run([str(self.binary), scenario], check=True, timeout=10)

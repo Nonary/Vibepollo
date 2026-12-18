@@ -72,6 +72,8 @@ namespace proc {
     std::string client_uuid;
     std::uint64_t normal_vdd_identity_token {0};
     std::chrono::steady_clock::time_point launch_started_at {};
+    int app_id {};
+    std::string app_uuid;
   };
 
 #ifdef _WIN32

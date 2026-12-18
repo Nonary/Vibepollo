@@ -61,18 +61,22 @@ namespace asio {
   void post(int, auto) {}
 }
 
+@GAME_IDENTITY@
+
 struct launch_session_t {
   std::uint32_t id {};
   std::string unique_id, client_uuid, rtsp_source_address, device_name;
   remote_session::role_e role {remote_session::role_e::game};
   std::uint64_t role_generation {};
   int appid {42};
+  game_execution_t game_execution;
   int perm {};
   bool input_only {}, monitor_stream_published {};
   int fps {60000};
   std::optional<double> lossless_scaling_target_fps;
   std::optional<int> lossless_scaling_rtss_limit;
-  bool lossless_scaling_fps_prepared {};
+  bool lossless_scaling_fps_prepared {}, lossless_scaling_rtss_limit_derived {}, lossless_scaling_framegen {};
+  std::string frame_generation_provider;
   bool gcpersist {};
   input::guide_button_config_t guide_button;
   std::string surround_params;
@@ -353,6 +357,8 @@ void prepare_lossless(const std::shared_ptr<launch_session_t> &launch_session) {
     bool lossless_scaling_framegen = true;
     std::string frame_generation_provider {"lossless-scaling"};
   } _app;
+  launch_session->lossless_scaling_framegen = _app.lossless_scaling_framegen;
+  launch_session->frame_generation_provider = _app.frame_generation_provider;
 @LOSSLESS_PREP@
 }
 
@@ -360,15 +366,21 @@ void test_lossless_rate(std::string_view scenario) {
   registry_t registry;
   auto original = launch(9);
   auto retry = launch(10);
-  const bool explicit_limit = scenario == "lossless-explicit";
-  const bool incompatible = scenario == "lossless-retarget";
+  const bool reserve_first = scenario == "lossless-reserved-limit";
+  const bool changed_limit = reserve_first || scenario == "lossless-changed-limit" || scenario == "lossless-removed-limit";
+  const bool explicit_limit = changed_limit || scenario == "lossless-explicit";
+  const bool incompatible = changed_limit || scenario == "lossless-retarget";
   if (explicit_limit) {
-    original->lossless_scaling_target_fps = 96;
+    original->lossless_scaling_target_fps = retry->lossless_scaling_target_fps = 96;
     original->lossless_scaling_rtss_limit = 48;
+    if (scenario != "lossless-removed-limit") retry->lossless_scaling_rtss_limit = changed_limit ? 36 : 48;
   }
-  if (scenario != "lossless-unchanged") retry->fps = 120000;
+  if (scenario != "lossless-unchanged" && !changed_limit) retry->fps = 120000;
   prepare_lossless(original);
+  retry->lossless_scaling_framegen = original->lossless_scaling_framegen;
+  retry->frame_generation_provider = original->frame_generation_provider;
   expect(registry.session_raise(original), "admit the prepared Lossless Scaling game");
+  if (reserve_first) expect(registry.reserve_encrypted_launch_session(original) == original, "reserve before the limit changes");
   registry.launch_time += 9s;
   expect(registry.session_raise(retry) == !incompatible, "only a compatible cadence can reuse the prepared provider");
   if (!incompatible) registry.launch_time += 2s;
@@ -508,6 +520,32 @@ void test_retry_after_startup_failure() {
       expect(complete_startup(&registry, original, 0) == 200 && registry.published == 1 &&
              !registry.claim_launch_startup(original->id, original->unique_id), "published game keeps the claim");
     }
+  }
+}
+
+void test_published_retry(std::string_view scenario) {
+  registry_t registry;
+  auto original = launch(9);
+  expect(registry.session_raise(original) && registry.reserve_encrypted_launch_session(original) == original &&
+         registry.claim_launch_startup(original->id, original->unique_id), "claim initial startup");
+  registry.launch_time += 1s;
+  expect(complete_startup(&registry, original, 0) == 200 && registry.published == 1,
+         "original stream is published");
+  if (scenario == "attached") registry.session_clear(original->id);
+  registry.launch_time += scenario == "after-timeout" ? 10s : 8s;
+  auto retry = launch(10);
+  if (scenario == "distinct-key") ++retry->gcm_key.front();
+  const bool rejected = scenario == "published" || scenario == "published-then-attached";
+  expect(registry.session_raise(retry) == !rejected, "admission cannot acknowledge an unusable same-key retry");
+  if (scenario == "published-then-attached") registry.session_clear(original->id);
+  registry.launch_time += 3s;
+  const auto routes = registry.launch_route_candidates("local").encrypted;
+  if (rejected) {
+    expect(routes.empty() && !registry.claim_launch_startup(original->id, original->unique_id),
+           "the original deadline and exclusive claim still apply");
+  } else {
+    expect(routes == std::vector {retry} && registry.reserve_encrypted_launch_session(retry) == retry &&
+           registry.claim_launch_startup(retry->id, retry->unique_id), "a usable successor can claim startup");
   }
 }
 
@@ -888,16 +926,29 @@ namespace launch_rollback {
     struct {
       int starts {}, terminations {}, execute_result {};
       std::string owner {"client"};
+      int app_id {42};
+      std::string app_uuid;
+      std::chrono::steady_clock::time_point launch_started_at {};
       bool allow_client_commands = true, virtual_display = false;
       std::optional<app_t> resolve_app(const std::string &id, const std::string &) {
         return id == "142" || id == "42" ? std::optional {app_t {}} : std::nullopt;
       }
       void launch_input_only() { ++starts; }
-      int execute(const app_t &, const std::shared_ptr<launch_session_t> &, bool = false) { ++starts; return execute_result; }
-      int current_app_id() const { return 42; }
+      int execute(const app_t &, const std::shared_ptr<launch_session_t> &, bool = false) {
+        ++starts;
+        if (!execute_result && launch_started_at != std::chrono::steady_clock::time_point {}) launch_started_at += 1s;
+        return execute_result;
+      }
+      int current_app_id() const { return app_id; }
       auto active_session_guard() const {
-        struct active_game_t { std::string client_uuid; };
-        return active_game_t {owner};
+        struct active_game_t {
+          std::string client_uuid;
+          bool has_active_app;
+          int app_id;
+          std::string app_uuid;
+          std::chrono::steady_clock::time_point launch_started_at;
+        };
+        return active_game_t {owner, app_id > 0, app_id, app_uuid, launch_started_at};
       }
       void terminate(bool, bool, bool, bool, bool) { ++terminations; }
       std::string get_last_run_app_name() { return "Game"; }
@@ -906,6 +957,8 @@ namespace launch_rollback {
   registry_t registry;
   bool host_audio = false;
   namespace rtsp_stream {
+@ACTIVE_GAME@
+
     bool launch_session_raise(std::shared_ptr<launch_session_t> launch_session, [[maybe_unused]] bool new_game_execution = false) {
 @RAISE_FORWARD@
     }
@@ -1178,6 +1231,41 @@ namespace launch_rollback {
     }
   }
 
+  void test_catalog_change(std::string_view scenario) {
+    const bool web = scenario == "web-art";
+    auto peer = launch(13);
+    proc::proc.launch_started_at = registry.launch_time;
+    if (web) {
+      proc::proc.app_uuid = "separate-game";
+      ++peer->gcm_key.front();
+      expect(rtsp_stream::launch_session_raise(peer), "queue a distinct app with the same numeric ID");
+    }
+    proc::proc.app_uuid = "stable-game";
+    auto original = join_alias(false, false);
+    expect(registry.reserve_encrypted_launch_session(original) == original, "reserve the original app route");
+    registry.launch_time += 9051ms;
+    const bool deleted = scenario == "deleted-but-running";
+    const bool replaced = scenario == "new-execution" || scenario == "web-art";
+    if (!deleted) proc::proc.app_id = 77;
+    if (web) {
+      expect(run_web_launch() && registry.launch_route_candidates("local").encrypted == std::vector {peer},
+             "Web execution retires the old UUID route and keeps the unrelated app");
+    }
+    if (scenario == "new-execution") proc::proc.launch_started_at = registry.launch_time;
+    auto retry = launch(11);
+    retry->appid = deleted ? 0 : proc::proc.app_id;
+    if (replaced) ++retry->iv.front();
+    response_t response;
+    run_resume(response, retry, false);
+    auto expected = replaced ? retry : original;
+    const auto routes = web ? std::vector {peer, expected} : std::vector {expected};
+    expect(response.status == 200 && registry.launch_route_candidates("local").encrypted == routes,
+           "admit one auth candidate for the running execution");
+    registry.launch_time += 2s;
+    expect(registry.reserve_encrypted_launch_session(expected) == expected &&
+           registry.claim_launch_startup(expected->id, expected->unique_id), "selected route remains claimable");
+  }
+
   void test_web_relaunch(bool same_iv) {
     auto original = launch(9);
     original->display_power_guard = std::make_shared<int>(1);
@@ -1236,6 +1324,10 @@ int main(int argc, char **argv) {
   else if (test.starts_with("lossless-")) test_lossless_rate(test);
   else if (test == "rename" || test == "same-name") test_device_name(test == "rename");
   else if (test == "failed-start") test_retry_after_startup_failure();
+  else if (test == "published" || test == "published-then-attached" || test == "attached" ||
+           test == "after-timeout" || test == "distinct-key") test_published_retry(test);
+  else if (test == "refreshed-art" || test == "deleted-but-running" || test == "web-art" ||
+           test == "new-execution") launch_rollback::test_catalog_change(test);
   else if (test.starts_with("allocation-")) test_allocation_failure(test);
   else if (test.starts_with("xml-")) launch_rollback::test_resume_xml(test);
   else if (test == "mixed-audio" || test == "same-audio") launch_rollback::test_viewer_playback(test == "mixed-audio");
