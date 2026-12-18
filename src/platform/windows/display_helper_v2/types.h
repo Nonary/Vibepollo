@@ -325,6 +325,7 @@ namespace display_helper::v2 {
     /// Connection that owned the notification before debounce. Zero denotes
     /// restore-mode/autonomous ownership.
     std::uint64_t connection_epoch = 0;
+    bool power_resume = false;
   };
 
   struct HelperEventMessage {

@@ -1168,6 +1168,33 @@ namespace display_helper::v2 {
     return live;
   }
 
+  bool RecoveryOperation::is_physical_extension(
+    const Snapshot &live,
+    const ActiveTopology &canonical_live,
+    const ActiveTopology &canonical_fallback
+  ) {
+    // Every saved group must still be active with the same membership.
+    if (!std::includes(canonical_live.begin(), canonical_live.end(), canonical_fallback.begin(), canonical_fallback.end())) {
+      return false;
+    }
+    const auto devices = display_.try_enumerate(display_device::DeviceEnumerationDetail::Minimal);
+    if (!devices) {
+      return false;
+    }
+    const auto live_ids = codec::topology_device_set(canonical_live);
+    std::set<std::string> active_physical;
+    for (const auto &device : *devices) {
+      if (!codec::is_active_display_device(device)) {
+        continue;
+      }
+      if (codec::is_virtual_display_device(device) || !live.m_modes.contains(device.m_device_id)) {
+        return false;
+      }
+      active_physical.insert(device.m_device_id);
+    }
+    return active_physical == live_ids;
+  }
+
   RecoveryOutcome RecoveryOperation::run(const CancellationToken &token) {
     RecoveryOutcome outcome;
     if (token.is_cancelled()) {
@@ -1188,7 +1215,8 @@ namespace display_helper::v2 {
     std::optional<Snapshot> restored;
     bool preserved_live_desktop = false;
     auto restored_session_tier = SnapshotTier::Current;
-    std::optional<SnapshotTier> preserved_fallback_tier;
+    std::optional<RestoreState::SessionFallback> preserved_fallback;
+    bool current_apply_failed = false;
 
     auto try_golden = [&]() -> bool {
       if (token.is_cancelled()) {
@@ -1244,12 +1272,12 @@ namespace display_helper::v2 {
         BOOST_LOG(info) << label << " snapshot rejected due to invalid topology.";
         return false;
       }
-      if (preserved_fallback_tier && loaded->snapshot.m_modes.empty()) {
+      if (preserved_fallback && loaded->snapshot.m_modes.empty()) {
         return false;
       }
       // A repair can activate the fallback topology before its mode writes
       // fail. Only a newly confirmed restore may protect that topology again.
-      preserved_fallback_tier.reset();
+      preserved_fallback.reset();
       state_.set_pending_session_fallback(std::nullopt);
       bool preserve_live = false;
       if (auto live = live_desktop_to_preserve(loaded->snapshot)) {
@@ -1275,12 +1303,18 @@ namespace display_helper::v2 {
         restored = loaded->snapshot;
         return true;
       }
+      if (tier == SnapshotTier::Current && !loaded->snapshot.m_modes.empty() && !preserve_live) {
+        current_apply_failed = true;
+      }
       return false;
     };
 
     bool tried_golden_before_previous = false;
     auto try_session_snapshots = [&]() -> bool {
-      if (preserved_fallback_tier == SnapshotTier::Current) {
+      // An eligible Current can supersede Previous. If Current already
+      // failed before Previous was confirmed, leave the usable desktop alone.
+      if (preserved_fallback && (preserved_fallback->tier == SnapshotTier::Current ||
+                                preserved_fallback->current_apply_failed)) {
         return false;
       }
       bool attempted_current = false;
@@ -1296,7 +1330,7 @@ namespace display_helper::v2 {
         return true;
       }
 
-      if (preserved_fallback_tier == SnapshotTier::Previous) {
+      if (preserved_fallback) {
         return false;
       }
       const bool current_snapshot_unavailable = !attempted_current;
@@ -1341,11 +1375,13 @@ namespace display_helper::v2 {
       const auto fallback = state_.pending_session_fallback();
       if (fallback && golden_restore_is_pending()) {
         const auto live = display_.capture_snapshot();
-        if (!live.m_modes.empty() && codec::canonical_topology(live.m_topology) == fallback->topology) {
-          preserved_fallback_tier = fallback->tier;
+        const auto live_topology = codec::canonical_topology(live.m_topology);
+        if (!live.m_modes.empty() && (live_topology == fallback->topology ||
+                                      is_physical_extension(live, live_topology, fallback->topology))) {
+          preserved_fallback = fallback;
         }
       }
-      if (!preserved_fallback_tier) {
+      if (!preserved_fallback) {
         state_.set_pending_session_fallback(std::nullopt);
       }
 
@@ -1357,6 +1393,7 @@ namespace display_helper::v2 {
         state_.set_pending_session_fallback(RestoreState::SessionFallback {
           restored_session_tier,
           codec::canonical_topology(restored->m_topology),
+          current_apply_failed,
         });
         BOOST_LOG(info) << "Restore: session fallback confirmed while golden snapshot remains pending.";
         return outcome;

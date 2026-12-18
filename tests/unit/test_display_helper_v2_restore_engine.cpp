@@ -1222,10 +1222,12 @@ TEST(DisplayHelperV2RecoveryEngine, PendingGoldenRetryPreservesLocalModeAfterCon
   // The next scheduled poll sees a local mode change and an unrelated receiver.
   harness.display.current.m_modes["LG"].m_resolution = {3840, 2160};
   harness.add_device("Yamaha");
+  harness.display.current.m_topology.push_back({"Yamaha"});
+  harness.display.current.m_modes["Yamaha"] = session.m_modes.at("LG");
+  const auto extended = harness.display.current;
   harness.clock.advance(std::chrono::seconds(1));
   EXPECT_FALSE(harness.recovery.run(harness.cancellation.token()).success);
-  EXPECT_EQ(harness.display.current.m_modes.at("LG").m_resolution.m_width, 3840u);
-  EXPECT_EQ(harness.display.current.m_modes.at("LG").m_resolution.m_height, 2160u);
+  EXPECT_TRUE(codec::equal_snapshots_strict(harness.display.current, extended));
   EXPECT_EQ(harness.display.topology_calls, topology_calls);
   EXPECT_EQ(harness.display.apply_calls, settings_calls);
   EXPECT_TRUE(harness.storage.exists(display_helper::v2::SnapshotTier::Previous));
@@ -1268,6 +1270,35 @@ TEST(DisplayHelperV2RecoveryEngine, RetriesUnconfirmedFallbackRepairAfterTopolog
   EXPECT_FALSE(harness.recovery.run(harness.cancellation.token()).success);
   EXPECT_GT(harness.display.apply_calls, failed_settings_count);
   EXPECT_TRUE(codec::equal_snapshots_strict(harness.display.current, session));
+}
+
+TEST(DisplayHelperV2RecoveryEngine, FailedCurrentHdrDoesNotReplayOverConfirmedPrevious) {
+  using display_helper::v2::SnapshotTier;
+  RecoveryHarness harness;
+  harness.add_device("LG");
+  harness.state.always_restore_from_golden.store(true);
+  auto previous = make_snapshot({{"LG"}});
+  auto current = previous;
+  current.m_hdr_states["LG"] = display_device::HdrState::Enabled;
+  ASSERT_TRUE(harness.storage.save(SnapshotTier::Current, current));
+  ASSERT_TRUE(harness.storage.save(SnapshotTier::Previous, previous));
+  ASSERT_TRUE(harness.storage.save(SnapshotTier::Golden, make_snapshot({{"LG"}, {"TV"}})));
+  harness.display.native_compatible_partial_restore = true;
+  harness.display.ineffective_hdr = true;
+  harness.display.current = previous;
+
+  ASSERT_FALSE(harness.recovery.run(harness.cancellation.token()).success);
+  ASSERT_EQ(harness.display.apply_calls, 2);
+  ASSERT_TRUE(codec::recovery_snapshot_matches(harness.display.current, previous));
+
+  harness.display.current.m_modes.at("LG").m_resolution = {3840, 2160};
+  EXPECT_FALSE(harness.recovery.run(harness.cancellation.token()).success);
+  EXPECT_EQ(harness.display.apply_calls, 2);
+  EXPECT_EQ(harness.display.current.m_modes.at("LG").m_resolution.m_width, 3840u);
+  EXPECT_FALSE(harness.display.current.m_hdr_states.at("LG").has_value());
+  const auto retained = harness.storage.load(SnapshotTier::Current);
+  ASSERT_TRUE(retained);
+  EXPECT_TRUE(codec::equal_snapshots_strict(*retained, current));
 }
 
 TEST(DisplayHelperV2RecoveryEngine, NewlyUsableCurrentSupersedesConfirmedPreviousFallback) {

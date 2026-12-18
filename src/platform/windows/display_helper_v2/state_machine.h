@@ -293,6 +293,8 @@ namespace display_helper::v2 {
     struct RestoreDisplayObservation {
       std::set<std::string> present;
       std::set<std::string> restorable;
+      bool missing_saved_display = false;
+      bool virtual_only = false;
     };
 
     /// Observe physical presence and membership in any usable saved tier.
@@ -382,6 +384,8 @@ namespace display_helper::v2 {
     bool recovery_worker_in_progress() const;
 
   private:
+    bool reconcile_recovery_display_event(std::chrono::steady_clock::time_point now);
+
     struct VirtualDisplayRepairIntent {
       std::string resolved_device_id;
       std::uint64_t connection_epoch = 0;
@@ -535,14 +539,18 @@ namespace display_helper::v2 {
     std::optional<ActiveTopology> expected_topology_;
     std::optional<Snapshot> recovery_snapshot_;
     std::optional<std::chrono::steady_clock::time_point> recovery_event_feedback_quiet_until_;
-    // One post-settlement read can reconcile a return notification delivered
-    // during recovery/feedback suppression without making feedback a retry.
+    // Reconcile deferred events after the worker and its feedback settle.
     struct DeferredRecoveryDisplayEvent {
       DisplayEventMessage message;
+      bool possible_feedback = false;
       bool sampled_during_window = false;
+      unsigned rechecks = 0;
+      std::chrono::steady_clock::time_point recheck_after {};
     };
     std::optional<DeferredRecoveryDisplayEvent> deferred_recovery_display_event_;
     std::optional<std::set<std::string>> recovery_baseline_present_devices_;
+    bool recovery_baseline_missing_saved_display_ = false;
+    bool recovery_resume_retry_used_ = false;
     std::size_t virtual_identity_discoveries_remaining_ = 0;
     std::size_t virtual_identity_repairs_remaining_ = 0;
     std::set<std::string> snapshot_blacklist_;

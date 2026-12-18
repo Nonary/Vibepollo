@@ -900,6 +900,7 @@ int run_v2_helper(int argc, char *argv[]) {
         .event = display_event->event,
         .generation = display_event->generation,
         .connection_epoch = display_event->connection_epoch,
+        .power_resume = display_event->power_resume,
       });
     }
 
