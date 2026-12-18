@@ -120,6 +120,38 @@ class SessionAudioRestore(unittest.TestCase):
         self.scenario("preexisting-virtual")
         self.scenario("stale-virtual-new-preference")
 
+    def test_stale_auto_null_uses_captured_host_or_automatic_policy(self):
+        self.scenario("stale-auto-null")
+        self.scenario("stale-auto-null-no-host")
+
+    def test_persistent_streaming_sink_restores_fallback_and_preference(self):
+        self.scenario("fallback-persistent-virtual")
+        self.scenario("fallback-persistent-headset")
+
+    def test_available_preference_and_owned_module_restore_in_one_write(self):
+        self.scenario("fallback-preferred-available")
+        self.scenario("fallback-temporary")
+
+    def test_restore_promotes_only_an_observed_host_fallback(self):
+        self.scenario("fallback-host-absent")
+        self.scenario("fallback-inventory-unavailable")
+
+    def test_new_selection_between_restoration_writes_is_preserved(self):
+        self.scenario("fallback-newer")
+
+    def test_startup_retries_server_identification_and_preference(self):
+        self.scenario("snapshot-server-failure")
+        self.scenario("snapshot-server-timeout")
+        self.scenario("snapshot-preference-failure")
+        self.scenario("snapshot-preference-timeout")
+
+    def test_retried_snapshot_preserves_automatic_and_newer_selection(self):
+        self.scenario("snapshot-preference-automatic")
+        self.scenario("snapshot-preference-newer")
+
+    def test_older_broker_can_restore_effective_default(self):
+        self.scenario("older-broker")
+
 
 if __name__ == "__main__":
     unittest.main()

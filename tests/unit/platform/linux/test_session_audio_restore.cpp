@@ -31,6 +31,7 @@ namespace platf {
     constexpr auto streaming_sink = "sink-sunshine-stereo";
     constexpr auto surround_sink = "sink-sunshine-surround51";
     constexpr auto hdmi = "alsa_output.hdmi-stereo";
+    constexpr auto preferred = "usb-speakers";
     constexpr unsigned PA_INVALID_INDEX = UINT32_MAX;
     namespace speaker {
       constexpr std::uint8_t map_stereo[2] {};
@@ -45,7 +46,15 @@ namespace platf {
       bool apply_assignment = true;
       bool change_before_ack = false;
       bool slow_snapshot = false;
+      bool older_broker = false;
+      std::string_view startup_fault;
+      bool startup_timeout = false;
+      unsigned server_reads = 0;
+      unsigned preference_reads = 0;
       bool streaming_sink_present = false;
+      bool preferred_present = false;
+      bool change_after_host_restore = false;
+      bool restore_inventory_unavailable = false;
       bool slow_inventory = false;
       unsigned inventory_failures = 0;
       unsigned inventory_reads = 0;
@@ -54,19 +63,39 @@ namespace platf {
       std::string effective = hdmi;
       std::string preference = hdmi;
       std::string existing_virtual;
+      std::vector<std::string> history;
       std::vector<std::string> default_writes;
       unsigned preference_writes = 0;
       unsigned unloaded = 0;
 
-      void rescan() {
-        if (pipewire && preference == hdmi && hdmi_present) {
-          effective = hdmi;
-        } else if (pipewire && preference == streaming_sink && streaming_sink_present) {
-          effective = streaming_sink;
-        } else if (pipewire && !existing_virtual.empty() && preference == existing_virtual) {
-          effective = existing_virtual;
+      bool available(const std::string &sink) const {
+        return (sink == hdmi && hdmi_present) || (sink == preferred && preferred_present) ||
+               (sink == streaming_sink && streaming_sink_present) ||
+               (!existing_virtual.empty() && sink == existing_virtual) ||
+               sink == "controller" || sink == "headset" || sink == "other-speaker";
+      }
+
+      // WirePlumber promotes each configured choice in its stored history,
+      // and clearing the configured preference clears the history.
+      void configure(const std::string &sink) {
+        preference = sink;
+        if (sink.empty()) {
+          history.clear();
         } else {
-          effective = "controller";
+          std::erase(history, sink);
+          history.insert(history.begin(), sink);
+        }
+      }
+
+      void rescan() {
+        effective = "controller";
+        if (pipewire) {
+          if (available(preference)) {
+            effective = preference;
+            return;
+          }
+          const auto stored = std::find_if(history.begin(), history.end(), [&](const auto &sink) { return available(sink); });
+          if (stored != history.end()) effective = *stored;
         }
       }
     } desktop;
@@ -97,6 +126,8 @@ namespace platf {
       }
       if (verb == "audio-list-sinks") {
         std::string inventory = "142\tother-speaker\tfake\n42\theadset\tfake\n";
+        if (desktop.hdmi_present) inventory += std::string {"11\t"} + hdmi + "\tfake\n";
+        if (desktop.preferred_present) inventory += std::string {"12\t"} + preferred + "\tfake\n";
         if (!desktop.existing_virtual.empty()) {
           inventory += "77\t" + desktop.existing_virtual + "\tfake\n";
         }
@@ -123,7 +154,7 @@ namespace platf {
         }
         if (!assignment || desktop.apply_assignment) {
           desktop.effective = sink;
-          if (desktop.pipewire) desktop.preference = sink;
+          if (desktop.pipewire) desktop.configure(sink);
         }
         if (assignment && desktop.change_before_ack) {
           desktop.preference = "unavailable.headset";
@@ -140,8 +171,11 @@ namespace platf {
           }
           return {0, std::move(output), {}};
         }
-        desktop.preference = command[1];
+        desktop.configure(command[1]);
         ++desktop.preference_writes;
+        if (desktop.change_after_host_restore && command[1] == hdmi) {
+          desktop.configure("other-speaker");
+        }
         desktop.rescan();
         return {0, {}, {}};
       }
@@ -187,16 +221,28 @@ namespace platf {
         if (desktop.slow_snapshot && desktop.default_writes.empty()) {
           clock::current += std::chrono::milliseconds {160};
         }
-        if (args[1] == "audio-list-sinks") {
-          // Only the numeric resolution query is bounded. The three startup
-          // module checks have already used the synchronous inventory path.
-          ++desktop.inventory_reads;
-          if (desktop.inventory_failures) {
-            --desktop.inventory_failures;
-            return {false, {}};
-          }
-          if (desktop.slow_inventory && desktop.inventory_reads == 1) {
+        if (desktop.default_writes.empty() && (args[1] == "audio-server-info" || args[1] == "audio-default-preference")) {
+          auto &reads = args[1] == "audio-server-info" ? desktop.server_reads : desktop.preference_reads;
+          ++reads;
+          if (desktop.older_broker) return {false, {}};
+          if (args[1] == desktop.startup_fault && reads == 1) {
+            if (!desktop.startup_timeout) return {false, {}};
             clock::current += std::chrono::milliseconds {450};
+          }
+        }
+        if (args[1] == "audio-list-sinks") {
+          if (desktop.default_writes.empty()) {
+            // Count numeric resolution separately from inventory at cleanup.
+            ++desktop.inventory_reads;
+            if (desktop.inventory_failures) {
+              --desktop.inventory_failures;
+              return {false, {}};
+            }
+            if (desktop.slow_inventory && desktop.inventory_reads == 1) {
+              clock::current += std::chrono::milliseconds {450};
+            }
+          } else if (desktop.restore_inventory_unavailable) {
+            return {false, {}};
           }
         }
         if (clock::now() >= deadline) {
@@ -251,34 +297,60 @@ int main(int argc, char **argv) {
   const std::string_view scenario {argv[1]};
   using namespace platf;
 
-  const bool delayed_hdmi = scenario == "delayed-hdmi" || scenario == "slow-delayed-hdmi";
+  const bool snapshot_fault = scenario.starts_with("snapshot-");
+  const bool automatic = scenario == "automatic" || scenario == "snapshot-preference-automatic";
+  const bool newer_after_snapshot = scenario == "snapshot-preference-newer";
+  const bool delayed_hdmi = scenario == "delayed-hdmi" || scenario == "slow-delayed-hdmi" ||
+    (snapshot_fault && !automatic && !newer_after_snapshot);
+  const bool stale_auto_null = scenario.starts_with("stale-auto-null");
+  const bool fallback = scenario.starts_with("fallback-");
+  const bool fallback_available = scenario == "fallback-preferred-available";
+  const bool fallback_temporary = scenario == "fallback-temporary";
+  const bool fallback_newer = scenario == "fallback-newer";
+  const bool fallback_unverified = scenario == "fallback-host-absent" || scenario == "fallback-inventory-unavailable";
   const bool numeric = scenario.starts_with("numeric");
   const bool lost_ack = scenario.starts_with("lost-ack");
   const bool deferred_ack = scenario.starts_with("lost-ack-deferred");
   const bool unapplied = scenario == "lost-ack-unapplied" || scenario == "lost-ack-deferred-unapplied";
   const bool stale_virtual = scenario.starts_with("stale-virtual");
-  const bool absent_host = scenario == "stale-virtual-no-host";
-  const bool preexisting_virtual = scenario == "preexisting-virtual";
+  const bool absent_host = scenario == "stale-virtual-no-host" || scenario == "stale-auto-null-no-host";
+  const bool preexisting_virtual = scenario == "preexisting-virtual" || scenario == "fallback-persistent-virtual";
   const bool newer_preference = scenario == "new-preference" || scenario == "retry-new-preference" ||
     scenario == "lost-ack-applied-then-new-preference" || scenario == "lost-ack-deferred-new-preference" ||
-    scenario == "stale-virtual-new-preference";
+    scenario == "stale-virtual-new-preference" || newer_after_snapshot;
   const bool expects_assignment = scenario != "assignment-failed" && !unapplied && !deferred_ack &&
     scenario != "lost-ack-new-preference" && scenario != "numeric-missing";
-  const std::string target = scenario == "numeric-missing" ? "99" : numeric ? "42" : streaming_sink;
+  std::string target = streaming_sink;
+  if (numeric) {
+    target = scenario == "numeric-missing" ? "99" : "42";
+  } else if (fallback && !fallback_temporary && !preexisting_virtual) {
+    target = "headset";
+  }
 
   desktop.pipewire = !scenario.starts_with("pulse") && !scenario.ends_with("-pulse");
   desktop.slow_snapshot = scenario == "slow-delayed-hdmi";
+  desktop.older_broker = scenario == "older-broker";
+  if (snapshot_fault) {
+    desktop.startup_fault = scenario.starts_with("snapshot-server") ? "audio-server-info" : "audio-default-preference";
+    desktop.startup_timeout = scenario.ends_with("-timeout");
+  }
   desktop.slow_inventory = scenario == "numeric-inventory-timeout";
   desktop.inventory_failures = scenario == "numeric-inventory-transient" ? 1 : 0;
   if (stale_virtual || preexisting_virtual) {
     desktop.preference = scenario == "stale-virtual-stereo" ? streaming_sink : surround_sink;
-    if (preexisting_virtual) desktop.existing_virtual = surround_sink;
+    if (scenario == "preexisting-virtual") desktop.existing_virtual = surround_sink;
     if (absent_host) desktop.effective.clear();
+  }
+  if (stale_auto_null || fallback) {
+    desktop.preference = stale_auto_null ? "auto_null" : preferred;
+    desktop.history = {desktop.preference, hdmi};
+    if (preexisting_virtual) desktop.existing_virtual = streaming_sink;
+    if (absent_host) desktop.effective = "auto_null";
   }
   if (delayed_hdmi || scenario == "empty-effective") {
     desktop.effective = delayed_hdmi ? "auto_null" : "";
     desktop.hdmi_present = false;
-  } else if (scenario == "automatic") {
+  } else if (automatic) {
     desktop.effective = "controller";
     desktop.preference.clear();
   }
@@ -334,6 +406,10 @@ int main(int argc, char **argv) {
     if (desktop.pipewire) desktop.preference = "other-speaker";
   }
 
+  desktop.preferred_present = fallback_available;
+  desktop.restore_inventory_unavailable = scenario == "fallback-inventory-unavailable";
+  if (scenario == "fallback-host-absent") desktop.hdmi_present = false;
+  desktop.change_after_host_restore = fallback_newer;
   app_active = false;
   manager.app_termination_requested();
   check(desktop.unloaded == (preexisting_virtual ? 2u : 3u),
@@ -347,14 +423,32 @@ int main(int argc, char **argv) {
   } else if (newer_preference || scenario == "lost-ack-new-preference") {
     check(desktop.preference == "unavailable.headset" && desktop.preference_writes == 0,
           "restore overwrote a newer configured preference");
-  } else if (scenario == "automatic" || absent_host) {
+  } else if (automatic || absent_host) {
     check(desktop.preference.empty(), "cleanup must leave automatic output policy active");
+  } else if (fallback_newer) {
+    check(desktop.preference == "other-speaker" && desktop.effective == "other-speaker" && desktop.preference_writes == 1,
+          "another choice after the host write must prevent overwriting it with the old preference");
+  } else if (fallback_unverified) {
+    check(desktop.preference == preferred && desktop.preference_writes == 1,
+          "cleanup must make only the original preference write when the fallback is unavailable or unverified");
+  } else if (fallback) {
+    const auto expected_writes = fallback_available || fallback_temporary ? 1u : 2u;
+    check(desktop.preference == preferred, "cleanup must retain the unavailable device's preference");
+    check(desktop.effective == (fallback_available ? preferred : hdmi),
+          "cleanup must return audio to a present preferred device or the prior host sink");
+    check(desktop.preference_writes == expected_writes, "only an unavailable preference with a persistent target needs two writes");
+    desktop.preferred_present = true;
+    desktop.rescan();
+    check(desktop.effective == preferred, "the preferred device must take over on return");
   } else if (preexisting_virtual) {
     check(desktop.preference == surround_sink && desktop.effective == surround_sink,
           "cleanup must restore a pre-existing virtual preference");
-  } else if (stale_virtual) {
+  } else if (stale_virtual || stale_auto_null) {
     check(desktop.preference == hdmi && desktop.effective == hdmi,
           "cleanup must restore HDMI instead of the temporary virtual sink");
+  } else if (desktop.older_broker) {
+    check(desktop.effective == hdmi && desktop.default_writes.size() == 2 && desktop.preference_writes == 0,
+          "older brokers must still restore the effective host output");
   } else if (scenario == "pulse" || scenario.starts_with("retry-owned") ||
              scenario.starts_with("numeric-owned") || scenario.starts_with("numeric-inventory") ||
              scenario.starts_with("lost-ack-applied") || scenario.starts_with("lost-ack-deferred-applied")) {
@@ -378,6 +472,16 @@ int main(int argc, char **argv) {
   check(assignment_result == (expects_assignment ? 0 : -1), "unexpected sink assignment result");
   if (scenario.starts_with("retry-")) {
     check(desktop.ownership_reads == 2, "expected exactly one ownership retry");
+  }
+  if (snapshot_fault) {
+    const bool server_fault = desktop.startup_fault == "audio-server-info";
+    check(desktop.server_reads == (server_fault ? 2u : 1u) && desktop.preference_reads == (server_fault ? 1u : 2u),
+          "each unavailable snapshot observation must be retried once");
+  } else if (desktop.older_broker || !desktop.pipewire) {
+    check(desktop.server_reads == (desktop.older_broker ? 2u : 1u) && desktop.preference_reads == 0,
+          "native or unsupported servers must use effective-default routing");
+  } else if (scenario == "automatic") {
+    check(desktop.preference_reads == 1, "an observed empty preference must not be retried");
   }
   if (deferred_ack) {
     const unsigned expected_reads = scenario == "lost-ack-deferred-unavailable" ? 4 : 3;

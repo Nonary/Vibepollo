@@ -209,6 +209,19 @@ namespace platf {
       return std::nullopt;
     }
 
+    bool session_inventory_contains(const std::string &inventory, const std::string &sink) {
+      std::istringstream lines {inventory};
+      for (std::string line; std::getline(lines, line);) {
+        const auto first_tab = line.find('\t');
+        const auto second_tab = first_tab == std::string::npos ? std::string::npos : line.find('\t', first_tab + 1);
+        if (first_tab != std::string::npos && second_tab != std::string::npos &&
+            line.substr(first_tab + 1, second_tab - first_tab - 1) == sink) {
+          return true;
+        }
+      }
+      return false;
+    }
+
     std::optional<std::string> resolve_session_sink(const std::string &sink) {
       std::uint32_t index {};
       const auto end = sink.data() + sink.size();
@@ -304,15 +317,15 @@ namespace platf {
           return -1;
         }
 
-        const auto server = query_session_audio({"audio-server-info"}, session_routing_deadline());
+        auto server = query_session_audio({"audio-server-info"}, session_routing_deadline());
+        if (!server.success) {
+          server = query_session_audio({"audio-server-info"}, session_routing_deadline());
+        }
         std::optional<std::string> preference;
         if (server.success && server.stdout_text.find("\nServer Name: PulseAudio (on PipeWire ") != std::string::npos) {
           // The configured output can survive a display transition even when
           // the effective default has already changed to auto_null.
-          preference = configured_session_sink();
-          if (preference == "auto_null") {
-            preference = std::string {};
-          }
+          preference = current_session_sink(true);
         }
 
         // Apply and track the same symbolic name, even if the caller supplied
@@ -342,15 +355,23 @@ namespace platf {
         }
         // PulseAudio and older brokers only expose the effective default.
         auto original = configured_before_.value_or(sink);
-        if (configured_before_ && owns_null_sink(original)) {
-          // A preference for a sink we had to recreate is stale. Restore the
-          // captured host sink, or return to automatic routing if it is unknown.
-          original = host_sink_captured_ && !owns_null_sink(sink) ? sink : std::string {};
+        const bool can_restore_host = host_sink_captured_ && !owns_null_sink(sink);
+        if (configured_before_ && (original == "auto_null" || owns_null_sink(original))) {
+          // A placeholder or a virtual sink we recreated is a stale preference.
+          original = can_restore_host ? sink : std::string {};
         }
         if (original == restore_if_current_ || (!configured_before_ && (sink.empty() || sink == "auto_null"))) {
           return 0;
         }
-        const auto current = current_session_sink(configured_before_.has_value());
+        bool restore_host_first = false;
+        if (configured_before_ && can_restore_host && !original.empty() && original != sink &&
+            sink != restore_if_current_ && !owns_null_sink(restore_if_current_)) {
+          const auto inventory = query_session_audio({"audio-list-sinks"}, session_routing_deadline());
+          restore_host_first = inventory.success && session_inventory_contains(inventory.stdout_text, sink) &&
+                               !session_inventory_contains(inventory.stdout_text, original);
+        }
+
+        auto current = current_session_sink(configured_before_.has_value());
         if (!current) {
           BOOST_LOG(warning) << "Couldn't verify session audio routing before restore";
           return -1;
@@ -359,18 +380,27 @@ namespace platf {
           return 0;
         }
 
-        if (configured_before_) {
-          // Restore the preference even if its node is absent. WirePlumber
-          // can select that output when it reappears.
-          const auto result = run_session_command({"audio-default-preference", original});
-          if (!result.success) {
-            BOOST_LOG(error) << "Couldn't restore the session's configured audio output: " << result.stderr_text;
-            return -1;
-          }
-          return 0;
+        if (!configured_before_) {
+          return write_default_sink(sink).success ? 0 : -1;
         }
 
-        return write_default_sink(sink).success ? 0 : -1;
+        if (restore_host_first) {
+          // WirePlumber remembers each configured choice. Put the active host
+          // ahead of the streaming sink that will still exist after cleanup.
+          if (write_configured_sink(sink) != 0) {
+            return -1;
+          }
+          current = current_session_sink(true);
+          if (!current) {
+            BOOST_LOG(warning) << "Couldn't verify session audio routing after restoring the host output";
+            return -1;
+          }
+          if (*current != sink) {
+            return 0;
+          }
+        }
+        // Keep the preferred device configured so it can take over on return.
+        return write_configured_sink(original);
       }
 
       void reset_default_device(const std::string &sink) override {
@@ -431,19 +461,7 @@ namespace platf {
 
       bool is_sink_available(const std::string &sink) override {
         const auto result = run_session_command({"audio-list-sinks"});
-        if (!result.success) {
-          return false;
-        }
-        std::istringstream lines {result.stdout_text};
-        for (std::string line; std::getline(lines, line);) {
-          const auto first_tab = line.find('\t');
-          const auto second_tab = first_tab == std::string::npos ? std::string::npos : line.find('\t', first_tab + 1);
-          if (first_tab != std::string::npos && second_tab != std::string::npos &&
-              line.substr(first_tab + 1, second_tab - first_tab - 1) == sink) {
-            return true;
-          }
-        }
-        return false;
+        return result.success && session_inventory_contains(result.stdout_text, sink);
       }
 
       std::optional<sink_t> sink_info() override {
@@ -485,6 +503,15 @@ namespace platf {
       std::optional<std::string> configured_before_;
       std::string restore_if_current_;
       bool host_sink_captured_ = false;
+
+      int write_configured_sink(const std::string &sink) {
+        const auto result = run_session_command({"audio-default-preference", sink});
+        if (!result.success) {
+          BOOST_LOG(error) << "Couldn't restore the session's configured audio output: " << result.stderr_text;
+          return -1;
+        }
+        return 0;
+      }
 
       session_command_result_t write_default_sink(const std::string &sink) {
         auto result = run_session_command({"audio-set-default", sink});
