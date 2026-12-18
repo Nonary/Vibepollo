@@ -66,6 +66,8 @@ namespace platf::steam::lifecycle {
     association_outcome outcome = association_outcome::untrackable;
     tracked_tree tree;
     std::string reason;
+    // An incomplete observation can establish presence, but cannot prove absence.
+    bool snapshot_complete = false;
 
     bool associated() const { return outcome == association_outcome::associated; }
   };

@@ -1066,6 +1066,7 @@ namespace proc {
       _steam_process_controller(std::move(other._steam_process_controller)),
       _steam_tracking_active(other._steam_tracking_active),
       _steam_tracking_deadline(other._steam_tracking_deadline),
+      _steam_reassociation_deadline(other._steam_reassociation_deadline),
       _steam_last_tracking_poll(other._steam_last_tracking_poll),
       _process(std::move(other._process)),
       _process_group(std::move(other._process_group)),
@@ -1116,6 +1117,7 @@ namespace proc {
       _steam_process_controller = std::move(other._steam_process_controller);
       _steam_tracking_active = other._steam_tracking_active;
       _steam_tracking_deadline = other._steam_tracking_deadline;
+      _steam_reassociation_deadline = other._steam_reassociation_deadline;
       _steam_last_tracking_poll = other._steam_last_tracking_poll;
       _process = std::move(other._process);
       _process_group = std::move(other._process_group);
@@ -1288,7 +1290,7 @@ namespace proc {
     }
 
     ~deinit_t() {
-      paused_app_monitor_.stop();
+      app_monitor_.stop();
       proc.terminate();
     }
 
@@ -1296,17 +1298,22 @@ namespace proc {
 #ifdef _WIN32
     std::unique_ptr<platf::deinit_t> playnite_integration_;
 #endif
-    paused_app_monitor_t paused_app_monitor_ {
-      [] {
+    paused_app_monitor_t app_monitor_ {
+      [next_paused_poll = std::chrono::steady_clock::now() + 3s]() mutable {
+        const auto now = std::chrono::steady_clock::now();
+        const bool include_paused = now >= next_paused_poll;
+        if (include_paused) {
+          next_paused_poll = now + 3s;
+        }
         try {
-          proc.poll_paused_app();
+          proc.poll_background_app(include_paused);
         } catch (const std::exception &e) {
-          BOOST_LOG(error) << "Paused app monitor: liveness check failed: " << e.what();
+          BOOST_LOG(error) << "App monitor: liveness check failed: " << e.what();
         } catch (...) {
-          BOOST_LOG(error) << "Paused app monitor: liveness check failed.";
+          BOOST_LOG(error) << "App monitor: liveness check failed.";
         }
       },
-      3s,
+      100ms,
     };
   };
 
@@ -2830,6 +2837,7 @@ namespace proc {
         _steam_tracker.clear();
         _steam_tracking_active = _steam_tracker.begin(provider_directory);
         _steam_tracking_deadline = std::chrono::steady_clock::now() + 15s;
+        _steam_reassociation_deadline = {};
         _steam_last_tracking_poll = {};
         if (!_steam_tracking_active) {
           BOOST_LOG(warning) << provider_name << " app " << provider_id
@@ -2891,26 +2899,38 @@ namespace proc {
   }
 
   int proc_t::running() {
-    return observe_app(false);
+    return observe_app(observation_e::caller);
   }
 
-  void proc_t::poll_paused_app() {
-    (void) observe_app(true);
+  void proc_t::poll_background_app(bool include_paused) {
+    if (current_app_id() > 0) {
+      (void) observe_app(include_paused ? observation_e::rtsp_or_paused : observation_e::rtsp);
+      return;
+    }
+
+#ifndef _WIN32
+    // Processless RTSP peers can still launch detached client commands.
+    // Collect their children without entering app liveness or cleanup.
+    if (stream::session::running_sessions.load(std::memory_order_acquire) > 0) {
+      bp::child::reap_detached();
+    }
+#endif
   }
 
-  int proc_t::observe_app(bool paused_only) {
+  int proc_t::observe_app(observation_e observation) {
     host_stream_control::activity_guard_t activity;
     if (!activity) return current_app_id();
     return observe_app_liveness(
       nvhttp::stream_lifecycle_mutex(),
       [this] { return current_app_id(); },
-      [this, paused_only] {
-        if (!paused_only) return true;
-        // Never start a login/controller-deferred app without a client. Check
-        // under the same gate as execute(), not before acquiring that gate.
-        if (current_app_id() <= 0) return false;
-        return paused_app_poll_allowed(current_app_id(), is_launch_deferred(),
-                                       stream::session::has_capture_runtime_owner());
+      [this, observation] {
+        if (observation == observation_e::caller) return true;
+        const int app_id = current_app_id();
+        if (app_id <= 0) return false;
+        // Check eligibility under the same gate as launch and session join.
+        if (stream::session::running_sessions.load(std::memory_order_acquire) > 0) return true;
+        return observation == observation_e::rtsp_or_paused &&
+               paused_app_poll_allowed(app_id, is_launch_deferred(), stream::session::has_capture_runtime_owner());
       },
       [this] { return running_locked(); }
     );
@@ -3018,16 +3038,24 @@ namespace proc {
     constexpr auto auto_detach_window = 5s;
     if (_steam_tracking_active) {
       const auto now = std::chrono::steady_clock::now();
-      const bool previously_associated = !_steam_tracker.tree().empty();
+      const bool previously_associated = _steam_tracker.has_ever_associated();
       // An install-path match can be a launcher. Keep polling through an
       // early gap so the tracker can pick up the game when it starts.
-      const bool allow_launcher_handoff = _app.auto_detach && now - _app_launch_time < auto_detach_window;
       constexpr auto tracking_poll_interval = 100ms;
       std::optional<platf::steam::lifecycle::association_result> polled;
       if (_steam_last_tracking_poll.time_since_epoch().count() == 0 || now - _steam_last_tracking_poll >= tracking_poll_interval) {
         _steam_last_tracking_poll = now;
         polled = _steam_tracker.finish();
+        const auto startup_deadline = _app_launch_time + auto_detach_window;
+        if (polled->associated()) {
+          _steam_reassociation_deadline = {};
+        } else if (previously_associated && polled->snapshot_complete && _app.auto_detach &&
+                   now < startup_deadline && _steam_reassociation_deadline == std::chrono::steady_clock::time_point {}) {
+          // Allow at least a second for a successor first observed near the deadline.
+          _steam_reassociation_deadline = std::max(startup_deadline, now + 1s);
+        }
       }
+      const bool allow_launcher_handoff = now < _steam_reassociation_deadline;
       const auto provider_name = !_app.steam_id.empty() ? "Steam" : "Lutris";
       const auto provider_id = !_app.steam_id.empty() ? _app.steam_id : _app.lutris_id;
       using platf::steam::lifecycle::launch_poll_action;
@@ -3052,12 +3080,26 @@ namespace proc {
           placebo = true;
           return _app_id;
         case launch_poll_action::game_exited:
-          // The tracked game tree has exited. Fall through to the normal
-          // cleanup path below, which ends the app like any exited process.
           BOOST_LOG(info) << provider_name << " app " << provider_id << " tracked process tree exited.";
           _steam_tracking_active = false;
           break;
       }
+    }
+
+    // An associated tree has exited once active tracking ends. Retain that
+    // result while a wait-all launch still owns a live child or group.
+    if (_steam_tracker.has_ever_associated()) {
+      if (_app.wait_all && (_process.running() ||
+                            (_process_group && platf::process_group_running((std::uintptr_t) _process_group.native_handle())))) {
+        return _app_id;
+      }
+      auto clear_exiting = util::fail_guard([this] {
+        _tracked_app_exiting.store(false, std::memory_order_release);
+      });
+      _tracked_app_exiting.store(true, std::memory_order_release);
+      stream::session::notify_tracked_game_exit();
+      terminate(false, true, false, true);
+      return 0;
     }
 
     if (placebo) {
@@ -3098,6 +3140,10 @@ namespace proc {
 
   int proc_t::current_app_id() const {
     return _app_id.load(std::memory_order_acquire);
+  }
+
+  bool proc_t::tracked_app_exiting() const {
+    return _tracked_app_exiting.load(std::memory_order_acquire);
   }
 
   void proc_t::resume() {
@@ -3426,6 +3472,7 @@ namespace proc {
     _steam_tracker.clear();
     _steam_tracking_active = false;
     _steam_tracking_deadline = {};
+    _steam_reassociation_deadline = {};
     _steam_last_tracking_poll = {};
 
     // Regardless, ensure process group is terminated (graceful then forceful with remaining timeout)

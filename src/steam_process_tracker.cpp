@@ -387,6 +387,7 @@ association_result associate(const process_snapshot &baseline,
     result.reason = "process snapshot or install directory is unavailable";
     return result;
   }
+  result.snapshot_complete = after.complete;
 
   std::map<process_id_t, process_info> fresh;
   bool reused_baseline_pid = false;
@@ -555,7 +556,7 @@ launch_poll_action decide_launch_poll(bool previously_associated,
     return launch_poll_action::game_running;
   }
   if (previously_associated) {
-    if (!polled || polled->reason.find("unavailable") != std::string::npos) {
+    if (!polled || !polled->snapshot_complete) {
       return launch_poll_action::game_running;
     }
     if (!allow_launcher_handoff) {

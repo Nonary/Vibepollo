@@ -92,7 +92,7 @@ namespace mail {
   constexpr int shutdown = 2, hdr = 3, idr = 4, invalidate_ref_frames = 5, dynamic_bitrate = 6;
 }
 constexpr int SS_ENC_VIDEO = 1, RTPA_TOTAL_SHARDS = 4;
-constexpr std::size_t MAX_AUDIO_PACKET_SIZE = 4096;
+constexpr std::size_t MAX_AUDIO_PACKET_BUFFER_SIZE = 4096;
 namespace stream {
   enum class state_e { STOPPED };
 }

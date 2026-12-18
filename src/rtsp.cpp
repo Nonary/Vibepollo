@@ -973,10 +973,10 @@ namespace rtsp_stream {
           case pending_launches_t::add_result_e::added:
             accepted = true;
             BOOST_LOG(debug) << "Queued RTSP launch session "sv << launch_session_id
-                             << " [pending launches: "sv << _launch_sessions.size() << ']';
+                             << " [pending launches: "sv << _launch_sessions.pending_count() << ']';
             break;
         }
-        pending_launches_remain = !_launch_sessions.empty();
+        pending_launches_remain = _launch_sessions.pending_count() != 0;
       }
 
       finalize_expired_launch_sessions(expired_guids, pending_launches_remain, expired_owners, expired_sessions);
@@ -1065,7 +1065,7 @@ namespace rtsp_stream {
         });
         if (removed_sessions.empty()) return;
         retired = removed_sessions.front();
-        pending_launches_remain = !_launch_sessions.empty();
+        pending_launches_remain = _launch_sessions.pending_count() != 0;
       }
       if (!pending_launches_remain) set_pending_vulkan_hdr_layer_stream(false);
       release_pending_runtime_holds(retired);
@@ -1112,9 +1112,36 @@ namespace rtsp_stream {
       }
     }
 
-    void session_clear(uint32_t launch_session_id) {
+    // The control owner can take the registry mutex without waiting for
+    // lifecycle ownership or releasing runtime holds on its thread.
+    void attach_launch_session(uint32_t launch_session_id) {
+      std::lock_guard lock {_launch_sessions_mutex};
+      for (auto &entry : _launch_sessions.entries()) {
+        if (entry.session && entry.session->id == launch_session_id && !entry.control_attached) {
+          // This cleanup may be abandoned when the I/O context stops. The
+          // shutdown clear() owns any remaining holds, so use an uncounted post.
+          asio::post(io_context, [this, launch = entry.session] {
+            session_clear(launch->id, launch);
+          });
+          entry.control_attached = true;
+          return;
+        }
+      }
+    }
+
+    void session_clear(uint32_t launch_session_id, const std::shared_ptr<launch_session_t> &attached = {}) {
       host_stream_control::activity_guard_t activity;
-      if (!activity) return;
+      if (!activity) {
+        // A terminal attempt can close admission and then abort. Retry so an
+        // attached entry that no longer expires still releases its holds.
+        if (attached && !stopping.load(std::memory_order_acquire)) {
+          auto timer = std::make_shared<boost::asio::steady_timer>(io_context, std::chrono::milliseconds(100));
+          timer->async_wait([this, launch_session_id, timer, attached](const boost::system::error_code &ec) {
+            if (!ec && !stopping.load(std::memory_order_acquire)) session_clear(launch_session_id, attached);
+          });
+        }
+        return;
+      }
       std::vector<std::shared_ptr<launch_session_t>> removed_pending_sessions;
       stream::session::cleanup_reservation_t cleanup_reservation;
       std::unique_lock<std::mutex> lifecycle_lock(nvhttp::stream_lifecycle_mutex());
@@ -1123,15 +1150,15 @@ namespace rtsp_stream {
       std::optional<std::array<std::uint8_t, 16>> virtual_display_guid_bytes;
       {
         std::lock_guard<std::mutex> lock(_launch_sessions_mutex);
-        const auto removed_sessions = _launch_sessions.remove_if([launch_session_id](const launch_session_t &session) {
-          return session.id == launch_session_id;
+        const auto removed_sessions = _launch_sessions.remove_if([&](const launch_session_t &session) {
+          return session.id == launch_session_id && (!attached || attached.get() == &session);
         });
         for (const auto &session : removed_sessions) {
           note_virtual_display_guid(session->virtual_display_guid_bytes, virtual_display_guid_bytes);
           removed_pending_sessions.push_back(session);
         }
         removed = !removed_sessions.empty();
-        pending_launches_remain = !_launch_sessions.empty();
+        pending_launches_remain = _launch_sessions.pending_count() != 0;
       }
 
       for (const auto &pending : removed_pending_sessions) {
@@ -1438,7 +1465,7 @@ namespace rtsp_stream {
         std::lock_guard<std::mutex> lock {_launch_sessions_mutex};
         const auto removed_sessions = _launch_sessions.remove_if([&client_uuid](const launch_session_t &pending) {
           return pending.client_uuid == client_uuid;
-        });
+        }, false);
         for (const auto &pending : removed_sessions) {
           result.pending_roles.push_back(pending->role);
           result.pending_generations.push_back(pending->role_generation);
@@ -1533,7 +1560,7 @@ namespace rtsp_stream {
           removed_pending_sessions.push_back(pending);
         }
         removed_pending = !removed_sessions.empty();
-        pending_launches_remain = !_launch_sessions.empty();
+        pending_launches_remain = _launch_sessions.pending_count() != 0;
       }
       for (const auto &pending : removed_pending_sessions) release_pending_runtime_holds(pending);
       {
@@ -1730,7 +1757,7 @@ namespace rtsp_stream {
           &expired_owners, &expired_sessions
         );
         for (const auto &entry : _launch_sessions.entries()) {
-          if (!entry.session) {
+          if (entry.control_attached || !entry.session) {
             continue;
           }
           if (entry.session->rtsp_cipher) {
@@ -1752,7 +1779,7 @@ namespace rtsp_stream {
           }
           result.plaintext = entry.session;
         }
-        pending_launches_remain = !_launch_sessions.empty();
+        pending_launches_remain = _launch_sessions.pending_count() != 0;
         arm_launch_timer_locked();
       }
       finalize_expired_launch_sessions(expired_guids, pending_launches_remain, expired_owners, expired_sessions);
@@ -1780,7 +1807,7 @@ namespace rtsp_stream {
         );
 
         for (auto &entry : _launch_sessions.entries()) {
-          if (entry.session != candidate || !entry.session || entry.session->rtsp_cipher) {
+          if (entry.control_attached || entry.session != candidate || !entry.session || entry.session->rtsp_cipher) {
             continue;
           }
           if (entry.accepted) {
@@ -1799,7 +1826,7 @@ namespace rtsp_stream {
                            << (remote_address.empty() ? ""sv : " for "sv) << remote_address;
         }
 
-        pending_launches_remain = !_launch_sessions.empty();
+        pending_launches_remain = _launch_sessions.pending_count() != 0;
         arm_launch_timer_locked();
       }
 
@@ -1824,11 +1851,11 @@ namespace rtsp_stream {
           &expired_owners, &expired_sessions
         );
         for (const auto &entry : _launch_sessions.entries()) {
-          if (entry.session && entry.session->rtsp_cipher) {
+          if (!entry.control_attached && entry.session && entry.session->rtsp_cipher) {
             candidates.push_back(entry.session);
           }
         }
-        pending_launches_remain = !_launch_sessions.empty();
+        pending_launches_remain = _launch_sessions.pending_count() != 0;
         arm_launch_timer_locked();
       }
       finalize_expired_launch_sessions(expired_guids, pending_launches_remain, expired_owners, expired_sessions);
@@ -1865,7 +1892,7 @@ namespace rtsp_stream {
           reserved = entry.session;
           break;
         }
-        pending_launches_remain = !_launch_sessions.empty();
+        pending_launches_remain = _launch_sessions.pending_count() != 0;
         arm_launch_timer_locked();
       }
       finalize_expired_launch_sessions(expired_guids, pending_launches_remain, expired_owners, expired_sessions);
@@ -1895,7 +1922,7 @@ namespace rtsp_stream {
           std::chrono::steady_clock::now(),
           &expired_owners, &expired_sessions
         );
-        pending_launches_remain = !_launch_sessions.empty();
+        pending_launches_remain = _launch_sessions.pending_count() != 0;
         arm_launch_timer_locked();
       }
       finalize_expired_launch_sessions(expired_guids, pending_launches_remain, expired_owners, expired_sessions);
@@ -1989,7 +2016,7 @@ namespace rtsp_stream {
   }
 
   void launch_session_clear(uint32_t launch_session_id) {
-    server.session_clear(launch_session_id);
+    server.attach_launch_session(launch_session_id);
   }
 
   bool has_pending_launch_or_startup(bool expire_pending) {

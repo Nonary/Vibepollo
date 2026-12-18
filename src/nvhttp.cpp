@@ -7156,11 +7156,12 @@ namespace nvhttp {
       return;
     }
 
-    const bool has_running_app = proc::proc.running() > 0;
+    const bool has_running_app = !proc::proc.tracked_app_exiting() &&
+                                 proc::proc.running() > 0 &&
+                                 !proc::proc.tracked_app_exiting();
     if (!has_running_app) {
-      // Natural app exit clears its owner before the client sends the final
-      // cancel request. Acknowledge the completed operation without touching
-      // another client's transports or a concurrently admitted application.
+      // Acknowledge the client's final cancel during or after natural exit.
+      // Other clients can still own transports during the app's cleanup.
       tree.put("root.cancel", 1);
       tree.put("root.<xmlattr>.status_code", 200);
       return;
