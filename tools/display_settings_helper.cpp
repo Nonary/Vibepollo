@@ -4023,7 +4023,9 @@ namespace {
     // session snapshot may be applied as a temporary fallback, but the helper
     // keeps polling until golden restore succeeds or the restore window ends.
     // Otherwise, prefers session baseline chain, then golden.
-    bool try_restore_once_if_valid(std::stop_token st, uint64_t guard_generation) {
+    bool try_restore_once_if_valid(
+      std::stop_token st, uint64_t guard_generation, bool golden_first, bool prefer_golden_if_missing
+    ) {
       const auto cancelled = [&]() {
         if (restore_cancel_generation.load(std::memory_order_acquire) != guard_generation) {
           return true;
@@ -4040,7 +4042,6 @@ namespace {
 
       restore_attempted_unconfirmed.store(true, std::memory_order_release);
 
-      const bool golden_first = always_restore_from_golden.load(std::memory_order_acquire);
       if (!golden_first) {
         reset_pending_golden_session_fallbacks();
       }
@@ -4102,7 +4103,7 @@ namespace {
 
         const bool current_snapshot_unavailable = !attempted_current;
         const bool prefer_golden_before_previous =
-          prefer_golden_if_current_missing.load(std::memory_order_acquire) && current_snapshot_unavailable;
+          prefer_golden_if_missing && current_snapshot_unavailable;
         if (prefer_golden_before_previous) {
           std::error_code ec_prev, ec_golden;
           const bool has_previous = std::filesystem::exists(session_previous_path, ec_prev) && !ec_prev;
@@ -4400,8 +4401,14 @@ namespace {
 
     uint64_t begin_connection_epoch() {
       std::lock_guard settlement_lock(disconnect_settlement_mutex);
+      std::lock_guard event_lock(restore_event_mutex);
       const auto epoch = next_connection_epoch.fetch_add(1, std::memory_order_acq_rel);
       active_connection_epoch.store(epoch, std::memory_order_release);
+      if (pending_restore_exit && !pending_restore_exit->exit_cancelled && !pending_restore_exit->passive_epoch &&
+          pending_restore_exit->generation == restore_cancel_generation.load(std::memory_order_acquire) &&
+          (pending_restore_exit->cleanup_pending || !shell_refresh.idle())) {
+        pending_restore_exit->passive_epoch = epoch;
+      }
       return epoch;
     }
 
@@ -4444,17 +4451,26 @@ namespace {
     struct RestoreAttempt {
       uint64_t ticket;
       uint64_t epoch;
+      bool golden_first;
+      bool prefer_golden_if_missing;
     };
+
+    RestoreAttempt restore_attempt_locked(uint64_t generation, uint64_t fallback_epoch) {
+      std::lock_guard status_lock(recovery_status_mutex);
+      const auto epoch = recovery_status.epoch();
+      const bool accepted = recovery_status.generation() == generation &&
+                            epoch == restore_origin_epoch.load(std::memory_order_acquire);
+      return {
+        accepted ? recovery_status.ticket() : 0,
+        accepted ? epoch : fallback_epoch,
+        always_restore_from_golden.load(std::memory_order_acquire),
+        prefer_golden_if_current_missing.load(std::memory_order_acquire),
+      };
+    }
 
     RestoreAttempt current_restore_attempt(uint64_t generation, uint64_t fallback_epoch) {
       std::lock_guard event_lock(restore_event_mutex);
-      std::lock_guard status_lock(recovery_status_mutex);
-      const auto epoch = recovery_status.epoch();
-      if (recovery_status.generation() == generation &&
-          epoch == restore_origin_epoch.load(std::memory_order_acquire)) {
-        return {recovery_status.ticket(), epoch};
-      }
-      return {0, fallback_epoch};
+      return restore_attempt_locked(generation, fallback_epoch);
     }
 
     void clear_restore_origin() {
@@ -4464,19 +4480,31 @@ namespace {
       reset_pending_golden_session_fallbacks();
     }
 
-    void defer_restore_exit(uint64_t generation, uint64_t status_epoch) {
+    bool confirm_restore_attempt(uint64_t generation, RestoreAttempt &attempt) {
       std::lock_guard lock(restore_event_mutex);
-      if (generation == restore_cancel_generation.load(std::memory_order_acquire)) {
-        // The status reply belongs to the original ticket. Exit follows a
-        // newer accepted disconnect only if it still owns this restore.
-        const auto origin = restore_origin_epoch.load(std::memory_order_acquire);
-        const auto exit_epoch = restore_disconnect_epoch == origin ? origin : status_epoch;
-        pending_restore_exit = RestoreExit {generation, exit_epoch};
-        const auto connected_epoch = current_connection_epoch();
-        if (connected_epoch != exit_epoch && connected_epoch != origin) {
-          pending_restore_exit->passive_epoch = connected_epoch;
-        }
+      if (generation != restore_cancel_generation.load(std::memory_order_acquire) ||
+          !restore_requested.load(std::memory_order_acquire)) {
+        return false;
       }
+      const auto accepted = restore_attempt_locked(generation, attempt.epoch);
+      if (accepted.golden_first != attempt.golden_first ||
+          accepted.prefer_golden_if_missing != attempt.prefer_golden_if_missing) {
+        // A REVERT with different options still needs an attempt of its own.
+        return false;
+      }
+      // The confirmed result also satisfies an equivalent REVERT accepted
+      // during the attempt. A later disconnect can own exit without a ticket.
+      if (accepted.ticket != 0) {
+        attempt = accepted;
+      }
+      const auto origin = restore_origin_epoch.load(std::memory_order_acquire);
+      const auto exit_epoch = restore_disconnect_epoch == origin ? origin : accepted.epoch;
+      pending_restore_exit = RestoreExit {generation, exit_epoch};
+      const auto connected_epoch = current_connection_epoch();
+      if (connected_epoch != exit_epoch && connected_epoch != origin) {
+        pending_restore_exit->passive_epoch = connected_epoch;
+      }
+      return true;
     }
 
     bool completed_restore_cleanup_pending_locked() const {
@@ -4493,14 +4521,16 @@ namespace {
         return true;
       }
       const bool cleaning_up = pending_restore_exit->cleanup_pending;
-      // After cleanup, only the passive connection present at confirmation
-      // can inherit this restore, and only while its refresh is pending.
+      // After cleanup, only the recorded passive connection can inherit
+      // this restore, and only while its refresh is pending.
       if (pending_restore_exit->exit_cancelled ||
           (!cleaning_up && (pending_restore_exit->passive_epoch != epoch || shell_refresh.idle()))) {
         return false;
       }
       pending_restore_exit->epoch = epoch;
-      pending_restore_exit->passive_epoch.reset();
+      if (!pending_restore_exit->passive_epoch) {
+        pending_restore_exit->passive_epoch = epoch;
+      }
       if (cleaning_up) {
         restore_origin_epoch.store(epoch, std::memory_order_release);
       }
@@ -4540,7 +4570,7 @@ namespace {
       }
       const auto epoch = current_connection_epoch();
       const bool refresh_drained = shell_refresh.idle();
-      if (exit.epoch != 0 && exit.epoch != epoch) {
+      if (exit.epoch != epoch) {
         if (exit.passive_epoch != epoch || refresh_drained) {
           pending_restore_exit.reset();
         }
@@ -4670,7 +4700,8 @@ namespace {
           initial_attempted = true;
           attempt = self->current_restore_attempt(guard_generation, attempt.epoch);
           self->begin_restore_stage_reconciliation(guard_generation);
-          initial_success = self->try_restore_once_if_valid(st, guard_generation);
+          initial_success = self->try_restore_once_if_valid(
+            st, guard_generation, attempt.golden_first, attempt.prefer_golden_if_missing);
           restore_attempt_completed = true;
           (void) self->finish_restore_stage_reconciliation(guard_generation, !initial_success);
         }
@@ -4680,16 +4711,13 @@ namespace {
         }
       }
 
-      if (initial_success) {
-        if (cancelled()) {
-          self->finish_cancelled_restore();
-          return;
-        }
+      if (initial_success && cancelled()) {
+        self->finish_cancelled_restore();
+        return;
+      }
+      if (initial_success && self->confirm_restore_attempt(guard_generation, attempt)) {
         self->reset_restore_backoff();
         self->retry_revert_on_topology.store(false, std::memory_order_release);
-        // Record completion before waking the shell worker or releasing the
-        // poller, so the disconnect path cannot replay this restore.
-        self->defer_restore_exit(guard_generation, attempt.epoch);
         self->exit_after_revert.store(false, std::memory_order_release);
         run_restore_cleanup("initial attempt");
 
@@ -4798,7 +4826,8 @@ namespace {
         self->begin_restore_stage_reconciliation(guard_generation);
         bool success = false;
         try {
-          success = self->try_restore_once_if_valid(st, guard_generation);
+          success = self->try_restore_once_if_valid(
+            st, guard_generation, attempt.golden_first, attempt.prefer_golden_if_missing);
           restore_attempt_completed = true;
         } catch (...) {
           (void) self->finish_restore_stage_reconciliation(guard_generation, true);
@@ -4810,14 +4839,9 @@ namespace {
           break;
         }
 
-        if (success) {
-          if (cancelled()) {
-            self->finish_cancelled_restore();
-            return;
-          }
+        if (success && self->confirm_restore_attempt(guard_generation, attempt)) {
           self->reset_restore_backoff();
           self->retry_revert_on_topology.store(false, std::memory_order_release);
-          self->defer_restore_exit(guard_generation, attempt.epoch);
           self->exit_after_revert.store(false, std::memory_order_release);
           run_restore_cleanup("polling attempt");
 
@@ -4835,6 +4859,10 @@ namespace {
           return;
         }
 
+        if (success) {
+          // The existing poller will service the newer REVERT's signal.
+          continue;
+        }
         self->register_restore_failure();
 
         const auto post_ms = std::chrono::duration_cast<std::chrono::milliseconds>(

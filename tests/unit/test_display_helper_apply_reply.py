@@ -277,8 +277,10 @@ def restore_program():
     if "void poll_restore_exit()" in LEGACY:
         pending_exit = section(LEGACY, "    struct RestoreExit {", "    std::mutex recovery_status_mutex")
         idle = "while (!shell_refresh.idle()) std::this_thread::yield();"
-    exit_methods = section(LEGACY, "    void defer_restore_exit(" if pending_exit else "    bool should_exit_after_restore(",
+    completion = "    bool confirm_restore_attempt(" if "bool confirm_restore_attempt(" in LEGACY else "    void defer_restore_exit("
+    exit_methods = section(LEGACY, completion if pending_exit else "    bool should_exit_after_restore(",
                            "    static void restore_poll_proc(")
+    begin_connection = section(LEGACY, "    uint64_t begin_connection_epoch(", "    uint64_t current_connection_epoch(")
     if not pending_exit:
         exit_methods += "    void poll_restore_exit() {}\n"
     poller = section(LEGACY, "    static void restore_poll_proc(", "    void on_topology_changed(")
@@ -412,7 +414,8 @@ struct ServiceState {
   display_helper::recovery_status::policy recovery_status;
   display_helper::legacy_restore_event_policy::deferred_physical_return_t deferred_physical_return;
   std::filesystem::path session_current_path {"."}, session_previous_path, golden_path;
-  uint64_t epoch = 1;
+  std::atomic<uint64_t> epoch {1}, next_connection_epoch {2};
+  std::atomic<uint64_t> &active_connection_epoch = epoch;
   bool retry = false;
   bool fail = false;
   int restore_attempts = 0;
@@ -477,11 +480,19 @@ struct ServiceState {
   }
   void begin_restore_stage_reconciliation(uint64_t) {}
   bool finish_restore_stage_reconciliation(uint64_t, bool) { return false; }
-  bool try_restore_once_if_valid(std::stop_token, uint64_t) {
+  bool try_restore_once_if_valid(std::stop_token st, uint64_t generation) {
+    return try_restore_once_if_valid(st, generation, always_restore_from_golden, prefer_golden_if_current_missing);
+  }
+  bool try_restore_once_if_valid(std::stop_token, uint64_t, bool golden_first, bool prefer_golden) {
     ++restore_attempts;
     if (fail || (retry && restore_attempts == 1)) return false;
-    if (before_restore_success) before_restore_success();
+    if (before_restore_success) {
+      auto callback = std::move(before_restore_success);
+      before_restore_success = {};
+      callback();
+    }
     apply_snapshot();
+    desktop_mode = golden_first ? 120 : (prefer_golden ? 60 : 90);
     return true;
   }
   bool wait_for_restore_event(std::stop_token, std::chrono::milliseconds) { return !fail; }
@@ -512,7 +523,7 @@ struct ServiceState {
     recovery_status.supersede();
   }
 
-''' + pending_exit + capture_attempt + exit_methods + backoff + cancel + ensure_polling + stop + clear_settlement + disarm + poller + r'''
+''' + pending_exit + begin_connection + capture_attempt + exit_methods + backoff + cancel + ensure_polling + stop + clear_settlement + disarm + poller + r'''
   void drain_refresh() {
     release_refresh.count_down();
     ''' + idle + r'''
@@ -525,7 +536,14 @@ struct RevertOptions {
   bool prefer_golden_if_current_missing = false;
   std::optional<bool> always_restore_from_golden {true};
 };
-RevertOptions parse_revert_payload(std::span<const uint8_t>) { return {}; }
+RevertOptions parse_revert_payload(std::span<const uint8_t> payload) {
+  if (payload.empty()) return {};
+  return {
+    .restore_ticket = 8,
+    .prefer_golden_if_current_missing = payload[0] != 2,
+    .always_restore_from_golden = payload[0] == 1,
+  };
+}
 ''' + disconnect + revert + r'''
 
 int main(int argc, char **argv) {
@@ -616,6 +634,60 @@ int main(int argc, char **argv) {
     return 0;
   }
 
+  if (scenario.starts_with("inflight-")) {
+    const uint8_t options = scenario.starts_with("inflight-golden") ? 1 :
+                            scenario.starts_with("inflight-fallback") ? 2 : 0;
+    const bool later_connection = scenario.starts_with("inflight-live");
+    state.before_restore_success = [&] {
+      attempt_revert_after_disconnect(state, state.running, 1);
+      assert(state.begin_connection_epoch() == 2);
+      handle_revert(state, state.running, std::span(&options, 1));
+      assert(state.recovery_status.value() == status::active && state.recovery_status.ticket() == 8);
+      if (later_connection) assert(state.begin_connection_epoch() == 3);
+    };
+    ServiceState::restore_poll_proc({}, &state);
+    refresh_started.wait();
+    const int applications = options == 0 ? 1 : 2;
+    assert(state.snapshot_applications == applications && state.replacement_pollers == 0);
+    assert(state.desktop_mode == (options == 1 ? 120 : (options == 2 ? 90 : 60)));
+    assert(!state.restore_requested && state.recovery_status.ticket() == 8);
+    assert(state.recovery_status.epoch() == 2 && state.recovery_status.value() == status::restored);
+    state.poll_restore_exit();
+    assert(state.running);
+    if (!later_connection && options == 0) {
+      state.desktop_mode = 75;
+      attempt_revert_after_disconnect(state, state.running, 2);
+      assert(state.desktop_mode == 75 && state.snapshot_applications == 1 && state.replacement_pollers == 0);
+    }
+    state.drain_refresh();
+    state.poll_restore_exit();
+    assert(state.running == later_connection);
+    return 0;
+  }
+
+  if (scenario.starts_with("late-passive-")) {
+    ServiceState::restore_poll_proc({}, &state);
+    refresh_started.wait();
+    const bool drained = scenario.starts_with("late-passive-drained");
+    const bool applied = scenario.starts_with("late-passive-applied");
+    const bool live = scenario.starts_with("late-passive-live");
+    if (drained) state.drain_refresh();
+    assert(state.begin_connection_epoch() == 2);
+    if (!scenario.starts_with("late-passive-drop")) state.poll_restore_exit();
+    assert(state.running);
+    if (applied) state.stop_restore_polling();  // APPLY invalidates restore ownership before display mutation.
+    state.desktop_mode = 75;
+    if (!live) attempt_revert_after_disconnect(state, state.running, 2);
+    if (!drained) state.drain_refresh();
+    state.poll_restore_exit();
+    const bool recovery_expected = drained || applied;
+    assert(state.replacement_pollers == (recovery_expected ? 1 : 0));
+    assert(state.snapshot_applications == (recovery_expected ? 2 : 1));
+    assert(state.desktop_mode == (recovery_expected ? 60 : 75));
+    assert(state.running == (live || recovery_expected));
+    return 0;
+  }
+
   if (scenario.starts_with("passive-")) {
     state.before_restore_success = [&] { ++state.epoch; };
     ServiceState::restore_poll_proc({}, &state);
@@ -643,7 +715,7 @@ int main(int argc, char **argv) {
     const bool drop_then_live = scenario.starts_with("epoch-drop-then-live");
     const auto reconnect = [&] {
       ++state.epoch;
-      if (scenario.starts_with("epoch-live-origin")) state.restore_origin_epoch = state.epoch;
+      if (scenario.starts_with("epoch-live-origin")) state.restore_origin_epoch = state.epoch.load();
       if (!live) attempt_revert_after_disconnect(state, state.running, state.epoch);
       if (drop_then_live) ++state.epoch;
     };
@@ -741,6 +813,9 @@ int main(int argc, char **argv) {
     return 0;
   }
 
+  if (scenario == "disconnect-new-epoch") {
+    state.before_restore_success = [&] { assert(state.begin_connection_epoch() == 2); };
+  }
   ServiceState::restore_poll_proc({}, &state);
   if (state.fail) {
     assert(state.recovery_status.value() == status::failed && state.event_pump.callback);
@@ -775,12 +850,12 @@ int main(int argc, char **argv) {
     assert(pipe_reachable_while_refreshing);
     state.stop_restore_polling();  // The first step of APPLY.
   }
-  if (scenario == "reconnect") state.epoch = 2;
+  if (scenario == "reconnect") assert(state.begin_connection_epoch() == 2);
   if (scenario.starts_with("disconnect")) {
     state.desktop_mode = 75;
     const bool superseded = scenario == "disconnect-new-generation" || scenario == "disconnect-new-epoch";
     if (scenario == "disconnect-new-generation") ++state.restore_cancel_generation;
-    if (scenario == "disconnect-new-epoch") ++state.epoch;
+    if (scenario == "disconnect-new-epoch") assert(state.begin_connection_epoch() == 3);
     attempt_revert_after_disconnect(state, state.running, state.epoch);
     assert(state.replacement_pollers == (superseded ? 1 : 0));
     assert(state.snapshot_applications == (superseded ? 2 : 1));
@@ -918,6 +993,19 @@ class ApplyReplyTests(unittest.TestCase):
             for path in ("initial", "retry"):
                 with self.subTest(timing=timing, path=path):
                     self.run_case("restore", f"passive-{timing}-{path}")
+
+
+    def test_revert_accepted_during_the_display_operation(self):
+        for options in ("equivalent", "live", "golden", "fallback"):
+            for path in ("initial", "retry"):
+                with self.subTest(options=options, path=path):
+                    self.run_case("restore", f"inflight-{options}-{path}")
+
+    def test_first_passive_reconnect_during_terminal_refresh(self):
+        for outcome in ("drop", "polled", "live", "drained", "applied"):
+            for path in ("initial", "retry"):
+                with self.subTest(outcome=outcome, path=path):
+                    self.run_case("restore", f"late-passive-{outcome}-{path}")
 
 
 if __name__ == "__main__":

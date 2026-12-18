@@ -87,6 +87,9 @@ field = re.search(r"std::atomic<bool> preserve_active_physical_primary\s*\{[^}]*
 flag_declaration = field.group() if field else "std::atomic<bool> preserve_active_physical_primary {false};"
 manifest["boot_assignment"] = boot_assignment
 manifest["flag_declaration"] = flag_declaration
+restore_arguments = "{}, 7"
+if "bool golden_first, bool prefer_golden_if_missing" in service_methods:
+    restore_arguments += ", state.always_restore_from_golden, state.prefer_golden_if_current_missing"
 
 program = r'''
 #include <algorithm>
@@ -264,7 +267,7 @@ struct Fixture {
     state.controller.files[path] = {s, 2, true, {{"B", 90}}};
     std::ofstream(path) << marker;
   }
-  bool run() { return state.try_restore_once_if_valid({}, 7); }
+  bool run() { return state.try_restore_once_if_valid(''' + restore_arguments + r'''); }
 };
 void preserves_boot_history(const fs::path &root, bool previous) {
   Fixture f(root, previous ? "previous" : "current");

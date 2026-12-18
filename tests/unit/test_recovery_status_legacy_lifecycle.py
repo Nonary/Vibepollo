@@ -62,12 +62,14 @@ lifecycle = legacy[lifecycle_start:lifecycle_end]
 success_sequences = []
 for attempt in ("initial attempt", "polling attempt"):
     cleanup = legacy.index(f'run_restore_cleanup("{attempt}");')
-    begin = legacy.rindex("self->defer_restore_exit(", 0, cleanup)
+    begin = legacy.rindex("self->confirm_restore_attempt(", 0, cleanup)
     publish = legacy.index("self->publish_restored_status(", cleanup)
     end = legacy.index("return;", publish) + len("return;")
-    success_sequences.append(legacy[begin:end])
+    after_confirmation = legacy.index("\n", begin)
+    success_sequences.append(legacy[after_confirmation:end])
 exit_fields = block_after(legacy, "struct RestoreExit") + ";"
-defer_exit = function(legacy, "void defer_restore_exit(uint64_t generation, uint64_t status_epoch)")
+capture_attempt = legacy[legacy.index("    struct RestoreAttempt {"):legacy.index("    void clear_restore_origin(")]
+confirm_attempt = function(legacy, "bool confirm_restore_attempt(uint64_t generation, RestoreAttempt &attempt)")
 cancel_restore = function(legacy, "void finish_cancelled_restore()")
 poll_exit = function(legacy, "void poll_restore_exit()")
 publish_restored = function(legacy, "void publish_restored_status(uint64_t ticket, uint64_t generation, uint64_t epoch)")
@@ -258,7 +260,11 @@ struct SuccessfulRestoreState {
   std::mutex restore_event_mutex;
   std::condition_variable restore_event_cv;
   std::atomic<std::uint64_t> restore_cancel_generation {9}, restore_origin_epoch {3};
-  std::atomic<bool> exit_after_revert {true};
+  std::atomic<bool> exit_after_revert {true}, always_restore_from_golden {false},
+                    prefer_golden_if_current_missing {true}, retry_revert_on_topology {true};
+  std::mutex recovery_status_mutex;
+  display_helper::recovery_status::policy recovery_status;
+  void reset_restore_backoff() {}
   std::uint64_t epoch = 3;
   unsigned notices = 0;
   std::uint64_t current_connection_epoch() const { return epoch; }
@@ -266,7 +272,7 @@ struct SuccessfulRestoreState {
   std::optional<RestoreExit> pending_restore_exit;
   std::optional<uint64_t> restore_disconnect_epoch;
   unsigned restore_publications_pending = 0;
-''' + defer_exit + poll_exit + cancel_restore + publish_restored + r'''
+''' + capture_attempt + confirm_attempt + poll_exit + cancel_restore + publish_restored + r'''
   void clear_restore_origin() {}
   void publish_recovery_status(display_helper::recovery_status::status value,
                                std::uint64_t ticket, std::uint64_t generation, std::uint64_t epoch) {
@@ -282,18 +288,22 @@ struct SuccessfulRestoreState {
 };
 void initial_restore_success(SuccessfulRestoreState *self) {
   using RestoreWindow = SuccessfulRestoreState::RestoreWindow;
-  const struct { std::uint64_t ticket, epoch; } attempt {7, 3};
+  SuccessfulRestoreState::RestoreAttempt attempt {7, 3, false, true};
   const std::uint64_t guard_generation = 9;
   auto run_restore_cleanup = [](const char *) {};
   auto cancelled = [] { return false; };
+  self->recovery_status.begin(attempt.ticket, guard_generation, attempt.epoch);
+  assert(self->confirm_restore_attempt(guard_generation, attempt));
 ''' + success_sequences[0] + r'''
 }
 void retry_restore_success(SuccessfulRestoreState *self) {
   using RestoreWindow = SuccessfulRestoreState::RestoreWindow;
-  const struct { std::uint64_t ticket, epoch; } attempt {7, 3};
+  SuccessfulRestoreState::RestoreAttempt attempt {7, 3, false, true};
   const std::uint64_t guard_generation = 9;
   auto run_restore_cleanup = [](const char *) {};
   auto cancelled = [] { return false; };
+  self->recovery_status.begin(attempt.ticket, guard_generation, attempt.epoch);
+  assert(self->confirm_restore_attempt(guard_generation, attempt));
 ''' + success_sequences[1] + r'''
 }
 
