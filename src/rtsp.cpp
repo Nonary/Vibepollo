@@ -963,11 +963,16 @@ namespace rtsp_stream {
                  pending->role == remote_session::role_e::game && pending->role == launch_session->role &&
                  pending->appid > 0 && pending->appid == launch_session->appid &&
                  !pending->client_uuid.empty() && pending->client_uuid == launch_session->client_uuid &&
-                 pending->perm == launch_session->perm && pending->input_only == launch_session->input_only &&
+                 pending->input_only == launch_session->input_only &&
                  pending->gcm_key == launch_session->gcm_key;
         });
         if (duplicate_id) {
           BOOST_LOG(error) << "RTSP pending-launch ID collision for " << launch_session_id;
+        } else if (retry != _launch_sessions.end() && retry->session->perm != launch_session->perm) {
+          BOOST_LOG(warning) << "RTSP retry changed permissions for pending launch " << retry->session->id;
+        } else if (retry != _launch_sessions.end() && retry->session->lossless_scaling_fps_prepared &&
+                   retry->session->fps != launch_session->fps) {
+          BOOST_LOG(warning) << "RTSP retry changed FPS for a prepared Lossless Scaling launch " << retry->session->id;
         } else if (retry != _launch_sessions.end() && retry->expires_at <= now && !retry->startup_started) {
           // Replace the expired identity so the old worker and its sockets
           // cannot reserve the successor. Keep the display prepared for it.
@@ -979,6 +984,11 @@ namespace rtsp_stream {
           launch_session->normal_vdd_identity_token = pending.normal_vdd_identity_token;
           launch_session->normal_vdd_owner_uuid = pending.normal_vdd_owner_uuid;
           launch_session->secondary_game_client = pending.secondary_game_client;
+          if (pending.lossless_scaling_fps_prepared) {
+            launch_session->lossless_scaling_target_fps = pending.lossless_scaling_target_fps;
+            launch_session->lossless_scaling_rtss_limit = pending.lossless_scaling_rtss_limit;
+            launch_session->lossless_scaling_fps_prepared = true;
+          }
           if (pending.display_power_guard) launch_session->display_power_guard.swap(pending.display_power_guard);
           if (pending.exact_target_hold) launch_session->exact_target_hold.swap(pending.exact_target_hold);
           {
@@ -1011,6 +1021,7 @@ namespace rtsp_stream {
             // Unbound sockets use only the cipher. Refresh these fields before
             // reservation while keeping the prepared display and runtime holds.
             if (!retry->accepted) {
+              pending.device_name = std::move(launch_session->device_name);
               pending.fps = launch_session->fps;
               pending.client_display_mode_override = launch_session->client_display_mode_override;
               pending.client_display_refresh_millihz = launch_session->client_display_refresh_millihz;
@@ -2997,12 +3008,12 @@ namespace rtsp_stream {
         }, intake_ticket
       );
     } catch (const std::exception &e) {
-      server->release_launch_startup_claim(launch_session_id, launch_session_unique_id);
+      server->release_launch_startup_claim(launch_session_id, launch_session_unique_id, response_session->role == remote_session::role_e::game);
       BOOST_LOG(error) << "Failed to queue RTSP ANNOUNCE startup task: "sv << e.what();
       respond(response_socket->sock, *response_session, &option, 500, "Internal Server Error", req->sequenceNumber, {});
       return false;
     } catch (...) {
-      server->release_launch_startup_claim(launch_session_id, launch_session_unique_id);
+      server->release_launch_startup_claim(launch_session_id, launch_session_unique_id, response_session->role == remote_session::role_e::game);
       BOOST_LOG(error) << "Failed to queue RTSP ANNOUNCE startup task with an unknown exception"sv;
       respond(response_socket->sock, *response_session, &option, 500, "Internal Server Error", req->sequenceNumber, {});
       return false;

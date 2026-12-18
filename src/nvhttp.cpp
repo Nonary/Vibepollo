@@ -5439,7 +5439,7 @@ launch_session->exact_target_hold.reset();
       }
 
       request_input_only = is_input_only;
-      host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
+      const bool requested_host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
 
       bool no_active_sessions =
         !has_stream_session_activity() && proc::proc.current_app_id() <= 0;
@@ -5568,7 +5568,7 @@ launch_session->exact_target_hold.reset();
       request_audio_hold.before(disarm_startup_restore);
 #endif
       const bool allow_display_changes = true;
-      auto launch_session = make_launch_session_from_snapshot(host_audio, is_input_only, args, verified_client, &request_client_identity, request, true, dispatch::include_request_identity_log_fields(trace_id));
+      auto launch_session = make_launch_session_from_snapshot(requested_host_audio, is_input_only, args, verified_client, &request_client_identity, request, true, dispatch::include_request_identity_log_fields(trace_id));
   #ifndef _WIN32
     if (launch_session->requested_resolution_only) {
       tree.put("root.<xmlattr>.status_code", 503);
@@ -5939,6 +5939,7 @@ launch_session->exact_target_hold.reset();
         tree.put("root.gamesession", 0);
         return;
       }
+      host_audio = requested_host_audio;
 #if defined(_WIN32) || defined(__linux__)
       virtual_display_teardown_guard.disable();
 #endif

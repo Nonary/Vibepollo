@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
@@ -19,6 +20,8 @@
 #include <stdexcept>
 #include <string_view>
 #include <vector>
+
+#include <boost/algorithm/string/predicate.hpp>
 
 using namespace std::chrono_literals;
 using namespace std::string_view_literals;
@@ -46,13 +49,16 @@ namespace asio {
 
 struct launch_session_t {
   std::uint32_t id {};
-  std::string unique_id, client_uuid, rtsp_source_address;
+  std::string unique_id, client_uuid, rtsp_source_address, device_name;
   remote_session::role_e role {remote_session::role_e::game};
   std::uint64_t role_generation {};
   int appid {42};
   int perm {};
   bool input_only {}, monitor_stream_published {};
   int fps {60000};
+  std::optional<double> lossless_scaling_target_fps;
+  std::optional<int> lossless_scaling_rtss_limit;
+  bool lossless_scaling_fps_prepared {};
   bool gcpersist {};
   input::guide_button_config_t guide_button;
   std::string surround_params;
@@ -247,7 +253,6 @@ void test_independent() {
   check_separate([](auto &session) { session.client_uuid = "peer"; }, "different clients have separate routes");
   check_separate([](auto &session) { ++session.appid; }, "different games have separate routes");
   check_separate([](auto &session) { ++session.gcm_key.front(); }, "different keys have separate routes");
-  check_separate([](auto &session) { ++session.perm; }, "different permissions have separate routes");
   check_separate([](auto &session) { session.role = remote_session::role_e::monitor; }, "remote roles have separate routes");
 
   registry_t registry;
@@ -256,6 +261,124 @@ void test_independent() {
   first->rtsp_cipher.reset();
   second->rtsp_cipher.reset();
   expect(registry.session_raise(first) && !registry.session_raise(second), "plaintext still conflicts on source address");
+}
+
+void test_permission_increase() {
+  registry_t registry;
+  auto original = launch(9);
+  expect(registry.session_raise(original), "admit the original permission snapshot");
+  registry.launch_time += 9s;
+  auto retry = launch(10);
+  retry->perm = 1;
+  expect(!registry.session_raise(retry), "same-key retry with increased permissions must conflict");
+  expect(registry.launch_route_candidates("local").encrypted == std::vector {original} && original->perm == 0,
+         "the original route retains its original authority");
+  registry.launch_time += 2s;
+  expect(registry.session_raise(retry) && registry.launch_route_candidates("local").encrypted == std::vector {retry},
+         "a new request can use the increased permissions once the old route expires");
+}
+
+bool fail_submission(registry_t *server, const std::shared_ptr<launch_session_t> &response_session,
+                     std::shared_ptr<launch_session_t> retry, bool unknown, int &status) {
+  host_stream_control::startup_dispatch_t dispatcher;
+  const auto launch_session_id = response_session->id;
+  const auto &launch_session_unique_id = response_session->unique_id;
+  struct { int sock {}; } socket;
+  auto *response_socket = &socket;
+  struct { int sequenceNumber {1}; } request;
+  auto *req = &request;
+  int option {};
+  auto respond = [&](int, const launch_session_t &, int *, int code, const char *, int, std::string_view) {
+    expect(dispatcher.total_count() == 0, "dispatcher must retire the failed submission");
+    status = code;
+  };
+  try {
+    dispatcher.submit([&](auto) {
+      server->launch_time += 1s;
+      if (retry) expect(server->session_raise(retry), "accept retry while submission owns the startup claim");
+      if (unknown) throw 1;
+      throw std::runtime_error("failed submission");
+    }, [](bool) { expect(false, "the worker must never run"); }, [] {});
+@ANNOUNCE_CATCHES@
+  return true;
+}
+
+void test_queue_failure(bool with_retry) {
+  for (const bool unknown : {false, true}) {
+    registry_t registry;
+    auto original = launch(9);
+    original->client_do_cmds = {"do"};
+    original->client_undo_cmds = {"undo"};
+    expect(registry.session_raise(original), "admit original route");
+    registry.launch_time += 8s;
+    expect(registry.reserve_encrypted_launch_session(original) == original &&
+           registry.claim_launch_startup(original->id, original->unique_id), "claim the original ANNOUNCE");
+    int status {};
+    auto retry = with_retry ? launch(10) : nullptr;
+    expect(!fail_submission(&registry, original, retry, unknown, status) && status == 500,
+           "failed submission responds with 500");
+    registry.launch_time += 2s;
+    if (with_retry) {
+      expect(registry.launch_route_candidates("local").encrypted == std::vector {original} &&
+             registry.claim_launch_startup(original->id, original->unique_id), "retry remains claimable after original expiry");
+      expect(original->client_do_cmds.empty() && original->client_undo_cmds.empty(),
+             "recovered retry uses the filtered commands");
+    } else {
+      expect(registry.launch_route_candidates("local").encrypted.empty(), "failed submission alone cannot renew the route");
+    }
+  }
+}
+
+void prepare_lossless(const std::shared_ptr<launch_session_t> &launch_session) {
+  const struct {
+    bool lossless_scaling_framegen = true;
+    std::string frame_generation_provider {"lossless-scaling"};
+  } _app;
+@LOSSLESS_PREP@
+}
+
+void test_lossless_rate(std::string_view scenario) {
+  registry_t registry;
+  auto original = launch(9);
+  auto retry = launch(10);
+  const bool explicit_limit = scenario == "lossless-explicit";
+  const bool incompatible = scenario == "lossless-retarget";
+  if (explicit_limit) {
+    original->lossless_scaling_target_fps = 96;
+    original->lossless_scaling_rtss_limit = 48;
+  }
+  if (scenario != "lossless-unchanged") retry->fps = 120000;
+  prepare_lossless(original);
+  expect(registry.session_raise(original), "admit the prepared Lossless Scaling game");
+  registry.launch_time += 9s;
+  expect(registry.session_raise(retry) == !incompatible, "only a compatible cadence can reuse the prepared provider");
+  if (!incompatible) registry.launch_time += 2s;
+  const auto reserved = registry.reserve_encrypted_launch_session(original);
+  expect(reserved && reserved->fps == (incompatible ? 60000 : retry->fps) &&
+         reserved->lossless_scaling_target_fps == (explicit_limit ? 96 : 60) &&
+         reserved->lossless_scaling_rtss_limit == (explicit_limit ? 48 : 30),
+         "reservation keeps the prepared Lossless Scaling target and RTSS limit");
+}
+
+void test_device_name(bool renamed) {
+  registry_t registry;
+  auto original = launch(9);
+  original->device_name = "Original";
+  auto retry = launch(10);
+  const std::string expected_name = renamed ? "Renamed" : "Original";
+  retry->device_name = expected_name;
+  expect(registry.session_raise(original), "admit original device");
+  registry.launch_time += 9s;
+  expect(registry.session_raise(retry), "admit the unreserved retry");
+  registry.launch_time += 2s;
+  auto reserved = registry.reserve_encrypted_launch_session(original);
+  expect(reserved && reserved->device_name == expected_name && reserved->client_uuid == retry->client_uuid,
+         "reservation reports the latest name for the same paired identity");
+  expect(registry.claim_launch_startup(reserved->id, reserved->unique_id), "claim the reserved device");
+  auto after_claim = launch(11);
+  after_claim->device_name = "After claim";
+  expect(registry.session_raise(after_claim) && reserved->device_name == expected_name,
+         "a claimed route keeps its device name");
 }
 
 void test_retry_after_startup_failure() {
@@ -678,6 +801,7 @@ namespace launch_rollback {
     } proc;
   }
   registry_t registry;
+  bool host_audio = false;
   namespace rtsp_stream {
     bool launch_session_raise(std::shared_ptr<launch_session_t> launch_session, [[maybe_unused]] bool new_game_execution = false) {
 @RAISE_FORWARD@
@@ -700,12 +824,11 @@ namespace launch_rollback {
     const auto *verified_client = &client;
     constexpr unsigned trace_id = 1;
     const cached_tile::args_t args {{"localAudioPlayMode", play_on_host ? "1" : "0"}};
-    bool host_audio = false;
     using cached_tile::get_arg;
 @HOST_AUDIO@
 @APP_SELECTION@
     launch_session->appid = appid;
-    launch_session->host_audio = host_audio;
+    launch_session->host_audio = @PLAYBACK_ARG@;
 @APP_START@
 @APP_ADMISSION@
   }
@@ -757,11 +880,34 @@ namespace launch_rollback {
     auto retry = launch(10);
     response_t tree;
     run_launch(tree, "142", 42, retry, play_on_host);
-    expect(tree.status == 200 && proc::proc.starts == 0, "alias retries the existing game");
+    expect(tree.status == 200 && proc::proc.starts == 0 && host_audio == play_on_host,
+           "successful alias retry publishes its playback mode");
     auto reserved = registry.reserve_encrypted_launch_session(original);
     const audio::policy::sink_catalog_t sinks {.host = "physical", .stereo = "virtual"};
     expect(reserved && audio::policy::select_stream_sink(sinks, {}, {}, 2, reserved->host_audio) ==
                         (play_on_host ? "physical" : "virtual"), "retry must use the effective host playback mode");
+  }
+
+  void test_host_audio_conflict() {
+    auto original = launch(9);
+    expect(registry.session_raise(original) && registry.reserve_encrypted_launch_session(original) == original,
+           "reserve the original session with host playback off");
+    registry.launch_time += 8s;
+    response_t rejected;
+    run_launch(rejected, "142", 42, launch(10), true);
+    expect(rejected.status == 409 && !host_audio, "rejected alias must leave shared playback off");
+
+    registry.launch_time += 1s;
+    const bool no_active_sessions = registry.launch_route_candidates("local").encrypted.empty();
+    const cached_tile::args_t args {{"localAudioPlayMode", "0"}};
+    using cached_tile::get_arg;
+@RESUME_AUDIO@
+    auto follow_up = launch(11);
+    follow_up->host_audio = host_audio;
+    expect(registry.session_raise(follow_up), "shared resume can still retry with the original playback mode");
+    registry.launch_time += 9500ms;
+    expect(registry.launch_route_candidates("local").encrypted == std::vector {original} && !original->host_audio,
+           "follow-up keeps the original playback route alive");
   }
 
   void test_conflict(bool existing_game) {
@@ -787,6 +933,10 @@ int main(int argc, char **argv) {
   if (test == "retry") test_retry();
   else if (test == "reserved") test_reserved();
   else if (test == "independent") test_independent();
+  else if (test == "permission-increase") test_permission_increase();
+  else if (test == "queue-failure" || test == "queue-failure-alone") test_queue_failure(test == "queue-failure");
+  else if (test.starts_with("lossless-")) test_lossless_rate(test);
+  else if (test == "rename" || test == "same-name") test_device_name(test == "rename");
   else if (test == "failed-start") test_retry_after_startup_failure();
   else if (test == "cached-tile") cached_tile::test_idle_then_running();
   else if (test == "retry-before-failure") test_retry_during_startup(true, stream::session::START_PACING_REJECTED);
@@ -802,6 +952,7 @@ int main(int argc, char **argv) {
   else if (test == "via-resume") cached_tile::test_resume_tile();
   else if (test == "plain-relaunch" || test == "synthetic-relaunch") launch_rollback::test_relaunch_and_join(test == "plain-relaunch");
   else if (test == "host-audio" || test == "same-host-audio") launch_rollback::test_host_audio(test == "host-audio");
+  else if (test == "host-audio-conflict") launch_rollback::test_host_audio_conflict();
   else if (test == "alias-conflict") launch_rollback::test_conflict(true);
   else if (test == "new-game-conflict") launch_rollback::test_conflict(false);
   else if (test == "commands" || test == "video" || test == "key-id" ||

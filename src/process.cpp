@@ -1461,11 +1461,14 @@ namespace proc {
     if (!launch_session->dd_config_option_override && _app.dd_config_option_override) {
       launch_session->dd_config_option_override = _app.dd_config_option_override;
     }
+    const bool using_lossless_provider = _app.lossless_scaling_framegen &&
+                                         boost::iequals(_app.frame_generation_provider, "lossless-scaling");
     std::optional<double> effective_lossless_target = launch_session->lossless_scaling_target_fps;
-    if (
-      (!effective_lossless_target || *effective_lossless_target <= 0) &&
-      launch_session->fps > 0
-    ) {
+    const bool automatic_lossless_target =
+      (!effective_lossless_target || *effective_lossless_target <= 0) && launch_session->fps > 0;
+    // A retry cannot retarget the provider prepared for this application execution.
+    launch_session->lossless_scaling_fps_prepared = using_lossless_provider && automatic_lossless_target;
+    if (automatic_lossless_target) {
       effective_lossless_target = (double) launch_session->fps / 1000.0;
     }
     launch_session->lossless_scaling_target_fps = effective_lossless_target;
@@ -2234,8 +2237,6 @@ namespace proc {
     _env["SUNSHINE_FRAME_GENERATION_PROVIDER"] =
       _app.frame_generation_enabled ? _app.frame_generation_provider : "";
 
-    const bool using_lossless_provider = _app.lossless_scaling_framegen &&
-                                         boost::iequals(_app.frame_generation_provider, "lossless-scaling");
     if (lossless_scaling_enabled) {
       _env[ENV_LOSSLESS_ENABLED] = "1";
       _env["SUNSHINE_LOSSLESS_SCALING_FRAMEGEN"] = _app.lossless_scaling_framegen ? "1" : "";

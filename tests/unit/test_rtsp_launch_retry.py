@@ -75,7 +75,17 @@ class RtspLaunchRetry(unittest.TestCase):
         app_end = nvhttp.index('      tree.put("root.<xmlattr>.status_code", 200);', app_start)
         admission = nvhttp.index("      if (!paired_client_uuid_enabled(", app_end)
         admission_end = nvhttp.index("#if", admission)
-        host_audio = nvhttp.index('      host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));', selection)
+        playback = nvhttp.index('= util::from_view(get_arg(args, "localAudioPlayMode"));', selection)
+        playback_line = nvhttp[nvhttp.rindex("\n", 0, playback) + 1:nvhttp.index("\n", playback)]
+        make_launch = "auto launch_session = make_launch_session_from_snapshot("
+        playback_arg = nvhttp.index(make_launch, playback) + len(make_launch)
+        resume_audio = extract(nvhttp[resume:], 'if (no_active_sessions && args.find("localAudioPlayMode"s)')
+        submit = source.index("}, intake_ticket", end)
+        catches = source.index("    } catch (const std::exception &e)", submit)
+        catches_end = source.index("\n\n    return true;", catches)
+        process = (root / "src/process.cpp").read_text()
+        lossless_end = process.index("    _app_prep_begin =", process.index("    std::optional<double> effective_lossless_target"))
+        lossless_start = process.rindex("    }\n", 0, process.index("    std::optional<double> effective_lossless_target")) + len("    }\n")
         cpp.write_text(template.replace("@ENTRIES@", entries).replace("@METHODS@", methods)
                        .replace("@STARTUP_RESULT@", source[start:end]).replace("@CACHED_TARGET@", cached_target)
                        .replace("@RESUME_HANDOFF@", handoff).replace("@RESUME_ARGS@", args)
@@ -85,7 +95,11 @@ class RtspLaunchRetry(unittest.TestCase):
                        .replace("@APP_ADMISSION@", nvhttp[admission:admission_end].rstrip())
                        .replace("@WORKER_ADMISSION@", source[worker:worker_end].rstrip())
                        .replace("@RAISE_FORWARD@", forward)
-                       .replace("@HOST_AUDIO@", nvhttp[host_audio:nvhttp.index("\n", host_audio)]))
+                       .replace("@HOST_AUDIO@", playback_line)
+                       .replace("@PLAYBACK_ARG@", nvhttp[playback_arg:nvhttp.index(",", playback_arg)])
+                       .replace("@RESUME_AUDIO@", resume_audio)
+                       .replace("@ANNOUNCE_CATCHES@", source[catches:catches_end])
+                       .replace("@LOSSLESS_PREP@", process[lossless_start:lossless_end].rstrip()))
         subprocess.run([
             os.environ.get("CXX", "c++"), "-std=c++23", "-pthread", "-I", str(root),
             str(cpp), str(root / "src/audio_policy.cpp"), "-o", str(cls.binary),
@@ -195,3 +209,30 @@ class RtspLaunchRetry(unittest.TestCase):
 
     def test_synthetic_relaunch(self):
         subprocess.run([str(self.binary), "synthetic-relaunch"], check=True, timeout=10)
+
+    def test_queue_failure_recovers_filtered_retry(self):
+        subprocess.run([str(self.binary), "queue-failure"], check=True, timeout=10)
+
+    def test_queue_failure_alone_does_not_renew(self):
+        subprocess.run([str(self.binary), "queue-failure-alone"], check=True, timeout=10)
+
+    def test_lossless_automatic_target_rejects_changed_rate(self):
+        subprocess.run([str(self.binary), "lossless-retarget"], check=True, timeout=10)
+
+    def test_lossless_automatic_target_keeps_unchanged_rate(self):
+        subprocess.run([str(self.binary), "lossless-unchanged"], check=True, timeout=10)
+
+    def test_lossless_explicit_limit_keeps_configured_value(self):
+        subprocess.run([str(self.binary), "lossless-explicit"], check=True, timeout=10)
+
+    def test_audio_conflict_preserves_shared_playback(self):
+        subprocess.run([str(self.binary), "host-audio-conflict"], check=True, timeout=10)
+
+    def test_permission_increase_cannot_add_same_key_route(self):
+        subprocess.run([str(self.binary), "permission-increase"], check=True, timeout=10)
+
+    def test_renamed_device_retries_with_new_name(self):
+        subprocess.run([str(self.binary), "rename"], check=True, timeout=10)
+
+    def test_unchanged_device_name(self):
+        subprocess.run([str(self.binary), "same-name"], check=True, timeout=10)

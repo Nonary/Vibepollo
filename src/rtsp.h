@@ -183,6 +183,7 @@ namespace rtsp_stream {
     std::string frame_generation_provider;
     std::optional<double> lossless_scaling_target_fps;
     std::optional<int> lossless_scaling_rtss_limit;
+    bool lossless_scaling_fps_prepared = false;
 
     std::optional<crypto::cipher::gcm_t> rtsp_cipher;
     std::string rtsp_url_scheme;
