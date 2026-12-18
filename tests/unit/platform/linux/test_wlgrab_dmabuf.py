@@ -27,7 +27,9 @@ PROGRAM = r"""
 #include <iostream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -44,13 +46,8 @@ constexpr std::uint64_t tiled = 0x120000000000002a;
 constexpr std::uint64_t tiled_alt = tiled + 1;
 bool alt_advertised = false, alt_import_fails = false, alt_allocation_fails = false;
 int alt_attempts = 0;
-struct retry_state_t {
-  explicit retry_state_t(std::uint64_t consumer = 0): consumer_to_confirm {consumer} {}
-  std::uint64_t consumer_to_confirm;
-  std::atomic_uint64_t failed_consumer {0};
-  std::atomic_uint64_t successful_imports {0};
-};
-namespace egl { using wayland_layout_retry_t = retry_state_t; }
+namespace egl { @RETRY_STATE@; }
+using retry_state_t = egl::wayland_layout_retry_t;
 constexpr dev_t capture_node = 128;
 std::optional<std::uint64_t> importable_modifier = DRM_FORMAT_MOD_LINEAR;
 bool imports_both = false;
@@ -301,31 +298,17 @@ struct dmabuf_t {
   };
   std::map<std::uint32_t, layout_retries_t> layout_retries;
   std::map<std::uint32_t, std::map<std::uint64_t, std::shared_ptr<retry_state_t>>> consumer_layout_failures;
-  struct consumer_layout_t {
-    std::shared_ptr<retry_state_t> signal;
-    bool used_default = false, retried_default = false;
-  };
-  std::map<std::uint32_t, std::map<std::uint64_t, consumer_layout_t>> consumer_layouts;
-  struct consumer_format_t {
-    struct layout_t {
-      std::shared_ptr<retry_state_t> signal;
-      bool used_default = false, failure_seen = false;
-    };
-    std::map<std::uint64_t, layout_t> layouts;
-    std::shared_ptr<retry_state_t> replacement, fallback;
-    std::uint64_t replacement_imports = 0;
-    bool recovering = false;
-    void update_recovery();
-    void note_ready(const std::shared_ptr<retry_state_t> &signal);
-  };
+  @CONSUMER_LAYOUT@;
+  @CONSUMER_FORMAT@;
   std::map<std::uint32_t, consumer_format_t> consumer_formats;
   struct { uint32_t width = 64, height = 32, format = ab24; } dmabuf_info;
   struct frame_data_t {
     egl::surface_descriptor_t sd;
     std::shared_ptr<retry_state_t> linear_retry;
     bool layout_retry_allowed = false;
+    std::shared_ptr<std::atomic_bool> recovery;
     std::chrono::steady_clock::time_point frame_timestamp;
-    void destroy() { linear_retry.reset(); descriptor_destroys += sd.fds[0] >= 0; sd.fds[0] = -1; }
+    void destroy() { linear_retry.reset(); recovery.reset(); descriptor_destroys += sd.fds[0] >= 0; sd.fds[0] = -1; }
   } previous, next;
   frame_data_t *current_frame = &previous;
   bool init_gbm() { return true; }
@@ -454,9 +437,16 @@ void announce_modifier(interface_t &interface, std::uint32_t fourcc, std::uint64
 }
 
 struct retry_signal_t {
-  std::shared_ptr<retry_state_t> wayland_linear_retry;
+  std::shared_ptr<retry_state_t> wayland_layout_retry;
   bool wayland_layout_retry_allowed = false;
+  std::shared_ptr<std::atomic_bool> wayland_recovery;
   @RETRY_METHODS@
+
+  void receive(dmabuf_t::frame_data_t frame) {
+    auto *img = this;
+    auto *current_frame = &frame;
+    @TRANSFER@
+  }
 };
 
 struct encode_fixture_t {
@@ -475,8 +465,7 @@ struct encode_fixture_t {
     }
   } encoder;
   int encode(const dmabuf_t::frame_data_t &frame) {
-    image.wayland_linear_retry = frame.linear_retry;
-    image.wayland_layout_retry_allowed = frame.layout_retry_allowed;
+    image.receive(frame);
     auto *img = &image;
     auto *core = &encoder;
     source_t source {&frame.sd, [&](const auto &original, const auto &import) {
@@ -740,7 +729,8 @@ struct egl_converter_t {
     int attempts = 0;
     bool fail_tiled = false;
     bool can_retry_layout() const { return true; }
-    std::uint64_t layout_consumer_id() const { return 2; }
+    std::uint64_t id = 2;
+    std::uint64_t layout_consumer_id() const { return id; }
     std::optional<int> prepare(int *, int *, const egl::surface_descriptor_t &sd) {
       ++attempts;
       const bool direct = (sd.modifier == tiled || sd.modifier == tiled_alt) ?
@@ -760,8 +750,7 @@ struct egl_converter_t {
   int convert(const dmabuf_t::frame_data_t &frame) {
     ++descriptor.sequence;
     descriptor.sd = frame.sd;
-    descriptor.wayland_linear_retry = frame.linear_retry;
-    descriptor.wayland_layout_retry_allowed = frame.layout_retry_allowed;
+    descriptor.receive(frame);
     return convert_frame();
   }
 };
@@ -915,6 +904,137 @@ auto capture_one(dmabuf_t &capture) {
   deliver_created(params[submission]);
   capture.ready(&frame, 0, 0, 0);
   return *capture.current_frame;
+}
+
+platf::capture_e allocation_failure(dmabuf_t &capture) {
+  fail_default = fail_allocation = alt_allocation_fails = true;
+  tiled_bo.fd = -1;
+  zwlr_screencopy_frame_v1 frame {&capture};
+  wl_output output {&frame};
+  wlr_t grab {capture, capture.capture, &output};
+  grab.display.next_event = [&] {
+    start(capture, frame);
+    assert(frame.destroyed);
+    return true;
+  };
+  std::shared_ptr<platf::img_t> image;
+  return grab.snapshot(0, image, 1s, false);
+}
+
+void test_subscriber_departure(dmabuf_t &capture, bool retire) {
+  capture.egl_consumer = platf::mem_type_e::vaapi;
+  legacy.modifier = tiled;
+  importable_modifier = tiled;
+  encode_fixture_t pyro;
+  egl_converter_t peer;
+  peer.rgb_import.id = 3;
+  std::optional<egl_converter_t> original {std::in_place};
+  const auto first = capture_one(capture);
+  assert(original->convert(first) == 0 && peer.convert(first) == 0 && pyro.encode(first) == 0);
+  original->rgb_import.fail_tiled = true;
+  assert(original->convert(capture_one(capture)) == 0 && original->converted_frame.repeats_previous);
+  if (retire) original.reset();
+  for (int i = 0; i < 8; ++i) {
+    const auto frame = capture_one(capture);
+    assert(frame.sd.modifier == tiled && pyro.encode(frame) == 0);
+    assert(peer.convert(frame) == 0 && !peer.converted_frame.repeats_previous);
+    if (original) {
+      original->rgb_import.fail_tiled = false;
+      assert(original->convert(frame) == 0 && !original->converted_frame.repeats_previous);
+    }
+  }
+  assert(allocation_failure(capture) == platf::capture_e::reinit);
+}
+
+void test_inflight_recovery(dmabuf_t &capture, std::string_view scenario) {
+  importable_modifier = tiled;
+  encode_fixture_t pyro;
+  egl_converter_t egl;
+  if (scenario == "inflight-old") {
+    // An older linear frame and a replacement share the same layout signal.
+    capture.egl_consumer = platf::mem_type_e::vaapi;
+    imports_both = true;
+    importable_modifier = DRM_FORMAT_MOD_LINEAR;
+    const auto queued = capture_one(capture);
+    legacy.modifier = tiled;
+    legacy.fd = 13;
+    tile_import_fails = true;
+    assert(pyro.encode(capture_one(capture)) == 1);
+    const auto replacement = capture_one(capture);
+    assert(replacement.sd.modifier == DRM_FORMAT_MOD_LINEAR && queued.linear_retry == replacement.linear_retry);
+    assert(egl.convert(queued) == 0 && !egl.converted_frame.repeats_previous);
+    assert(allocation_failure(capture) == platf::capture_e::error);
+    return;
+  }
+
+  const auto first = capture_one(capture);
+  assert(first.sd.modifier == tiled);
+  tile_import_fails = true;
+  tiled_bo.fd = -1;
+  fail_allocation = implicit_snapshot_succeeds = scenario == "inflight-implicit";
+  const bool lag = scenario == "inflight-lag";
+  if (lag) assert(pyro.encode(first) == 1);
+  zwlr_screencopy_frame_v1 next {&capture};
+  start(capture, next);
+  assert(submitted.modifier == (fail_allocation ? implicit : DRM_FORMAT_MOD_LINEAR));
+  deliver_created(params[1]);
+  if (!lag) assert(pyro.encode(first) == 1);
+  capture.ready(&next, 0, 0, 0);
+  const auto replacement = *capture.current_frame;
+  if (lag) {
+    // Publish another layout before the linear replacement finishes importing.
+    fail_allocation = true;
+    assert(capture_one(capture).sd.modifier == implicit);
+  }
+  assert(pyro.encode(replacement) == 0);
+  if (scenario == "inflight-next") assert(capture_one(capture).sd.modifier == DRM_FORMAT_MOD_LINEAR);
+  assert(allocation_failure(capture) == platf::capture_e::reinit);
+}
+
+void test_explicit_retry(dmabuf_t &capture, bool persistent) {
+  capture.egl_consumer = platf::mem_type_e::vaapi;
+  importable_modifier = tiled;
+  implicit_snapshot_succeeds = true;
+  encode_fixture_t pyro;
+  egl_converter_t egl;
+  const auto first = capture_one(capture);
+  assert(first.sd.fds[0] == tiled_bo.fd && pyro.encode(first) == 0 && egl.convert(first) == 0);
+  egl.rgb_import.fail_tiled = true;
+  const auto failed = capture_one(capture);
+  const auto queued = capture_one(capture);
+  assert(egl.convert(failed) == 0 && egl.converted_frame.repeats_previous);
+  egl.rgb_import.fail_tiled = persistent;
+  const int before_retry = tiled_attempts;
+  const auto retry = capture_one(capture);
+  assert(retry.linear_retry != failed.linear_retry && pyro.encode(queued) == 1);
+  assert(pyro.encode(retry) == 0 && egl.convert(retry) == 0);
+  if (persistent) {
+    // PyroWave succeeded on the retry, but EGL never confirmed it.
+    assert(retry.sd.modifier == tiled && egl.converted_frame.repeats_previous);
+    const auto fallback = capture_one(capture);
+    assert(fallback.sd.modifier == DRM_FORMAT_MOD_LINEAR && pyro.encode(fallback) == 0);
+    assert(egl.convert(fallback) == 0 && !egl.converted_frame.repeats_previous && cpu_uploads == 1);
+    return;
+  }
+  assert(!egl.converted_frame.repeats_previous);
+  for (int i = 1; i < 20; ++i) {
+    const auto frame = capture_one(capture);
+    assert(pyro.encode(frame) == 0 && egl.convert(frame) == 0 && !egl.converted_frame.repeats_previous);
+  }
+  assert(cpu_uploads == 0 && pyro.encoder.snapshots == 0 && linear_attempts == 0);
+  assert(retry.sd.modifier == tiled && tiled_attempts == before_retry + 20);
+}
+
+void test_only_layout_retry(dmabuf_t &capture) {
+  fail_default = true;
+  importable_modifier = tiled;
+  encode_fixture_t pyro;
+  assert(pyro.encode(capture_one(capture)) == 0);
+  tile_import_fails = true;
+  assert(pyro.encode(capture_one(capture)) == 1);
+  const auto retry = capture_one(capture);
+  assert(retry.sd.modifier == tiled && !retry.layout_retry_allowed);
+  assert(pyro.encode(retry) == -1 && tiled_attempts == 3);
 }
 
 void test_later_allocation_failure(dmabuf_t &capture, std::string_view scenario) {
@@ -1145,6 +1265,18 @@ int main(int argc, const char **argv) {
   alt_advertised = scenario == "prefer-persistent" || scenario == "prefer-both-tiles-fail" || scenario == "prefer-linear-default" ||
                    scenario == "consumer-default-persistent" || scenario.starts_with("no-default-alt") || scenario == "after-alt" || scenario == "rearm-peer" || scenario == "old-success";
   if (alt_advertised) announce_modifier(capture.capture, ab24, tiled_alt);
+  if (scenario == "retire" || scenario == "stay") {
+    test_subscriber_departure(capture, scenario == "retire");
+    return 0;
+  }
+  if (scenario.starts_with("inflight-")) {
+    test_inflight_recovery(capture, scenario);
+    return 0;
+  }
+  if (scenario.starts_with("explicit-")) {
+    test_explicit_retry(capture, scenario == "explicit-persistent");
+    return 0;
+  }
   if (scenario == "old-success") {
     test_old_success_does_not_complete_recovery(capture);
     return 0;
@@ -1167,6 +1299,10 @@ int main(int argc, const char **argv) {
   }
   if (scenario.starts_with("consumer-default-")) {
     test_consumer_default_retry(capture, frame, scenario == "consumer-default-persistent");
+    return 0;
+  }
+  if (scenario == "no-default-retry") {
+    test_only_layout_retry(capture);
     return 0;
   }
   if (scenario.starts_with("no-default")) {
@@ -1344,6 +1480,8 @@ class WlgrabDmabufTest(unittest.TestCase):
         methods.append(f"const auto dmabuf_modifier_event = {modifier_event};")
         grabber = (source_root / "src/platform/linux/wlgrab.cpp").read_text()
         snapshot = method(grabber, "platf::capture_e snapshot(")
+        transfer_start = grabber.index("img->wayland_layout_retry =")
+        transfer = grabber[transfer_start:grabber.index("img->frame_timestamp =", transfer_start)]
         methods.append(snapshot.replace("snapshot(", "wlr_t::snapshot(", 1).replace("std::chrono::steady_clock::now()", "test_clock::now()"))
         diagnostics = (source_root / "src/platform/linux/pyrowave_import_diagnostics.h").read_text()
         sampling_helper = method(diagnostics, "inline bool supports_linear_sampling(") if "inline bool supports_linear_sampling(" in diagnostics else ""
@@ -1362,24 +1500,13 @@ class WlgrabDmabufTest(unittest.TestCase):
         encode_success = method(encoder, encode_success) if encode_success in encoder else ""
         descriptor = (source_root / "src/platform/linux/graphics.h").read_text()
         retry_methods = "\n".join(
-            method(descriptor, signature).replace("wayland_layout_retry &&", "wayland_linear_retry &&")
-            .replace("wayland_layout_retry->", "wayland_linear_retry->").replace("!wayland_layout_retry)", "!wayland_linear_retry)")
-            .replace("if (wayland_layout_retry)", "if (wayland_linear_retry)")
+            method(descriptor, signature)
             for signature in ("bool wayland_layout_retry_pending(", "bool request_wayland_layout_retry(", "void mark_wayland_layout_working(")
             if signature in descriptor
         )
-        # Adapt the old atomic-only signal to the fixture type for before/after runs.
+        header = (source_root / "src/platform/linux/wayland.h").read_text()
         check_consumers = ", bool check_consumers = true" if "bool check_consumers" in source else ""
         method_code = "\n".join(methods).replace("->layout_retry", "->linear_retry").replace("->linear_retry_allowed", "->layout_retry_allowed")
-        if not check_consumers:
-            method_code = method_code.replace("->load()", "->failed_consumer.load()").replace(
-                "std::make_shared<std::atomic_bool>(false)", "std::make_shared<retry_state_t>()")
-            retry_methods = retry_methods.replace("->load()", "->failed_consumer.load()").replace("->store(true)", "->failed.store(true)")
-        if "struct consumer_format_t" not in (source_root / "src/platform/linux/wayland.h").read_text():
-            # Preserve the old boolean semantics using the fixture's failure field.
-            method_code = method_code.replace("->failed.load()", "->failed_consumer.load()").replace("->worked.load()", "->successful_imports.load()")
-            retry_methods = retry_methods.replace("->failed.load()", "->failed_consumer.load()").replace("->worked.store(true)", "->successful_imports.fetch_add(1)")
-            retry_methods = retry_methods.replace("->failed.store(true)", "->failed_consumer.store(1)")
         vaapi = (source_root / "src/platform/linux/vaapi.cpp").read_text().split("class va_vram_t:", 1)[1]
         convert = method(vaapi, "int convert(")
         start = convert.index("converted_frame = {}") if "converted_frame = {}" in convert else convert.index("if (descriptor.sequence == 0)")
@@ -1395,6 +1522,10 @@ class WlgrabDmabufTest(unittest.TestCase):
         fixture.write_text(PROGRAM.replace("@METHODS@", method_code).replace("@CREATE@", create)
                            .replace("@CHECK_CONSUMERS@", check_consumers).replace("@ENCODE_SUCCESS@", encode_success)
                            .replace("@KEEP_CONST@", keep_const)
+                           .replace("@TRANSFER@", transfer.replace("->layout_retry)", "->linear_retry)"))
+                           .replace("@RETRY_STATE@", method(descriptor, "struct wayland_layout_retry_t {"))
+                           .replace("@CONSUMER_LAYOUT@", method(header, "struct consumer_layout_t {"))
+                           .replace("@CONSUMER_FORMAT@", method(header, "struct consumer_format_t {"))
                            .replace("@SAMPLING_HELPER@", sampling_helper).replace("@PROBE_FILTER@", probe_filter)
                            .replace("@ENCODE_FAILURE@", encode_failure).replace("@SKIP_QUEUED_FRAME@", skip_queued_frame)
                            .replace("@RETRY_METHODS@", retry_methods).replace("@EGL_CONVERT@", egl_convert))
@@ -1638,3 +1769,33 @@ class WlgrabDmabufTest(unittest.TestCase):
 
     def test_old_success_does_not_complete_recovery(self):
         self.exercise("old-success")
+
+    def test_retire(self):
+        self.exercise("retire")
+
+    def test_stay(self):
+        self.exercise("stay")
+
+    def test_during(self):
+        self.exercise("inflight-linear")
+
+    def test_during_implicit(self):
+        self.exercise("inflight-implicit")
+
+    def test_during_next(self):
+        self.exercise("inflight-next")
+
+    def test_lag(self):
+        self.exercise("inflight-lag")
+
+    def test_old_inflight(self):
+        self.exercise("inflight-old")
+
+    def test_explicit_transient(self):
+        self.exercise("explicit-transient")
+
+    def test_explicit_persistent(self):
+        self.exercise("explicit-persistent")
+
+    def test_only_working_layout_retries_once(self):
+        self.exercise("no-default-retry")

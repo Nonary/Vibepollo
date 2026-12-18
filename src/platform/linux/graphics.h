@@ -7,7 +7,10 @@
 // standard includes
 #include <array>
 #include <atomic>
+#include <memory>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <string_view>
 
 // lib includes
@@ -326,12 +329,23 @@ namespace egl {
   };
 
   struct wayland_layout_retry_t {
-    explicit wayland_layout_retry_t(std::uint64_t consumer_to_confirm = 0):
-        consumer_to_confirm {consumer_to_confirm} {}
-
-    const std::uint64_t consumer_to_confirm;
     std::atomic_uint64_t failed_consumer {0};
-    std::atomic_uint64_t successful_imports {0};
+
+    bool worked_for(std::uint64_t consumer) {
+      std::lock_guard lock(mutex);
+      return successful_consumers.contains(consumer);
+    }
+
+    void mark_working(std::uint64_t consumer) {
+      std::lock_guard lock(mutex);
+      if (!failed_consumer.load()) {
+        successful_consumers.insert(consumer);
+      }
+    }
+
+  private:
+    std::mutex mutex;
+    std::set<std::uint64_t> successful_consumers;
   };
 
   // Allow cursor and the underlying image to be kept together
@@ -344,6 +358,7 @@ namespace egl {
     void reset() {
       reset_surface(sd);
       wayland_layout_retry.reset();
+      wayland_recovery.reset();
       wayland_layout_retry_allowed = false;
     }
 
@@ -352,13 +367,19 @@ namespace egl {
     // Shared by queued wlgrab frames that can request another capture layout.
     std::shared_ptr<wayland_layout_retry_t> wayland_layout_retry;
     bool wayland_layout_retry_allowed = false;
+    // Shared only by frames published during the same recovery attempt.
+    std::shared_ptr<std::atomic_bool> wayland_recovery;
 
     bool wayland_layout_retry_pending() const {
       return wayland_layout_retry && wayland_layout_retry->failed_consumer.load() != 0;
     }
 
     bool request_wayland_layout_retry(std::uint64_t consumer) const {
-      if (!wayland_layout_retry_allowed) {
+      if (!wayland_layout_retry) {
+        return false;
+      }
+      // With no alternative, only a layout proven by this encoder can retry.
+      if (!wayland_layout_retry_allowed && !wayland_layout_retry->worked_for(consumer)) {
         // Another frame may have requested recovery while this one was importing.
         return wayland_layout_retry_pending();
       }
@@ -366,10 +387,13 @@ namespace egl {
       wayland_layout_retry->failed_consumer.compare_exchange_strong(no_failure, consumer);
       return true;
     }
+
     void mark_wayland_layout_working(std::uint64_t consumer) const {
-      if (wayland_layout_retry &&
-          (wayland_layout_retry->consumer_to_confirm == 0 || wayland_layout_retry->consumer_to_confirm == consumer)) {
-        wayland_layout_retry->successful_imports.fetch_add(1);
+      if (wayland_layout_retry) {
+        wayland_layout_retry->mark_working(consumer);
+      }
+      if (wayland_recovery) {
+        wayland_recovery->store(true);
       }
     }
 

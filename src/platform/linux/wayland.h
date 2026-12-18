@@ -40,6 +40,7 @@ namespace wl {
     egl::surface_descriptor_t sd;
     std::shared_ptr<egl::wayland_layout_retry_t> layout_retry;
     bool layout_retry_allowed = false;
+    std::shared_ptr<std::atomic_bool> recovery;
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
   };
 
@@ -95,8 +96,7 @@ namespace wl {
     bool keep_default_bo(struct gbm_bo *bo);
     std::optional<bool> egl_modifier_support(std::uint64_t modifier);
     std::optional<std::vector<std::uint64_t>> query_egl_modifiers();
-    bool modifier_rejected(std::uint64_t modifier, bool check_consumers = true) const;
-    bool use_compatible_default(struct gbm_bo *bo);
+    bool modifier_rejected(std::uint64_t modifier) const;
     void reject_current_modifier();
     void create_and_copy_dmabuf();
 
@@ -108,18 +108,13 @@ namespace wl {
     std::optional<platf::mem_type_e> egl_consumer;
     std::map<std::uint32_t, std::optional<std::vector<std::uint64_t>>> egl_modifiers;
     struct consumer_layout_t {
-      std::shared_ptr<egl::wayland_layout_retry_t> signal;
-      bool used_default = false;
-      bool failure_seen = false;
+      std::shared_ptr<egl::wayland_layout_retry_t> signal = std::make_shared<egl::wayland_layout_retry_t>();
+      bool rejected = false;
     };
     struct consumer_format_t {
       std::map<std::uint64_t, consumer_layout_t> layouts;
-      std::shared_ptr<egl::wayland_layout_retry_t> replacement;
-      std::uint64_t replacement_imports = 0;
-      std::shared_ptr<egl::wayland_layout_retry_t> fallback;
-      bool recovering = false;
+      std::shared_ptr<std::atomic_bool> recovery;
       void update_recovery();
-      void note_ready(const std::shared_ptr<egl::wayland_layout_retry_t> &signal);
     };
     std::map<std::uint32_t, consumer_format_t> consumer_formats;
 

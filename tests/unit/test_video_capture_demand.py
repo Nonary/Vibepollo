@@ -386,6 +386,10 @@ int main() {
           "equal-rate EGL join recreates the PyroWave capture with mixed demand");
     run.tick();
     check(platf::generations == 2, "unchanged mixed demand retains the replacement");
+    auto peer = run.add(60); run.tick();
+    peer->stop(); run.tick();
+    check(platf::generations == 2 && run.producer_config.shared_capture_other_codec,
+          "one of two equal-rate EGL subscribers leaving retains the mixed producer");
     egl->stop(); run.tick();
     check(platf::generations == 3 && !run.producer_config.shared_capture_other_codec,
           "last EGL departure restores standalone demand");

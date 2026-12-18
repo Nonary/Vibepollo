@@ -25,9 +25,6 @@ header = read("graphics.h")
 retry = "\n".join(method(header, signature) for signature in (
     "bool wayland_layout_retry_pending(", "bool request_wayland_layout_retry(", "void mark_wayland_layout_working(")
     if signature in header)
-if "failed_consumer" not in header:
-    retry = retry.replace("->failed.load()", "->failed_consumer.load()").replace("->failed.store(true)", "->failed_consumer.store(1)").replace(
-        "->worked.store(true)", "->successful_imports.fetch_add(1)")
 vulkan = method(read("vulkan_encode.cpp"), "bool prepare_source(")
 pyro = method(read("pyrowave_core.cpp"), "Vulkan::ImageHandle prepare_surface(")
 
@@ -57,7 +54,9 @@ program = r"""
 #include <fcntl.h>
 #include <functional>
 #include <iostream>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 
 using Surface = egl::surface_descriptor_t;
@@ -111,11 +110,8 @@ namespace egl {
   int create_blank(int) { return 0; }
   @GRAPHICS@
 }
-struct retry_state_t {
-  std::atomic_uint64_t failed_consumer {0};
-  std::atomic_uint64_t successful_imports {0};
-  const std::uint64_t consumer_to_confirm = 0;
-};
+@RETRY_STATE@;
+using retry_state_t = wayland_layout_retry_t;
 struct Gl {
   egl::rgb_import_t rgb_import;
   Handle display, gbm;
@@ -127,6 +123,7 @@ struct Gl {
     unsigned sequence = 0;
     std::shared_ptr<retry_state_t> wayland_layout_retry;
     bool wayland_layout_retry_allowed = false;
+    std::shared_ptr<std::atomic_bool> wayland_recovery;
     @RETRY@
   } descriptor;
   @METHODS@
@@ -223,6 +220,7 @@ int main() {
 }
 """
 program = "#include <memory>\n#include <tuple>\n" + program
+program = program.replace("@RETRY_STATE@", method(header, "struct wayland_layout_retry_t {"))
 for key, value in dict(GRAPHICS=graphics, RETRY=retry, METHODS="\n".join(methods), RAM=ram, VULKAN=vulkan, PYRO=pyro).items():
     program = program.replace("@" + key + "@", value)
 with tempfile.TemporaryDirectory() as tmp:

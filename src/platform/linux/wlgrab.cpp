@@ -385,6 +385,7 @@ namespace wl {
       img->capture_render_device = dmabuf.render_device();
       img->wayland_layout_retry = std::move(current_frame->layout_retry);
       img->wayland_layout_retry_allowed = current_frame->layout_retry_allowed;
+      img->wayland_recovery = std::move(current_frame->recovery);
       img->frame_timestamp = current_frame->frame_timestamp;
 
       // Prevent dmabuf from closing the file descriptors.
