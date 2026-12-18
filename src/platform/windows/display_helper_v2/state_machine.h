@@ -290,11 +290,13 @@ namespace display_helper::v2 {
       std::set<std::string> &observed_absent_devices,
       std::set<std::string> &observed_disabled_devices);
 
-    /// Read-only presence of physical members in the first retained restore
-    /// baseline. Connected inactive members count: restore owns their saved
-    /// active intent. Virtual/excluded/non-baseline outputs never count.
-    std::optional<std::set<std::string>> present_physical_restore_baseline_devices(
-      bool golden_first,
+    struct RestoreDisplayObservation {
+      std::set<std::string> present;
+      std::set<std::string> restorable;
+    };
+
+    /// Observe physical presence and membership in any usable saved tier.
+    std::optional<RestoreDisplayObservation> observe_restore_displays(
       const std::vector<std::string> &exclusions
     );
 
@@ -535,7 +537,11 @@ namespace display_helper::v2 {
     std::optional<std::chrono::steady_clock::time_point> recovery_event_feedback_quiet_until_;
     // One post-settlement read can reconcile a return notification delivered
     // during recovery/feedback suppression without making feedback a retry.
-    std::optional<DisplayEventMessage> deferred_recovery_display_event_;
+    struct DeferredRecoveryDisplayEvent {
+      DisplayEventMessage message;
+      bool sampled_during_window = false;
+    };
+    std::optional<DeferredRecoveryDisplayEvent> deferred_recovery_display_event_;
     std::optional<std::set<std::string>> recovery_baseline_present_devices_;
     std::size_t virtual_identity_discoveries_remaining_ = 0;
     std::size_t virtual_identity_repairs_remaining_ = 0;

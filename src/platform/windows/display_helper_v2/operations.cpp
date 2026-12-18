@@ -1182,12 +1182,13 @@ namespace display_helper::v2 {
 
     const bool golden_first = state_.always_restore_from_golden.load(std::memory_order_acquire);
     if (!golden_first) {
-      state_.set_pending_session_fallback_topology(std::nullopt);
+      state_.set_pending_session_fallback(std::nullopt);
     }
 
     std::optional<Snapshot> restored;
     bool preserved_live_desktop = false;
-    bool golden_apply_attempted = false;
+    auto restored_session_tier = SnapshotTier::Current;
+    std::optional<SnapshotTier> preserved_fallback_tier;
 
     auto try_golden = [&]() -> bool {
       if (token.is_cancelled()) {
@@ -1204,7 +1205,7 @@ namespace display_helper::v2 {
         golden_health_.note_issue("invalid_topology");
         return false;
       }
-      golden_apply_attempted = true;
+      state_.set_pending_session_fallback(std::nullopt);
       if (apply_and_confirm(*golden, "golden", token)) {
         if (token.is_cancelled()) {
           return false;
@@ -1243,6 +1244,13 @@ namespace display_helper::v2 {
         BOOST_LOG(info) << label << " snapshot rejected due to invalid topology.";
         return false;
       }
+      if (preserved_fallback_tier && loaded->snapshot.m_modes.empty()) {
+        return false;
+      }
+      // A repair can activate the fallback topology before its mode writes
+      // fail. Only a newly confirmed restore may protect that topology again.
+      preserved_fallback_tier.reset();
+      state_.set_pending_session_fallback(std::nullopt);
       bool preserve_live = false;
       if (auto live = live_desktop_to_preserve(loaded->snapshot)) {
         loaded->snapshot = std::move(*live);
@@ -1257,6 +1265,7 @@ namespace display_helper::v2 {
           return false;
         }
         preserved_live_desktop = preserve_live;
+        restored_session_tier = tier;
         outcome.staged_state_reset_attempted = true;
         outcome.staged_state_reset_succeeded = display_.reset_staged_apply_state();
         if (!outcome.staged_state_reset_succeeded) {
@@ -1271,16 +1280,25 @@ namespace display_helper::v2 {
 
     bool tried_golden_before_previous = false;
     auto try_session_snapshots = [&]() -> bool {
+      if (preserved_fallback_tier == SnapshotTier::Current) {
+        return false;
+      }
       bool attempted_current = false;
       if (try_session(SnapshotTier::Current, "current", attempted_current)) {
         // Confirmed on screen; skip only the tier housekeeping when a
         // supersession arrived after try_session's own cancellation check.
         if (!preserved_live_desktop && !token.is_cancelled()) {
-          (void) storage_.promote_current_to_previous();
+          const bool promoted = storage_.promote_current_to_previous();
+          if (golden_first && promoted && !storage_.exists(SnapshotTier::Current)) {
+            restored_session_tier = SnapshotTier::Previous;
+          }
         }
         return true;
       }
 
+      if (preserved_fallback_tier == SnapshotTier::Previous) {
+        return false;
+      }
       const bool current_snapshot_unavailable = !attempted_current;
       const bool prefer_golden_before_previous =
         state_.prefer_golden_if_current_missing.load(std::memory_order_acquire) && current_snapshot_unavailable;
@@ -1308,7 +1326,6 @@ namespace display_helper::v2 {
       // Prefer golden snapshot, fallback to session snapshots
       BOOST_LOG(info) << "Restore: using golden-first strategy (always_restore_from_golden=true)";
       if (try_golden()) {
-        state_.set_pending_session_fallback_topology(std::nullopt);
         outcome.success = true;
         outcome.snapshot = restored;
         return outcome;
@@ -1321,12 +1338,15 @@ namespace display_helper::v2 {
       if (token.is_cancelled()) {
         return outcome;
       }
-      const auto fallback_topology = state_.pending_session_fallback_topology();
-      if (!golden_apply_attempted && fallback_topology && golden_restore_is_pending()) {
+      const auto fallback = state_.pending_session_fallback();
+      if (fallback && golden_restore_is_pending()) {
         const auto live = display_.capture_snapshot();
-        if (!live.m_modes.empty() && codec::canonical_topology(live.m_topology) == *fallback_topology) {
-          return outcome;
+        if (!live.m_modes.empty() && codec::canonical_topology(live.m_topology) == fallback->topology) {
+          preserved_fallback_tier = fallback->tier;
         }
+      }
+      if (!preserved_fallback_tier) {
+        state_.set_pending_session_fallback(std::nullopt);
       }
 
       if (!try_session_snapshots()) {
@@ -1334,13 +1354,16 @@ namespace display_helper::v2 {
       }
 
       if (golden_restore_is_pending()) {
-        state_.set_pending_session_fallback_topology(codec::canonical_topology(restored->m_topology));
+        state_.set_pending_session_fallback(RestoreState::SessionFallback {
+          restored_session_tier,
+          codec::canonical_topology(restored->m_topology),
+        });
         BOOST_LOG(info) << "Restore: session fallback confirmed while golden snapshot remains pending.";
         return outcome;
       }
 
       golden_health_.register_unresolved("session fallback accepted");
-      state_.set_pending_session_fallback_topology(std::nullopt);
+      state_.set_pending_session_fallback(std::nullopt);
       outcome.success = true;
       outcome.snapshot = restored;
       return outcome;

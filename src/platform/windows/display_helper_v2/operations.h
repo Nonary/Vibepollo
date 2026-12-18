@@ -105,6 +105,11 @@ namespace display_helper::v2 {
    */
   class RestoreState {
   public:
+    struct SessionFallback {
+      SnapshotTier tier;
+      ActiveTopology topology;
+    };
+
     std::atomic<bool> always_restore_from_golden {false};
     std::atomic<bool> prefer_golden_if_current_missing {true};
     std::atomic<bool> restore_on_disconnect {true};
@@ -133,25 +138,25 @@ namespace display_helper::v2 {
 
     // A confirmed fallback leaves a usable session topology while golden is
     // unavailable. Subsequent polls can preserve local mode changes there.
-    std::optional<ActiveTopology> pending_session_fallback_topology() const {
+    std::optional<SessionFallback> pending_session_fallback() const {
       std::lock_guard<std::mutex> lock(mutex_);
-      return pending_session_fallback_topology_;
+      return pending_session_fallback_;
     }
 
-    void set_pending_session_fallback_topology(std::optional<ActiveTopology> topology) {
+    void set_pending_session_fallback(std::optional<SessionFallback> fallback) {
       std::lock_guard<std::mutex> lock(mutex_);
-      pending_session_fallback_topology_ = std::move(topology);
+      pending_session_fallback_ = std::move(fallback);
     }
 
     void reset_request_progress() {
       restore_attempted_unconfirmed.store(false, std::memory_order_release);
-      set_pending_session_fallback_topology(std::nullopt);
+      set_pending_session_fallback(std::nullopt);
     }
 
   private:
     mutable std::mutex mutex_;
     std::vector<std::string> exclusions_;
-    std::optional<ActiveTopology> pending_session_fallback_topology_;
+    std::optional<SessionFallback> pending_session_fallback_;
   };
 
   class ApplyPolicy {

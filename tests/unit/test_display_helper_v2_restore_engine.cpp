@@ -1242,6 +1242,65 @@ TEST(DisplayHelperV2RecoveryEngine, PendingGoldenRetryPreservesLocalModeAfterCon
   EXPECT_TRUE(codec::equal_snapshots_strict(harness.display.current, golden));
 }
 
+TEST(DisplayHelperV2RecoveryEngine, RetriesUnconfirmedFallbackRepairAfterTopologyLoss) {
+  RecoveryHarness harness;
+  harness.add_device("LG");
+  harness.state.always_restore_from_golden.store(true);
+  auto session = make_snapshot({{"LG"}});
+  session.m_modes.at("LG").m_resolution = {3840, 2160};
+  ASSERT_TRUE(harness.storage.save(display_helper::v2::SnapshotTier::Current, session));
+  ASSERT_TRUE(harness.storage.save(display_helper::v2::SnapshotTier::Golden, make_snapshot({{"LG"}, {"TV"}})));
+  harness.display.current = make_snapshot({{"VIRTUAL"}});
+  ASSERT_FALSE(harness.recovery.run(harness.cancellation.token()).success);
+  ASSERT_TRUE(codec::equal_snapshots_strict(harness.display.current, session));
+
+  // Windows can activate the LG at its default timing before settings fail.
+  harness.display.current = make_snapshot({{"VIRTUAL"}});
+  harness.display.on_topology_applied = [&] {
+    harness.display.current = make_snapshot({{"LG"}});
+  };
+  harness.display.ineffective_ids.insert("LG");
+  ASSERT_FALSE(harness.recovery.run(harness.cancellation.token()).success);
+  ASSERT_EQ(harness.display.current.m_modes.at("LG").m_resolution.m_width, 1920u);
+  const auto failed_settings_count = harness.display.apply_calls;
+
+  harness.display.ineffective_ids.clear();
+  EXPECT_FALSE(harness.recovery.run(harness.cancellation.token()).success);
+  EXPECT_GT(harness.display.apply_calls, failed_settings_count);
+  EXPECT_TRUE(codec::equal_snapshots_strict(harness.display.current, session));
+}
+
+TEST(DisplayHelperV2RecoveryEngine, NewlyUsableCurrentSupersedesConfirmedPreviousFallback) {
+  using display_helper::v2::SnapshotTier;
+  RecoveryHarness harness;
+  harness.add_device("LG");
+  harness.state.always_restore_from_golden.store(true);
+  const auto previous = make_snapshot({{"LG"}});
+  const auto current = make_snapshot({{"LG"}, {"SECOND"}});
+  const auto golden = make_snapshot({{"LG"}, {"SECOND"}, {"TV"}});
+  ASSERT_TRUE(harness.storage.save(SnapshotTier::Golden, golden));
+  ASSERT_TRUE(harness.storage.save(SnapshotTier::Current, current));
+  ASSERT_TRUE(harness.storage.save(SnapshotTier::Previous, previous));
+  harness.display.current = make_snapshot({{"VIRTUAL"}});
+  ASSERT_FALSE(harness.recovery.run(harness.cancellation.token()).success);
+  ASSERT_TRUE(codec::equal_snapshots_strict(harness.display.current, previous));
+
+  harness.display.current.m_modes.at("LG").m_resolution = {3840, 2160};
+  const auto settings_count = harness.display.apply_calls;
+  harness.add_device("Yamaha");
+  EXPECT_FALSE(harness.recovery.run(harness.cancellation.token()).success);
+  EXPECT_EQ(harness.display.apply_calls, settings_count);
+  EXPECT_EQ(harness.display.current.m_modes.at("LG").m_resolution.m_width, 3840u);
+
+  harness.add_device("SECOND");
+  EXPECT_FALSE(harness.recovery.run(harness.cancellation.token()).success);
+  EXPECT_TRUE(codec::equal_snapshots_strict(harness.display.current, current));
+  EXPECT_FALSE(harness.storage.exists(SnapshotTier::Current));
+  const auto promoted = harness.storage.load(SnapshotTier::Previous);
+  ASSERT_TRUE(promoted);
+  EXPECT_TRUE(codec::equal_snapshots_strict(*promoted, current));
+}
+
 // A recent primary-only fallback must not block the complete golden baseline
 // when a powered-off monitor returns during the primary retry window.
 TEST(DisplayHelperV2RecoveryEngine, GoldenFirstRestoresReturningMonitorDuringSessionCooldown) {

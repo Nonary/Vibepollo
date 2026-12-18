@@ -3156,20 +3156,20 @@ TEST(DisplayHelperV2SnapshotLedger, EnumerationFailuresDifferFromSuccessfulEmpty
 
   harness.display_settings.query_display_config_unavailable = true;
   EXPECT_TRUE(harness.display_settings.enumerate(display_device::DeviceEnumerationDetail::Minimal).empty());
-  EXPECT_FALSE(harness.snapshot_ledger.present_physical_restore_baseline_devices(true, {}));
+  EXPECT_FALSE(harness.snapshot_ledger.observe_restore_displays({}));
 
   harness.display_settings.query_display_config_unavailable = false;
   harness.display_settings.path_mapping_incomplete = true;
   harness.display_settings.devices.clear();
   harness.add_inactive_device("physical_a");
   EXPECT_FALSE(harness.display_settings.enumerate(display_device::DeviceEnumerationDetail::Minimal).empty());
-  EXPECT_FALSE(harness.snapshot_ledger.present_physical_restore_baseline_devices(true, {}));
+  EXPECT_FALSE(harness.snapshot_ledger.observe_restore_displays({}));
 
   harness.display_settings.path_mapping_incomplete = false;
   harness.display_settings.devices.clear();
-  const auto empty = harness.snapshot_ledger.present_physical_restore_baseline_devices(true, {});
+  const auto empty = harness.snapshot_ledger.observe_restore_displays({});
   ASSERT_TRUE(empty);
-  EXPECT_TRUE(empty->empty());
+  EXPECT_TRUE(empty->present.empty());
 }
 
 TEST(DisplayHelperV2SnapshotLedger, IncompleteEnumerationCannotRecordSavedBaselineAsAbsent) {
@@ -5295,6 +5295,118 @@ TEST(DisplayHelperV2StateMachine, FailedEnumerationCannotBecomeDeferredPhysicalR
 
   // A later successful enumeration of the already-present monitor cannot
   // convert the earlier unknown sample into evidence of a physical return.
+  EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 1);
+}
+
+TEST(DisplayHelperV2StateMachine, VerifiedAbsenceAllowsSavedMonitorReturn) {
+  using namespace display_helper::v2;
+  for (const bool initial_observation_unknown : {false, true}) {
+    SCOPED_TRACE(initial_observation_unknown);
+    StateMachineHarness harness;
+    harness.add_inactive_device(kReturnedPhysicalBaseline);
+    harness.display_settings.query_display_config_unavailable = initial_observation_unknown;
+    start_physical_baseline_recovery(harness);
+
+    harness.display_settings.query_display_config_unavailable = false;
+    harness.display_settings.devices.clear();
+    harness.state_machine.handle_message(DisplayEventMessage {
+      DisplayEvent::DeviceRemoval, harness.cancellation.current_generation()
+    });
+    fail_physical_baseline_recovery(harness);
+    harness.clock.advance(std::chrono::seconds(1));
+    harness.state_machine.handle_tick();
+    ASSERT_EQ(harness.dispatcher.recovery_dispatch_count, 1);
+
+    harness.add_inactive_device(kReturnedPhysicalBaseline);
+    harness.state_machine.handle_message(DisplayEventMessage {
+      DisplayEvent::DeviceArrival, harness.cancellation.current_generation()
+    });
+    EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 2);
+  }
+}
+
+TEST(DisplayHelperV2StateMachine, ReturningDisplayMakesAnotherSavedTierUsable) {
+  using namespace display_helper::v2;
+  for (const bool golden_first : {false, true}) {
+    SCOPED_TRACE(golden_first);
+    StateMachineHarness harness;
+    const auto higher = golden_first ? SnapshotTier::Golden : SnapshotTier::Current;
+    const auto fallback = golden_first ? SnapshotTier::Current : SnapshotTier::Golden;
+    auto saved = make_snapshot("LG");
+    saved.m_modes.at("LG").m_resolution = {3840, 2160};
+    ASSERT_TRUE(harness.storage.save(higher, make_snapshot("TV")));
+    ASSERT_TRUE(harness.storage.save(fallback, saved));
+    harness.display_settings.snapshot = make_snapshot("VIRTUAL");
+    harness.display_settings.topology = harness.display_settings.snapshot.m_topology;
+    harness.display_settings.enact_restore = true;
+    harness.display_settings.valid_topology_ids.insert("LG");
+    harness.display_settings.apply_snapshot_ids.insert("LG");
+    harness.state_machine.handle_message(RevertCommand {
+      .generation = harness.cancellation.current_generation(),
+      .always_restore_from_golden = golden_first,
+      .immediate = true,
+    });
+
+    RecoveryOperation recovery {
+      harness.display_settings, harness.storage, harness.golden_health,
+      harness.restore_state, harness.clock
+    };
+    const auto failed = recovery.run(harness.cancellation.token());
+    ASSERT_FALSE(failed.success);
+    harness.dispatcher.recovery_completion(failed);
+    harness.drain_messages();
+    harness.clock.advance(std::chrono::minutes(3));
+    harness.state_machine.handle_tick();
+
+    harness.add_inactive_device("LG");
+    harness.state_machine.handle_message(DisplayEventMessage {
+      DisplayEvent::DeviceArrival, harness.cancellation.current_generation()
+    });
+    EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 2);
+    if (harness.state_machine.state() != State::Recovery) {
+      continue;
+    }
+    const auto outcome = recovery.run(harness.cancellation.token());
+    EXPECT_TRUE(topology::equal_snapshot(harness.display_settings.snapshot, saved));
+    EXPECT_EQ(outcome.success, !golden_first);
+  }
+}
+
+TEST(DisplayHelperV2StateMachine, EnumerableMonitorWakePublishesCleanupHintWithoutRestoring) {
+  using namespace display_helper::v2;
+  StateMachineHarness harness;
+  constexpr std::uint64_t epoch = 7;
+  harness.state_machine.set_connection_epoch_provider([] { return epoch; });
+  harness.add_inactive_device("LG");
+  harness.seed_current_snapshot("LG");
+
+  std::uint64_t revision = 0;
+  auto reported = RecoveryStatus::Unknown;
+  harness.state_machine.set_recovery_status_result_callback(
+    [&](std::uint64_t, RecoveryStatus status, std::uint64_t event_revision, bool, std::uint64_t) {
+      revision = event_revision;
+      reported = status;
+    });
+  harness.state_machine.handle_message(RevertCommand {
+    .generation = harness.cancellation.current_generation(),
+    .connection_epoch = epoch,
+    .immediate = true,
+    .restore_ticket = 23,
+  });
+  harness.dispatcher.recovery_completion({.display_may_have_changed = true});
+  harness.drain_messages();
+  ASSERT_EQ(reported, RecoveryStatus::Failed);
+  harness.clock.advance(std::chrono::minutes(3));
+
+  harness.display_settings.devices.clear();
+  harness.add_active_device("LG");
+  const auto generation = harness.cancellation.current_generation();
+  harness.state_machine.handle_message(DisplayEventMessage {DisplayEvent::PowerResume, generation, epoch - 1});
+  harness.state_machine.handle_message(DisplayEventMessage {DisplayEvent::PowerResume, generation - 1, epoch});
+  EXPECT_EQ(revision, 0u);
+  harness.state_machine.handle_message(DisplayEventMessage {DisplayEvent::PowerResume, generation, epoch});
+  EXPECT_EQ(revision, 1u);
+  EXPECT_EQ(reported, RecoveryStatus::Failed);
   EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 1);
 }
 
