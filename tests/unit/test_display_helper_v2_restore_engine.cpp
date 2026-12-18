@@ -1546,7 +1546,7 @@ TEST(DisplayHelperV2RecoveryEngine, UnreadableVirtualDesktopCanRestoreADifferent
 
 TEST(DisplayHelperV2RecoveryEngine, RefusedGoldenPreservesLocalModeUnlessItChangedTheDesktop) {
   using namespace display_helper::v2;
-  for (const auto scenario : {0, 1, 2}) {
+  for (const auto scenario : {0, 1, 2, 3, 4}) {
     SCOPED_TRACE(scenario);
     const bool partial_mutation = scenario == 1;
     RecoveryHarness harness;
@@ -1566,6 +1566,22 @@ TEST(DisplayHelperV2RecoveryEngine, RefusedGoldenPreservesLocalModeUnlessItChang
       // The Golden eligibility check captures once before the before-image.
       harness.display.captures_until_unavailable_modes = 2;
     }
+    const auto local = harness.display.current;
+    int captures = 0;
+    if (scenario >= 3) {
+      harness.display.on_capture_snapshot = [&] {
+        ++captures;
+        if (captures == 2) {
+          if (scenario == 3) {
+            harness.display.current.m_primary_device.clear();
+          } else {
+            harness.display.current.m_hdr_states.clear();
+          }
+        } else if (captures == 3) {
+          harness.display.current = local;
+        }
+      };
+    }
     harness.display.on_topology_request = [&](const ActiveTopology &requested) {
       if (codec::canonical_topology(requested) == codec::canonical_topology(golden.m_topology)) {
         if (partial_mutation) {
@@ -1579,6 +1595,7 @@ TEST(DisplayHelperV2RecoveryEngine, RefusedGoldenPreservesLocalModeUnlessItChang
     EXPECT_EQ(harness.display.apply_calls, partial_mutation ? 2 : 1);
     EXPECT_EQ(harness.display.current.m_modes.at("LG").m_resolution.m_width, partial_mutation ? 1920u : 3840u);
 
+    harness.display.on_capture_snapshot = {};
     harness.display.on_topology_request = {};
     harness.display.devices.back() = make_device("TV", "DISPLAY_TV", true);
     ASSERT_TRUE(harness.recovery.run(harness.cancellation.token()).success);

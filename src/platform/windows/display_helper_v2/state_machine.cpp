@@ -2604,12 +2604,22 @@ namespace display_helper::v2 {
       .message = event,
       .possible_feedback = recovering || mutation_worker_active() || quiet,
     };
-    // A later notification in the burst can carry the topology change while
-    // the earlier notification supplies the independent power signal.
+    const auto &previous = deferred_recovery_display_event_;
+    const bool same_owner = previous && previous->message.generation == event.generation &&
+                            previous->message.connection_epoch == event.connection_epoch;
     pending.message.power_resume |= event.event == DisplayEvent::PowerResume ||
-      (deferred_recovery_display_event_ && deferred_recovery_display_event_->message.power_resume &&
-       deferred_recovery_display_event_->message.generation == event.generation &&
-       deferred_recovery_display_event_->message.connection_epoch == event.connection_epoch);
+                                    (same_owner && previous->message.power_resume);
+    pending.message.device_arrival |= event.event == DisplayEvent::DeviceArrival;
+    pending.message.topology_change |= event.event == DisplayEvent::DisplayChange;
+    if (same_owner && previous->rechecks != 0 && !previous->possible_feedback && !pending.possible_feedback) {
+      // Keep the outstanding observation and its remaining budget.
+      pending.message.device_arrival |= previous->message.device_arrival;
+      pending.message.topology_change |= previous->message.topology_change;
+      pending.fallback_lost = previous->fallback_lost;
+      pending.retained_active_hint = previous->retained_active_hint;
+      pending.rechecks = previous->rechecks;
+      pending.recheck_after = previous->recheck_after;
+    }
     deferred_recovery_display_event_ = pending;
     if (pending_recovery_return_hint_) {
       pending_recovery_return_hint_->reads = 0;
@@ -2763,9 +2773,11 @@ namespace display_helper::v2 {
       pending.recheck_after = now + kRecoveryObservationRecheckDelay;
       return true;
     };
+    const bool topology_retry_available = !pending.possible_feedback && !recovery_virtual_retry_used_;
     if (!observation) {
-      // Windows may still be mapping paths during an arrival or resume.
-      if (!(known_absence || pending.message.power_resume) || !schedule_recheck()) {
+      // Windows may still be mapping paths when a notification arrives.
+      const bool topology_signal = pending.message.topology_change && topology_retry_available;
+      if (!(known_absence || pending.message.power_resume || topology_signal) || !schedule_recheck()) {
         deferred_recovery_display_event_.reset();
       }
       return false;
@@ -2784,19 +2796,22 @@ namespace display_helper::v2 {
     const bool resume_restore = eligible_repair && event.power_resume && !recovery_resume_retry_used_;
     // An independent topology change can make activation possible even if
     // neither the display IDs nor the last confirmed desktop changed.
-    const bool topology_retry = eligible_repair && !event.power_resume && !possible_feedback &&
-                                !recovery_virtual_retry_used_ &&
-                                (event.event == DisplayEvent::DisplayChange || pending.fallback_lost);
+    const bool topology_retry = eligible_repair && !physical_return && !event.power_resume &&
+                                topology_retry_available && (event.topology_change || pending.fallback_lost);
     const bool reopen = (physical_return || resume_restore || topology_retry) && scheduler_.armed();
-    const bool arrival = event.device_arrival || event.event == DisplayEvent::DeviceArrival;
-    if (!reopen && known_absence && (observation->missing_saved_display || observation->restorable.empty()) &&
-        !possible_feedback && arrival && schedule_recheck()) {
-      // Preserve a verified physical output while waiting for other paths.
-      std::set<std::string> active_eligible;
+    const auto active_outputs = [&](const std::set<std::string> &eligible) {
+      std::set<std::string> active;
       std::set_intersection(observation->active_physical.begin(), observation->active_physical.end(),
-                            observation->restorable.begin(), observation->restorable.end(),
-                            std::inserter(active_eligible, active_eligible.end()));
-      pending.retained_active_hint |= remember_recovery_return(std::move(active_eligible), true);
+                            eligible.begin(), eligible.end(), std::inserter(active, active.end()));
+      return active;
+    };
+    if (!reopen && known_absence && (observation->missing_saved_display || observation->restorable.empty()) &&
+        !possible_feedback && event.device_arrival && schedule_recheck()) {
+      // A removal-ending burst can justify another read, but only a delivered
+      // arrival is an independent wake hint for an already-present output.
+      if (event.event == DisplayEvent::DeviceArrival) {
+        pending.retained_active_hint |= remember_recovery_return(active_outputs(observation->restorable), true);
+      }
       // Keep known absences until the arrival yields an eligible saved tier.
       std::erase_if(*recovery_baseline_present_devices_, [&](const auto &id) {
         return !observation->present.contains(id);
@@ -2819,6 +2834,11 @@ namespace display_helper::v2 {
       if (observation->without_physical_desktop) {
         remember_recovery_return(
           resume_restore || topology_retry ? std::move(observation->restorable) : std::move(returned));
+      } else if (retained_active_hint && physical_return) {
+        // Recovery can leave a newly returned output active in place of the
+        // one that supplied the original hint. Reconfirm either at settlement.
+        remember_recovery_return(active_outputs(returned), true);
+        remember_recovery_return(std::move(returned));
       }
       if (pending_recovery_return_hint_) {
         pending_recovery_return_hint_->reads = 0;

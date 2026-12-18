@@ -327,6 +327,7 @@ namespace display_helper::v2 {
     std::uint64_t connection_epoch = 0;
     bool power_resume = false;
     bool device_arrival = false;
+    bool topology_change = false;
   };
 
   struct HelperEventMessage {

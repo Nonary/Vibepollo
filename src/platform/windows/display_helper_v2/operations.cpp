@@ -1325,15 +1325,10 @@ namespace display_helper::v2 {
       }
       auto fallback = state_.pending_session_fallback();
       Snapshot before;
-      if (fallback) {
-        before = display_.capture_snapshot();
-        if ((before.m_topology.empty() || before.m_modes.empty()) &&
-            wait_with_cancel(std::chrono::milliseconds(150), token)) {
-          before = display_.capture_snapshot();
-        }
-        if (token.is_cancelled()) {
-          return false;
-        }
+      const bool have_before = fallback &&
+        read_stable_snapshot(before, std::chrono::milliseconds(600), std::chrono::milliseconds(150), token);
+      if (token.is_cancelled()) {
+        return false;
       }
       state_.set_pending_session_fallback(std::nullopt);
       bool settings_attempted = false;
@@ -1363,7 +1358,7 @@ namespace display_helper::v2 {
         // fallback's protection only if no settings were attempted and stable
         // readback agrees with the desktop that existed before Golden.
         Snapshot after;
-        if (fallback && !settings_attempted && !before.m_modes.empty() &&
+        if (have_before && !settings_attempted &&
             observe_fallback_desktop(before, fallback->topology) == FallbackDesktop::Intact &&
             read_stable_snapshot(after, std::chrono::milliseconds(2000), std::chrono::milliseconds(150), token) &&
             codec::equal_snapshots_strict(before, after) &&
