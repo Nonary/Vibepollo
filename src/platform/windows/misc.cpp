@@ -20,6 +20,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 // lib includes
@@ -3223,12 +3224,12 @@ static std::string ensureCrLf(const std::string &utf8Str) {
 }
 
 static std::wstring getClipboardData() {
-  struct {
-    const char *operation;
+  struct read_failure_t {
+    std::string_view operation;
     DWORD code;
-  } failure {};
+  };
 
-  const auto read_text = [&failure]() -> std::optional<std::wstring> {
+  const auto read_text = [](read_failure_t &failure) -> std::optional<std::wstring> {
     SetLastError(ERROR_SUCCESS);
     if (!OpenClipboard(nullptr)) {
       failure = {"OpenClipboard", GetLastError()};
@@ -3257,6 +3258,7 @@ static std::wstring getClipboardData() {
     return std::wstring {text};
   };
 
+  read_failure_t failure {};
   const auto warn_read_failure = [&failure]() -> std::wstring {
     BOOST_LOG(warning) << failure.operation << " failed: " << failure.code;
     return {};
@@ -3270,7 +3272,7 @@ static std::wstring getClipboardData() {
     return GetTickCount64() - started >= retry_budget_ms;
   };
 
-  if (auto text = read_text()) {
+  if (auto text = read_text(failure)) {
     return std::move(*text);
   }
   if (failure.code == ERROR_TIMEOUT || failure.code == WAIT_TIMEOUT ||
@@ -3317,8 +3319,14 @@ static std::wstring getClipboardData() {
   });
 
   if (!retry_budget_exhausted()) {
-    if (auto text = read_text()) {
+    read_failure_t retry_failure {};
+    if (auto text = read_text(retry_failure)) {
       return std::move(*text);
+    }
+    if (retry_failure.operation != failure.operation || retry_failure.code != failure.code) {
+      BOOST_LOG(warning) << failure.operation << " failed: " << failure.code
+                         << ". Clipboard retry: " << retry_failure.operation << " failed: " << retry_failure.code;
+      return {};
     }
   }
   return warn_read_failure();

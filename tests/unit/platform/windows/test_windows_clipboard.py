@@ -21,16 +21,17 @@ FAKES = r"""
 using DWORD = unsigned long;
 using HANDLE = void *;
 constexpr unsigned CF_UNICODETEXT = 13;
-constexpr DWORD ERROR_SUCCESS = 0, ERROR_ACCESS_DENIED = 5, WAIT_TIMEOUT = 258, ERROR_TIMEOUT = 1460;
+constexpr DWORD ERROR_SUCCESS = 0, ERROR_ACCESS_DENIED = 5, ERROR_BUSY = 170, WAIT_TIMEOUT = 258, ERROR_TIMEOUT = 1460;
 unsigned long long ticks = 0;
 unsigned read_duration_ms = 0, impersonation_duration_ms = 0;
 DWORD session_id = 7, direct_error = ERROR_ACCESS_DENIED, lock_error = ERROR_SUCCESS;
 const std::wstring unicode_text = L"caf\u00e9 \u6c34\r\n";
 std::wstring text = unicode_text;
 bool system_user = true, deny_direct_read = false, has_text = true;
+bool reject_retry_open = false, repeat_read_error = false;
 bool has_token = true, allow_impersonation = true, allow_revert = true;
 bool opened = false, locked = false, impersonating = false, token_open = false;
-unsigned reads = 0, closes = 0, token_queries = 0;
+unsigned open_attempts = 0, reads = 0, closes = 0, token_queries = 0;
 DWORD last_error = ERROR_SUCCESS;
 int token, data;
 enum class log_level { debug, warning, fatal };
@@ -55,6 +56,11 @@ DWORD GetLastError() { return last_error; }
 void SetLastError(DWORD error) { last_error = error; }
 bool OpenClipboard(void *window) {
   assert(!window && !opened);
+  ++open_attempts;
+  if (impersonating && reject_retry_open) {
+    last_error = ERROR_BUSY;
+    return false;
+  }
   opened = true;
   last_error = 99;
   return true;
@@ -63,7 +69,7 @@ HANDLE GetClipboardData(unsigned format) {
   assert(opened && format == CF_UNICODETEXT);
   ++reads;
   ticks += read_duration_ms;
-  if (deny_direct_read && !impersonating) {
+  if (deny_direct_read && (!impersonating || repeat_read_error)) {
     if (direct_error != ERROR_SUCCESS) {
       last_error = direct_error;
     }
@@ -150,6 +156,8 @@ int main(int argc, char **argv) {
   if (mode == "interactive-lock") {
     lock_error = ERROR_ACCESS_DENIED;
   }
+  reject_retry_open = mode == "retry-open-failure";
+  repeat_read_error = mode == "retry-same-failure";
   has_token = mode != "missing-token";
   allow_impersonation = mode != "impersonation-failed";
   allow_revert = mode != "revert-failed";
@@ -172,16 +180,27 @@ int main(int argc, char **argv) {
     std::cerr << "Slow owner: " << reads << " read(s), " << ticks << " ms of simulated time\n";
     assert(reads == 1 && ticks == 100);
   }
-  assert(reads == (read_as_user ? 2u : 1u));
+  assert(open_attempts == (read_as_user ? 2u : 1u));
+  assert(reads == (read_as_user && !reject_retry_open ? 2u : 1u));
   assert(token_queries == (skip_user ? 0u : 1u));
   assert(result == (mode == "direct" || recovered ? unicode_text : L""));
   const bool success = direct_success || recovered;
   assert(warnings == (success ? 0u : 1u));
-  if (!success) {
-    const auto *operation = mode == "interactive-lock" ? "GlobalLock for clipboard text" : "GetClipboardData(CF_UNICODETEXT)";
-    const auto read_error = mode == "missing-format" ? ERROR_SUCCESS : direct_error;
-    const auto expected = std::string {operation} + " failed: " + std::to_string(lock_error ? lock_error : read_error);
-    assert(warning_messages.str().find(expected) != std::string::npos);
+  if (success) {
+    assert(other_messages.str().empty());
+    return 0;
+  }
+
+  const auto *operation = mode == "interactive-lock" ? "GlobalLock for clipboard text" : "GetClipboardData(CF_UNICODETEXT)";
+  const auto first_failure = std::string {operation} + " failed: " + std::to_string(lock_error ? lock_error : direct_error);
+  const auto message = warning_messages.str();
+  assert(message.starts_with(first_failure));
+  if (reject_retry_open) {
+    assert(message.find("OpenClipboard failed: " + std::to_string(ERROR_BUSY)) != std::string::npos);
+  } else if (mode == "missing-format") {
+    assert(message.find("GetClipboardData(CF_UNICODETEXT) failed: 0") != std::string::npos);
+  } else if (repeat_read_error) {
+    assert(message == first_failure);
   }
 }
 """
@@ -230,7 +249,12 @@ class WindowsClipboardTest(unittest.TestCase):
                 self.run_scenario(mode)
 
     def test_failed_retry_returns_empty_and_releases_resources(self):
-        for mode in ("missing-format", "missing-token", "impersonation-failed"):
+        for mode in ("missing-token", "impersonation-failed"):
+            with self.subTest(mode=mode):
+                self.run_scenario(mode)
+
+    def test_failed_retry_preserves_clipboard_errors(self):
+        for mode in ("retry-open-failure", "missing-format", "retry-same-failure"):
             with self.subTest(mode=mode):
                 self.run_scenario(mode)
 
