@@ -129,6 +129,7 @@ namespace display_helper::v2 {
           completed.exclusive_rollback_only = outcome.exclusive_rollback_only;
           completed.physical_return_topology = outcome.physical_return_topology;
           completed.physical_return_already_active = outcome.physical_return_already_active;
+          completed.topology_resample = outcome.topology_resample;
           completed.generation = generation;
           enqueue(completed);
         }
@@ -411,6 +412,7 @@ namespace display_helper::v2 {
     bool retarget_virtual_display_device_id(const std::string &resolved_device_id);
     ApplyRequest verification_request() const;
     ApplyRequest physical_return_request() const;
+    std::function<bool()> physical_return_owner() const;
     StreamOwnerState stream_owner_state() const;
     bool owns_physical_return() const;
     bool observe_physical_return();
@@ -510,6 +512,8 @@ namespace display_helper::v2 {
     bool virtual_hdr_fallback_attempted_ = false;
     bool baseline_topology_repair_available_ = false;
     bool baseline_topology_repair_in_flight_ = false;
+    bool physical_resample_available_ = false;
+    std::optional<std::uint64_t> uncommitted_replacement_generation_;
     // Same-id physical returns may be inactive after monitor power loss.
     // Evidence is scoped to the current explicit APPLY, never a later session.
     std::set<std::string> observed_absent_baseline_devices_;

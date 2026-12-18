@@ -531,7 +531,8 @@ namespace display_helper::v2 {
     const bool physical_return = request.physical_return_owner || !request.physical_return_devices.empty();
     const bool replay_return = !exclusive && !physical_return && request.incidental_replay_peers.has_value();
     const std::function<bool()> cancelled = [&] {
-      return token.is_cancelled() || clock_.now() >= request.deadline || physical_return_cancelled(request);
+      return token.is_cancelled() || clock_.now() >= request.deadline || physical_return_cancelled(request) ||
+             (request.replacement_retry_owner && !request.replacement_retry_owner());
     };
     auto staged_topology = request.topology;
     auto remaining_returns = request.physical_return_devices;
@@ -548,6 +549,7 @@ namespace display_helper::v2 {
         return ApplyStatus::Fatal;
       }
       if (!live) {
+        outcome.topology_resample = remaining_returns;
         return ApplyStatus::Retryable;
       }
       auto candidate = *live;
@@ -674,6 +676,9 @@ namespace display_helper::v2 {
       staged_topology = read_replacement_topology(display_, request, cancelled);
       if (!staged_topology || cancelled()) {
         outcome.status = cancelled() ? ApplyStatus::Fatal : ApplyStatus::Retryable;
+        if (outcome.status == ApplyStatus::Retryable) {
+          outcome.topology_resample.emplace();
+        }
         return outcome;
       }
       outcome.resolved_target = resolve_configuration_target(activation_target, *staged_topology);
@@ -1105,6 +1110,16 @@ namespace display_helper::v2 {
             (request.topology && !preserves_topology_groups(live, topology::retain_present_devices(*request.topology, live))) ||
             !preserves_topology_groups(live, topology::retain_present_devices(physical_sample, live))) {
           return false;
+        }
+        // A coherent first sample can include peers that arrived after
+        // admission. Retain their identities if confirmation is unavailable.
+        if (healthy_returns) {
+          for (const auto &device : *available) {
+            if (device.m_info && !boost::iequals(device.m_device_id, request.configuration->m_device_id) &&
+                !codec::is_virtual_display_device(device)) {
+              healthy_returns->insert(device.m_device_id);
+            }
+          }
         }
         live_target = resolve_configuration_target(
           {DeviceTargetKind::ExplicitDevice, {request.configuration->m_device_id}}, live);

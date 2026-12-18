@@ -994,7 +994,12 @@ namespace display_helper::v2 {
     request.topology.reset();
     request.deadline = baseline_topology_repair_deadline_;
     request.physical_return_devices = admitted_physical_returns_;
-    request.physical_return_owner = [
+    request.physical_return_owner = physical_return_owner();
+    return request;
+  }
+
+  std::function<bool()> StateMachine::physical_return_owner() const {
+    return [
       epoch = current_connection_epoch_,
       idle_generation = physical_return_idle_generation_,
       connection = connection_epoch_provider_,
@@ -1006,7 +1011,6 @@ namespace display_helper::v2 {
       const auto state = owner ? owner(epoch) : StreamOwnerState {StreamOwnership::Active};
       return state.ownership == StreamOwnership::Active && state.idle_generation == idle_generation;
     };
-    return request;
   }
 
   StreamOwnerState StateMachine::stream_owner_state() const {
@@ -1063,12 +1067,14 @@ namespace display_helper::v2 {
       }
       // Preserve required outputs while the replacement is coming online.
       topology::prune_inactive_peers(*current_request_.topology, *live, *current_request_.incidental_replay_peers);
+      topology::add_returned_devices(*current_request_.topology, *live, *current_request_.incidental_replay_peers);
     }
 
     BOOST_LOG(info) << "Display helper: retargeting virtual display device_id from '"
                     << (previous.empty() ? std::string("(empty)") : previous)
                     << "' to '" << resolved << "' for monitoring re-apply.";
 
+    uncommitted_replacement_generation_.reset();
     cfg.m_device_id = resolved;
 
     if (current_request_.topology) {
@@ -1315,6 +1321,7 @@ namespace display_helper::v2 {
     deferred_apply_completion_.reset();
     virtual_identity_discoveries_remaining_ = kMaxVirtualIdentityDiscoveriesPerSession;
     pending_return_identity_probe_available_ = true;
+    uncommitted_replacement_generation_.reset();
     virtual_identity_repairs_remaining_ = kMaxVirtualIdentityRepairsPerSession;
     BOOST_LOG(info) << "Display helper: received Apply command"
                     << (command.request.configuration ? " with configuration" : " without configuration")
@@ -1931,6 +1938,28 @@ namespace display_helper::v2 {
       BOOST_LOG(debug) << "Display helper: queued Apply intent retired before dispatch; completing the active transaction.";
     }
 
+    if (completed.topology_resample && completed.status == ApplyStatus::Retryable &&
+        !completed.display_may_have_changed && !transient_disconnect_settlement_requested_ && owns_physical_return()) {
+      constexpr auto resample_delay = std::chrono::milliseconds(500);
+      if (baseline_topology_repair && physical_resample_available_ && expected_topology_ &&
+          system_.now() + resample_delay < baseline_topology_repair_deadline_) {
+        // Recheck once after Windows has had time to finish mapping paths.
+        // A peer already seen active may since have been disabled by the user.
+        physical_resample_available_ = false;
+        admitted_physical_returns_ = *completed.topology_resample;
+        transition(State::Verification, ApplyAction::Apply);
+        apply_.dispatch_verification(
+          physical_return_request(), expected_topology_, resolved_target_,
+          resample_delay, VerificationPurpose::BaselineTopologyReturn);
+        drain_deferred_mutation_commands();
+        return;
+      }
+      if (!baseline_topology_repair && current_request_.incidental_replay_peers &&
+          session_was_verified_ && virtual_identity_repair_available()) {
+        uncommitted_replacement_generation_ = completed.generation;
+      }
+    }
+
     if (baseline_topology_repair && completed.status != ApplyStatus::Ok) {
       BOOST_LOG(warning) << "Display helper: bounded physical baseline topology repair failed; preserving the last verified virtual-session topology.";
       finish_physical_return();
@@ -2120,6 +2149,20 @@ namespace display_helper::v2 {
       if (!owns_physical_return() || system_.now() >= baseline_topology_repair_deadline_) {
         finish_physical_return();
         return;
+      }
+      if (!completed.verified_topology && !completed.healthy_returns.empty() && current_request_.topology) {
+        // Confirmation can disappear after a successful sample. Retain only
+        // identities, never require a layout that failed its second read.
+        auto &peers = current_request_.incidental_replay_peers;
+        if (!peers) {
+          peers.emplace();
+        }
+        for (const auto &id : completed.healthy_returns) {
+          if (!topology::contains_device(*current_request_.topology, id)) {
+            peers->insert(id);
+          }
+        }
+        current_request_.refresh_settings_baseline = true;
       }
       if (baseline_topology_admission_check && staged_state_reset_pending_) {
         deferred_physical_return_check_ = completed;
@@ -2589,6 +2632,7 @@ namespace display_helper::v2 {
     }
     pending_physical_return_.reset();
     physical_return_idle_generation_ = owner.idle_generation;
+    physical_resample_available_ = true;
 
     BOOST_LOG(info) << "Display helper: admitting one bounded repair for a returned physical output.";
     baseline_topology_repair_available_ = false;
@@ -2696,6 +2740,18 @@ namespace display_helper::v2 {
         } else {
           BOOST_LOG(debug) << "Display helper: same-id virtual display event deferred while a display mutation is active.";
         }
+        return;
+      }
+      if (same_virtual_device && uncommitted_replacement_generation_ == event.generation &&
+          system_.now() < current_request_.deadline && owns_physical_return() && consume_virtual_identity_repair()) {
+        // Retargeting precedes the worker. A fresh arrival for that same ID
+        // can finish a replacement which never reached its first write.
+        uncommitted_replacement_generation_.reset();
+        auto retry = current_request_;
+        retry.replacement_retry_owner = physical_return_owner();
+        system_.cancel_operations();
+        transition(State::InProgress, ApplyAction::Apply);
+        dispatch_apply_worker(retry, std::chrono::milliseconds(0), false);
         return;
       }
       if (same_virtual_device) {

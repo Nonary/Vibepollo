@@ -53,6 +53,7 @@ integration_source = integration_path.read_text()
 watchdog = function(integration_source, "static void watchdog_proc(std::stop_token st)")
 watchdog_wait = function(watchdog, "auto sleep_interruptible = [&st]").replace("std::this_thread::sleep_for", "record_sleep")
 watchdog_ping = function(watchdog, "auto ping_with_stream_owner = []()")
+notify_idle = function(integration_source, "void notify_stream_owner_idle()") if "void notify_stream_owner_idle()" in integration_source else ""
 display_owner = function(integration_source, "static bool stream_owns_display()") if "static bool stream_owns_display()" in integration_source else ""
 rtsp_source = rtsp_path.read_text()
 rtsp_owner = function(rtsp_source, "bool has_display_owner()") if "bool has_display_owner()" in rtsp_source else ""
@@ -638,9 +639,11 @@ namespace ping_wire_fake {
   Session *connected_session() { static Session session; return &session; }
   bool send_serialized(Session *, MsgType, const std::vector<std::uint8_t> &payload) { last_payload = payload; return true; }
   bool cached_send = false;
+  bool writer_busy = false;
   Session *cached_connected_session_within(std::chrono::steady_clock::time_point) { return connected_session(); }
   bool send_serialized_within(Session *, MsgType, const std::vector<std::uint8_t> &payload, std::chrono::steady_clock::time_point) {
     cached_send = true;
+    if (writer_busy) return false;
     last_payload = payload;
     return true;
   }
@@ -723,13 +726,42 @@ namespace watchdog_owner {
   std::atomic<std::uint64_t> stream_owner_sample {0};
   bool use_legacy_helper_engine() { return false; }
   [[maybe_unused]] bool stream_is_active_or_pending() { return !server._session_state.sessions.empty(); }
-''' + display_owner + r'''
+  std::atomic_bool watchdog_owner_refresh_requested {false};
+''' + display_owner + "\n" + refresh_watchdog + "\n" + notify_idle + r'''
+  void test_idle_during_contention() {
+    using namespace ping_wire_fake;
+''' + watchdog_ping + r''';
+    auto session = std::make_shared<stream::session_t>();
+    server._session_state.sessions.push_back(session);
+    assert(ping_with_stream_owner());
+    server._session_state.sessions.clear();
+    writer_busy = true;
+    notify_stream_owner_idle();
+    notify_stream_owner_idle();
+    writer_busy = false;
+    assert(watchdog_owner_refresh_requested.exchange(false));
+    assert(ping_with_stream_owner());
+    assert(last_payload.front() == 0);
+    // The next pause also races a resume before the watchdog can retry.
+    server._session_state.sessions.push_back(session);
+    assert(ping_with_stream_owner());
+    server._session_state.sessions.clear();
+    writer_busy = true;
+    notify_stream_owner_idle();
+    writer_busy = false;
+    server._session_state.sessions.push_back(session);
+    assert(watchdog_owner_refresh_requested.exchange(false));
+    assert(ping_with_stream_owner());
+    assert((last_payload == std::vector<std::uint8_t> {1, 7, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0}));
+    server._session_state.sessions.clear();
+  }
   void test_display_owner_ping() {
 ''' + watchdog_ping + r''';
     using remote_session::role_e;
     auto sent_owner = [&] {
       assert(ping_with_stream_owner());
-      assert(ping_wire_fake::last_payload.size() == 9);
+      assert(!ping_wire_fake::last_payload.empty());
+      assert(ping_wire_fake::last_payload.size() == (ping_wire_fake::last_payload.front() ? 17 : 9));
       return ping_wire_fake::last_payload.front();
     };
     assert(sent_owner() == 0);
@@ -817,8 +849,9 @@ int main() {
   test_ping_wire_format_keeps_plain_probes_unowned();
   watchdog_resume::test_resume_interrupts_paused_wait();
 #if HAS_ORDERED_OWNER_PING
-  test_owner_ping_preserves_order_on_both_send_paths();
+  watchdog_owner::test_idle_during_contention();
   watchdog_owner::test_display_owner_ping();
+  test_owner_ping_preserves_order_on_both_send_paths();
 #endif
   std::cout << "display-helper recovery cases passed\n";
 }

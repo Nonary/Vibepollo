@@ -85,6 +85,9 @@ namespace display_helper::v2 {
     bool exclusive_rollback_only = false;
     std::optional<ActiveTopology> physical_return_topology;
     bool physical_return_already_active = false;
+    // A topology read failed before staging. Keep only returns not yet seen
+    // active. A replacement has no physical devices to admit.
+    std::optional<std::set<std::string>> topology_resample;
   };
 
   struct RecoveryOutcome {

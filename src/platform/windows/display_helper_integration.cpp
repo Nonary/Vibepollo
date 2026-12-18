@@ -3662,7 +3662,9 @@ namespace display_helper_integration {
   void notify_stream_owner_idle() {
     const auto sample = stream_owner_sample.fetch_add(1, std::memory_order_relaxed) + 1;
     if (!use_legacy_helper_engine() && !stream_owns_display()) {
-      (void) platf::display_helper_client::send_stream_owner_ping(false, sample, 100);
+      if (!platf::display_helper_client::send_stream_owner_ping(false, sample, 100)) {
+        refresh_watchdog_owner();
+      }
     }
   }
 

@@ -169,8 +169,9 @@ namespace display_helper::v2 {
     // to the topology observed by the worker.
     std::set<std::string> physical_return_devices;
     std::function<bool()> physical_return_owner;
-    // Present for full replacements replaying a coherently observed return.
+    // Replacement replays must reconcile these peers against the live topology.
     std::optional<std::set<std::string>> incidental_replay_peers;
+    std::function<bool()> replacement_retry_owner;
   };
 
   struct SnapshotCommandPayload {
@@ -279,6 +280,7 @@ namespace display_helper::v2 {
     bool exclusive_rollback_only = false;
     std::optional<ActiveTopology> physical_return_topology;
     bool physical_return_already_active = false;
+    std::optional<std::set<std::string>> topology_resample;
     std::uint64_t generation = 0;
   };
 
