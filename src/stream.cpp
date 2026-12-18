@@ -3788,7 +3788,7 @@ namespace stream {
     session->audio.qos = platf::enable_socket_qos(ref->audio_sock.native_handle(), address, session->audio.peer.port(), platf::qos_data_type_e::audio, session->config.audioQosType != 0);
 
     BOOST_LOG(debug) << "Start capturing Audio"sv;
-    audio::capture(session->mail, session->config.audio, session);
+    audio::capture(session->mail, session->config.audio, session, !session->audio_disabled);
   }
 
   namespace session {
@@ -4775,7 +4775,7 @@ namespace stream {
       session->input_only =
         launch_session.input_only || launch_session.role == remote_session::role_e::input;
       session->audio_disabled =
-        session->input_only ||
+        !launch_session.stream_audio || session->input_only ||
         !remote_session::uses_audio(
           launch_session.role,
           config::video.remote_monitor_mute_audio

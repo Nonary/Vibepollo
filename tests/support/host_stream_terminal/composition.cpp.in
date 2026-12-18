@@ -135,7 +135,10 @@ void maybe_apply_deferred() {}
 std::shared_mutex apply_gate;
 std::shared_lock<std::shared_mutex> acquire_apply_read_gate(){return std::shared_lock(apply_gate);}
 }
-namespace config {struct {std::string format="opus";} audio;}
+namespace config {
+struct {std::string format="opus";} audio;
+bool stream_audio_for_session(const std::unordered_map<std::string,std::string> &) {return true;}
+}
 namespace video {int active_hevc_mode=3,active_av1_mode=3,active_pyrowave_mode=2;}
 namespace net {int encryption_mode_for_address(int) {return 0;}}
 namespace platf {std::uint64_t routed_link_bps(int,int){return 0;}}
@@ -163,7 +166,8 @@ struct launch_session_t {
  int guide_button=0;
  std::shared_ptr<launch_session_t> clone_for_startup() const;
  bool monitor_stream_published=false;
- bool input_only=false,gcpersist=false;int perm=0;std::vector<int> client_do_cmds,client_undo_cmds;
+ bool stream_audio_inherited=false;
+ bool input_only=false,gcpersist=false,stream_audio=true;int perm=0;std::vector<int> client_do_cmds,client_undo_cmds;
  unsigned id=1;std::string unique_id="id";int fps=60000;remote_session::role_e role=remote_session::role_e::input;std::uint64_t role_generation=1;std::string client_uuid="one",surround_params,monitor_profile_uuid;
  std::optional<display_target::descriptor_t> exact_monitor_target;
  std::shared_ptr<void> exact_target_hold;

@@ -243,6 +243,8 @@ namespace rtsp_stream {
     snapshot->audio_codec_offered = audio_codec_offered;
     snapshot->device_name = device_name;
     snapshot->input_only = input_only;
+    snapshot->stream_audio = stream_audio;
+    snapshot->stream_audio_inherited = stream_audio_inherited;
     snapshot->gcpersist = gcpersist;
     snapshot->guide_button = guide_button;
     snapshot->client_display_mode_override = client_display_mode_override;
@@ -2926,6 +2928,10 @@ namespace rtsp_stream {
         });
         config::maybe_apply_deferred();
         auto _hot_apply_gate = config::acquire_apply_read_gate();
+
+        if (launch_session->stream_audio && launch_session->stream_audio_inherited) {
+          launch_session->stream_audio = config::stream_audio_for_session({});
+        }
 
         config.gen1_framegen_fix = launch_session->gen1_framegen_fix;
         config.gen2_framegen_fix = launch_session->gen2_framegen_fix;

@@ -143,6 +143,10 @@ namespace proc {
     std::optional<ctx_t> resolve_app(const std::string &appid, const std::string &appuuid = "") const;
     std::optional<ctx_t> resolve_app(int app_id) const;
     std::optional<ctx_t> active_app_snapshot() const;
+    // Caller holds the stream lifecycle lock.
+    std::optional<std::string> active_app_config_override(int app_id, const std::string &key) const;
+    // Caller holds the stream lifecycle lock and has committed the app's resume.
+    void retain_app_stream_audio_override(int app_id, const ctx_t &app);
     std::string get_last_run_app_name();
     std::string get_running_app_uuid();
     bp::environment get_env();

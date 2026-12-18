@@ -1146,6 +1146,7 @@ namespace config {
 
     const video_t default_video = video;
     const audio_t default_audio = audio;
+    std::atomic_bool g_base_stream_audio {default_audio.stream};
     const stream_t default_stream = stream;
     const input_t default_input = input;
     const frame_limiter_t default_frame_limiter = frame_limiter;
@@ -1481,6 +1482,20 @@ namespace config {
     return enabled;
   }
 #endif
+
+  // The merged setting can be empty, in which case bool_f keeps the compiled default.
+  static bool stream_audio_from_vars(const std::unordered_map<std::string, std::string> &vars, bool fallback) {
+    const auto it = vars.find("stream_audio");
+    if (it == vars.end()) {
+      return fallback;
+    }
+    auto value = it->second;
+    return value.empty() ? default_audio.stream : to_bool(value);
+  }
+
+  bool stream_audio_for_session(const std::unordered_map<std::string, std::string> &overrides) {
+    return stream_audio_from_vars(overrides, g_base_stream_audio.load());
+  }
 
   void double_f(std::unordered_map<std::string, std::string> &vars, const std::string &name, double &input) {
     std::string tmp;
@@ -2565,10 +2580,12 @@ namespace config {
       update_base_adapter_config_snapshot(vars);
       update_base_session_input_config_snapshot(vars);
 
+      const auto base_stream_audio = stream_audio_from_vars(vars, default_audio.stream);
       // Apply the config. Note: This will try to create any paths
       // referenced in the config, so we may receive exceptions if
       // the path is incorrect or inaccessible.
       apply_config(std::move(vars));
+      g_base_stream_audio.store(base_stream_audio);
       config_loaded = true;
 
       // Persist snapshot exclusion devices to vibeshine_state.json on startup so the display
@@ -3391,6 +3408,7 @@ namespace config {
       update_base_adapter_config_snapshot(vars);
       update_base_session_input_config_snapshot(vars);
 
+      const auto base_stream_audio = stream_audio_from_vars(vars, default_audio.stream);
       // Apply runtime overrides (per-app) on top of file values so hot-apply and deferred reloads
       // keep the effective config consistent while an app is running.
       const auto runtime_overrides = runtime_overrides_snapshot();
@@ -3401,6 +3419,7 @@ namespace config {
 
       auto install_effective_configuration = [&] {
         apply_config(std::move(vars));
+        g_base_stream_audio.store(base_stream_audio);
         if (sunshine.session_history_enabled != prev_session_history_enabled && has_active_stream_sessions()) {
           BOOST_LOG(info) << "Hot-apply: deferring session history enablement change until active sessions end.";
           sunshine.session_history_enabled = prev_session_history_enabled;

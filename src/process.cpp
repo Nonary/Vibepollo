@@ -3709,6 +3709,28 @@ namespace proc {
     return _app;
   }
 
+  std::optional<std::string> proc_t::active_app_config_override(int app_id, const std::string &key) const {
+    std::scoped_lock lk(_apps_mutex);
+    if (app_id > 0 && _app_id == app_id) {
+      if (const auto it = _app.config_overrides.find(key); it != _app.config_overrides.end()) {
+        return it->second;
+      }
+    }
+    return std::nullopt;
+  }
+
+  void proc_t::retain_app_stream_audio_override(int app_id, const ctx_t &app) {
+    std::scoped_lock lk(_apps_mutex);
+    if (app_id <= 0 || _app_id != app_id) {
+      return;
+    }
+    if (const auto it = app.config_overrides.find("stream_audio"); it != app.config_overrides.end()) {
+      _app.config_overrides.insert_or_assign(it->first, it->second);
+    } else {
+      _app.config_overrides.erase("stream_audio");
+    }
+  }
+
   std::string proc_t::get_last_run_app_name() {
     return _app_name;
   }

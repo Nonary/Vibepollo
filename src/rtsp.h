@@ -94,6 +94,8 @@ namespace rtsp_stream {
 
     bool input_only;
     bool host_audio;
+    bool stream_audio = true;
+    bool stream_audio_inherited = false;  ///< An inherited enable can be vetoed by a completed global mute before startup.
     int width;
     int height;
     int fps;

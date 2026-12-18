@@ -332,9 +332,9 @@ namespace audio {
     }
   }
 
-  void capture(safe::mail_t mail, config_t config, void *channel_data) {
+  void capture(safe::mail_t mail, config_t config, void *channel_data, bool stream_audio) {
     auto shutdown_event = mail->event<bool>(mail::shutdown);
-    if (!config::audio.stream || config.input_only) {
+    if (!stream_audio || config.input_only) {
       shutdown_event->view();
       return;
     }
@@ -484,11 +484,12 @@ namespace audio {
     return context_manager().acquire();
   }
 
-  std::shared_ptr<void> capture_before_display_change(bool input_only) {
+  std::shared_ptr<void> capture_before_display_change(bool input_only, std::optional<bool> stream_audio) {
 #ifdef _WIN32
-    return context_manager().before_display_change(config::audio.stream, input_only);
+    return context_manager().before_display_change(stream_audio ? *stream_audio : config::audio.stream, input_only);
 #else
     (void) input_only;
+    (void) stream_audio;
     return {};
 #endif
   }

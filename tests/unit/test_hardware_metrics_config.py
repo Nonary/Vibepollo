@@ -52,7 +52,7 @@ entry = between(config, "  void apply_config(std::unordered_map<std::string, std
 parser = between(config, '    bool_f(vars, "hardware_metrics",', '    bool_f(vars, "realtime_stats_enabled",')
 publication = between(config, "    g_hardware_metrics_config.publish(", "\n") + "\n"
 hot_entry = between(config, "  void apply_config_now(const display_transition::before_mutation_f &before_display_mutation) {", "    try {")
-hot_install = between(config, "      auto install_effective_configuration = [&] {", "        if (sunshine.session_history_enabled")
+hot_install = between(config, "      auto install_effective_configuration = [&] {", "        g_base_stream_audio.store(")
 hot_policy = between(http, "    bool can_hot_apply_during_session(", "\n  }  // namespace")
 access = between(nvhttp, "    hardware_metrics::access_t hardware_metrics_access(", "    void write_hardware_metrics(")
 verified_access = (function(nvhttp, "    inline verified_client_t get_verified_cert(") +
@@ -67,7 +67,7 @@ query = function(metrics, "  response_t query(")
 route_query = function(nvhttp, "    void hardware_metrics_query(")
 helpers = (between(config, "  void string_f(", "  template<typename T, typename F>") +
            between(config, "  void int_f(std::unordered_map<std::string, std::string> &vars, const std::string &name, int &input) {", "  void int_f(std::unordered_map<std::string, std::string> &vars, const std::string &name, ::std::optional<int>") +
-           between(config, "  void int_between_f(", "  void double_f("))
+           between(config, "  void int_between_f(", "  static bool stream_audio_from_vars("))
 
 program = r'''
 #include <cassert>

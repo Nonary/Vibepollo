@@ -35,6 +35,8 @@ namespace {
     ls.client_name = "client-name";
     ls.device_name = "device-name";
     ls.input_only = true;
+    ls.stream_audio = false;
+    ls.stream_audio_inherited = true;
     ls.gcpersist = true;
     ls.perm = crypto::PERM::_all;
     ls.fps = 120;
@@ -90,6 +92,8 @@ TEST(RtspStartupSnapshot, CopiesAllConsumedFields) {
   EXPECT_EQ(clone->client_name, source.client_name);
   EXPECT_EQ(clone->device_name, source.device_name);
   EXPECT_EQ(clone->input_only, source.input_only);
+  EXPECT_EQ(clone->stream_audio, source.stream_audio);
+  EXPECT_EQ(clone->stream_audio_inherited, source.stream_audio_inherited);
   EXPECT_EQ(clone->gcpersist, source.gcpersist);
   EXPECT_EQ(clone->perm, source.perm);
   EXPECT_EQ(clone->fps, source.fps);

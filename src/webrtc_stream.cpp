@@ -3335,10 +3335,9 @@ namespace webrtc_stream {
 #endif
 
       std::unordered_map<std::string, std::string> requested_runtime_overrides;
-      if (effective_app_id > 0) {
-        if (auto app_ctx = proc::proc.resolve_app(effective_app_id)) {
-          config::merge_config_overrides(requested_runtime_overrides, app_ctx->config_overrides);
-        }
+      const auto app_ctx = proc::proc.resolve_app(effective_app_id);
+      if (app_ctx) {
+        config::merge_config_overrides(requested_runtime_overrides, app_ctx->config_overrides);
       }
       if (options.client_uuid && !options.client_uuid->empty()) {
         const auto client_overrides = nvhttp::get_client_config_overrides(*options.client_uuid);
@@ -3650,6 +3649,11 @@ namespace webrtc_stream {
         }
       }
 #endif
+      bool stream_audio;
+      {
+        auto _hot_apply_gate = config::acquire_apply_read_gate();
+        stream_audio = config::audio.stream;
+      }
       auto mail = std::make_shared<safe::mail_raw_t>();
       start_capture_with_audio_hold(webrtc_capture, launch_session->audio_context_guard, [&] {
         webrtc_capture.normal_display_capture = std::move(normal_display_capture);
@@ -3680,8 +3684,8 @@ namespace webrtc_stream {
         webrtc_capture.video_thread = std::thread([mail, video_config]() mutable {
           video::capture(mail, video_config, nullptr);
         });
-        webrtc_capture.audio_thread = std::thread([mail, audio_config]() mutable {
-          audio::capture(mail, audio_config, nullptr);
+        webrtc_capture.audio_thread = std::thread([mail, audio_config, stream_audio]() mutable {
+          audio::capture(mail, audio_config, nullptr, stream_audio);
         });
       });
       keep_runtime_overrides = true;
@@ -3691,6 +3695,9 @@ namespace webrtc_stream {
       stream::session::arm_shared_runtime_cleanup(
         launch_session->virtual_display_guid_bytes
       );
+      if (runtime_overrides_applied && app_ctx && effective_app_id == current_app_id) {
+        proc::proc.retain_app_stream_audio_override(current_app_id, *app_ctx);
+      }
       webrtc_capture.pending_session_creations.fetch_add(1, std::memory_order_release);
       return std::nullopt;
     }
