@@ -2837,7 +2837,7 @@ namespace proc {
         } else {
           BOOST_LOG(debug) << provider_name << " app " << provider_id
                            << " process baseline captured for install directory ["
-                           << provider_directory << "]";
+                           << provider_directory << "] (" << _steam_tracker.baseline_size() << " processes)";
         }
       }
       BOOST_LOG(info) << "Executing: ["sv << _app.cmd << "] in ["sv << working_dir << ']';
@@ -3024,7 +3024,11 @@ namespace proc {
       const bool allow_launcher_handoff = _app.auto_detach && now - _app_launch_time < auto_detach_window;
       constexpr auto tracking_poll_interval = 100ms;
       std::optional<platf::steam::lifecycle::association_result> polled;
-      if (_steam_last_tracking_poll.time_since_epoch().count() == 0 || now - _steam_last_tracking_poll >= tracking_poll_interval) {
+      // Once the launch window has closed, poll before giving up, so detaching
+      // never rests on a poll from before the deadline.
+      const bool launch_window_closed = !previously_associated && now >= _steam_tracking_deadline;
+      if (_steam_last_tracking_poll.time_since_epoch().count() == 0 || now - _steam_last_tracking_poll >= tracking_poll_interval ||
+          launch_window_closed) {
         _steam_last_tracking_poll = now;
         polled = _steam_tracker.finish();
       }
@@ -3038,16 +3042,23 @@ namespace proc {
           if (!previously_associated && polled) {
             BOOST_LOG(info) << provider_name << " app " << provider_id
                             << " associated with " << polled->tree.processes.size()
-                            << " tracked process(es).";
+                            << " tracked process(es): " << platf::steam::lifecycle::describe_tree(polled->tree)
+                            << (polled->detail.empty() ? "" : "; ") << polled->detail;
           }
           placebo = false;
           return _app_id;
         case launch_poll_action::keep_waiting:
+          if (!previously_associated && polled && _steam_tracker.last_reason_changed()) {
+            // Log each new state of an association still in progress, so a
+            // launch that is never tracked leaves a timeline of why.
+            BOOST_LOG(debug) << provider_name << " app " << provider_id
+                             << " not associated yet: " << _steam_tracker.last_reason();
+          }
           return _app_id;
         case launch_poll_action::detach:
           BOOST_LOG(warning) << provider_name << " app " << provider_id
-                             << " process tree remained untrackable after the 15 second launch window."
-                             << " Keeping the stream open in detached mode.";
+                             << " process tree remained untrackable after the 15 second launch window ("
+                             << _steam_tracker.last_reason() << "). Keeping the stream open in detached mode.";
           _steam_tracking_active = false;
           placebo = true;
           return _app_id;
