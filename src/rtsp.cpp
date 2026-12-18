@@ -942,10 +942,26 @@ namespace rtsp_stream {
                    entry.expires_at > now &&
                    entry.session->rtsp_source_address == launch_session->rtsp_source_address;
           });
-        if (_launch_sessions.size() >= remote_session::max_client_vdds * 2) {
-          BOOST_LOG(error) << "RTSP pending-launch registry is full; refusing launch " << launch_session_id;
-        } else if (duplicate_id) {
+        const auto retry = std::find_if(_launch_sessions.begin(), _launch_sessions.end(), [&launch_session](const launch_session_entry_t &entry) {
+          const auto &pending = entry.session;
+          return pending && pending->rtsp_cipher && launch_session->rtsp_cipher &&
+                 pending->role == remote_session::role_e::game && pending->role == launch_session->role &&
+                 pending->appid > 0 && pending->appid == launch_session->appid &&
+                 !pending->client_uuid.empty() && pending->client_uuid == launch_session->client_uuid &&
+                 pending->perm == launch_session->perm && pending->input_only == launch_session->input_only &&
+                 pending->gcm_key == launch_session->gcm_key && pending->iv == launch_session->iv;
+        });
+        if (duplicate_id) {
           BOOST_LOG(error) << "RTSP pending-launch ID collision for " << launch_session_id;
+        } else if (retry != _launch_sessions.end()) {
+          // An encrypted retry reuses the prepared launch and its RTSP cipher state
+          // across the separate RTSP sockets. Only renew the wait for ANNOUNCE.
+          if (!retry->startup_claimed) {
+            retry->expires_at = now + config::stream.ping_timeout;
+          }
+          accepted = true;
+        } else if (_launch_sessions.size() >= remote_session::max_client_vdds * 2) {
+          BOOST_LOG(error) << "RTSP pending-launch registry is full; refusing launch " << launch_session_id;
         } else if (duplicate_plaintext) {
           plaintext_route_warning =
             "Plaintext RTSP has more than one pending launch for one source address; rejecting the new launch.";

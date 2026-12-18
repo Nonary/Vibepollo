@@ -1,0 +1,150 @@
+#include "src/host_stream_control.h"
+#include "src/rtsp_pending_policy.h"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+using namespace std::chrono_literals;
+using namespace std::string_view_literals;
+namespace pending_policy = rtsp_stream::pending_policy;
+
+#define BOOST_LOG(level) std::clog
+
+namespace config {
+  struct { std::chrono::seconds ping_timeout {10}; } stream;
+}
+namespace nvhttp {
+  std::mutex &stream_lifecycle_mutex() {
+    static std::mutex mutex;
+    return mutex;
+  }
+}
+namespace stream::session {
+  struct cleanup_reservation_t {};
+}
+// The fixture drives time and reservation directly instead of scheduling I/O.
+namespace asio {
+  void post(int, auto) {}
+}
+
+struct launch_session_t {
+  std::uint32_t id {};
+  std::string unique_id, client_uuid, rtsp_source_address;
+  remote_session::role_e role {remote_session::role_e::game};
+  std::uint64_t role_generation {};
+  int appid {42};
+  int perm {};
+  bool input_only {};
+  std::optional<int> rtsp_cipher {0};
+  std::vector<std::uint8_t> gcm_key = std::vector<std::uint8_t>(16, 1);
+  std::vector<std::uint8_t> iv = std::vector<std::uint8_t>(16, 2);
+  std::uint32_t rtsp_iv_counter {};
+  std::array<std::uint8_t, 16> virtual_display_guid_bytes {};
+  std::shared_ptr<void> display_power_guard;
+};
+
+struct registry_t {
+  std::chrono::steady_clock::time_point launch_time {100s};
+  int io_context {};
+  std::mutex _launch_sessions_mutex;
+  std::string plaintext_route_warning;
+@ENTRIES@
+  std::vector<launch_session_entry_t> _launch_sessions;
+
+  void finalize_expired_launch_sessions(const auto &, bool, const auto &, const auto &) {}
+  void arm_launch_timer() {}
+  void arm_launch_timer_locked() {}
+@METHODS@
+};
+
+void expect(bool result, std::string_view message) {
+  if (!result) {
+    std::cerr << '\n' << message << '\n';
+    std::exit(EXIT_FAILURE);
+  }
+}
+
+std::shared_ptr<launch_session_t> launch(std::uint32_t id) {
+  auto session = std::make_shared<launch_session_t>();
+  session->id = id;
+  session->unique_id = "launch-" + std::to_string(id);
+  session->client_uuid = "client";
+  session->rtsp_source_address = "local";
+  return session;
+}
+
+void test_retry() {
+  registry_t registry;
+  auto original = launch(9);
+  original->display_power_guard = std::make_shared<int>(1);
+  expect(registry.session_raise(original), "original launch must be admitted");
+  registry.launch_time += 9s;
+  expect(registry.session_raise(launch(10)), "retry must be admitted");
+  expect(registry.launch_route_candidates("local").encrypted == std::vector {original},
+         "the retry must expose exactly one encrypted route, with the prepared launch");
+  registry.launch_time += 2s;
+  expect(registry.reserve_encrypted_launch_session(original) == original && original->display_power_guard,
+         "the prepared route must still be reservable past its original deadline");
+}
+
+void test_reserved() {
+  registry_t registry;
+  auto original = launch(9);
+  expect(registry.session_raise(original), "original launch must be admitted");
+  expect(registry.reserve_encrypted_launch_session(original) == original, "original route must be reserved");
+  original->rtsp_iv_counter = 3;
+  expect(registry.claim_launch_startup(original->id, original->unique_id), "startup must be claimed");
+
+  registry.launch_time += 9s;
+  expect(registry.session_raise(launch(10)), "retry during startup must be admitted");
+  expect(registry.launch_route_candidates("local").encrypted == std::vector {original},
+         "retry during startup must retain the reserved route");
+  expect(original->rtsp_iv_counter == 3 && !registry.claim_launch_startup(original->id, original->unique_id),
+         "retry must preserve the encryption counter and exclusive startup claim");
+  registry.launch_time += 1s;
+  expect(registry.launch_route_candidates("local").encrypted.empty(),
+         "retry after startup claim must preserve the existing deadline");
+}
+
+void test_independent() {
+  auto check_separate = [](auto change, std::string_view message) {
+    registry_t registry;
+    auto original = launch(9);
+    auto other = launch(10);
+    change(*other);
+    expect(registry.session_raise(original) && registry.session_raise(other), message);
+    expect(registry.launch_route_candidates("local").encrypted == std::vector {original, other}, message);
+  };
+  check_separate([](auto &session) { session.client_uuid = "peer"; }, "different clients have separate routes");
+  check_separate([](auto &session) { ++session.appid; }, "different games have separate routes");
+  check_separate([](auto &session) { ++session.gcm_key.front(); }, "different keys have separate routes");
+  check_separate([](auto &session) { ++session.iv.front(); }, "different key IDs have separate routes");
+  check_separate([](auto &session) { ++session.perm; }, "different permissions have separate routes");
+  check_separate([](auto &session) { session.role = remote_session::role_e::monitor; }, "remote roles have separate routes");
+
+  registry_t registry;
+  auto first = launch(9);
+  auto second = launch(10);
+  first->rtsp_cipher.reset();
+  second->rtsp_cipher.reset();
+  expect(registry.session_raise(first) && !registry.session_raise(second), "plaintext still conflicts on source address");
+}
+
+int main(int argc, char **argv) {
+  if (argc != 2) return EXIT_FAILURE;
+  const std::string_view test = argv[1];
+  if (test == "retry") test_retry();
+  else if (test == "reserved") test_reserved();
+  else if (test == "independent") test_independent();
+  else return EXIT_FAILURE;
+}
