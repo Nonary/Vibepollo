@@ -136,6 +136,31 @@ class SessionAudioRestore(unittest.TestCase):
         self.scenario("fallback-host-absent")
         self.scenario("fallback-inventory-unavailable")
 
+    def test_terminal_inventory_retries_failure_and_timeout(self):
+        self.scenario("fallback-inventory-retry-headset")
+        self.scenario("fallback-inventory-retry-virtual")
+        self.scenario("fallback-inventory-timeout-headset")
+        self.scenario("fallback-inventory-timeout-virtual")
+
+    def test_listed_preference_with_unavailable_active_port_uses_host(self):
+        self.scenario("fallback-route-unavailable-headset")
+        self.scenario("fallback-route-unavailable-virtual")
+
+    def test_unknown_port_or_malformed_inventory_keeps_one_write(self):
+        self.scenario("fallback-preferred-unknown")
+        self.scenario("fallback-host-unknown")
+        self.scenario("fallback-inventory-malformed")
+
+    def test_lost_intermediate_ack_preserves_hdmi_preference(self):
+        self.scenario("fallback-ack-applied-headset")
+        self.scenario("fallback-ack-applied-virtual")
+
+    def test_intermediate_ack_reconciliation_requires_ownership(self):
+        self.scenario("fallback-ack-rejected")
+        self.scenario("fallback-ack-unapplied")
+        self.scenario("fallback-ack-unverified")
+        self.scenario("fallback-ack-newer")
+
     def test_new_selection_between_restoration_writes_is_preserved(self):
         self.scenario("fallback-newer")
 

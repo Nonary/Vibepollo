@@ -12,6 +12,7 @@
 
 // lib includes
 #include <gio/gio.h>
+#include <nlohmann/json.hpp>
 #include <pulse/error.h>
 #include <pulse/pulseaudio.h>
 #include <pulse/simple.h>
@@ -222,6 +223,59 @@ namespace platf {
       return false;
     }
 
+    enum class sink_route_e {
+      absent,
+      available,
+      unavailable,
+      unknown,
+    };
+
+    sink_route_e active_sink_route(const nlohmann::json &entry) {
+      if (!entry.contains("active_port") || !entry.contains("ports") || !entry["ports"].is_array()) {
+        return sink_route_e::unknown;
+      }
+      const auto &active = entry["active_port"];
+      const auto &ports = entry["ports"];
+      if (active.is_null() && ports.empty()) {
+        // Virtual sinks can be selected without a device port.
+        return sink_route_e::available;
+      }
+      if (!active.is_string()) {
+        return sink_route_e::unknown;
+      }
+      for (const auto &port : ports) {
+        if (!port.is_object() || !port.contains("name") || !port["name"].is_string() ||
+            port["name"] != active) {
+          continue;
+        }
+        if (port.contains("availability") && port["availability"].is_string()) {
+          if (port["availability"] == "not available") {
+            return sink_route_e::unavailable;
+          }
+          if (port["availability"] == "available") {
+            return sink_route_e::available;
+          }
+        }
+        break;
+      }
+      return sink_route_e::unknown;
+    }
+
+    sink_route_e session_sink_route(const nlohmann::json &inventory, const std::string &sink) {
+      if (!inventory.is_array()) {
+        return sink_route_e::unknown;
+      }
+      for (const auto &entry : inventory) {
+        if (!entry.is_object() || !entry.contains("name") || !entry["name"].is_string()) {
+          return sink_route_e::unknown;
+        }
+        if (entry["name"] == sink) {
+          return active_sink_route(entry);
+        }
+      }
+      return sink_route_e::absent;
+    }
+
     std::optional<std::string> resolve_session_sink(const std::string &sink) {
       std::uint32_t index {};
       const auto end = sink.data() + sink.size();
@@ -366,9 +420,17 @@ namespace platf {
         bool restore_host_first = false;
         if (configured_before_ && can_restore_host && !original.empty() && original != sink &&
             sink != restore_if_current_ && !owns_null_sink(restore_if_current_)) {
-          const auto inventory = query_session_audio({"audio-list-sinks"}, session_routing_deadline());
-          restore_host_first = inventory.success && session_inventory_contains(inventory.stdout_text, sink) &&
-                               !session_inventory_contains(inventory.stdout_text, original);
+          const std::vector<std::string> command {"audio-list-sinks", "details"};
+          auto inventory = query_session_audio(command, session_routing_deadline());
+          if (!inventory.success) {
+            inventory = query_session_audio(command, session_routing_deadline());
+          }
+          if (inventory.success) {
+            const auto sinks = nlohmann::json::parse(inventory.stdout_text, nullptr, false);
+            const auto preferred_route = session_sink_route(sinks, original);
+            restore_host_first = session_sink_route(sinks, sink) == sink_route_e::available &&
+                                 (preferred_route == sink_route_e::absent || preferred_route == sink_route_e::unavailable);
+          }
         }
 
         auto current = current_session_sink(configured_before_.has_value());
@@ -387,20 +449,23 @@ namespace platf {
         if (restore_host_first) {
           // WirePlumber remembers each configured choice. Put the active host
           // ahead of the streaming sink that will still exist after cleanup.
-          if (write_configured_sink(sink) != 0) {
+          const auto host_write = write_configured_sink(sink);
+          if (!host_write.success && !host_write.completion_unknown) {
             return -1;
           }
+          // An unknown acknowledgement can still leave the host configured.
+          // Check ownership before the next write without replaying this one.
           current = current_session_sink(true);
           if (!current) {
             BOOST_LOG(warning) << "Couldn't verify session audio routing after restoring the host output";
             return -1;
           }
           if (*current != sink) {
-            return 0;
+            return host_write.success ? 0 : -1;
           }
         }
         // Keep the preferred device configured so it can take over on return.
-        return write_configured_sink(original);
+        return write_configured_sink(original).success ? 0 : -1;
       }
 
       void reset_default_device(const std::string &sink) override {
@@ -504,13 +569,14 @@ namespace platf {
       std::string restore_if_current_;
       bool host_sink_captured_ = false;
 
-      int write_configured_sink(const std::string &sink) {
-        const auto result = run_session_command({"audio-default-preference", sink});
-        if (!result.success) {
+      session_command_result_t write_configured_sink(const std::string &sink) {
+        auto result = run_session_command({"audio-default-preference", sink});
+        if (result.completion_unknown) {
+          BOOST_LOG(warning) << "Couldn't confirm the session's configured audio output: " << result.stderr_text;
+        } else if (!result.success) {
           BOOST_LOG(error) << "Couldn't restore the session's configured audio output: " << result.stderr_text;
-          return -1;
         }
-        return 0;
+        return result;
       }
 
       session_command_result_t write_default_sink(const std::string &sink) {
