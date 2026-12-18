@@ -427,10 +427,15 @@ void captureThread(std::shared_ptr<safe::queue_t<capture_ctx_t>>,
     advertised = video[video.index("  bool has_attempted_encoder_probe()"):video.index("  void reset_display(")]
     # Skip the Windows adapter lease mutators, whose effects are stubbed above.
     advertised = advertised[advertised.index("  advertised_encoder_capabilities_t advertised_encoder_capabilities("):]
-    signature = ("  static std::optional<int> probe_encoders_impl(safe::signal_t *shutdown);"
-                 if "probe_encoders_impl(" in video else "")
-    probe = definition(video, "  static std::optional<int> probe_encoders_impl(safe::signal_t *shutdown) {"
-                       if signature else "  int probe_encoders() {")
+    probe_implementation = "  static std::optional<int> probe_encoders_impl("
+    signature = ""
+    probe_marker = "  int probe_encoders() {"
+    if probe_implementation in video:
+        start = video.index(probe_implementation)
+        end = video.index(";", start) + 1
+        signature = video[start:end]
+        probe_marker = probe_implementation + video[video.index(probe_implementation, end) + len(probe_implementation):].split("{", 1)[0] + "{"
+    probe = definition(video, probe_marker)
     if signature:
         probe += "\n" + definition(video, "  int probe_encoders() {")
     status = video[video.index("    struct encoder_probe_status_t"):video.index("  bool has_attempted_encoder_probe()")]

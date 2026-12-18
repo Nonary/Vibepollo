@@ -527,7 +527,10 @@ namespace video {
 
   // Opens the real capture backend without encoding. Only a display-specific
   // initialization failure authorizes session-owned display recovery.
-  capture_probe_result_e probe_capture(const config_t &config);
+  capture_probe_result_e probe_capture(
+    const config_t &config,
+    std::optional<std::chrono::steady_clock::time_point> first_frame_deadline = std::nullopt
+  );
 #endif
 
   bool validate_encoder(
@@ -553,6 +556,9 @@ namespace video {
    * @warning This is only safe to call when there is no client actively streaming.
    */
   int probe_encoders();
+#ifdef _WIN32
+  int probe_encoders_until(std::chrono::steady_clock::time_point deadline);
+#endif
 
   // Several NTSC standard refresh rates are hardcoded here, because their
   // true rate requires a denominator of 1001. ffmpeg's av_d2q() would assume it could

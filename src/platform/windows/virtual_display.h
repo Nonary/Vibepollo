@@ -214,7 +214,8 @@ namespace VDISPLAY {
     bool allow_pending_enumeration = false,
     bool replace_existing = true,
     bool preserve_peer_displays = false,
-    bool requested_resolution_only = false
+    bool requested_resolution_only = false,
+    std::stop_token stop_token = {}
   );
 
   // Apply an HDR color profile to a physical output (best-effort).

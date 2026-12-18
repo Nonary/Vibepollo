@@ -110,7 +110,9 @@ namespace platf::dxgi {
      * @brief Start the helper process and set up IPC connection if not already initialized.
      * Performs a no-op if already initialized.
      */
-    void initialize_if_needed();
+    void initialize_if_needed(std::optional<std::chrono::steady_clock::time_point> startup_deadline = std::nullopt);
+
+    bool probe_first_frame(std::chrono::steady_clock::time_point deadline);
 
     // Called by the capture owner before initialization and each snapshot.
     // The desired state survives helper restarts; a failed live write requires
