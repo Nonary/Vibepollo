@@ -174,6 +174,36 @@ namespace {
     broadcast(WM_DISPLAYCHANGE, static_cast<WPARAM>(bpp), res);
   }
 
+  // Serialize cosmetic notifications so a late APPLY broadcast cannot
+  // overtake a newer restore. Each refresh queries the live display metrics.
+  class ShellRefreshWorker {
+  public:
+    void request() {
+      {
+        std::lock_guard lock(mutex_);
+        pending_ = true;
+      }
+      ready_.notify_one();
+    }
+
+  private:
+    void run(std::stop_token stop) {
+      std::unique_lock lock(mutex_);
+      // A stop request still drains any pending refresh after producers exit.
+      while (ready_.wait(lock, stop, [this] { return pending_; })) {
+        pending_ = false;
+        lock.unlock();
+        refresh_shell_after_display_change();
+        lock.lock();
+      }
+    }
+
+    std::mutex mutex_;
+    std::condition_variable_any ready_;
+    bool pending_ = false;
+    std::jthread worker_ {[this](std::stop_token stop) { run(stop); }};
+  };
+
   // Simple framed protocol: [u32 length][u8 type][payload...]
   enum class MsgType : uint8_t {
     Apply = 1,  // payload: JSON SingleDisplayConfiguration
@@ -2629,6 +2659,7 @@ namespace {
       Event
     };
 
+    ShellRefreshWorker shell_refresh;
     DisplayController controller;
     DisplayEventPump event_pump;
     std::atomic<bool> event_pump_running {false};
@@ -4419,12 +4450,10 @@ namespace {
       };
 
       auto run_restore_cleanup = [&](const char *context) {
-        bool allow_cleanup = !cancelled();
-        if (allow_cleanup) {
-          refresh_shell_after_display_change();
-          allow_cleanup = !cancelled();
+        if (!cancelled()) {
+          self->shell_refresh.request();
         }
-        if (allow_cleanup) {
+        if (!cancelled()) {
           delete_restore_scheduled_task();
         } else {
           BOOST_LOG(debug) << "Restore cleanup skipped"
@@ -4755,7 +4784,7 @@ namespace {
         const auto cfg = effective_last_cfg();
         if (cfg && controller.apply(*cfg)) {
           retry_apply_on_topology.store(false, std::memory_order_release);
-          refresh_shell_after_display_change();
+          shell_refresh.request();
         }
         return;
       }
@@ -4869,7 +4898,9 @@ namespace {
           return;
         }
         BOOST_LOG(info) << "Delayed re-apply attempt after activation 213Q902";
-        self->best_effort_apply_last_cfg();
+        if (self->best_effort_apply_last_cfg()) {
+          self->shell_refresh.request();
+        }
       }
     }
 
@@ -4888,13 +4919,14 @@ namespace {
       return cfg;
     }
 
-    void best_effort_apply_last_cfg() {
+    bool best_effort_apply_last_cfg() {
       try {
         if (const auto cfg = effective_last_cfg()) {
           (void) controller.apply(*cfg);
-          refresh_shell_after_display_change();
+          return true;
         }
       } catch (...) {}
+      return false;
     }
 
     bool verify_last_configuration_sticky(std::chrono::milliseconds settle_delay = kVerificationSettleDelay, std::stop_token st = {}) {
@@ -4964,10 +4996,6 @@ namespace {
             return false;
           }
           retry_apply_on_topology.store(false, std::memory_order_release);
-          refresh_shell_after_display_change();
-          if (cancelled()) {
-            return false;
-          }
           if (wa_hdr_toggle && !controller.blank_hdr_states(1000ms, cancelled)) return false;
           if (cancelled()) {
             return false;
@@ -5740,7 +5768,7 @@ namespace {
     return false;
   }
 
-  bool handle_apply(ServiceState &state, std::span<const uint8_t> payload, std::string &error_msg) {
+  bool handle_apply(ServiceState &state, std::span<const uint8_t> payload, std::string &error_msg, bool &shell_refresh_needed) {
     // Cancel any ongoing restore activity since a new APPLY supersedes it
     state.stop_restore_polling();
     state.supersede_recovery_status();
@@ -5926,7 +5954,11 @@ namespace {
         return false;
       }
 
-      // Capture admission includes the blank, geometry and refresh adjuncts.
+      // Refresh the shell after replying even if the changed display later
+      // fails capture verification.
+      shell_refresh_needed = true;
+
+      // Capture admission includes HDR blanking, geometry and refresh-rate overrides.
       // A late reapply must not turn a manually selected SDR source back to HDR.
       if (!state.run_initial_apply_adjuncts(
             false, std::nullopt, wa_hdr_toggle, requested_virtual_layout,
@@ -5943,7 +5975,7 @@ namespace {
           break;
         }
         if (attempt < kMaxSyncVerifyAttempts && std::chrono::steady_clock::now() < apply_deadline) {
-          state.best_effort_apply_last_cfg();
+          (void) state.best_effort_apply_last_cfg();
         }
       }
       if (!verified_sync) {
@@ -6163,7 +6195,8 @@ namespace {
   ) {
     if (type == MsgType::Apply) {
       std::string error_msg;
-      bool success = handle_apply(state, payload, error_msg);
+      bool shell_refresh_needed = false;
+      const bool success = handle_apply(state, payload, error_msg, shell_refresh_needed);
       std::vector<uint8_t> result_payload;
       result_payload.push_back(success ? 1u : 0u);
       if (!error_msg.empty()) {
@@ -6171,6 +6204,9 @@ namespace {
         result_payload.insert(result_payload.end(), begin, begin + error_msg.size());
       }
       send_framed_content(async_pipe, MsgType::ApplyResult, result_payload);
+      if (shell_refresh_needed) {
+        state.shell_refresh.request();
+      }
     } else if (type == MsgType::Revert) {
       handle_revert(state, running, payload);
     } else if (type == MsgType::Stop) {
@@ -6403,6 +6439,7 @@ int run_legacy_helper(int argc, char *argv[]) {
       std::this_thread::sleep_for(500ms);
     }
 
+    state.restore_poll_thread.join();
     BOOST_LOG(info) << "Display helper restore mode completed; shutting down";
     logging::log_flush();
     return 0;
@@ -6668,6 +6705,12 @@ int run_legacy_helper(int argc, char *argv[]) {
     // Otherwise, loop around to create a fresh pipe for the next session
   }
 
+  // Quiesce the producers before the shell worker drains its final refresh.
+  state.cancel_delayed_reapply();
+  state.restore_requested.store(false, std::memory_order_release);
+  state.request_restore_cancel();
+  state.stop_and_join(state.restore_poll_thread, "restore-poll");
+  state.event_pump.stop();
   BOOST_LOG(info) << "Display settings helper shutting down";
   logging::log_flush();
   return 0;

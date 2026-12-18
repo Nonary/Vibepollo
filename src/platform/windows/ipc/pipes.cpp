@@ -1347,34 +1347,34 @@ namespace platf::dxgi {
     DWORD waitResult = WaitForSingleObject(ctx.event(), timeout_ms);
     DWORD bytesReadWin = 0;
 
-    if (waitResult == WAIT_OBJECT_0) {
-      if (GetOverlappedResult(_pipe.get(), ctx.get(), &bytesReadWin, FALSE)) {
-        bytesRead = static_cast<size_t>(bytesReadWin);
-        return Success;
-      } else {
-        DWORD overlappedErr = GetLastError();
-        if (overlappedErr == ERROR_BROKEN_PIPE ||
-            overlappedErr == ERROR_PIPE_NOT_CONNECTED ||
-            overlappedErr == ERROR_NO_DATA) {
-          BOOST_LOG(warning) << "IPC pipe connection to helper process was lost.";
-          _connected.store(false, std::memory_order_release);
-          return BrokenPipe;
-        }
-        if (overlappedErr == ERROR_OPERATION_ABORTED) {
-          return Disconnected;
-        }
-        BOOST_LOG(error) << "GetOverlappedResult failed in receive, error=" << overlappedErr;
-        return Error;
-      }
-    } else if (waitResult == WAIT_TIMEOUT) {
+    const bool timed_out = waitResult == WAIT_TIMEOUT;
+    if (timed_out) {
       CancelIoEx(_pipe.get(), ctx.get());
-      DWORD transferred = 0;
-      GetOverlappedResult(_pipe.get(), ctx.get(), &transferred, TRUE);
-      return Timeout;
-    } else {
+    } else if (waitResult != WAIT_OBJECT_0) {
       BOOST_LOG(error) << "WinPipe::receive() wait failed, result=" << waitResult << ", error=" << GetLastError();
       return Error;
     }
+
+    // A read can consume bytes after the wait expires and before cancellation
+    // takes effect. Its completion status determines whether to deliver them.
+    if (GetOverlappedResult(_pipe.get(), ctx.get(), &bytesReadWin, timed_out ? TRUE : FALSE)) {
+      bytesRead = static_cast<size_t>(bytesReadWin);
+      return Success;
+    }
+
+    const DWORD overlappedErr = GetLastError();
+    if (overlappedErr == ERROR_BROKEN_PIPE ||
+        overlappedErr == ERROR_PIPE_NOT_CONNECTED ||
+        overlappedErr == ERROR_NO_DATA) {
+      BOOST_LOG(warning) << "IPC pipe connection to helper process was lost.";
+      _connected.store(false, std::memory_order_release);
+      return BrokenPipe;
+    }
+    if (overlappedErr == ERROR_OPERATION_ABORTED) {
+      return timed_out ? Timeout : Disconnected;
+    }
+    BOOST_LOG(error) << "GetOverlappedResult failed in receive, error=" << overlappedErr;
+    return Error;
   }
 
   void WinPipe::disconnect() {
