@@ -349,9 +349,9 @@ namespace va {
 
         sd.fourcc = layer.drm_format;
 
-        // UV plane is subsampled
-        sd.width = prime.width / (plane == 0 ? 1 : 2);
-        sd.height = prime.height / (plane == 0 ? 1 : 2);
+        // The final partial 2x2 block still has a UV sample.
+        sd.width = plane == 0 ? prime.width : prime.width / 2 + prime.width % 2;
+        sd.height = plane == 0 ? prime.height : prime.height / 2 + prime.height % 2;
 
         // The modifier must be the same for all planes
         sd.modifier = prime.objects[layer.object_index[0]].drm_format_modifier;
@@ -407,7 +407,7 @@ namespace va {
     int convert(platf::img_t &img) override {
       sws.load_ram(img);
 
-      sws.convert(nv12->buf);
+      sws.convert(nv12->buf, frame->width, frame->height);
       return 0;
     }
   };
@@ -433,7 +433,7 @@ namespace va {
 
       sws.load_vram(descriptor, offset_x, offset_y, rgb->tex[0]);
 
-      sws.convert(nv12->buf);
+      sws.convert(nv12->buf, frame->width, frame->height);
       return 0;
     }
 
