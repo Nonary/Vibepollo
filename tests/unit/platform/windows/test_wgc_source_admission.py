@@ -4,7 +4,7 @@
 WinRT, GPU delivery/publication and snapshot boundaries are deterministic models;
 the callback body, admission state/method and IPC rate-update guard are extracted
 unchanged from the helper. This establishes source admission, not Windows overlay
-acceptance. --source-file replays an older helper as a negative control.
+acceptance. --source-file selects a helper using the same admission interface.
 """
 
 import argparse
@@ -33,8 +33,8 @@ def main():
     parser.add_argument("--emit-cpp", type=Path, help="write the replay for inspection without compiling or running it")
     args = parser.parse_args()
     source = (args.source_file or args.repository / "tools/sunshine_wgc_capture.cpp").read_text()
-    state_start = source.index("  uint32_t _activity_admission_generation =")
-    state_end = source.index("  std::mutex _delivery_mutex;", state_start)
+    state_start = source.index("  std::mutex _frame_mutex;")
+    state_end = source.index("  std::jthread _delivery_thread;", state_start)
     ipc = source[source.index("void handle_ipc_message("):]
     code = r'''
 #include <algorithm>
@@ -42,6 +42,8 @@ def main():
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <condition_variable>
+#include <mutex>
 #include <deque>
 #include <iostream>
 #include <optional>
@@ -105,6 +107,7 @@ namespace std {
 }
 struct Manager {
 // ADMISSION_STATE
+  std::atomic<bool> _shutting_down {false};
   std::deque<std::chrono::steady_clock::time_point> _drop_timestamps;
   std::atomic<uint64_t> _frame_pool_empty_drops {0}, _activity_rate_limited_frames {0};
   std::vector<Delivery> admitted, snapshots;
@@ -114,6 +117,14 @@ struct Manager {
 // DRAIN_POLICY
   void record_frame_pool_pressure(std::chrono::steady_clock::time_point) {}
   void record_frame_arrival(uint32_t count) { ++captured; drained += count; }
+  int _peak_outstanding = 0;
+  std::chrono::steady_clock::time_point _last_quiet_start {};
+  double approximate_extra_pool_latency_ms(uint32_t) { return 0; }
+  void create_or_adjust_frame_pool(uint32_t size) {
+    if (_deferred_frame) std::abort();
+    _current_buffer_size = size;
+  }
+// POOL_PRESSURE
   void check_and_adjust_frame_buffer() { ++checks; }
   void queue_frame_for_delivery(Direct3D11CaptureFrame, int pixels, uint64_t qpc) {
     Delivery next {pixels, qpc, ReplayClock::time.count()};
@@ -155,7 +166,7 @@ void reset(int fps = 60) {
   g_activity_admission_fps = fps; g_activity_admission_generation = 0;
   g_config.flags = platf::dxgi::WGC_IPC_FLAG_DRAIN_TO_LATEST;
 }
-void cadence(int source_fps, int ceiling, int expected, bool jitter) {
+void cadence(int source_fps, int ceiling, bool jitter) {
   reset(ceiling); replay::Manager manager;
   for (int index = 0; index < source_fps; ++index) {
     submit(manager, 10'000'000LL + index * 10'000'000LL / source_fps,
@@ -163,28 +174,106 @@ void cadence(int source_fps, int ceiling, int expected, bool jitter) {
   }
   std::cout << "source=" << source_fps << " ceiling=" << ceiling << " jitter=" << jitter
             << " admitted=" << manager.admitted.size() << '/' << source_fps << '\n';
-  check(manager.admitted.size() == static_cast<size_t>(expected), "production callback preserves expected source cadence");
+  const auto expected = static_cast<size_t>(std::min(source_fps, ceiling));
+  check(manager.admitted.size() >= expected && manager.admitted.size() <= expected + 1,
+        "one second supplies the target with at most one extra startup frame at low caps");
   check(manager.snapshots.size() == manager.admitted.size(), "modeled publication/snapshot carries each admitted frame");
-  check(manager._activity_rate_limited_frames == static_cast<uint64_t>(source_fps - expected), "admission diagnostics count rejections");
+  check(manager._activity_rate_limited_frames + manager.admitted.size() + manager._deferred_due.has_value() ==
+          static_cast<size_t>(source_fps), "diagnostics count only superseded frames");
   check(manager.captured == static_cast<uint32_t>(source_fps), "callback records each source frame before admission");
   for (const auto &frame : manager.snapshots) {
     const auto source = 10'000'000LL + frame.pixels * 10'000'000LL / source_fps;
     check(frame.qpc == static_cast<uint64_t>(source * 12 / 5), "publication retains compositor timestamp in non-10MHz QPC ticks");
   }
-  if (expected == source_fps) {
+  if (source_fps <= ceiling) {
     for (int index = 0; index < source_fps && index < static_cast<int>(manager.snapshots.size()); ++index)
       check(manager.snapshots[index].pixels == index, "changing content survives callback admission in order");
   }
 }
 int main() {
-  cadence(60, 60, 60, true);
+  cadence(60, 60, true);
   if (CADENCE_ONLY) return failures ? 1 : 0;
-  cadence(60, 60, 60, false);
-  cadence(120, 60, 60, true);
-  cadence(240, 60, 60, false);
-  cadence(144, 60, 48, false); // Minimum-gap ceiling, deliberately no credit accumulation.
-  cadence(60, 30, 30, true);
-  cadence(60, 120, 60, true);
+  cadence(60, 60, false);
+  cadence(120, 60, true);
+  cadence(240, 60, false);
+  cadence(144, 60, false);
+  cadence(60, 30, true);
+  cadence(60, 120, true);
+
+  // 120 FPS at the desktop 240 FPS ceiling. A 5 ms shift every twentieth
+  // frame makes short/long pairs which the old minimum gap rejected.
+  for (int fps : {120, 240}) {
+    reset(240); replay::Manager jittered;
+    for (int i = 0; i < 1200; ++i) {
+      auto stamp = 10'000'000LL + i * 10'000'000LL / fps;
+      if (i % 20 == 0) stamp += fps == 120 ? 50'000 : 10'000;
+      submit(jittered, stamp, stamp * 100, i);
+    }
+    check(jittered.snapshots.size() == 1200 && jittered._activity_rate_limited_frames == 0 &&
+          !jittered._deferred_due, "short source gaps at or below cap pass immediately");
+  }
+
+  // Sustained desktop overload. Model callbacks winning ties with the timer,
+  // then let the last input go idle while it is still over budget.
+  reset(240); replay::Manager desktop;
+  for (int i = 0; i < 4800; ++i) {
+    auto stamp = 10'000'000LL + i * 10'000'000LL / 480;
+    submit(desktop, stamp, stamp * 100, i);
+    check(desktop.admitted.size() <= static_cast<size_t>(4 + i / 2),
+          "sustained 480 Hz desktop stays within 240 FPS plus bounded startup");
+  }
+  check(desktop.admitted.size() >= 2400 && desktop._deferred_due.has_value(),
+        "saturated source uses available slots and retains the final frame");
+  if (desktop._deferred_due) {
+    ReplayClock::time = desktop._deferred_due->time_since_epoch() - 1ns;
+    desktop.flush_deferred_frame();
+    check(desktop.admitted.back().pixels == 4798, "no early GPU copy of deferred frame");
+    ReplayClock::time += 1ns;
+    desktop.flush_deferred_frame();
+    desktop.flush_deferred_frame();
+    desktop.publish_and_snapshot();
+    check(desktop.snapshots.back().pixels == 4799 &&
+          desktop.snapshots.back().qpc == (10'000'000LL + 4799LL * 10'000'000 / 480) * 12 / 5 &&
+          desktop.admitted.size() + desktop._activity_rate_limited_frames == 4800,
+          "idle tail delivered once with matching pixels and source timestamp");
+  }
+
+  reset(240); replay::Manager burst;
+  for (int i = 0; i < 10; ++i)
+    submit(burst, 10'000'000 + i * 1000, 1'000'000'000 + i * 100'000, i);
+  check(burst.admitted.size() == 4 && burst._activity_rate_limited_frames == 5,
+        "burst keeps one pending frame without copying each replacement");
+  ReplayClock::time += 5ms;
+  burst.flush_deferred_frame();
+  check(burst.admitted.size() == 5 && burst.admitted.back().pixels == 9,
+        "latest burst frame survives idle without another callback");
+
+  check(burst.try_increase_buffer_size(ReplayClock::now()) && burst._current_buffer_size == 2,
+        "adaptive pool leaves a slot available under copy pressure");
+  burst._current_buffer_size = burst._max_buffer_size = 1;
+  burst._deferred_pool_pressure = true;
+  check(!burst.try_increase_buffer_size(ReplayClock::now()) && burst._current_buffer_size == 1,
+        "single-buffer VRR never grows under copy pressure");
+
+  // Run the timer between callbacks at a non-integral multiple of the cap.
+  // Its copies and immediate copies must spend the same budget.
+  reset(240); replay::Manager fast;
+  for (int i = 0; i < 10000; ++i) {
+    const auto now = 1s + i * 1ms;
+    if (fast._deferred_due && fast._deferred_due->time_since_epoch() < now) {
+      ReplayClock::time = fast._deferred_due->time_since_epoch();
+      fast.flush_deferred_frame();
+      check(fast.admitted.back().pixels == i - 1, "timer always takes the most recent callback");
+    }
+    submit(fast, 10'000'000 + i * 10'000, std::chrono::duration_cast<std::chrono::nanoseconds>(now).count(), i);
+  }
+  check(fast.admitted.size() >= 2400 && fast.admitted.size() <= 2404,
+        "timer and callback together respect sustained desktop copy budget");
+  fast._shutting_down = true;
+  ReplayClock::time += 1s;
+  auto before_stop = fast.admitted.size();
+  fast.flush_deferred_frame();
+  check(fast.admitted.size() == before_stop, "shutdown prevents delayed copy");
 
   reset(); replay::Manager unchanged;
   for (int index = 0; index < 60; ++index)
@@ -202,32 +291,28 @@ int main() {
   for (int64_t invalid : {0LL, -1LL, 10'000'000LL}) {
     reset(); replay::Manager fallback;
     for (int index = 0; index < 1000; ++index) submit(fallback, invalid, 1'000'000'000LL + index * 1'000'000);
-    check(fallback.admitted.size() <= 60 && fallback.admitted.size() >= 58, "invalid timestamps retain bounded arrival fallback");
-    for (size_t index = 1; index < fallback.admitted.size(); ++index)
-      check(fallback.admitted[index].callback_ns - fallback.admitted[index - 1].callback_ns >= 16'666'666, "invalid fallback never accumulates callback credits");
+    check(fallback.admitted.size() <= 61 && fallback.admitted.size() >= 60,
+          "invalid timestamps retain bounded arrival fallback");
   }
 
   reset(); replay::Manager recovery;
-  check(submit(recovery, 10'000'000, 1'000'000'000), "first source frame admitted");
-  check(!submit(recovery, 0, 1'001'000'000), "missing source cannot bypass cap");
-  check(!submit(recovery, 10'166'666, 1'002'000'000), "returning source cannot bypass fallback cap");
-  check(submit(recovery, 10'333'333, 1'017'000'000), "fresh source reanchors after missing timestamps");
-  check(submit(recovery, 10'500'000, 1'025'000'000), "recovered source uses compositor gap despite callback jitter");
-  check(submit(recovery, 10'500'000, 1'050'000'000), "repeated source uses bounded arrival fallback");
-  check(!submit(recovery, 1, 1'051'000'000), "backwards source cannot bypass fallback cap");
-  check(!submit(recovery, 166'667, 1'052'000'000), "reset source timeline cannot burst during reanchor");
-  check(submit(recovery, 333'334, 1'068'000'000), "reset source timeline reanchors without waiting for old timestamp");
-  check(submit(recovery, 500'001, 1'076'000'000), "reset timeline recovers source-based admission");
+  submit(recovery, 10'000'000, 1'000'000'000);
+  submit(recovery, 0, 1'001'000'000);
+  check(!submit(recovery, 10'166'666, 1'002'000'000), "missing timestamp cannot refill budget");
+  check(submit(recovery, 10'333'333, 1'003'000'000), "advancing source recovers after missing timestamp");
+  check(!submit(recovery, 1, 1'004'000'000), "backwards timestamp does not reset budget");
+  check(submit(recovery, 166'668, 1'005'000'000), "reset timeline recovers source-based admission");
 
   reset(); replay::Manager backwards;
   for (int index = 0; index < 1000; ++index)
     submit(backwards, 10'000'000 - index, 1'000'000'000LL + index * 1'000'000);
-  check(backwards.admitted.size() <= 60 && backwards.admitted.size() >= 58, "persistently nonmonotonic source remains bounded and live");
+  check(backwards.admitted.size() <= 61 && backwards.admitted.size() >= 58, "persistently nonmonotonic source remains bounded and live");
 
   reset(); replay::Manager idle;
   submit(idle, 10'000'000, 1'000'000'000);
   check(submit(idle, 60'000'000, 6'000'000'000), "first fresh frame after idle admitted immediately");
-  check(!submit(idle, 60'000'001, 6'000'000'001), "idle creates no catch-up credit");
+  check(submit(idle, 60'000'001, 6'000'000'100), "idle allows normal short pair");
+  check(!submit(idle, 60'000'002, 6'000'000'200), "idle cannot bank unlimited copies");
   check(submit(idle, 60'166'666, 6'001'000'000), "valid source gap after idle independent of callback gap");
 
   reset(); replay::Manager caps;
@@ -235,12 +320,14 @@ int main() {
   update(30);
   check(g_activity_admission_fps == 30 && g_activity_admission_generation == 2, "production IPC changes explicit cap and generation");
   check(submit(caps, 20'000'000, 2'000'000'000), "cap update resets source admission state");
-  check(!submit(caps, 20'166'667, 2'100'000'000), "explicit 30 FPS cap applies to source despite long callback gap");
-  check(submit(caps, 20'333'333, 2'101'000'000), "explicit 30 FPS source interval admitted");
+  check(submit(caps, 20'166'667, 2'100'000'000), "30 FPS budget admits a short pair");
+  check(!submit(caps, 20'166'668, 2'100'000'100), "30 FPS cap applies to source despite long callback gap");
+  check(submit(caps, 20'333'334, 2'101'000'000), "explicit 30 FPS source interval admitted");
   update(120);
   check(submit(caps, 20'333'334, 2'102'000'000), "higher cap generation also resets admission");
-  check(!submit(caps, 20'333'335, 2'102'000'001), "higher cap creates no credit burst");
-  check(submit(caps, 20'416'667, 2'103'000'000), "explicit 120 FPS cap honors quantized source interval");
+  check(submit(caps, 20'333'335, 2'102'000'001), "higher cap admits short pair");
+  check(!submit(caps, 20'333'336, 2'102'000'002), "new cap has bounded startup");
+  check(submit(caps, 20'416'668, 2'103'000'000), "explicit 120 FPS cap honors quantized source interval");
   update(0); update(-1); update(30, false);
   check(g_activity_admission_fps == 120 && g_activity_admission_generation == 4, "invalid IPC updates preserve current cap and generation");
 
@@ -261,7 +348,13 @@ int main() {
   g_activity_admission_generation.store(2, std::memory_order_release);
   reader.join();
   check(transition_admitted, "completed cadence snapshot resets admission once");
-  check(!submit(transition, 30'083'334, 3'008'333'400), "new cap rejects the adjacent post-transition source frame");
+  check(submit(transition, 30'083'334, 3'008'333'400), "new cap admits short pair");
+  check(!submit(transition, 30'083'335, 3'008'333'500), "new cap limits sustained oversupply");
+  update(480);
+  check(submit(transition, 30'083'336, 3'008'333'600, 42), "promotion clears old debt immediately");
+  ReplayClock::time += 1s;
+  transition.flush_deferred_frame();
+  check(transition.admitted.back().pixels == 42 && !transition._deferred_due, "stale timer cannot publish across promotion");
 
   reset(0); replay::Manager disabled;
   for (int index = 0; index < 10; ++index) submit(disabled, 0, 1'000'000'000 + index);
@@ -293,8 +386,10 @@ int main() {
     replacements = {
         "// ADMISSION_STATE": source[state_start:state_end],
         "// DRAIN_POLICY": block(source, "  bool drain_to_latest() const"),
+        "// POOL_PRESSURE": block(source, "  bool try_increase_buffer_size("),
         "// PROCESS_FRAME": block(source, "  void process_frame(Direct3D11CaptureFramePool"),
-        "// ADMISSION_METHOD": block(source, "  bool admit_activity_frame("),
+        "// ADMISSION_METHOD": (block(source, "  void schedule_activity_frame(") + "\n"
+                               + block(source, "  void flush_deferred_frame(")),
         "// IPC_UPDATE": block(ipc, "  if (message.size() == sizeof(platf::dxgi::activity_admission_data_t))"),
         "CADENCE_ONLY": "true" if args.case == "cadence" else "false",
     }

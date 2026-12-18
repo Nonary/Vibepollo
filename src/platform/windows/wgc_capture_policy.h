@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <limits>
@@ -272,56 +273,63 @@ namespace platf::dxgi::wgc_policy {
     );
   }
 
-  // This is a minimum-gap source ceiling, with no callback credits or catch-up
-  // budget. FrameArrived scheduling jitter must not lower the compositor rate.
+  // Charge one interval per GPU submission. Short gaps can borrow against a
+  // bounded amount of work, so a late frame does not discard the next one.
+  // Idle time only clears outstanding work. It never builds up extra credit.
   class source_admission_t {
   public:
-    bool admit(const int fps, const std::int64_t source_100ns, const std::chrono::nanoseconds callback_time) noexcept {
+    using duration = std::chrono::nanoseconds;
+
+    // Returns zero for immediate delivery. Otherwise the caller keeps only
+    // the newest frame until the next slot, without copying it to the GPU.
+    duration reserve(int fps, std::int64_t source_100ns, duration callback_time) noexcept {
       if (fps <= 0) {
         *this = {};
-        return true;
+        return {};
       }
 
-      const bool advancing = source_100ns > 0 && source_100ns > _last_observed_source;
-      if (source_100ns > 0) {
-        _last_observed_source = source_100ns;
-      }
-      if (!advancing) {
-        // Missing/repeated/backwards timestamps cannot supply source cadence.
-        // Keep changing content live with bounded arrival fallback until a fresh
-        // source anchor is admitted.
-        _source_anchored = false;
-      }
-
-      const auto source_gap = 10'000'000LL / fps;
-      const auto callback_gap = 1'000'000'000LL / fps;
-      if (_has_admitted) {
-        if (advancing && _source_anchored) {
-          // Floor in the timestamp's native 100 ns units, so a quantized exact
-          // 60 FPS source (166666/166667 ticks) still meets a 60 FPS ceiling.
-          if (source_100ns - _last_admitted_source < (source_gap > 0 ? source_gap : 1)) {
-            return false;
-          }
-        } else if ((callback_time - _last_admitted_callback).count() < (callback_gap > 0 ? callback_gap : 1)) {
-          return false;
+      _interval = duration {(std::max)(1LL, 1'000'000'000LL / fps)};
+      // Absorb about 1/60 s of bunching, with at least a pair of frames
+      // even at low rates. At 240 fps this permits four copies up front.
+      const auto capacity = _interval * (std::max)(2, fps / 60);
+      if (_initialized) {
+        auto elapsed = callback_time - _last_callback;
+        if (_last_source > 0 && source_100ns > _last_source) {
+          // Cap before converting to avoid overflow on a timestamp jump.
+          const auto ticks = source_100ns - _last_source;
+          elapsed = ticks > _work.count() / 100 ? _work : duration {ticks * 100};
         }
+        _work -= std::clamp(elapsed, duration::zero(), _work);
+        // A timer can win a race with a late source timestamp. Do not
+        // postpone the next available copy by more than one full interval.
+        _work = (std::min)(_work, capacity);
       }
+      _initialized = true;
+      _last_source = source_100ns;
+      _last_callback = callback_time;
 
-      _has_admitted = true;
-      _last_admitted_callback = callback_time;
-      _source_anchored = advancing;
-      if (advancing) {
-        _last_admitted_source = source_100ns;
+      const auto wait = _work + _interval - capacity;
+      // WGC quantizes source time to 100 ns. A fractional tick at an
+      // exact slot boundary must not send the frame to the timer.
+      if (wait >= duration {100}) {
+        return wait;
       }
-      return true;
+      commit();
+      return {};
+    }
+
+    // Time is accounted once, on the next observation. A timer publication
+    // consumes a slot too, even when the next callback arrives immediately.
+    void commit() noexcept {
+      _work += _interval;
     }
 
   private:
-    bool _has_admitted = false;
-    bool _source_anchored = false;
-    std::int64_t _last_observed_source = 0;
-    std::int64_t _last_admitted_source = 0;
-    std::chrono::nanoseconds _last_admitted_callback {};
+    bool _initialized = false;
+    std::int64_t _last_source = 0;
+    duration _last_callback {};
+    duration _interval {};
+    duration _work {};
   };
 
   constexpr std::uint32_t maximum_buffer_size(const bool vrr_low_latency) noexcept {

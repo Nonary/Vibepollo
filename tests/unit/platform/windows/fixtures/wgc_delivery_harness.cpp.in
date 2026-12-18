@@ -122,6 +122,11 @@ struct IdleWait {
   void wait(std::unique_lock<std::mutex> &, P ready) {
     if (!ready()) stop = true;
   }
+  void wait_until(std::unique_lock<std::mutex> &lock, std::chrono::steady_clock::time_point due) {
+    lock.unlock();
+    std::this_thread::sleep_until(due);
+    lock.lock();
+  }
   void notify_all() {}
 };
 
@@ -133,6 +138,15 @@ struct Manager {
   std::optional<Dependencies> _deps {std::in_place};
   bool _delivery_stop = false;
   IdleWait _delivery_cv {_delivery_stop};
+  std::optional<std::chrono::steady_clock::time_point> _deferred_due;
+  void flush_deferred_frame() {
+    {
+      std::lock_guard lock(_delivery_mutex);
+      require(_deferred_due && std::chrono::steady_clock::now() >= *_deferred_due);
+      _deferred_due.reset();
+    }
+    capture(55);
+  }
   std::atomic<bool> _shutting_down {false};
   std::mutex _delivery_mutex, _d3d_context_mutex;
 
@@ -214,6 +228,29 @@ void check_local_lock_handoff(std::mutex Manager::*local_mutex, int marker, cons
 }
 
 int main() {
+  {
+    Manager m;
+    m._deferred_due = std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
+    m.run();
+    check(delivered_only(m, 55), "worker wakes to publish the last deferred update without another callback");
+  }
+  {
+    Manager m;
+    m._deferred_due = std::chrono::steady_clock::now();
+    m._shutting_down = true;
+    m.run();
+    check(m.ipc().observed.empty(), "shutdown cancels a due update");
+  }
+  {
+    Manager m;
+    m.ipc().mutex.on_wait = [&](unsigned attempt) {
+      if (attempt == 1) m._deferred_due = std::chrono::steady_clock::now();
+      return S_OK;
+    };
+    m.capture(54);
+    m.run();
+    check(delivered_only(m, 55), "newly due frame replaces old scratch during shared ownership wait");
+  }
   {
     Manager m;
     m.capture(17);
