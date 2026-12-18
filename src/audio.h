@@ -13,6 +13,7 @@
 
 #include <bitset>
 #include <cstddef>
+#include <optional>
 #include <string_view>
 
 namespace audio {
@@ -75,7 +76,7 @@ namespace audio {
   using buffer_t = util::buffer_t<std::uint8_t>;
   using packet_t = std::pair<void *, buffer_t>;
 
-  void capture(safe::mail_t mail, config_t config, void *channel_data);
+  void capture(safe::mail_t mail, config_t config, void *channel_data, bool stream_audio);
 
   /**
    * @brief Get the reference to the audio context.
@@ -90,7 +91,7 @@ namespace audio {
   audio_ctx_ref_t get_audio_ctx_ref();
 
   /** @brief Hold pre-display audio state; native routing remains deferred to capture. */
-  std::shared_ptr<void> capture_before_display_change(bool input_only = false);
+  std::shared_ptr<void> capture_before_display_change(bool input_only = false, std::optional<bool> stream_audio = std::nullopt);
 
   /** @brief Mark the current app as terminal and restore retained audio state. */
   void app_termination_requested();

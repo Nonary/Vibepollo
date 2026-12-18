@@ -574,6 +574,9 @@ namespace config {
     const std::unordered_map<std::string, std::string> &requested_overrides
   );
 
+  // Resolve Stream Audio over the file + CLI settings using this request's merged app/client overrides.
+  bool stream_audio_for_session(const std::unordered_map<std::string, std::string> &overrides);
+
   // Resolve only this session's app/client layers over file + CLI settings.
   // Never inherit the shared capture owner's process-wide runtime overrides.
   ::input::guide_button_config_t guide_button_config_for_session(

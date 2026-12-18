@@ -5088,7 +5088,10 @@ namespace nvhttp {
       stream::session::cleanup_reservation_t cleanup_reservation;
 #endif
       bool request_input_only = true;
-      audio::display_change_hold_t request_audio_hold {[&] { return audio::capture_before_display_change(request_input_only); }};
+      std::optional<bool> request_stream_audio;
+      audio::display_change_hold_t request_audio_hold {[&] {
+        return audio::capture_before_display_change(request_input_only, request_stream_audio);
+      }};
       pt::ptree tree;
       bool revert_display_configuration = false;
       auto g = util::fail_guard([&]() {
@@ -5536,6 +5539,8 @@ namespace nvhttp {
           tree.put("root.<xmlattr>.status_message", "Requested-resolution catalog is supported only for a private Windows game session.");
           return;
         }
+        launch_session->stream_audio = config::stream_audio_for_session(requested_runtime_overrides);
+        launch_session->stream_audio_inherited = !requested_runtime_overrides.contains("stream_audio");
         launch_session->role_generation = launch_session->id;
         launch_session->role = is_remote_input ?
                                  remote_session::role_e::input :
@@ -5778,6 +5783,17 @@ namespace nvhttp {
       std::unordered_map<std::string, std::string> requested_runtime_overrides;
       if (requested_app) {
         config::merge_config_overrides(requested_runtime_overrides, requested_app->config_overrides);
+      } else if (current_appid > 0 &&
+                 ((appid <= 0 && appuuid_str.empty()) || appid == current_appid ||
+                  (!appuuid_str.empty() && appuuid_str == current_app_uuid))) {
+        // Match resume's catalog precedence, including when an edit removed the key.
+        if (const auto running_app = proc::proc.resolve_app(current_appid)) {
+          if (const auto it = running_app->config_overrides.find("stream_audio"); it != running_app->config_overrides.end()) {
+            requested_runtime_overrides.emplace(*it);
+          }
+        } else if (auto stream_audio = proc::proc.active_app_config_override(current_appid, "stream_audio")) {
+          requested_runtime_overrides.emplace("stream_audio", std::move(*stream_audio));
+        }
       }
 
       auto client_settings = verified_client;
@@ -5816,6 +5832,7 @@ namespace nvhttp {
 
         config::clear_runtime_config_overrides();
 
+        request_stream_audio.reset();
         // Restore global config immediately when safe; otherwise defer.
         if (!has_stream_session_activity()) {
           config::apply_config_now(std::ref(request_audio_hold));
@@ -5872,6 +5889,7 @@ namespace nvhttp {
 
       // Prevent interleaving with hot-apply while we prep/start a session.
       auto _hot_apply_gate = config::acquire_apply_read_gate();
+      request_stream_audio = config::stream_audio_for_session(requested_runtime_overrides);
       if (no_active_sessions) {
         config::record_active_adapter_config();
       }
@@ -5893,6 +5911,8 @@ namespace nvhttp {
 #endif
       [[maybe_unused]] const bool allow_display_changes = true;
       auto launch_session = make_launch_session_from_snapshot(host_audio, is_input_only, args, verified_client, &request_client_identity, request, true, dispatch::include_request_identity_log_fields(trace_id));
+      launch_session->stream_audio = *request_stream_audio;
+      launch_session->stream_audio_inherited = !requested_runtime_overrides.contains("stream_audio");
   #ifndef _WIN32
     if (launch_session->requested_resolution_only) {
       tree.put("root.<xmlattr>.status_code", 503);
@@ -6315,8 +6335,12 @@ namespace nvhttp {
     // after the virtual-display teardown guard has already completed.
     stream::session::cleanup_reservation_t cleanup_reservation;
 #endif
-    audio::display_change_hold_t request_audio_hold {[current_appid] {
-      return audio::capture_before_display_change(config::input.enable_input_only_mode && current_appid == proc::input_only_app_id);
+    std::optional<bool> request_stream_audio;
+    audio::display_change_hold_t request_audio_hold {[&] {
+      return audio::capture_before_display_change(
+        config::input.enable_input_only_mode && current_appid == proc::input_only_app_id,
+        request_stream_audio
+      );
     }};
     pt::ptree tree;
     bool revert_display_configuration {false};
@@ -6474,8 +6498,11 @@ namespace nvhttp {
       );
 
     std::unordered_map<std::string, std::string> requested_runtime_overrides;
-    if (auto running_app = proc::proc.resolve_app(current_appid)) {
+    const auto running_app = proc::proc.resolve_app(current_appid);
+    if (running_app) {
       config::merge_config_overrides(requested_runtime_overrides, running_app->config_overrides);
+    } else if (auto stream_audio = proc::proc.active_app_config_override(current_appid, "stream_audio")) {
+      requested_runtime_overrides.emplace("stream_audio", std::move(*stream_audio));
     }
 
     auto client_settings = verified_client;
@@ -6521,6 +6548,7 @@ namespace nvhttp {
         return;
       }
       config::set_runtime_config_overrides(std::move(previous_runtime_overrides));
+      request_stream_audio.reset();
       if (!has_stream_session_activity()) {
         config::apply_config_now(std::ref(request_audio_hold));
       } else {
@@ -6529,7 +6557,7 @@ namespace nvhttp {
     });
 
     if (no_active_sessions && !secondary_game_client) {
-      config::set_runtime_config_overrides(std::move(requested_runtime_overrides));
+      config::set_runtime_config_overrides(requested_runtime_overrides);
       config::apply_config_now(std::ref(request_audio_hold));
       runtime_overrides_reapplied = true;
     }
@@ -6550,11 +6578,14 @@ namespace nvhttp {
 #endif
     // Prevent interleaving with hot-apply while we prep/resume a session
     auto _hot_apply_gate = config::acquire_apply_read_gate();
+    request_stream_audio = config::stream_audio_for_session(requested_runtime_overrides);
     if (no_active_sessions) {
       config::record_active_adapter_config();
     }
 
     auto launch_session = make_launch_session_from_snapshot(host_audio, is_input_only, args, verified_client, &request_client_identity, request, true, dispatch::include_request_identity_log_fields(trace_id));
+    launch_session->stream_audio = *request_stream_audio;
+    launch_session->stream_audio_inherited = !requested_runtime_overrides.contains("stream_audio");
 #ifndef _WIN32
     if (launch_session->requested_resolution_only) {
       tree.put("root.<xmlattr>.status_code", 503);
@@ -7080,6 +7111,9 @@ namespace nvhttp {
       tree.put("root.<xmlattr>.status_code", 409);
       tree.put("root.<xmlattr>.status_message", "RTSP pending session admission was rejected");
       return;
+    }
+    if (runtime_overrides_reapplied && running_app) {
+      proc::proc.retain_app_stream_audio_override(current_appid, *running_app);
     }
 #ifdef _WIN32
     if (retained_recovery_pending) {
