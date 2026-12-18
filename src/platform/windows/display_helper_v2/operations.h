@@ -117,9 +117,6 @@ namespace display_helper::v2 {
     /// overwrite that restore baseline (72b0d996).
     std::atomic<bool> restore_attempted_unconfirmed {false};
 
-    /// Consecutive confirmed session fallbacks while golden remains pending.
-    std::atomic<std::size_t> golden_pending_session_fallbacks {0};
-
     /// Guard: a recent session-first restore suppresses passive golden fallback.
     /// Explicit golden-first recovery keeps its authoritative baseline pending.
     std::atomic<long long> last_session_restore_success_ms {0};
@@ -134,14 +131,27 @@ namespace display_helper::v2 {
       return exclusions_;
     }
 
+    // A confirmed fallback leaves a usable session topology while golden is
+    // unavailable. Subsequent polls can preserve local mode changes there.
+    std::optional<ActiveTopology> pending_session_fallback_topology() const {
+      std::lock_guard<std::mutex> lock(mutex_);
+      return pending_session_fallback_topology_;
+    }
+
+    void set_pending_session_fallback_topology(std::optional<ActiveTopology> topology) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      pending_session_fallback_topology_ = std::move(topology);
+    }
+
     void reset_request_progress() {
       restore_attempted_unconfirmed.store(false, std::memory_order_release);
-      golden_pending_session_fallbacks.store(0, std::memory_order_release);
+      set_pending_session_fallback_topology(std::nullopt);
     }
 
   private:
     mutable std::mutex mutex_;
     std::vector<std::string> exclusions_;
+    std::optional<ActiveTopology> pending_session_fallback_topology_;
   };
 
   class ApplyPolicy {

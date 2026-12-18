@@ -1358,6 +1358,12 @@ namespace display_helper::v2 {
       BOOST_LOG(debug) << "Display helper: ignoring REVERT from a retired IPC connection.";
       return;
     }
+    if (command.from_disconnect &&
+        (recovery_worker_in_progress() || (state_ == State::EventLoop && scheduler_.armed()))) {
+      // The pending request already owns its retry window, including after
+      // expiry. Losing its control pipe does not create a new restore request.
+      return;
+    }
     if (command.restore_ticket != 0 &&
         recovery_status_policy_.ticket() == command.restore_ticket &&
         recovery_status_policy_.epoch() == command.connection_epoch) {
@@ -1375,13 +1381,6 @@ namespace display_helper::v2 {
     if (!command.from_disconnect) {
       explicit_recovery_required_ = true;
       reset_transient_disconnect_settlement();
-    }
-    if (command.from_disconnect && recovery_worker_in_progress()) {
-      // A broken/reconnected pipe may report the same disconnect more than
-      // once. Preserve the live recovery worker rather than cancelling it
-      // and restarting its five-second grace window.
-      BOOST_LOG(debug) << "Display helper: joining existing disconnect recovery.";
-      return;
     }
     if (mutation_worker_active()) {
       queue_after_active_mutation(command, "REVERT");
@@ -1434,6 +1433,9 @@ namespace display_helper::v2 {
       restore_state_.always_restore_from_golden.store(*command.always_restore_from_golden, std::memory_order_release);
     }
     golden_health_.reset_request_tracking();
+    if (!command.from_disconnect) {
+      restore_state_.set_pending_session_fallback_topology(std::nullopt);
+    }
 
     system_.cancel_operations();
     recovery_armed_ = true;
@@ -2586,41 +2588,23 @@ namespace display_helper::v2 {
       return;
     }
 
+    deferred_recovery_display_event_ = event;
     const auto now = system_.now();
     if (recovery_event_feedback_quiet_until_ && now < *recovery_event_feedback_quiet_until_) {
       // Keep the quiet edge one full interval beyond the latest delivered
       // member of a recovery-generated burst. A fixed deadline can expire
       // while WinEventPump's 500ms debounce is still being extended.
       recovery_event_feedback_quiet_until_ = now + kRecoveryFeedbackQuietPeriod;
-      deferred_recovery_display_event_ = event;
       BOOST_LOG(debug) << "Display helper: deferring topology reconciliation inside the post-recovery quiet period.";
       return;
     }
     recovery_event_feedback_quiet_until_.reset();
 
-    if (scheduler_.window_active(now)) {
-      // The open recovery window already owns a bounded retry schedule. A
-      // restore can itself wake or re-enumerate a monitor, so allowing an
-      // identity/power event to reset backoff inside that window recreates a
-      // restore -> notification -> immediate restore feedback loop. External
-      // evidence remains useful after the window expires, when it can open one
-      // new bounded opportunity.
-      // Keep the evidence if the next backoff falls outside this window.
-      // An ordinary retry consumes it; otherwise reconcile at window expiry.
-      deferred_recovery_display_event_ = event;
-      BOOST_LOG(debug) << "Display helper: retaining recovery backoff despite a display event inside the active recovery window.";
-      return;
-    }
-
-    // Recovery-generated display changes are contained by the feedback quiet
-    // period and the open bounded window above. Once that window has expired,
-    // even a generic WM_DISPLAYCHANGE/DBT_DEVNODES_CHANGED is new topology
-    // evidence: monitor power transitions do not always produce a device-
-    // identity notification. Open one new bounded opportunity.
-    scheduler_.on_display_event(now);
-    if (scheduler_.should_attempt(now)) {
-      (void) recovery_status_policy_.observe_event();
-      start_recovery(std::chrono::milliseconds(0), ApplyAction::Revert);
+    // During an open window, retain the event in case backoff extends past
+    // expiry. Use the same baseline-presence check for a late event as for
+    // a deferred one. A generic notification can accompany a real return.
+    if (!scheduler_.window_active(now)) {
+      handle_tick();
     }
   }
 
@@ -2646,11 +2630,8 @@ namespace display_helper::v2 {
       return;
     }
 
-    if (state_ == State::Recovery || state_ == State::RecoveryValidation) {
-      // Recovery owns this display mutation already. A heartbeat cannot make
-      // it safer to interrupt an in-flight restore; let its completion decide
-      // whether to retry through the scheduler.
-      BOOST_LOG(debug) << "Display helper: heartbeat joined existing recovery.";
+    if (recovery_worker_in_progress() || (state_ == State::EventLoop && scheduler_.armed())) {
+      // An in-flight or scheduled restore already owns the retry window.
       return;
     }
 
@@ -2728,7 +2709,7 @@ namespace display_helper::v2 {
           // The event alone never resets backoff. Only a newly enumerable
           // member of the retained physical restore contract can reopen one
           // bounded window after the failed worker and its feedback settle.
-          BOOST_LOG(info) << "Display helper: deferred event confirmed a returned physical baseline member; reopening bounded recovery.";
+          BOOST_LOG(info) << "Display helper: display event confirmed a returned physical baseline member; reopening bounded recovery.";
           (void) recovery_status_policy_.observe_event();
           recovery_event_feedback_quiet_until_.reset();
           scheduler_.on_display_event(now);
@@ -2738,7 +2719,7 @@ namespace display_helper::v2 {
       }
     }
     if (scheduler_.window_just_expired(now)) {
-      BOOST_LOG(info) << "Restore polling: window exhausted; pausing attempts until next event.";
+      BOOST_LOG(info) << "Restore polling: window exhausted; waiting for a saved physical display to return.";
       golden_health_.register_unresolved("restore window exhausted");
       return;
     }

@@ -4025,96 +4025,54 @@ TEST(DisplayHelperV2StateMachine, DisarmBeforeApplyWhileRecovering) {
   EXPECT_TRUE(harness.state_machine.recovery_armed());
 }
 
-TEST(DisplayHelperV2StateMachine, EventLoopUsesGenericTopologyEvidenceOnlyAfterRecoveryWindowExpires) {
-  StateMachineHarness harness;
-  harness.seed_current_snapshot();
-  display_helper::v2::ApplyRequest request;
-  request.configuration = display_device::SingleDisplayConfiguration {};
+TEST(DisplayHelperV2StateMachine, UnrelatedDisplayEventsDoNotReopenExhaustedRecovery) {
+  for (const auto event : {
+         display_helper::v2::DisplayEvent::DeviceArrival,
+         display_helper::v2::DisplayEvent::DeviceRemoval,
+         display_helper::v2::DisplayEvent::PowerResume,
+         display_helper::v2::DisplayEvent::DisplayChange,
+       }) {
+    SCOPED_TRACE(static_cast<int>(event));
+    StateMachineHarness harness;
+    harness.seed_current_snapshot("LG");
+    harness.add_active_device("LG");
+    harness.state_machine.handle_message(display_helper::v2::RevertCommand {harness.cancellation.current_generation()});
+    harness.dispatcher.recovery_completion({});
+    harness.drain_messages();
+    ASSERT_EQ(harness.state_machine.state(), display_helper::v2::State::EventLoop);
+    ASSERT_EQ(harness.dispatcher.recovery_dispatch_count, 1);
 
-  harness.state_machine.handle_message(display_helper::v2::ApplyCommand {request, harness.cancellation.current_generation()});
-
-  display_helper::v2::ApplyOutcome apply_ok;
-  apply_ok.status = display_helper::v2::ApplyStatus::Ok;
-  harness.dispatcher.apply_completion(apply_ok);
-  harness.drain_messages();
-  harness.dispatcher.verification_completion(true);
-  harness.drain_messages();
-
-  harness.state_machine.handle_message(display_helper::v2::RevertCommand {harness.cancellation.current_generation()});
-
-  display_helper::v2::RecoveryOutcome recovery_fail;
-  recovery_fail.success = false;
-  harness.dispatcher.recovery_completion(recovery_fail);
-  harness.drain_messages();
-
-  EXPECT_EQ(harness.state_machine.state(), display_helper::v2::State::EventLoop);
-  EXPECT_TRUE(harness.state_machine.recovery_armed());
-
-  harness.state_machine.handle_message(display_helper::v2::DisplayEventMessage {
-    display_helper::v2::DisplayEvent::DisplayChange,
-    harness.cancellation.current_generation()});
-
-  EXPECT_EQ(harness.state_machine.state(), display_helper::v2::State::EventLoop);
-  EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 1);
-
-  harness.state_machine.handle_message(display_helper::v2::DisplayEventMessage {
-    display_helper::v2::DisplayEvent::DeviceArrival,
-    harness.cancellation.current_generation()});
-
-  EXPECT_EQ(harness.state_machine.state(), display_helper::v2::State::EventLoop);
-  EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 1);
-
-  harness.clock.advance(std::chrono::milliseconds(500));
-  harness.state_machine.handle_message(display_helper::v2::DisplayEventMessage {
-    display_helper::v2::DisplayEvent::PowerResume,
-    harness.cancellation.current_generation()});
-  EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 1);
-
-  harness.clock.advance(std::chrono::milliseconds(500));
-  harness.state_machine.handle_message(display_helper::v2::DisplayEventMessage {
-    display_helper::v2::DisplayEvent::DeviceArrival,
-    harness.cancellation.current_generation()});
-  EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 1);
-
-  harness.clock.advance(std::chrono::seconds(1));
-  harness.state_machine.handle_message(display_helper::v2::DisplayEventMessage {
-    display_helper::v2::DisplayEvent::DisplayChange,
-    harness.cancellation.current_generation()});
-
-  // Generic topology evidence cannot erase the bounded backoff while the
-  // existing recovery window is still active.
-  EXPECT_EQ(harness.state_machine.state(), display_helper::v2::State::EventLoop);
-  EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 1);
-
-  harness.clock.advance(std::chrono::minutes(2));
-  harness.state_machine.handle_message(display_helper::v2::DisplayEventMessage {
-    display_helper::v2::DisplayEvent::DisplayChange,
-    harness.cancellation.current_generation()});
-
-  // Once the bounded primary window is exhausted, a generic topology change
-  // is actionable. Monitor power transitions do not always emit a concrete
-  // DeviceArrival or PowerResume notification.
-  EXPECT_EQ(harness.state_machine.state(), display_helper::v2::State::Recovery);
-  EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 2);
+    harness.clock.advance(std::chrono::minutes(3));
+    harness.add_inactive_device("Yamaha");
+    harness.state_machine.handle_message(display_helper::v2::DisplayEventMessage {
+      event, harness.cancellation.current_generation()
+    });
+    harness.state_machine.handle_tick();
+    EXPECT_EQ(harness.state_machine.state(), display_helper::v2::State::EventLoop);
+    EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 1);
+  }
 }
 
 TEST(DisplayHelperV2StateMachine, HeartbeatTimeoutTriggersRecovery) {
   StateMachineHarness harness;
   harness.seed_current_snapshot();
-  harness.state_machine.handle_message(display_helper::v2::RevertCommand {harness.cancellation.current_generation()});
-
-  display_helper::v2::RecoveryOutcome recovery_fail;
-  recovery_fail.success = false;
-  harness.dispatcher.recovery_completion(recovery_fail);
+  display_helper::v2::ApplyRequest request;
+  request.configuration = display_device::SingleDisplayConfiguration {};
+  harness.state_machine.handle_message(display_helper::v2::ApplyCommand {request, harness.cancellation.current_generation()});
+  harness.dispatcher.apply_completion({.status = display_helper::v2::ApplyStatus::Ok});
   harness.drain_messages();
-
-  EXPECT_EQ(harness.state_machine.state(), display_helper::v2::State::EventLoop);
+  ASSERT_TRUE(harness.dispatcher.verification_completion);
+  harness.dispatcher.verification_completion(true);
+  harness.drain_messages();
+  ASSERT_EQ(harness.state_machine.state(), display_helper::v2::State::Waiting);
+  ASSERT_TRUE(harness.state_machine.recovery_armed());
 
   harness.state_machine.handle_message(display_helper::v2::HelperEventMessage {
     display_helper::v2::HelperEvent::HeartbeatTimeout,
     harness.cancellation.current_generation()});
 
   EXPECT_EQ(harness.state_machine.state(), display_helper::v2::State::Recovery);
+  EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 1);
 }
 
 TEST(DisplayHelperV2StateMachine, DisarmFromEventLoopStopsRecoveryAttempts) {
@@ -4925,6 +4883,10 @@ TEST(DisplayHelperV2StateMachine, ExplicitRevertSurvivesLaterDisconnectWhenPolic
   disconnect.from_disconnect = true;
   harness.state_machine.handle_message(disconnect);
 
+  EXPECT_EQ(harness.state_machine.state(), display_helper::v2::State::EventLoop);
+  EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 1);
+  harness.clock.advance(std::chrono::seconds(1));
+  harness.state_machine.handle_tick();
   EXPECT_EQ(harness.state_machine.state(), display_helper::v2::State::Recovery);
   EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 2);
 }
@@ -4961,50 +4923,40 @@ TEST(DisplayHelperV2StateMachine, TickDrivesScheduledRestoreRetries) {
   harness.state_machine.handle_tick();
   harness.state_machine.handle_tick();
   EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, dispatches_after_first + 1);
-
-  // After the bounded window expires, a generic topology event is fresh
-  // evidence and opens one new retry window.
-  harness.state_machine.handle_message(display_helper::v2::DisplayEventMessage {
-    display_helper::v2::DisplayEvent::DisplayChange,
-    harness.cancellation.current_generation()});
-  EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, dispatches_after_first + 2);
-  EXPECT_EQ(harness.state_machine.state(), display_helper::v2::State::Recovery);
-
-  harness.dispatcher.recovery_completion(recovery_fail);
-  harness.drain_messages();
-  harness.clock.advance(std::chrono::minutes(3));
-  harness.state_machine.handle_tick();
-
-  // Identity-bearing evidence re-opens an event window and retries immediately.
-  harness.state_machine.handle_message(display_helper::v2::DisplayEventMessage {
-    display_helper::v2::DisplayEvent::DeviceArrival,
-    harness.cancellation.current_generation()});
-  EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, dispatches_after_first + 3);
-  EXPECT_EQ(harness.state_machine.state(), display_helper::v2::State::Recovery);
 }
 
-TEST(DisplayHelperV2StateMachine, DisconnectRearmsAnExhaustedRestoreWindow) {
-  StateMachineHarness harness;
-  harness.seed_current_snapshot();
+TEST(DisplayHelperV2StateMachine, DisconnectAndHeartbeatLeaveExhaustedRecoveryIdle) {
+  for (const bool heartbeat : {false, true}) {
+    SCOPED_TRACE(heartbeat);
+    StateMachineHarness harness;
+    harness.seed_current_snapshot();
+    harness.state_machine.handle_message(display_helper::v2::RevertCommand {harness.cancellation.current_generation()});
+    harness.dispatcher.recovery_completion({});
+    harness.drain_messages();
+    ASSERT_EQ(harness.state_machine.state(), display_helper::v2::State::EventLoop);
 
-  harness.state_machine.handle_message(display_helper::v2::RevertCommand {harness.cancellation.current_generation()});
-  display_helper::v2::RecoveryOutcome failed;
-  harness.dispatcher.recovery_completion(failed);
-  harness.drain_messages();
-  ASSERT_EQ(harness.state_machine.state(), display_helper::v2::State::EventLoop);
-  ASSERT_EQ(harness.dispatcher.recovery_dispatch_count, 1);
+    harness.clock.advance(std::chrono::minutes(3));
+    harness.state_machine.handle_tick();
+    ASSERT_EQ(harness.dispatcher.recovery_dispatch_count, 1);
 
-  harness.clock.advance(std::chrono::minutes(3));
-  harness.state_machine.handle_tick();
-  EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 1);
+    if (heartbeat) {
+      harness.state_machine.handle_message(display_helper::v2::HelperEventMessage {
+        display_helper::v2::HelperEvent::HeartbeatTimeout, harness.cancellation.current_generation()
+      });
+    } else {
+      harness.state_machine.handle_message(display_helper::v2::RevertCommand {
+        .generation = harness.cancellation.current_generation(),
+        .from_disconnect = true,
+      });
+    }
+    EXPECT_EQ(harness.state_machine.state(), display_helper::v2::State::EventLoop);
+    EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 1);
 
-  display_helper::v2::RevertCommand disconnect {harness.cancellation.current_generation()};
-  disconnect.from_disconnect = true;
-  harness.state_machine.handle_message(disconnect);
-
-  EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 2);
-  EXPECT_EQ(harness.dispatcher.recovery_delay, std::chrono::milliseconds(5000));
-  EXPECT_EQ(harness.state_machine.state(), display_helper::v2::State::Recovery);
+    // An explicit restore request still opens a new window.
+    harness.state_machine.handle_message(display_helper::v2::RevertCommand {harness.cancellation.current_generation()});
+    EXPECT_EQ(harness.state_machine.state(), display_helper::v2::State::Recovery);
+    EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 2);
+  }
 }
 
 TEST(DisplayHelperV2StateMachine, SnapshotCurrentRefreshFailureKeepsBaseline) {
@@ -5081,7 +5033,7 @@ TEST(DisplayHelperV2StateMachine, ReturnedPhysicalBaselineOutsideQuietPeriodStar
   fail_physical_baseline_recovery(harness);
   harness.add_inactive_device(kReturnedPhysicalBaseline);
   harness.clock.advance(std::chrono::milliseconds(1001));
-  harness.state_machine.handle_message(display_helper::v2::DisplayEventMessage {display_helper::v2::DisplayEvent::DeviceArrival, harness.cancellation.current_generation()});
+  harness.state_machine.handle_message(display_helper::v2::DisplayEventMessage {display_helper::v2::DisplayEvent::DisplayChange, harness.cancellation.current_generation()});
   EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 2);
 }
 
@@ -5375,7 +5327,6 @@ TEST(DisplayHelperV2StateMachine, DeferredReturnRunsAuthoritativeGoldenRestoreTh
   };
   const auto fallback = recovery.run(harness.cancellation.token());
   ASSERT_FALSE(fallback.success);
-  ASSERT_EQ(harness.restore_state.golden_pending_session_fallbacks.load(), 1u);
   ASSERT_GT(harness.restore_state.last_session_restore_success_ms.load(), 0);
   harness.dispatcher.recovery_completion(fallback);
   harness.drain_messages();

@@ -1156,7 +1156,7 @@ TEST(DisplayHelperV2RecoveryEngine, PreviousSuccessRetainsUnconfirmedCurrentSnap
 
 // A usable session fallback is only a bootstrap state. The configured golden
 // snapshot remains authoritative until every baseline device can be restored.
-TEST(DisplayHelperV2RecoveryEngine, GoldenFirstKeepsCompleteBaselinePendingAfterRepeatedFallbacks) {
+TEST(DisplayHelperV2RecoveryEngine, GoldenFirstKeepsCompleteBaselinePendingWhenAnAttemptFails) {
   RecoveryHarness harness;
   harness.add_device("G");
   harness.add_device("C");
@@ -1171,25 +1171,19 @@ TEST(DisplayHelperV2RecoveryEngine, GoldenFirstKeepsCompleteBaselinePendingAfter
 
   auto first = harness.recovery.run(harness.cancellation.token());
   EXPECT_FALSE(first.success);  // session fallback applied, golden still pending
-  EXPECT_EQ(harness.state.golden_pending_session_fallbacks.load(), 1u);
 
   // The session restore landed and current was promoted to previous.
+  EXPECT_EQ(harness.display.current.m_topology, (display_device::ActiveTopology {{"C"}}));
   EXPECT_FALSE(harness.storage.exists(display_helper::v2::SnapshotTier::Current));
   EXPECT_TRUE(harness.storage.exists(display_helper::v2::SnapshotTier::Previous));
 
-  // Step past the 60 s session-restore cooldown so every run genuinely
-  // attempts golden instead of being skipped by should_skip_golden.
-  harness.clock.advance(std::chrono::seconds(61));
-  harness.display.current = make_snapshot({{"X"}});  // drift again before next attempt
-  auto second = harness.recovery.run(harness.cancellation.token());
-  EXPECT_FALSE(second.success);
-  EXPECT_EQ(harness.state.golden_pending_session_fallbacks.load(), 2u);
-
-  harness.clock.advance(std::chrono::seconds(61));
+  // If the desktop needs a fallback again, keep it usable while retrying golden.
+  harness.clock.advance(std::chrono::seconds(1));
   harness.display.current = make_snapshot({{"X"}});
-  auto third = harness.recovery.run(harness.cancellation.token());
-  EXPECT_FALSE(third.success);
-  EXPECT_EQ(harness.state.golden_pending_session_fallbacks.load(), 3u);
+  const auto second = harness.recovery.run(harness.cancellation.token());
+  EXPECT_FALSE(second.success);
+  EXPECT_EQ(harness.display.current.m_topology, (display_device::ActiveTopology {{"C"}}));
+  EXPECT_TRUE(harness.storage.exists(display_helper::v2::SnapshotTier::Golden));
 }
 
 // The golden file must remain pending when a required baseline device is
@@ -1204,18 +1198,52 @@ TEST(DisplayHelperV2RecoveryEngine, KeepsGoldenPendingWhenBaselineDeviceIsMissin
   ASSERT_TRUE(harness.storage.save(display_helper::v2::SnapshotTier::Current, make_snapshot({{"A"}})));
   harness.display.current = make_snapshot({{"X"}});
 
-  for (std::size_t attempt = 1; attempt <= 4; ++attempt) {
-    harness.display.current = make_snapshot({{"X"}});
-    const auto outcome = harness.recovery.run(harness.cancellation.token());
-    EXPECT_FALSE(outcome.success);
-    EXPECT_EQ(harness.state.golden_pending_session_fallbacks.load(), attempt);
-  }
+  EXPECT_FALSE(harness.recovery.run(harness.cancellation.token()).success);
+  EXPECT_EQ(harness.display.current.m_topology, (display_device::ActiveTopology {{"A"}}));
   EXPECT_TRUE(harness.storage.exists(display_helper::v2::SnapshotTier::Golden));
 }
 
-// Powered-off monitors can reappear while short recovery polls repeatedly
-// restore a usable primary-only session snapshot. That fallback must not renew
-// a cooldown that prevents the configured complete golden baseline from landing.
+TEST(DisplayHelperV2RecoveryEngine, PendingGoldenRetryPreservesLocalModeAfterConfirmedFallback) {
+  RecoveryHarness harness;
+  harness.add_device("LG");
+  harness.state.always_restore_from_golden.store(true);
+  const auto session = make_snapshot({{"LG"}});
+  auto golden = make_snapshot({{"LG"}, {"TV"}});
+  golden.m_modes["LG"].m_resolution = {3840, 2160};
+  ASSERT_TRUE(harness.storage.save(display_helper::v2::SnapshotTier::Golden, golden));
+  ASSERT_TRUE(harness.storage.save(display_helper::v2::SnapshotTier::Current, session));
+  harness.display.current = make_snapshot({{"VIRTUAL"}});
+
+  ASSERT_FALSE(harness.recovery.run(harness.cancellation.token()).success);
+  ASSERT_TRUE(codec::equal_snapshots_strict(harness.display.current, session));
+  const auto topology_calls = harness.display.topology_calls;
+  const auto settings_calls = harness.display.apply_calls;
+
+  // The next scheduled poll sees a local mode change and an unrelated receiver.
+  harness.display.current.m_modes["LG"].m_resolution = {3840, 2160};
+  harness.add_device("Yamaha");
+  harness.clock.advance(std::chrono::seconds(1));
+  EXPECT_FALSE(harness.recovery.run(harness.cancellation.token()).success);
+  EXPECT_EQ(harness.display.current.m_modes.at("LG").m_resolution.m_width, 3840u);
+  EXPECT_EQ(harness.display.current.m_modes.at("LG").m_resolution.m_height, 2160u);
+  EXPECT_EQ(harness.display.topology_calls, topology_calls);
+  EXPECT_EQ(harness.display.apply_calls, settings_calls);
+  EXPECT_TRUE(harness.storage.exists(display_helper::v2::SnapshotTier::Previous));
+  EXPECT_TRUE(harness.storage.exists(display_helper::v2::SnapshotTier::Golden));
+
+  // If the fallback topology is lost, it can be re-established. Once the
+  // required display actually returns, the authoritative golden still wins.
+  harness.display.current = make_snapshot({{"VIRTUAL"}});
+  EXPECT_FALSE(harness.recovery.run(harness.cancellation.token()).success);
+  EXPECT_TRUE(codec::equal_snapshots_strict(harness.display.current, session));
+
+  harness.add_device("TV");
+  ASSERT_TRUE(harness.recovery.run(harness.cancellation.token()).success);
+  EXPECT_TRUE(codec::equal_snapshots_strict(harness.display.current, golden));
+}
+
+// A recent primary-only fallback must not block the complete golden baseline
+// when a powered-off monitor returns during the primary retry window.
 TEST(DisplayHelperV2RecoveryEngine, GoldenFirstRestoresReturningMonitorDuringSessionCooldown) {
   RecoveryHarness harness;
   harness.add_device("A");
@@ -1241,7 +1269,6 @@ TEST(DisplayHelperV2RecoveryEngine, GoldenFirstRestoresReturningMonitorDuringSes
   EXPECT_TRUE(codec::equal_snapshots_strict(harness.display.current, golden));
   EXPECT_EQ(harness.display.current.m_origins.at("B").m_x, golden.m_origins.at("B").m_x);
   EXPECT_EQ(harness.display.current.m_origins.at("B").m_y, golden.m_origins.at("B").m_y);
-  EXPECT_EQ(harness.state.golden_pending_session_fallbacks.load(), 0u);
   EXPECT_FALSE(harness.storage.exists(display_helper::v2::SnapshotTier::Current));
   EXPECT_FALSE(harness.storage.exists(display_helper::v2::SnapshotTier::Previous));
 }
@@ -1260,7 +1287,6 @@ TEST(DisplayHelperV2RecoveryEngine, GoldenFirstRestoresReturnedBaselineAfterRece
 
   const auto fallback = harness.recovery.run(harness.cancellation.token());
   ASSERT_FALSE(fallback.success);
-  ASSERT_EQ(harness.state.golden_pending_session_fallbacks.load(), 1u);
   ASSERT_GT(harness.state.last_session_restore_success_ms.load(), 0);
   EXPECT_TRUE(display_helper::v2::topology::equal_snapshot(harness.display.current, session));
   EXPECT_TRUE(harness.storage.exists(display_helper::v2::SnapshotTier::Previous));
