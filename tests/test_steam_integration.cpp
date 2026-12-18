@@ -243,7 +243,11 @@ TEST(SteamDiscovery, CatalogIncludesPlayedUninstalledGamesWithNames) {
     } } } } })VDF";
   }
   write_test_appinfo(base / "appcache/appinfo.vdf", 4242, "History Game");
+  const auto cover = base / "appcache/librarycache/4242_library_600x900_2x.jpg";
+  fs::create_directories(cover.parent_path());
+  std::ofstream(cover) << "Synthetic cover";
 
+  EXPECT_TRUE(discover_installed_catalog({base}).empty());
   const auto games = discover_catalog({base});
   ASSERT_EQ(games.size(), 1U);
   EXPECT_EQ(games[0].app_id, 4242U);
@@ -251,6 +255,7 @@ TEST(SteamDiscovery, CatalogIncludesPlayedUninstalledGamesWithNames) {
   EXPECT_FALSE(games[0].installed);
   EXPECT_EQ(games[0].last_played, 1700000000U);
   EXPECT_EQ(games[0].playtime_minutes, 321U);
+  EXPECT_EQ(games[0].portrait_path, cover);
   fs::remove_all(base, ec);
 }
 
@@ -1164,5 +1169,14 @@ TEST(SteamDiscovery, ReadsLastPlayedFromLocalUserData) {
   ASSERT_EQ(games.size(), 1);
   EXPECT_EQ(games[0].last_played, 123456);
   EXPECT_EQ(games[0].last_updated, 999);
+
+  const auto appinfo = base / "appcache/appinfo.vdf";
+  fs::create_directories(appinfo.parent_path());
+  write_test_appinfo(appinfo, 42);
+  // Truncate the last string terminator so reading appinfo throws.
+  fs::resize_file(appinfo, fs::file_size(appinfo) - 1);
+  const auto installed = discover_installed_catalog({base});
+  ASSERT_EQ(installed.size(), 1U);
+  EXPECT_EQ(installed[0].last_played, 123456U);
   fs::remove_all(base);
 }
