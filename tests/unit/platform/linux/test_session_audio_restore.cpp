@@ -1,0 +1,645 @@
+#include "packaging/linux/vibepollo-session-protocol.h"
+#include "src/audio_context.h"
+
+#include <algorithm>
+#include <charconv>
+#include <chrono>
+#include <cstdlib>
+#include <gio/gio.h>
+#include <iostream>
+#include <nlohmann/json.hpp>
+#include <regex>
+#include <sstream>
+#include <string_view>
+
+#define BOOST_LOG(level) std::clog
+
+namespace fixture_std {
+  using namespace std;
+  namespace chrono {
+    using namespace std::chrono;
+    struct steady_clock {
+      using time_point = std::chrono::steady_clock::time_point;
+      static inline time_point current {};
+      static time_point now() { return current; }
+    };
+  }  // namespace chrono
+}  // namespace fixture_std
+
+namespace platf {
+  namespace {
+    constexpr auto session_exec_path = "/fake/session-exec";
+    constexpr auto streaming_sink = "sink-sunshine-stereo";
+    constexpr auto surround_sink = "sink-sunshine-surround51";
+    constexpr auto hdmi = "alsa_output.hdmi-stereo";
+    constexpr auto preferred = "usb-speakers";
+    constexpr unsigned PA_INVALID_INDEX = UINT32_MAX;
+    namespace speaker {
+      constexpr std::uint8_t map_stereo[2] {};
+      constexpr std::uint8_t map_surround51[6] {};
+      constexpr std::uint8_t map_surround71[8] {};
+    }
+
+    struct {
+      bool pipewire = true;
+      bool hdmi_present = true;
+      int assignment_status = 0;
+      bool apply_assignment = true;
+      bool change_before_ack = false;
+      bool slow_snapshot = false;
+      bool older_broker = false;
+      std::string_view startup_fault;
+      bool startup_timeout = false;
+      unsigned server_reads = 0;
+      unsigned preference_reads = 0;
+      bool streaming_sink_present = false;
+      bool preferred_present = false;
+      bool change_after_host_restore = false;
+      unsigned restore_inventory_failures = 0;
+      unsigned restore_inventory_reads = 0;
+      bool slow_restore_inventory = false;
+      bool malformed_restore_inventory = false;
+      std::string host_write_sink;
+      int host_write_status = 0;
+      bool apply_host_write = true;
+      bool lose_host_verification = false;
+      std::string_view preferred_port_availability;
+      std::string_view hdmi_port_availability = "available";
+      bool malformed_hdmi_availability = false;
+      std::vector<std::string_view> hdmi_enumerated_ports;
+      std::vector<std::string_view> preferred_enumerated_ports;
+      bool slow_inventory = false;
+      unsigned inventory_failures = 0;
+      unsigned inventory_reads = 0;
+      unsigned ownership_failures = 0;
+      unsigned ownership_reads = 0;
+      std::string effective = hdmi;
+      std::string preference = hdmi;
+      std::string existing_virtual;
+      std::vector<std::string> history;
+      std::vector<std::string> default_writes;
+      unsigned preference_writes = 0;
+      unsigned unloaded = 0;
+
+      bool available(const std::string &sink) const {
+        return (sink == hdmi && hdmi_present && hdmi_port_availability != "not available") ||
+               (sink == preferred && preferred_present) ||
+               (sink == streaming_sink && streaming_sink_present) ||
+               (!existing_virtual.empty() && sink == existing_virtual) ||
+               sink == "controller" || sink == "headset" || sink == "other-speaker";
+      }
+
+      // WirePlumber promotes each configured choice in its stored history,
+      // and clearing the configured preference clears the history.
+      void configure(const std::string &sink) {
+        preference = sink;
+        if (sink.empty()) {
+          history.clear();
+        } else {
+          std::erase(history, sink);
+          history.insert(history.begin(), sink);
+        }
+      }
+
+      void rescan() {
+        effective = "controller";
+        if (pipewire) {
+          if (available(preference)) {
+            effective = preference;
+            return;
+          }
+          const auto stored = std::find_if(history.begin(), history.end(), [&](const auto &sink) { return available(sink); });
+          if (stored != history.end()) effective = *stored;
+        }
+      }
+    } desktop;
+
+    struct broker_reply_t {
+      int status = 0;
+      std::string stdout_text;
+      std::string stderr_text;
+    };
+
+    std::string sink_with_port(std::string_view name, std::string_view availability, bool malformed = false) {
+      auto entry = R"({"name":")" + std::string {name} +
+        R"(","active_port":"main","ports":[{"name":"aux","availability":"available"},{"name":"main")";
+      if (malformed) {
+        entry += R"(,"availability":false)";
+      } else if (!availability.empty()) {
+        entry += R"(,"availability":")" + std::string {availability} + '"';
+      }
+      return entry + "}]}";
+    }
+
+    std::string sink_with_enumerated_ports(std::string_view name, const std::vector<std::string_view> &ports) {
+      auto entry = R"({"name":")" + std::string {name} + R"(","active_port":null,"ports":[)";
+      for (std::size_t index = 0; index < ports.size(); ++index) {
+        if (index) entry += ',';
+        entry += R"({"name":"port-)" + std::to_string(index) + '"';
+        if (!ports[index].empty()) {
+          entry += R"(,"availability":")" + std::string {ports[index]} + '"';
+        }
+        entry += '}';
+      }
+      return entry + "]}";
+    }
+
+    broker_reply_t broker_reply(const std::vector<std::string> &command) {
+      const auto &verb = command[0];
+      const bool reads_route = verb == "audio-get-default" ||
+        (verb == "audio-default-preference" && command.size() == 1);
+      if (reads_route && !desktop.default_writes.empty()) {
+        ++desktop.ownership_reads;
+        if (desktop.ownership_failures) {
+          --desktop.ownership_failures;
+          return {1, {}, "No reply"};
+        }
+      }
+      if (verb == "audio-server-info") {
+        return {0, desktop.pipewire ? "Server String: fake\nServer Name: PulseAudio (on PipeWire 1.6.12)\n" :
+                                        "Server String: fake\nServer Name: pulseaudio\n", {}};
+      }
+      if (verb == "audio-get-default") {
+        return {0, desktop.effective + '\n', {}};
+      }
+      if (verb == "audio-list-sinks" && command.size() == 2 && command[1] == "details") {
+        if (desktop.malformed_restore_inventory) return {0, "[", {}};
+        std::string inventory = R"([{"name":"other-speaker","active_port":null,"ports":[]},{"name":"headset","active_port":null,"ports":[]})";
+        if (desktop.hdmi_present) {
+          inventory += ',' + (desktop.hdmi_enumerated_ports.empty() ?
+            sink_with_port(hdmi, desktop.hdmi_port_availability, desktop.malformed_hdmi_availability) :
+            sink_with_enumerated_ports(hdmi, desktop.hdmi_enumerated_ports));
+        }
+        if (!desktop.preferred_enumerated_ports.empty()) {
+          inventory += ',' + sink_with_enumerated_ports(preferred, desktop.preferred_enumerated_ports);
+        } else if (!desktop.preferred_port_availability.empty()) {
+          inventory += ',' + sink_with_port(preferred, desktop.preferred_port_availability);
+        }
+        return {0, inventory + ']', {}};
+      }
+      if (verb == "audio-list-sinks") {
+        std::string inventory = "142\tother-speaker\tfake\n42\theadset\tfake\n";
+        if (desktop.hdmi_present) inventory += std::string {"11\t"} + hdmi + "\tfake\n";
+        if (!desktop.preferred_port_availability.empty()) inventory += std::string {"12\t"} + preferred + "\tfake\n";
+        if (!desktop.existing_virtual.empty()) {
+          inventory += "77\t" + desktop.existing_virtual + "\tfake\n";
+        }
+        return {0, std::move(inventory), {}};
+      }
+      if (verb == "audio-create-null") {
+        if (command[1] == "stereo") desktop.streaming_sink_present = true;
+        return {0, command[1] == "stereo" ? "101\n" : command[1] == "surround51" ? "102\n" : "103\n", {}};
+      }
+      if (verb == "audio-remove-null") {
+        ++desktop.unloaded;
+        if (command[1] == "101") {
+          desktop.streaming_sink_present = false;
+          if (desktop.effective == streaming_sink) desktop.rescan();
+        }
+        return {0, {}, {}};
+      }
+      if (verb == "audio-set-default") {
+        const bool assignment = desktop.default_writes.empty();
+        desktop.default_writes.push_back(command[1]);
+        const auto sink = command[1] == "42" ? "headset" : command[1];
+        if (sink == "99" || sink == "auto_null" || (sink == hdmi && !desktop.hdmi_present)) {
+          return {1, {}, "No such entity"};
+        }
+        if (!assignment || desktop.apply_assignment) {
+          desktop.effective = sink;
+          if (desktop.pipewire) desktop.configure(sink);
+        }
+        if (assignment && desktop.change_before_ack) {
+          desktop.preference = "unavailable.headset";
+        }
+        const auto status = assignment ? desktop.assignment_status : 0;
+        return {status, {}, status ? "Assignment acknowledgement failed" : ""};
+      }
+      if (verb == "audio-default-preference" && desktop.pipewire) {
+        if (command.size() == 1) {
+          std::string output = "Found \"default\" metadata 32\n";
+          if (!desktop.preference.empty()) {
+            output += "update: id:0 key:'default.configured.audio.sink' value:'{ \"name\": \"" +
+                      desktop.preference + "\" }' type:'Spa:String:JSON'\n";
+          }
+          return {0, std::move(output), {}};
+        }
+        ++desktop.preference_writes;
+        if (command[1] == desktop.host_write_sink && !desktop.host_write_sink.empty()) {
+          if (desktop.apply_host_write) desktop.configure(command[1]);
+          if (desktop.lose_host_verification) desktop.ownership_failures = 2;
+          if (desktop.change_after_host_restore) desktop.configure("controller");
+          desktop.rescan();
+          return {desktop.host_write_status, {}, "Host write acknowledgement failed"};
+        }
+        desktop.configure(command[1]);
+        if (desktop.change_after_host_restore && command[1] == hdmi) {
+          desktop.configure("other-speaker");
+        }
+        desktop.rescan();
+        return {0, {}, {}};
+      }
+      std::abort();
+    }
+
+    // Let the production command runner interpret exit status, including 125.
+    GSubprocess *fixture_spawn(const gchar *const *argv, GSubprocessFlags, GError **) {
+      std::vector<std::string> command;
+      for (auto arg = argv + 1; *arg; ++arg) command.emplace_back(*arg);
+      return reinterpret_cast<GSubprocess *>(new broker_reply_t {broker_reply(command)});
+    }
+
+    gboolean fixture_communicate(GSubprocess *process, const gchar *, GCancellable *,
+                                 gchar **out, gchar **err, GError **) {
+      const auto &reply = *reinterpret_cast<broker_reply_t *>(process);
+      *out = g_strdup(reply.stdout_text.c_str());
+      *err = g_strdup(reply.stderr_text.c_str());
+      return true;
+    }
+
+    [[maybe_unused]] gboolean fixture_exited(GSubprocess *) { return true; }
+
+    int fixture_status(GSubprocess *process) {
+      return reinterpret_cast<broker_reply_t *>(process)->status;
+    }
+
+    gboolean fixture_success(GSubprocess *process) { return fixture_status(process) == 0; }
+
+    void fixture_unref(GSubprocess *process) {
+      delete reinterpret_cast<broker_reply_t *>(process);
+    }
+
+    namespace audio_sink_status {
+      [[maybe_unused]] constexpr auto query_budget = std::chrono::milliseconds {250};
+      struct query_result_t {
+        bool success;
+        std::string stdout_text;
+      };
+
+      query_result_t query_until(const std::vector<std::string> &args, std::chrono::steady_clock::time_point deadline) {
+        using clock = fixture_std::chrono::steady_clock;
+        if (desktop.slow_snapshot && desktop.default_writes.empty()) {
+          clock::current += std::chrono::milliseconds {160};
+        }
+        if (desktop.default_writes.empty() && (args[1] == "audio-server-info" || args[1] == "audio-default-preference")) {
+          auto &reads = args[1] == "audio-server-info" ? desktop.server_reads : desktop.preference_reads;
+          ++reads;
+          if (desktop.older_broker) return {false, {}};
+          if (args[1] == desktop.startup_fault && reads == 1) {
+            if (!desktop.startup_timeout) return {false, {}};
+            clock::current += std::chrono::milliseconds {450};
+          }
+        }
+        if (args[1] == "audio-list-sinks") {
+          if (desktop.default_writes.empty()) {
+            // Count numeric resolution separately from inventory at cleanup.
+            ++desktop.inventory_reads;
+            if (desktop.inventory_failures) {
+              --desktop.inventory_failures;
+              return {false, {}};
+            }
+            if (desktop.slow_inventory && desktop.inventory_reads == 1) {
+              clock::current += std::chrono::milliseconds {450};
+            }
+          } else {
+            ++desktop.restore_inventory_reads;
+            if (desktop.restore_inventory_failures) {
+              --desktop.restore_inventory_failures;
+              return {false, {}};
+            }
+            if (desktop.slow_restore_inventory && desktop.restore_inventory_reads == 1) {
+              clock::current += std::chrono::milliseconds {450};
+            }
+          }
+        }
+        if (clock::now() >= deadline) {
+          return {false, {}};
+        }
+        auto reply = broker_reply({args.begin() + 1, args.end()});
+        return {reply.status == 0, std::move(reply.stdout_text)};
+      }
+
+      template<class Query, class Warn>
+      void inspect_session_capture(Query &&, Warn &&) {}
+    }
+
+    [[maybe_unused]] void warn_silent_capture_sink(const std::string &, bool, bool) {}
+    std::optional<std::string> session_channel_mapping(const std::uint8_t *, int) {
+      return "0,1";
+    }
+
+    class session_mic_t final: public mic_t {
+    public:
+      explicit session_mic_t(GSubprocess *) {}
+      capture_e sample(std::vector<float> &) override { return capture_e::error; }
+    };
+
+#define std fixture_std
+#define g_subprocess_newv fixture_spawn
+#define g_subprocess_communicate_utf8 fixture_communicate
+#define g_subprocess_get_if_exited fixture_exited
+#define g_subprocess_get_exit_status fixture_status
+#define g_subprocess_get_successful fixture_success
+#define g_object_unref fixture_unref
+#include "session_audio_control.inc"
+#undef g_object_unref
+#undef g_subprocess_get_successful
+#undef g_subprocess_get_exit_status
+#undef g_subprocess_get_if_exited
+#undef g_subprocess_communicate_utf8
+#undef g_subprocess_newv
+#undef std
+  }  // namespace
+}  // namespace platf
+
+void check(bool condition, const char *message) {
+  if (!condition) {
+    std::cerr << message << '\n';
+    std::exit(1);
+  }
+}
+
+int main(int argc, char **argv) {
+  if (argc != 2) return 2;
+  const std::string_view scenario {argv[1]};
+  using namespace platf;
+
+  const bool snapshot_fault = scenario.starts_with("snapshot-");
+  const bool automatic = scenario == "automatic" || scenario == "snapshot-preference-automatic";
+  const bool newer_after_snapshot = scenario == "snapshot-preference-newer";
+  const bool delayed_hdmi = scenario == "delayed-hdmi" || scenario == "slow-delayed-hdmi" ||
+    (snapshot_fault && !automatic && !newer_after_snapshot);
+  const bool stale_auto_null = scenario.starts_with("stale-auto-null");
+  const bool fallback = scenario.starts_with("fallback-");
+  const bool enumerated_preferred_usable = scenario == "fallback-enumerated-preferred-available" ||
+    scenario == "fallback-enumerated-preferred-unknown";
+  const bool enumerated_host_disconnected = scenario == "fallback-enumerated-host-disconnected";
+  const bool fallback_available = scenario == "fallback-preferred-available" || enumerated_preferred_usable;
+  const bool fallback_temporary = scenario == "fallback-temporary";
+  const bool fallback_newer = scenario == "fallback-newer" || scenario == "fallback-host-unknown-newer" ||
+    scenario == "fallback-enumerated-host-newer";
+  const bool fallback_unverified = scenario == "fallback-host-absent" || scenario == "fallback-inventory-unavailable" ||
+    scenario == "fallback-preferred-unknown" || scenario == "fallback-inventory-malformed" ||
+    scenario == "fallback-host-disconnected" || scenario == "fallback-host-port-missing" ||
+    scenario == "fallback-host-port-malformed" || enumerated_host_disconnected ||
+    scenario == "fallback-enumerated-host-malformed" || scenario == "fallback-enumerated-preferred-malformed";
+  const bool restore_ack = scenario.starts_with("fallback-ack-");
+  const bool numeric = scenario.starts_with("numeric");
+  const bool lost_ack = scenario.starts_with("lost-ack");
+  const bool deferred_ack = scenario.starts_with("lost-ack-deferred");
+  const bool unapplied = scenario == "lost-ack-unapplied" || scenario == "lost-ack-deferred-unapplied";
+  const bool stale_virtual = scenario.starts_with("stale-virtual");
+  const bool absent_host = scenario == "stale-virtual-no-host" || scenario == "stale-auto-null-no-host";
+  const bool preexisting_virtual = scenario == "preexisting-virtual" || scenario == "fallback-persistent-virtual" ||
+    (fallback && scenario.ends_with("-virtual"));
+  const bool newer_preference = scenario == "new-preference" || scenario == "retry-new-preference" ||
+    scenario == "lost-ack-applied-then-new-preference" || scenario == "lost-ack-deferred-new-preference" ||
+    scenario == "stale-virtual-new-preference" || newer_after_snapshot;
+  const bool expects_assignment = scenario != "assignment-failed" && !unapplied && !deferred_ack &&
+    scenario != "lost-ack-new-preference" && scenario != "numeric-missing";
+  std::string target = streaming_sink;
+  if (numeric) {
+    target = scenario == "numeric-missing" ? "99" : "42";
+  } else if (fallback && !fallback_temporary && !preexisting_virtual) {
+    target = "headset";
+  }
+
+  desktop.pipewire = !scenario.starts_with("pulse") && !scenario.ends_with("-pulse");
+  desktop.slow_snapshot = scenario == "slow-delayed-hdmi";
+  desktop.older_broker = scenario == "older-broker";
+  if (snapshot_fault) {
+    desktop.startup_fault = scenario.starts_with("snapshot-server") ? "audio-server-info" : "audio-default-preference";
+    desktop.startup_timeout = scenario.ends_with("-timeout");
+  }
+  desktop.slow_inventory = scenario == "numeric-inventory-timeout";
+  desktop.inventory_failures = scenario == "numeric-inventory-transient" ? 1 : 0;
+  if (stale_virtual || preexisting_virtual) {
+    desktop.preference = scenario == "stale-virtual-stereo" ? streaming_sink : surround_sink;
+    if (scenario == "preexisting-virtual") desktop.existing_virtual = surround_sink;
+    if (absent_host) desktop.effective.clear();
+  }
+  if (stale_auto_null || fallback) {
+    if (restore_ack) {
+      // HDMI is preferred but absent. The active host is a different speaker.
+      desktop.hdmi_present = false;
+      desktop.preference = hdmi;
+      desktop.effective = "other-speaker";
+      desktop.host_write_sink = desktop.effective;
+      desktop.host_write_status = scenario == "fallback-ack-rejected" ? 126 : VIBEPOLLO_SESSION_COMPLETION_UNKNOWN;
+      desktop.apply_host_write = scenario != "fallback-ack-rejected" && scenario != "fallback-ack-unapplied";
+      desktop.lose_host_verification = scenario == "fallback-ack-unverified";
+    } else {
+      desktop.preference = stale_auto_null ? "auto_null" : preferred;
+    }
+    desktop.history = {desktop.preference, desktop.effective};
+    if (preexisting_virtual) desktop.existing_virtual = streaming_sink;
+    if (absent_host) desktop.effective = "auto_null";
+  }
+  if (delayed_hdmi || scenario == "empty-effective") {
+    desktop.effective = delayed_hdmi ? "auto_null" : "";
+    desktop.hdmi_present = false;
+  } else if (automatic) {
+    desktop.effective = "controller";
+    desktop.preference.clear();
+  }
+  if (lost_ack || scenario == "assignment-failed") {
+    desktop.assignment_status = lost_ack ? VIBEPOLLO_SESSION_COMPLETION_UNKNOWN : 1;
+    desktop.apply_assignment = scenario != "assignment-failed" && !unapplied;
+    desktop.change_before_ack = scenario == "lost-ack-new-preference";
+    if (deferred_ack) {
+      desktop.ownership_failures = scenario == "lost-ack-deferred-unavailable" ? 4 : 2;
+    }
+  }
+
+  bool app_active = true;
+  audio::context_manager_t manager {{
+    [] { return std::make_unique<session_audio_control_t>(); },
+    [&] { return app_active; },
+    [&] { return absent_host ? std::string {"headset"} : std::string {}; },
+    [](std::string_view) {}
+  }};
+  manager.app_started();
+  int assignment_result;
+  {
+    auto owner = manager.acquire();
+    manager.owner_acquired();
+    assignment_result = manager.assign(*owner.get(), target, false);
+    manager.owner_released();
+  }
+  check(desktop.unloaded == 0, "a resumable disconnect must retain the audio control");
+  if (delayed_hdmi) {
+    auto owner = manager.acquire();
+    manager.owner_acquired();
+    check(manager.assign(*owner.get(), streaming_sink, false) == 0 && desktop.default_writes.size() == 1,
+          "a resume must reclaim the existing route without taking a new snapshot");
+    manager.owner_released();
+  }
+  if (scenario.starts_with("retry-")) {
+    desktop.ownership_failures = scenario == "retry-unavailable" ? 3 : 1;
+  }
+  if (deferred_ack) {
+    check(assignment_result == -1 && desktop.ownership_reads == 2,
+          "two unavailable observations must leave assignment unconfirmed");
+    check(desktop.default_writes.size() == 1 && desktop.preference_writes == 0,
+          "an unconfirmed assignment must wait until terminal cleanup to reconcile");
+  }
+  if (newer_preference) {
+    // The user selected a different output, but it is unavailable and the
+    // effective sink has not changed yet.
+    desktop.preference = "unavailable.headset";
+  } else if (scenario == "pulse-new-output") {
+    desktop.effective = "headset";
+  } else if (scenario.starts_with("numeric-new-output")) {
+    desktop.effective = "other-speaker";
+    if (desktop.pipewire) desktop.preference = "other-speaker";
+  }
+
+  desktop.preferred_present = fallback_available;
+  if (fallback_available) desktop.preferred_port_availability = "available";
+  if (scenario.starts_with("fallback-route-unavailable")) desktop.preferred_port_availability = "not available";
+  if (scenario == "fallback-preferred-unknown") desktop.preferred_port_availability = "availability unknown";
+  if (scenario.starts_with("fallback-host-unknown")) desktop.hdmi_port_availability = "availability unknown";
+  if (scenario == "fallback-host-disconnected") desktop.hdmi_port_availability = "not available";
+  if (scenario == "fallback-host-port-missing") desktop.hdmi_port_availability = {};
+  desktop.malformed_hdmi_availability = scenario == "fallback-host-port-malformed";
+  if (scenario.starts_with("fallback-enumerated-host-available")) {
+    desktop.hdmi_enumerated_ports = {"not available", "available"};
+  } else if (scenario.starts_with("fallback-enumerated-host-unknown") || scenario == "fallback-enumerated-host-newer") {
+    desktop.hdmi_enumerated_ports = {"not available", "availability unknown"};
+  } else if (enumerated_host_disconnected) {
+    desktop.hdmi_port_availability = "not available";
+    desktop.hdmi_enumerated_ports = {"not available", "not available"};
+  } else if (scenario == "fallback-enumerated-host-malformed") {
+    desktop.hdmi_enumerated_ports = {"available", ""};
+  }
+  if (scenario.starts_with("fallback-enumerated-preferred-disconnected")) {
+    desktop.preferred_enumerated_ports = {"not available", "not available"};
+  } else if (enumerated_preferred_usable) {
+    desktop.preferred_enumerated_ports = {
+      "not available", scenario.ends_with("-unknown") ? "availability unknown" : "available"
+    };
+  } else if (scenario == "fallback-enumerated-preferred-malformed") {
+    desktop.preferred_enumerated_ports = {"not available", "invalid"};
+  }
+  if (scenario == "fallback-inventory-unavailable") desktop.restore_inventory_failures = 2;
+  if (scenario.starts_with("fallback-inventory-retry")) desktop.restore_inventory_failures = 1;
+  desktop.slow_restore_inventory = scenario.starts_with("fallback-inventory-timeout");
+  desktop.malformed_restore_inventory = scenario == "fallback-inventory-malformed";
+  if (scenario == "fallback-host-absent") desktop.hdmi_present = false;
+  desktop.change_after_host_restore = fallback_newer || scenario == "fallback-ack-newer";
+  app_active = false;
+  manager.app_termination_requested();
+  check(desktop.unloaded == (preexisting_virtual ? 2u : 3u),
+        "terminal cleanup must unload only its own virtual sinks");
+  if (delayed_hdmi || scenario == "empty-effective") {
+    check(desktop.preference == hdmi, "terminal cleanup lost the original HDMI preference");
+    check(desktop.effective == "controller", "the fake policy should use a fallback while HDMI is absent");
+    desktop.hdmi_present = true;
+    desktop.rescan();
+    check(desktop.effective == hdmi, "the fake policy should select HDMI when it returns");
+  } else if (newer_preference || scenario == "lost-ack-new-preference") {
+    check(desktop.preference == "unavailable.headset" && desktop.preference_writes == 0,
+          "restore overwrote a newer configured preference");
+  } else if (automatic || absent_host) {
+    check(desktop.preference.empty(), "cleanup must leave automatic output policy active");
+  } else if (fallback_newer) {
+    check(desktop.preference == "other-speaker" && desktop.effective == "other-speaker" && desktop.preference_writes == 1,
+          "another choice after the host write must prevent overwriting it with the old preference");
+  } else if (fallback_unverified) {
+    check(desktop.preference == preferred && desktop.preference_writes == 1,
+          "cleanup must make only the original preference write when the fallback is unavailable or unverified");
+    if (scenario == "fallback-inventory-unavailable") {
+      check(desktop.restore_inventory_reads == 2 && desktop.effective == target,
+            "a persistent inventory failure must stop after one retry and leave fallback selection to the desktop");
+    }
+    if (scenario == "fallback-host-disconnected" || enumerated_host_disconnected) {
+      check(desktop.effective == target, "cleanup must leave the streaming target selected when the host is disconnected");
+    }
+  } else if (restore_ack) {
+    if (scenario.starts_with("fallback-ack-applied")) {
+      check(desktop.preference_writes == 2 && desktop.preference == hdmi && desktop.effective == "other-speaker",
+            "a confirmed host write must be followed by the original HDMI preference");
+      desktop.hdmi_present = true;
+      desktop.rescan();
+      check(desktop.effective == hdmi, "HDMI must take over when it returns");
+    } else {
+      const auto &expected = !desktop.apply_host_write ? target :
+        desktop.lose_host_verification ? desktop.host_write_sink : std::string {"controller"};
+      check(desktop.preference_writes == 1 && desktop.preference == expected,
+            "the final preference write requires confirmed intermediate ownership");
+      if (desktop.lose_host_verification) {
+        check(desktop.ownership_failures == 0, "the unavailable verification must be retried once");
+      }
+    }
+  } else if (fallback) {
+    const auto expected_writes = fallback_available || fallback_temporary ? 1u : 2u;
+    check(desktop.preference == preferred, "cleanup must retain the unavailable device's preference");
+    check(desktop.effective == (fallback_available ? preferred : hdmi),
+          "cleanup must return audio to a present preferred device or the prior host sink");
+    check(desktop.preference_writes == expected_writes, "only an unavailable preference with a persistent target needs two writes");
+    if (scenario.starts_with("fallback-inventory-retry") || desktop.slow_restore_inventory) {
+      check(desktop.restore_inventory_reads == 2, "the terminal inventory must use one fresh retry");
+    }
+    desktop.preferred_present = true;
+    desktop.rescan();
+    check(desktop.effective == preferred, "the preferred device must take over on return");
+  } else if (preexisting_virtual) {
+    check(desktop.preference == surround_sink && desktop.effective == surround_sink,
+          "cleanup must restore a pre-existing virtual preference");
+  } else if (stale_virtual || stale_auto_null) {
+    check(desktop.preference == hdmi && desktop.effective == hdmi,
+          "cleanup must restore HDMI instead of the temporary virtual sink");
+  } else if (desktop.older_broker) {
+    check(desktop.effective == hdmi && desktop.default_writes.size() == 2 && desktop.preference_writes == 0,
+          "older brokers must still restore the effective host output");
+  } else if (scenario == "pulse" || scenario.starts_with("retry-owned") ||
+             scenario.starts_with("numeric-owned") || scenario.starts_with("numeric-inventory") ||
+             scenario.starts_with("lost-ack-applied") || scenario.starts_with("lost-ack-deferred-applied")) {
+    check(desktop.effective == hdmi, "terminal cleanup lost the available HDMI output");
+  } else if (scenario == "pulse-new-output") {
+    check(desktop.effective == "headset", "restore overwrote a newer PulseAudio output");
+  } else if (scenario == "numeric-missing") {
+    check(desktop.default_writes.empty() && desktop.preference_writes == 0,
+          "an absent index must not change the output");
+  } else if (scenario.starts_with("numeric-new-output")) {
+    check(desktop.effective == "other-speaker" && desktop.default_writes.size() == 1 && desktop.preference_writes == 0,
+          "restore overwrote a newer output after numeric assignment");
+  } else if (scenario == "retry-unavailable" || scenario == "assignment-failed" || unapplied ||
+             scenario == "lost-ack-deferred-unavailable") {
+    check(desktop.default_writes.size() == 1 && desktop.preference_writes == 0,
+          "unconfirmed ownership must not cause a restorative write");
+  } else {
+    return 2;
+  }
+
+  check(assignment_result == (expects_assignment ? 0 : -1), "unexpected sink assignment result");
+  if (scenario.starts_with("retry-")) {
+    check(desktop.ownership_reads == 2, "expected exactly one ownership retry");
+  }
+  if (snapshot_fault) {
+    const bool server_fault = desktop.startup_fault == "audio-server-info";
+    check(desktop.server_reads == (server_fault ? 2u : 1u) && desktop.preference_reads == (server_fault ? 1u : 2u),
+          "each unavailable snapshot observation must be retried once");
+  } else if (desktop.older_broker || !desktop.pipewire) {
+    check(desktop.server_reads == (desktop.older_broker ? 2u : 1u) && desktop.preference_reads == 0,
+          "native or unsupported servers must use effective-default routing");
+  } else if (scenario == "automatic") {
+    check(desktop.preference_reads == 1, "an observed empty preference must not be retried");
+  }
+  if (deferred_ack) {
+    const unsigned expected_reads = scenario == "lost-ack-deferred-unavailable" ? 4 : 3;
+    check(desktop.ownership_reads == expected_reads, "terminal cleanup must re-observe an unconfirmed route");
+  }
+  if (scenario.starts_with("numeric-inventory")) {
+    check(desktop.inventory_reads == 2, "expected one fresh inventory query after failure");
+  } else if (scenario == "numeric-missing") {
+    check(desktop.inventory_reads == 1, "a successful inventory without the index must not be retried");
+  }
+  if (lost_ack) {
+    check(std::count(desktop.default_writes.begin(), desktop.default_writes.end(), streaming_sink) == 1,
+          "a lost acknowledgement must not repeat the assignment");
+  }
+  if (numeric && expects_assignment) {
+    check(desktop.default_writes.front() == "headset", "assignment must use the resolved sink name");
+  }
+}
