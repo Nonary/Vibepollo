@@ -2712,6 +2712,7 @@ namespace {
       uint64_t epoch;
     };
     std::optional<RestoreExit> pending_restore_exit;  // protected by restore_event_mutex
+    unsigned restore_publications_pending = 0;  // protected by restore_event_mutex
     std::mutex recovery_status_mutex;
     std::function<void(std::uint64_t, display_helper::recovery_status::status, std::uint64_t)> recovery_notification;
     display_helper::recovery_status::policy recovery_status;
@@ -4219,8 +4220,16 @@ namespace {
         });
       }
 
-      bool expected = false;
-      if (!restore_poll_active.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+      bool start_poller;
+      {
+        std::lock_guard lock(restore_event_mutex);
+        if (!restore_requested.load(std::memory_order_acquire)) {
+          return;
+        }
+        bool expected = false;
+        start_poller = restore_poll_active.compare_exchange_strong(expected, true, std::memory_order_acq_rel);
+      }
+      if (!start_poller) {
         const char *label = reason ? reason : ((window == RestoreWindow::Primary) ? "initial" : "event");
         signal_restore_event(label, window, force_start);
         BOOST_LOG(debug) << "Restore loop already active; window updated to "
@@ -4467,8 +4476,8 @@ namespace {
     // APPLY and DISARM can cancel this exit without joining the shell worker.
     void poll_restore_exit() {
       std::lock_guard lock(restore_event_mutex);
-      // The poller still owns cleanup and the restored notification.
-      if (!pending_restore_exit || restore_poll_active.load(std::memory_order_acquire)) {
+      if (!pending_restore_exit || restore_poll_active.load(std::memory_order_acquire) ||
+          restore_publications_pending != 0) {
         return;
       }
       const auto [generation, epoch] = *pending_restore_exit;
@@ -4480,6 +4489,23 @@ namespace {
       }
       if (shell_refresh.idle() && running_flag->exchange(false, std::memory_order_acq_rel)) {
         BOOST_LOG(info) << "Restore confirmed and shell refresh completed; exiting helper.";
+      }
+    }
+
+    void publish_restored_status(uint64_t ticket, uint64_t generation, uint64_t epoch) {
+      // A new poller may start once cleanup is done. Keep the pipe open
+      // independently until all terminal success publications return.
+      {
+        std::lock_guard lock(restore_event_mutex);
+        clear_restore_origin();
+        restore_requested.store(false, std::memory_order_release);
+        ++restore_publications_pending;
+        restore_poll_active.store(false, std::memory_order_release);
+      }
+      publish_recovery_status(display_helper::recovery_status::status::restored, ticket, generation, epoch);
+      {
+        std::lock_guard lock(restore_event_mutex);
+        --restore_publications_pending;
       }
     }
 
@@ -4610,14 +4636,7 @@ namespace {
         self->restore_active_until_ms.store(0, std::memory_order_release);
         self->restore_active_window.store(RestoreWindow::Event, std::memory_order_release);
         self->last_restore_event_ms.store(0, std::memory_order_release);
-        self->restore_requested.store(false, std::memory_order_release);
-        self->clear_restore_origin();
-        self->publish_recovery_status(
-          display_helper::recovery_status::status::restored,
-          last_attempt_ticket,
-          guard_generation,
-          status_epoch);
-        self->restore_poll_active.store(false, std::memory_order_release);
+        self->publish_restored_status(last_attempt_ticket, guard_generation, status_epoch);
         return;
       }
 
@@ -4759,14 +4778,7 @@ namespace {
           self->restore_active_until_ms.store(0, std::memory_order_release);
           self->restore_active_window.store(RestoreWindow::Event, std::memory_order_release);
           self->last_restore_event_ms.store(0, std::memory_order_release);
-          self->restore_requested.store(false, std::memory_order_release);
-          self->clear_restore_origin();
-          self->publish_recovery_status(
-            display_helper::recovery_status::status::restored,
-            last_attempt_ticket,
-            guard_generation,
-            status_epoch);
-          self->restore_poll_active.store(false, std::memory_order_release);
+          self->publish_restored_status(last_attempt_ticket, guard_generation, status_epoch);
           return;
         }
 

@@ -63,12 +63,13 @@ success_sequences = []
 for attempt in ("initial attempt", "polling attempt"):
     cleanup = legacy.index(f'run_restore_cleanup("{attempt}");')
     begin = legacy.rindex("self->exit_after_revert.store(", 0, cleanup)
-    publish = legacy.index("self->publish_recovery_status(", cleanup)
+    publish = legacy.index("self->publish_restored_status(", cleanup)
     end = legacy.index("return;", publish) + len("return;")
     success_sequences.append(legacy[begin:end])
 exit_fields = block_after(legacy, "struct RestoreExit") + ";"
 defer_exit = function(legacy, "void defer_restore_exit(uint64_t generation, uint64_t epoch)")
 poll_exit = function(legacy, "void poll_restore_exit()")
+publish_restored = function(legacy, "void publish_restored_status(uint64_t ticket, uint64_t generation, uint64_t epoch)")
 
 
 program = r'''
@@ -261,11 +262,12 @@ struct SuccessfulRestoreState {
   std::uint64_t current_connection_epoch() const { return epoch; }
 ''' + exit_fields + r'''
   std::optional<RestoreExit> pending_restore_exit;
-''' + defer_exit + poll_exit + r'''
+  unsigned restore_publications_pending = 0;
+''' + defer_exit + poll_exit + publish_restored + r'''
   void clear_restore_origin() {}
   void publish_recovery_status(display_helper::recovery_status::status value,
                                std::uint64_t ticket, std::uint64_t generation, std::uint64_t epoch) {
-    assert(running.load() && !restore_requested.load() && !event_pump_running.load());
+    assert(running.load() && !restore_requested.load() && !event_pump_running.load() && !restore_poll_active.load());
     assert(value == display_helper::recovery_status::status::restored && ticket == 7 && generation == 9 && epoch == 3);
     assert(pending_restore_exit && pending_restore_exit->generation == generation && pending_restore_exit->epoch == epoch);
     shell_refresh.drained = true;

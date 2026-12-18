@@ -285,7 +285,14 @@ def restore_program():
     cancel = section(LEGACY, "    void request_restore_cancel(", "    bool begin_restore_stage_reconciliation(")
     stop = section(LEGACY, "    void stop_restore_polling(", "    void clear_disconnect_settlement(")
     disarm = section(LEGACY, "    void disarm_restore_requests(", "    uint64_t begin_connection_epoch(")
-    event_callback = section(LEGACY, "        event_pump.start([this]", "\n      }\n\n      bool expected")
+    ensure_polling = section(LEGACY, "    void ensure_restore_polling(", "    void stop_restore_polling(")
+    # Keep ownership acquisition and event routing real. Replace only the
+    # actual launch with a recorder so the publication interleaving is fixed.
+    launch = "restore_poll_thread = std::jthread(&ServiceState::restore_poll_proc, this);"
+    assert ensure_polling.count(launch) == 1
+    ensure_polling = ensure_polling.replace(launch, "start_restore_poller();")
+    clear_settlement = section(LEGACY, "    void clear_disconnect_settlement(", "    bool begin_disconnect_settlement(")
+    revert = section(LEGACY, "  void handle_revert(", "  void handle_misc(")
     disconnect = section(LEGACY, "  void attempt_revert_after_disconnect(", "  void process_incoming_frame(")
     policy_source = (ROOT / "src/platform/windows/display_helper_request_policy.cpp").read_text(encoding="utf-8")
     admission = section(policy_source, "  bool virtual_display_mutation_allowed(",
@@ -304,6 +311,7 @@ def restore_program():
 #include <latch>
 #include <optional>
 #include <sstream>
+#include <span>
 #include <string_view>
 #include <thread>
 
@@ -347,7 +355,7 @@ struct ServiceState {
                     disconnect_settlement_pending {false}, restore_attempted_unconfirmed {true},
                     prefer_golden_if_current_missing {true};
   std::atomic<uint64_t> restore_cancel_generation {1}, restore_origin_epoch {1};
-  std::atomic<bool> restore_on_disconnect {true};
+  std::atomic<bool> restore_on_disconnect {true}, always_restore_from_golden {false};
   std::optional<int> last_cfg {60};
   std::atomic<long long> last_apply_ms {0};
   std::atomic<long long> restore_active_until_ms {0}, last_restore_event_ms {0},
@@ -368,6 +376,7 @@ struct ServiceState {
   int observed_events = 0;
   int snapshot_applications = 0;
   int desktop_mode = 144;
+  std::function<void()> before_publication;
 
   uint64_t current_connection_epoch() const { return epoch; }
   bool is_connection_epoch_current(uint64_t wanted) const { return epoch == wanted; }
@@ -375,7 +384,13 @@ struct ServiceState {
   uint64_t current_recovery_ticket() { return 7; }
   void notify_recovery_status_locked() { ++observed_events; }
   void publish_recovery_status(status value, uint64_t ticket, uint64_t generation, uint64_t origin) {
-    assert(recovery_status.publish(value, ticket, generation, origin));
+    if (before_publication) before_publication();
+    const bool published = recovery_status.publish(value, ticket, generation, origin);
+    if (before_publication) {
+      assert(!published); // The superseding request invalidated the old ticket.
+    } else {
+      assert(published);
+    }
     if (value == status::failed) recovery_status_failed_at_ms = 1;
   }
   void clear_restore_origin() {
@@ -406,12 +421,12 @@ struct ServiceState {
   bool deferred_physical_return_waiting_for_quiet_period() { return false; }
   void register_restore_failure() {}
   void register_unresolved_golden_restore_request(const char *) {}
-  void signal_restore_event(const char *, RestoreWindow = RestoreWindow::Event) {}
+  void signal_restore_event(const char *, RestoreWindow = RestoreWindow::Event, bool = false) {}
   void apply_snapshot() {
     ++snapshot_applications;
     desktop_mode = *last_cfg;
   }
-  void ensure_restore_polling(RestoreWindow, const char * = nullptr, bool = true) {
+  void start_restore_poller() {
     ++replacement_pollers;
     apply_snapshot();  // Model what a replacement poller would do to the desktop.
   }
@@ -422,8 +437,7 @@ struct ServiceState {
   void reset_golden_restore_request_tracking() {}
   void supersede_recovery_status() { recovery_status.supersede(); }
 
-  void enable_event_callback() {
-''' + event_callback + "\n  }\n" + pending_exit + exit_methods + cancel + stop + disarm + poller + r'''
+''' + pending_exit + exit_methods + cancel + ensure_polling + stop + clear_settlement + disarm + poller + r'''
   void drain_refresh() {
     release_refresh.count_down();
     ''' + idle + r'''
@@ -431,7 +445,13 @@ struct ServiceState {
 };
 
 constexpr auto kApplyDisconnectGrace = 5s;
-''' + disconnect + r'''
+struct RevertOptions {
+  uint64_t restore_ticket = 8;
+  bool prefer_golden_if_current_missing = true;
+  std::optional<bool> always_restore_from_golden;
+};
+RevertOptions parse_revert_payload(std::span<const uint8_t>) { return {}; }
+''' + disconnect + revert + r'''
 
 int main(int argc, char **argv) {
   assert(argc == 2);
@@ -447,7 +467,9 @@ int main(int argc, char **argv) {
     state.restore_origin_epoch = 0;
   }
   state.recovery_status.begin(7, 1, state.restore_origin_epoch);
-  state.enable_event_callback();
+  // Install the real callback while the already-running poller still owns recovery.
+  state.event_pump_running = false;
+  state.ensure_restore_polling();
   state.event_pump.deliver_on_stop = scenario.starts_with("event") || scenario == "cancel-teardown";
   if (scenario == "cancel-teardown") {
     state.disarm_restore_requests();
@@ -462,6 +484,31 @@ int main(int argc, char **argv) {
     state.direct_revert_bypass_grace = false;
     attempt_revert_after_disconnect(state, state.running, state.epoch);
     assert(state.replacement_pollers == 1 && state.snapshot_applications == 1);
+    return 0;
+  }
+
+  if (scenario.starts_with("handoff-")) {
+    state.before_publication = [&] {
+      refresh_started.wait();
+      state.drain_refresh();
+      state.poll_restore_exit();
+      assert(!state.restore_requested && state.running); // Even an idle shell cannot retire IPC before publication.
+
+      ++state.epoch;
+      if (scenario.starts_with("handoff-revert")) {
+        handle_revert(state, state.running, {});
+      } else {
+        attempt_revert_after_disconnect(state, state.running, state.epoch);
+      }
+    };
+    ServiceState::restore_poll_proc({}, &state);
+    assert(state.replacement_pollers == 1);
+    assert(state.restore_poll_active && state.restore_requested && state.restore_origin_epoch == 2);
+    if (scenario.starts_with("handoff-revert")) {
+      assert(state.recovery_status.ticket() == 8 && state.recovery_status.value() == status::active);
+    }
+    state.poll_restore_exit();
+    assert(state.running);
     return 0;
   }
 
@@ -602,6 +649,13 @@ class ApplyReplyTests(unittest.TestCase):
         for scenario in ("disconnect-unconfirmed", "disconnect-new-generation", "disconnect-new-epoch"):
             with self.subTest(scenario=scenario):
                 self.run_case("restore", scenario)
+
+
+    def test_new_restore_starts_during_old_success_publication(self):
+        for request in ("revert", "disconnect"):
+            for path in ("initial", "retry"):
+                with self.subTest(request=request, path=path):
+                    self.run_case("restore", f"handoff-{request}-{path}")
 
 
 if __name__ == "__main__":
