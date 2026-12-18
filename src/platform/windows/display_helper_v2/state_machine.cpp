@@ -387,6 +387,9 @@ namespace display_helper::v2 {
         if (codec::is_active_display_device(device)) {
           active_virtual |= is_virtual && !id.empty();
           active_physical_or_unknown |= !is_virtual || id.empty();
+          if (!is_virtual && !id.empty()) {
+            observation.active_physical.insert(id);
+          }
         }
       }
       observation.virtual_only = active_virtual && !active_physical_or_unknown;
@@ -474,6 +477,7 @@ namespace display_helper::v2 {
   }
 
   void StateMachine::clear_recovery_state(bool delete_restore_task) {
+    pending_recovery_return_hint_.reset();
     recovery_status_policy_.supersede();
     scheduler_.disarm();
     restore_state_.reset_request_progress();
@@ -1373,6 +1377,7 @@ namespace display_helper::v2 {
       // expiry. Losing its control pipe does not create a new restore request.
       return;
     }
+    pending_recovery_return_hint_.reset();
     if (command.restore_ticket != 0 &&
         recovery_status_policy_.ticket() == command.restore_ticket &&
         recovery_status_policy_.epoch() == command.connection_epoch) {
@@ -1460,7 +1465,7 @@ namespace display_helper::v2 {
     // --restore path runs immediately.
     const auto grace = command.immediate ? std::chrono::milliseconds(0) : std::chrono::milliseconds(5000);
     recovery_baseline_present_devices_.reset();
-    recovery_resume_retry_used_ = false;
+    recovery_virtual_retry_used_ = false;
     scheduler_.arm_primary(system_.now(), grace);
     start_recovery(grace, ApplyAction::Revert);
   }
@@ -2601,6 +2606,9 @@ namespace display_helper::v2 {
        deferred_recovery_display_event_->message.generation == event.generation &&
        deferred_recovery_display_event_->message.connection_epoch == event.connection_epoch);
     deferred_recovery_display_event_ = pending;
+    if (pending_recovery_return_hint_) {
+      pending_recovery_return_hint_->reads = 0;
+    }
     if (recovering) {
       return;
     }
@@ -2699,7 +2707,7 @@ namespace display_helper::v2 {
     expected_topology_.reset();
     golden_health_.reset_request_tracking();
     recovery_baseline_present_devices_.reset();
-    recovery_resume_retry_used_ = false;
+    recovery_virtual_retry_used_ = false;
     scheduler_.arm_primary(system_.now(), std::chrono::milliseconds(5000));
     start_recovery(std::chrono::milliseconds(5000), ApplyAction::Revert);
   }
@@ -2737,10 +2745,9 @@ namespace display_helper::v2 {
     }
 
     if (!observation) {
-      // A checked CCD read can be temporarily incomplete during arrival. A
-      // verified absence justifies a few more reads, without extending recovery.
-      if (recovery_baseline_present_devices_ && recovery_baseline_missing_saved_display_ &&
-          pending.rechecks < kMaxRecoveryObservationRechecks) {
+      // Windows may still be mapping paths during an arrival or resume.
+      const bool known_absence = recovery_baseline_present_devices_ && recovery_baseline_missing_saved_display_;
+      if ((known_absence || pending.message.power_resume) && pending.rechecks < kMaxRecoveryObservationRechecks) {
         ++pending.rechecks;
         pending.recheck_after = now + kRecoveryObservationRecheckDelay;
       } else {
@@ -2752,15 +2759,31 @@ namespace display_helper::v2 {
     const auto event = pending.message;
     const bool possible_feedback = pending.possible_feedback;
     deferred_recovery_display_event_.reset();
-    const bool physical_return = recovery_baseline_present_devices_ &&
-      std::any_of(observation->restorable.begin(), observation->restorable.end(), [&](const auto &id) {
-        return !recovery_baseline_present_devices_->contains(id);
-      });
+    std::set<std::string> returned;
+    if (recovery_baseline_present_devices_) {
+      std::set_difference(observation->restorable.begin(), observation->restorable.end(),
+                          recovery_baseline_present_devices_->begin(), recovery_baseline_present_devices_->end(),
+                          std::inserter(returned, returned.end()));
+    }
+    const bool physical_return = !returned.empty();
     recovery_baseline_present_devices_ = std::move(observation->present);
     recovery_baseline_missing_saved_display_ = observation->missing_saved_display;
 
-    const bool resume_restore = event.power_resume && observation->virtual_only &&
-                                !observation->restorable.empty() && !recovery_resume_retry_used_;
+    bool repair_virtual_desktop = false;
+    if (observation->virtual_only && !observation->restorable.empty() && !recovery_virtual_retry_used_) {
+      repair_virtual_desktop = event.power_resume;
+      if (!repair_virtual_desktop && !possible_feedback && event.event == DisplayEvent::DisplayChange) {
+        // A confirmed physical fallback can disappear from the active desktop
+        // without its connectors disappearing from enumeration.
+        const auto fallback = restore_state_.pending_session_fallback();
+        if (fallback) {
+          const auto ids = codec::topology_device_set(fallback->topology);
+          repair_virtual_desktop = !ids.empty() && std::all_of(ids.begin(), ids.end(), [&](const auto &id) {
+            return observation->restorable.contains(codec::normalize_device_id(id));
+          });
+        }
+      }
+    }
     const bool late_topology_hint = !possible_feedback &&
       (event.event == DisplayEvent::DisplayChange || event.event == DisplayEvent::DeviceArrival);
     // Parking would interrupt a wake restore while there is still no
@@ -2768,16 +2791,65 @@ namespace display_helper::v2 {
     if (!observation->virtual_only && (physical_return || event.power_resume || late_topology_hint)) {
       (void) recovery_status_policy_.observe_event();
     }
-    const bool reopen = (physical_return || resume_restore) && scheduler_.armed();
+    const bool reopen = (physical_return || repair_virtual_desktop) && scheduler_.armed();
     if (reopen) {
-      recovery_resume_retry_used_ |= resume_restore;
-      BOOST_LOG(info) << "Display helper: saved physical display available after return or resume; reopening bounded recovery.";
+      const auto ticket = recovery_status_policy_.ticket();
+      const auto epoch = recovery_status_policy_.epoch();
+      if (physical_return && observation->virtual_only && ticket != 0 && !is_stale_connection(epoch)) {
+        if (pending_recovery_return_hint_ && pending_recovery_return_hint_->ticket == ticket &&
+            pending_recovery_return_hint_->epoch == epoch) {
+          pending_recovery_return_hint_->devices.merge(returned);
+        } else {
+          pending_recovery_return_hint_ = RecoveryReturnHint {ticket, epoch, std::move(returned)};
+        }
+      }
+      if (pending_recovery_return_hint_) {
+        pending_recovery_return_hint_->reads = 0;
+      }
+      recovery_virtual_retry_used_ |= repair_virtual_desktop;
+      BOOST_LOG(info) << "Display helper: physical display recovery is actionable; reopening bounded recovery.";
       recovery_event_feedback_quiet_until_.reset();
       scheduler_.on_display_event(now);
       start_recovery(std::chrono::milliseconds(0), ApplyAction::Revert);
     }
     notify_recovery_status();
     return reopen;
+  }
+
+  void StateMachine::publish_pending_recovery_return(std::chrono::steady_clock::time_point now) {
+    if (!pending_recovery_return_hint_) {
+      return;
+    }
+    auto &hint = *pending_recovery_return_hint_;
+    if (hint.ticket != recovery_status_policy_.ticket() || hint.epoch != recovery_status_policy_.epoch() ||
+        is_stale_connection(hint.epoch) || is_stale(recovery_status_policy_.generation())) {
+      pending_recovery_return_hint_.reset();
+      return;
+    }
+    if (hint.reads > kMaxRecoveryObservationRechecks || now < hint.recheck_after ||
+        scheduler_.window_active(now) || mutation_worker_active() || staged_state_reset_pending_ ||
+        !deferred_mutation_commands_.empty() || recovery_status_policy_.value() != recovery_status::status::failed ||
+        restore_state_.pending_session_fallback() ||
+        (recovery_event_feedback_quiet_until_ && now < *recovery_event_feedback_quiet_until_)) {
+      return;
+    }
+
+    // Keep genuine return evidence through recovery retries. After a failed
+    // window settles, confirm that a returned output is now safe to preserve.
+    const auto observation = snapshots_.observe_restore_displays(exclusions_vector());
+    if (!observation) {
+      ++hint.reads;
+      hint.recheck_after = now + kRecoveryObservationRecheckDelay;
+      return;
+    }
+    hint.reads = kMaxRecoveryObservationRechecks + 1;
+    if (std::any_of(hint.devices.begin(), hint.devices.end(), [&](const auto &id) {
+          return observation->active_physical.contains(id);
+        })) {
+      pending_recovery_return_hint_.reset();
+      (void) recovery_status_policy_.observe_event();
+      notify_recovery_status();
+    }
   }
 
   void StateMachine::handle_tick() {
@@ -2789,6 +2861,7 @@ namespace display_helper::v2 {
     if (reconcile_recovery_display_event(now)) {
       return;
     }
+    publish_pending_recovery_return(now);
     if (scheduler_.window_just_expired(now)) {
       BOOST_LOG(info) << "Restore polling: window exhausted; waiting for a saved physical display to return.";
       golden_health_.register_unresolved("restore window exhausted");

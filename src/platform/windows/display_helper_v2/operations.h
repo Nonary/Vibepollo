@@ -105,10 +105,13 @@ namespace display_helper::v2 {
    */
   class RestoreState {
   public:
+    enum class CurrentAttempt { NotFailed, Failed, Retried };
+
     struct SessionFallback {
       SnapshotTier tier;
       ActiveTopology topology;
-      bool current_apply_failed = false;
+      display_device::DeviceDisplayModeMap modes;
+      CurrentAttempt current_attempt = CurrentAttempt::NotFailed;
     };
 
     std::atomic<bool> always_restore_from_golden {false};
@@ -238,8 +241,8 @@ namespace display_helper::v2 {
   private:
     std::optional<codec::ParsedSnapshot> load_filtered(SnapshotTier tier, const char *label);
     std::optional<Snapshot> live_desktop_to_preserve(const Snapshot &baseline);
-    bool is_physical_extension(
-      const Snapshot &live, const ActiveTopology &canonical_live, const ActiveTopology &canonical_fallback);
+    enum class FallbackDesktop { Intact, Lost, Unavailable };
+    FallbackDesktop observe_fallback_desktop(const Snapshot &live, const ActiveTopology &fallback);
     bool read_stable_snapshot(Snapshot &out, std::chrono::milliseconds deadline, std::chrono::milliseconds interval, const CancellationToken &token);
     bool quiet_period(std::chrono::milliseconds duration, std::chrono::milliseconds interval, const CancellationToken &token);
     bool wait_with_cancel(std::chrono::milliseconds duration, const CancellationToken &token);

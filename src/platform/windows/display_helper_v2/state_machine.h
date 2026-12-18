@@ -292,6 +292,7 @@ namespace display_helper::v2 {
 
     struct RestoreDisplayObservation {
       std::set<std::string> present;
+      std::set<std::string> active_physical;
       std::set<std::string> restorable;
       bool missing_saved_display = false;
       bool virtual_only = false;
@@ -385,6 +386,7 @@ namespace display_helper::v2 {
 
   private:
     bool reconcile_recovery_display_event(std::chrono::steady_clock::time_point now);
+    void publish_pending_recovery_return(std::chrono::steady_clock::time_point now);
 
     struct VirtualDisplayRepairIntent {
       std::string resolved_device_id;
@@ -550,7 +552,15 @@ namespace display_helper::v2 {
     std::optional<DeferredRecoveryDisplayEvent> deferred_recovery_display_event_;
     std::optional<std::set<std::string>> recovery_baseline_present_devices_;
     bool recovery_baseline_missing_saved_display_ = false;
-    bool recovery_resume_retry_used_ = false;
+    bool recovery_virtual_retry_used_ = false;
+    struct RecoveryReturnHint {
+      std::uint64_t ticket;
+      std::uint64_t epoch;
+      std::set<std::string> devices;
+      unsigned reads = 0;
+      std::chrono::steady_clock::time_point recheck_after {};
+    };
+    std::optional<RecoveryReturnHint> pending_recovery_return_hint_;
     std::size_t virtual_identity_discoveries_remaining_ = 0;
     std::size_t virtual_identity_repairs_remaining_ = 0;
     std::set<std::string> snapshot_blacklist_;

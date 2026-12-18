@@ -5556,6 +5556,129 @@ TEST(DisplayHelperV2StateMachine, ResumeRestoresEnumerableInactiveMonitorOnVirtu
   harness.validate_restored_desktop();
 }
 
+TEST(DisplayHelperV2StateMachine, ResumeRechecksTransientMappingOnVirtualOnlyDesktop) {
+  using namespace display_helper::v2;
+  for (const bool remains_unavailable : {false, true}) {
+    SCOPED_TRACE(remains_unavailable);
+    VirtualDesktopRecoveryHarness harness;
+    harness.add_inactive_device("LG");
+    ASSERT_TRUE(harness.storage.save(SnapshotTier::Current, harness.baseline));
+    harness.display_settings.topology_status = ApplyStatus::Retryable;
+    harness.state_machine.handle_message(RevertCommand {
+      .generation = harness.cancellation.current_generation(), .immediate = true,
+    });
+    ASSERT_FALSE(harness.run_recovery().success);
+    harness.clock.advance(std::chrono::minutes(3));
+    harness.state_machine.handle_tick();
+
+    harness.display_settings.topology_status = ApplyStatus::Ok;
+    harness.display_settings.path_mapping_incomplete = true;
+    const auto reads = harness.display_settings.checked_enumerations;
+    harness.state_machine.handle_message(DisplayEventMessage {
+      DisplayEvent::PowerResume, harness.cancellation.current_generation()
+    });
+    EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 1);
+    harness.display_settings.path_mapping_incomplete = remains_unavailable;
+    for (int tick = 0; tick < 8; ++tick) {
+      harness.clock.advance(std::chrono::milliseconds(250));
+      harness.state_machine.handle_tick();
+    }
+    if (remains_unavailable) {
+      EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 1);
+      EXPECT_EQ(harness.display_settings.checked_enumerations - reads, 4);
+    } else {
+      EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 2);
+      if (harness.state_machine.state() == State::Recovery) {
+        harness.validate_restored_desktop();
+      }
+    }
+  }
+}
+
+TEST(DisplayHelperV2StateMachine, ExpiredRecoveryRepairsLossOfConfirmedFallbackAfterDisplayChange) {
+  using namespace display_helper::v2;
+  VirtualDesktopRecoveryHarness harness;
+  harness.add_inactive_device("LG");
+  ASSERT_TRUE(harness.storage.save(SnapshotTier::Current, harness.baseline));
+  ASSERT_TRUE(harness.storage.save(SnapshotTier::Golden, make_snapshot("TV")));
+  harness.state_machine.handle_message(RevertCommand {
+    .generation = harness.cancellation.current_generation(),
+    .always_restore_from_golden = true,
+    .immediate = true,
+  });
+  harness.clock.advance(std::chrono::seconds(119));
+  ASSERT_FALSE(harness.run_recovery().success);
+  ASSERT_TRUE(topology::equal_snapshot(harness.display_settings.snapshot, harness.baseline));
+
+  harness.display_settings.devices.clear();
+  harness.add_active_device("SunshineVirtualDisplay");
+  harness.add_inactive_device("LG");
+  harness.display_settings.snapshot = make_snapshot("SunshineVirtualDisplay");
+  harness.display_settings.topology = harness.display_settings.snapshot.m_topology;
+  const DisplayEventMessage change {DisplayEvent::DisplayChange, harness.cancellation.current_generation()};
+  harness.state_machine.handle_message(change);
+  harness.clock.advance(std::chrono::seconds(3));
+  harness.state_machine.handle_tick();
+  EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 1);
+
+  harness.state_machine.handle_message(change);
+  ASSERT_EQ(harness.dispatcher.recovery_dispatch_count, 2);
+  EXPECT_FALSE(harness.run_recovery().success);
+  EXPECT_TRUE(topology::equal_snapshot(harness.display_settings.snapshot, harness.baseline));
+}
+
+TEST(DisplayHelperV2StateMachine, GenuineReturnHintSurvivesFailedSettingsAfterPhysicalActivation) {
+  using namespace display_helper::v2;
+  VirtualDesktopRecoveryHarness harness;
+  ASSERT_TRUE(harness.storage.save(SnapshotTier::Current, harness.baseline));
+  constexpr std::uint64_t ticket = 23;
+  constexpr std::uint64_t epoch = 7;
+  harness.state_machine.set_connection_epoch_provider([] { return epoch; });
+  std::uint64_t revision = 0;
+  bool parked = false;
+  harness.state_machine.set_recovery_status_result_callback(
+    [&](std::uint64_t, RecoveryStatus, std::uint64_t value, bool ack, std::uint64_t) {
+      revision = value;
+      parked = ack;
+    });
+  harness.state_machine.handle_message(RevertCommand {
+    .generation = harness.cancellation.current_generation(), .connection_epoch = epoch,
+    .immediate = true, .restore_ticket = ticket,
+  });
+  ASSERT_FALSE(harness.run_recovery().success);
+  harness.clock.advance(std::chrono::minutes(3));
+  harness.state_machine.handle_tick();
+
+  harness.add_inactive_device("LG");
+  harness.state_machine.handle_message(DisplayEventMessage {
+    DisplayEvent::DeviceArrival, harness.cancellation.current_generation(), epoch
+  });
+  ASSERT_EQ(harness.dispatcher.recovery_dispatch_count, 2);
+  EXPECT_EQ(revision, 0u);
+
+  harness.display_settings.apply_snapshot_ids.clear();
+  harness.display_settings.snapshot = make_snapshot("LG");
+  ASSERT_FALSE(harness.run_recovery().success);
+  const auto generation = harness.cancellation.current_generation();
+  harness.state_machine.handle_message(DisplayEventMessage {DisplayEvent::DisplayChange, generation, epoch});
+  EXPECT_EQ(revision, 0u);
+  // Leave the event window without executing another worker. The tick must
+  // recheck the earlier return even though this notification was feedback.
+  harness.display_settings.path_mapping_incomplete = true;
+  harness.clock.advance(std::chrono::seconds(31));
+  harness.state_machine.handle_tick();
+  EXPECT_EQ(revision, 0u);
+  harness.display_settings.path_mapping_incomplete = false;
+  harness.clock.advance(std::chrono::milliseconds(250));
+  harness.state_machine.handle_tick();
+  EXPECT_EQ(revision, 1u);
+  if (revision != 0) {
+    harness.state_machine.handle_message(RecoveryStatusCommand {ticket, generation, epoch, true});
+  }
+  EXPECT_TRUE(parked);
+  EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 2);
+}
+
 TEST(DisplayHelperV2StateMachine, EnumerableMonitorWakePublishesCleanupHintWithoutRestoring) {
   using namespace display_helper::v2;
   StateMachineHarness harness;
