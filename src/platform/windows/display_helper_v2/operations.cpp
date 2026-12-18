@@ -1203,6 +1203,77 @@ namespace display_helper::v2 {
              FallbackDesktop::Intact : FallbackDesktop::Unavailable;
   }
 
+  bool RecoveryOperation::checked_fallback_loss(const ActiveTopology &live, const ActiveTopology &fallback) {
+    const auto devices = display_.try_enumerate(display_device::DeviceEnumerationDetail::Minimal);
+    if (!devices) {
+      return false;
+    }
+
+    std::set<std::string> inactive_physical;
+    std::set<std::string> active_virtual;
+    for (const auto &device : *devices) {
+      const auto id = codec::normalize_device_id(device.m_device_id);
+      const bool is_virtual = codec::is_virtual_display_device(device);
+      if (codec::is_active_display_device(device)) {
+        if (!is_virtual || id.empty()) {
+          return false;
+        }
+        active_virtual.insert(id);
+      } else if (!is_virtual && !id.empty()) {
+        inactive_physical.insert(id);
+      }
+    }
+
+    const auto live_ids = codec::topology_device_set(live);
+    const auto fallback_ids = codec::topology_device_set(fallback);
+    return !fallback_ids.empty() &&
+           std::all_of(live_ids.begin(), live_ids.end(), [&](const auto &id) {
+             return active_virtual.contains(codec::normalize_device_id(id));
+           }) &&
+           std::all_of(fallback_ids.begin(), fallback_ids.end(), [&](const auto &id) {
+             return inactive_physical.contains(codec::normalize_device_id(id));
+           });
+  }
+
+  std::optional<codec::ParsedSnapshot> RecoveryOperation::load_returned_current(RestoreState::SessionFallback &fallback) {
+    auto current = storage_.load_with_metadata(SnapshotTier::Current);
+    if (!current || current->snapshot.m_modes.empty()) {
+      return std::nullopt;
+    }
+    const auto devices = display_.try_enumerate(display_device::DeviceEnumerationDetail::Minimal);
+    if (!devices) {
+      return std::nullopt;
+    }
+
+    const auto exclusions = state_.exclusions();
+    std::set<std::string> present;
+    for (const auto &device : *devices) {
+      present.insert(codec::normalize_device_id(device.m_device_id.empty() ? device.m_display_name : device.m_device_id));
+    }
+    bool returned = false;
+    bool recorded_absence = false;
+    for (const auto &id : codec::topology_device_set(current->snapshot.m_topology)) {
+      const auto normalized = codec::normalize_device_id(id);
+      if (normalized.empty() || std::any_of(exclusions.begin(), exclusions.end(), [&](const auto &excluded) {
+            return codec::normalize_device_id(excluded) == normalized;
+          })) {
+        continue;
+      }
+      if (present.contains(normalized)) {
+        returned |= fallback.absent_current_devices.contains(normalized);
+      } else {
+        recorded_absence |= fallback.absent_current_devices.insert(normalized).second;
+      }
+    }
+    if (recorded_absence) {
+      state_.set_pending_session_fallback(fallback);
+    }
+    if (!returned) {
+      return std::nullopt;
+    }
+    return codec::filter_loaded_snapshot(std::move(*current), *devices, exclusions, "current");
+  }
+
   RecoveryOutcome RecoveryOperation::run(const CancellationToken &token) {
     RecoveryOutcome outcome;
     if (token.is_cancelled()) {
@@ -1243,6 +1314,10 @@ namespace display_helper::v2 {
         golden_health_.note_issue("invalid_topology");
         return false;
       }
+      if (golden->snapshot.m_modes.empty()) {
+        golden_health_.note_issue("restore_not_confirmed");
+        return false;
+      }
       state_.set_pending_session_fallback(std::nullopt);
       if (apply_and_confirm(*golden, "golden", token)) {
         if (token.is_cancelled()) {
@@ -1272,7 +1347,10 @@ namespace display_helper::v2 {
 
     auto try_session = [&](SnapshotTier tier, const char *label, bool &attempted) -> bool {
       attempted = false;
-      auto loaded = load_filtered(tier, label);
+      const bool exhausted_current = preserved_fallback && preserved_fallback->current_attempt == CurrentAttempt::Retried;
+      auto loaded = exhausted_current ?
+                      (fallback_untouched ? load_returned_current(*preserved_fallback) : std::nullopt) :
+                      load_filtered(tier, label);
       if (!loaded) {
         BOOST_LOG(info) << label << " snapshot not available.";
         return false;
@@ -1289,7 +1367,7 @@ namespace display_helper::v2 {
         if (preserved_fallback->current_attempt != CurrentAttempt::NotFailed) {
           const bool changes_desktop = codec::canonical_topology(loaded->snapshot.m_topology) != preserved_fallback->topology ||
                                        !topology::equal_display_modes(loaded->snapshot.m_modes, preserved_fallback->modes);
-          if (preserved_fallback->current_attempt == CurrentAttempt::Retried || !fallback_untouched || !changes_desktop) {
+          if (!fallback_untouched || !changes_desktop) {
             return false;
           }
           current_attempt = CurrentAttempt::Retried;
@@ -1398,7 +1476,12 @@ namespace display_helper::v2 {
           live = display_.capture_snapshot();
           observation = observe_fallback_desktop(live, fallback->topology);
         }
-        if (token.is_cancelled() || observation == FallbackDesktop::Unavailable) {
+        if (token.is_cancelled()) {
+          return outcome;
+        }
+        if (observation == FallbackDesktop::Unavailable &&
+            (!(live.m_topology.empty() || live.m_modes.empty()) ||
+             !checked_fallback_loss(live.m_topology, fallback->topology))) {
           return outcome;
         }
         if (observation == FallbackDesktop::Intact) {
@@ -1421,6 +1504,7 @@ namespace display_helper::v2 {
           codec::canonical_topology(restored->m_topology),
           restored->m_modes,
           current_attempt,
+          {},
         });
         BOOST_LOG(info) << "Restore: session fallback confirmed while golden snapshot remains pending.";
         return outcome;

@@ -1466,6 +1466,7 @@ namespace display_helper::v2 {
     const auto grace = command.immediate ? std::chrono::milliseconds(0) : std::chrono::milliseconds(5000);
     recovery_baseline_present_devices_.reset();
     recovery_virtual_retry_used_ = false;
+    recovery_resume_retry_used_ = false;
     scheduler_.arm_primary(system_.now(), grace);
     start_recovery(grace, ApplyAction::Revert);
   }
@@ -2708,6 +2709,7 @@ namespace display_helper::v2 {
     golden_health_.reset_request_tracking();
     recovery_baseline_present_devices_.reset();
     recovery_virtual_retry_used_ = false;
+    recovery_resume_retry_used_ = false;
     scheduler_.arm_primary(system_.now(), std::chrono::milliseconds(5000));
     start_recovery(std::chrono::milliseconds(5000), ApplyAction::Revert);
   }
@@ -2769,19 +2771,18 @@ namespace display_helper::v2 {
     recovery_baseline_present_devices_ = std::move(observation->present);
     recovery_baseline_missing_saved_display_ = observation->missing_saved_display;
 
-    bool repair_virtual_desktop = false;
-    if (observation->virtual_only && !observation->restorable.empty() && !recovery_virtual_retry_used_) {
-      repair_virtual_desktop = event.power_resume;
-      if (!repair_virtual_desktop && !possible_feedback && event.event == DisplayEvent::DisplayChange) {
-        // A confirmed physical fallback can disappear from the active desktop
-        // without its connectors disappearing from enumeration.
-        const auto fallback = restore_state_.pending_session_fallback();
-        if (fallback) {
-          const auto ids = codec::topology_device_set(fallback->topology);
-          repair_virtual_desktop = !ids.empty() && std::all_of(ids.begin(), ids.end(), [&](const auto &id) {
-            return observation->restorable.contains(codec::normalize_device_id(id));
-          });
-        }
+    const bool eligible_virtual_desktop = observation->virtual_only && !observation->restorable.empty();
+    const bool resume_restore = eligible_virtual_desktop && event.power_resume && !recovery_resume_retry_used_;
+    bool repair_lost_fallback = false;
+    if (eligible_virtual_desktop && !event.power_resume && !possible_feedback && !recovery_virtual_retry_used_) {
+      // Debounce can retain a device event instead of a generic topology
+      // notification. Checked enumeration determines whether the fallback is lost.
+      const auto fallback = restore_state_.pending_session_fallback();
+      if (fallback) {
+        const auto ids = codec::topology_device_set(fallback->topology);
+        repair_lost_fallback = !ids.empty() && std::all_of(ids.begin(), ids.end(), [&](const auto &id) {
+          return observation->restorable.contains(codec::normalize_device_id(id));
+        });
       }
     }
     const bool late_topology_hint = !possible_feedback &&
@@ -2791,11 +2792,14 @@ namespace display_helper::v2 {
     if (!observation->virtual_only && (physical_return || event.power_resume || late_topology_hint)) {
       (void) recovery_status_policy_.observe_event();
     }
-    const bool reopen = (physical_return || repair_virtual_desktop) && scheduler_.armed();
+    const bool reopen = (physical_return || resume_restore || repair_lost_fallback) && scheduler_.armed();
     if (reopen) {
       const auto ticket = recovery_status_policy_.ticket();
       const auto epoch = recovery_status_policy_.epoch();
-      if (physical_return && observation->virtual_only && ticket != 0 && !is_stale_connection(epoch)) {
+      if (observation->virtual_only && (physical_return || resume_restore) && ticket != 0 && !is_stale_connection(epoch)) {
+        if (resume_restore) {
+          returned = std::move(observation->restorable);
+        }
         if (pending_recovery_return_hint_ && pending_recovery_return_hint_->ticket == ticket &&
             pending_recovery_return_hint_->epoch == epoch) {
           pending_recovery_return_hint_->devices.merge(returned);
@@ -2806,7 +2810,8 @@ namespace display_helper::v2 {
       if (pending_recovery_return_hint_) {
         pending_recovery_return_hint_->reads = 0;
       }
-      recovery_virtual_retry_used_ |= repair_virtual_desktop;
+      recovery_virtual_retry_used_ |= repair_lost_fallback;
+      recovery_resume_retry_used_ |= resume_restore;
       BOOST_LOG(info) << "Display helper: physical display recovery is actionable; reopening bounded recovery.";
       recovery_event_feedback_quiet_until_.reset();
       scheduler_.on_display_event(now);

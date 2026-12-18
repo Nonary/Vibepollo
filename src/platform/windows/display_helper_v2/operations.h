@@ -112,6 +112,7 @@ namespace display_helper::v2 {
       ActiveTopology topology;
       display_device::DeviceDisplayModeMap modes;
       CurrentAttempt current_attempt = CurrentAttempt::NotFailed;
+      std::set<std::string> absent_current_devices;
     };
 
     std::atomic<bool> always_restore_from_golden {false};
@@ -243,6 +244,8 @@ namespace display_helper::v2 {
     std::optional<Snapshot> live_desktop_to_preserve(const Snapshot &baseline);
     enum class FallbackDesktop { Intact, Lost, Unavailable };
     FallbackDesktop observe_fallback_desktop(const Snapshot &live, const ActiveTopology &fallback);
+    bool checked_fallback_loss(const ActiveTopology &live, const ActiveTopology &fallback);
+    std::optional<codec::ParsedSnapshot> load_returned_current(RestoreState::SessionFallback &fallback);
     bool read_stable_snapshot(Snapshot &out, std::chrono::milliseconds deadline, std::chrono::milliseconds interval, const CancellationToken &token);
     bool quiet_period(std::chrono::milliseconds duration, std::chrono::milliseconds interval, const CancellationToken &token);
     bool wait_with_cancel(std::chrono::milliseconds duration, const CancellationToken &token);
