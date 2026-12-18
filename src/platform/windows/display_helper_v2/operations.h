@@ -84,6 +84,7 @@ namespace display_helper::v2 {
     std::optional<ActiveTopology> exclusive_pre_apply_topology;
     bool exclusive_rollback_only = false;
     std::optional<ActiveTopology> physical_return_topology;
+    bool physical_return_already_active = false;
   };
 
   struct RecoveryOutcome {

@@ -128,6 +128,7 @@ namespace display_helper::v2 {
           completed.exclusive_pre_apply_topology = outcome.exclusive_pre_apply_topology;
           completed.exclusive_rollback_only = outcome.exclusive_rollback_only;
           completed.physical_return_topology = outcome.physical_return_topology;
+          completed.physical_return_already_active = outcome.physical_return_already_active;
           completed.generation = generation;
           enqueue(completed);
         }
@@ -427,6 +428,7 @@ namespace display_helper::v2 {
     void handle_recovery_status_command(const RecoveryStatusCommand &command);
     void handle_apply_completed(const ApplyCompleted &completed);
     void finish_apply_completed(const ApplyCompleted &completed);
+    void remember_return_topology(const ActiveTopology &live);
     void finish_physical_return();
     void handle_verification_completed(const VerificationCompleted &completed);
     void handle_reset_completed(const ResetCompleted &completed);

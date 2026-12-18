@@ -26,6 +26,68 @@ namespace display_helper::v2 {
       return request.physical_return_owner && !request.physical_return_owner();
     }
 
+    std::optional<bool> read_primary_with_retry(
+      IDisplaySettings &display, const std::string &id, const auto &cancelled
+    ) {
+      auto primary = display.is_primary(id);
+      if (!primary && !cancelled()) {
+        primary = display.is_primary(id);
+      }
+      return primary;
+    }
+
+    std::optional<ActiveTopology> read_replacement_topology(
+      IDisplaySettings &display, const ApplyRequest &request, const std::function<bool()> &cancelled
+    ) {
+      const auto &incidental = *request.incidental_replay_peers;
+      std::set<std::string> previous_missing;
+      // Allow one retry for a torn read and one confirmation of absence.
+      bool retried = false;
+      for (int attempt = 0; attempt < 3 && !cancelled(); ++attempt) {
+        const auto devices = display.try_enumerate(display_device::DeviceEnumerationDetail::Minimal);
+        const auto live = devices && !cancelled() ? display.capture_topology() : ActiveTopology {};
+        if (!devices || !topology::matches_active_devices(live, *devices)) {
+          if (retried) {
+            return std::nullopt;
+          }
+          retried = true;
+          continue;
+        }
+
+        // Keep admitted groups, including connected but inactive members.
+        // Only two coherent observations can retire a disconnected path.
+        auto candidate = *request.topology;
+        std::set<std::string> missing;
+        for (auto &group : candidate) {
+          std::erase_if(group, [&](const auto &id) {
+            if (incidental.contains(id)) {
+              return true;
+            }
+            if (boost::iequals(id, request.configuration->m_device_id) ||
+                std::ranges::any_of(*devices, [&](const auto &device) { return boost::iequals(id, device.m_device_id); })) {
+              return false;
+            }
+            missing.insert(id);
+            return true;
+          });
+        }
+        if (!missing.empty() && previous_missing.empty()) {
+          previous_missing = std::move(missing);
+          continue;
+        }
+        if (!missing.empty() && missing != previous_missing) {
+          return std::nullopt;
+        }
+        std::erase_if(candidate, [](const auto &group) { return group.empty(); });
+
+        // Discovery may have pruned a peer or observed a temporary clone.
+        // Its identity survives in incidental, but only live groups count.
+        topology::add_returned_devices(candidate, live, incidental);
+        return candidate;
+      }
+      return std::nullopt;
+    }
+
     bool preserves_topology_groups(const ActiveTopology &live, const ActiveTopology &required) {
       const auto contains = [](const auto &group, const std::string &id) {
         return std::ranges::any_of(group, [&](const auto &member) { return boost::iequals(member, id); });
@@ -500,6 +562,7 @@ namespace display_helper::v2 {
         return topology::contains_device(candidate, id) && !topology::contains_device(*live, id);
       });
       staged_topology = candidate == *live ? std::nullopt : std::optional {candidate};
+      outcome.physical_return_already_active = !staged_topology;
       outcome.physical_return_topology = std::move(candidate);
       return ApplyStatus::Ok;
     };
@@ -605,16 +668,14 @@ namespace display_helper::v2 {
         return outcome;
       }
     }
-    if (replay_return && staged_topology && !request.incidental_replay_peers->empty()) {
-      // The last read at identity discovery can be stale by the time this
-      // worker runs. Reconcile after preflight and the staged-state reset.
-      const auto devices = display_.try_enumerate(display_device::DeviceEnumerationDetail::Minimal);
-      const auto live = display_.capture_topology();
-      if (cancelled() || !devices || !topology::matches_active_devices(live, *devices)) {
+    if (replay_return && staged_topology) {
+      // Reconcile after preflight and the staged-state reset, even when
+      // there were no incidental peers at the time of the return.
+      staged_topology = read_replacement_topology(display_, request, cancelled);
+      if (!staged_topology || cancelled()) {
         outcome.status = cancelled() ? ApplyStatus::Fatal : ApplyStatus::Retryable;
         return outcome;
       }
-      topology::prune_inactive_peers(*staged_topology, live, *request.incidental_replay_peers);
       outcome.resolved_target = resolve_configuration_target(activation_target, *staged_topology);
     }
     if (!exclusive && staged_topology && display_.topology_is_valid(*staged_topology)) {
@@ -698,8 +759,10 @@ namespace display_helper::v2 {
     }
     const auto &target = *outcome.resolved_target;
     const bool ensure_primary = config.m_device_prep == SingleDisplayConfiguration::DevicePreparation::EnsurePrimary;
-    const auto primary_matches = ensure_primary ? display_.is_primary(target.representative_device_id) : std::optional {true};
-    if (!primary_matches) {
+    const auto primary_matches = ensure_primary ?
+                                   read_primary_with_retry(display_, target.representative_device_id, cancelled) :
+                                   std::optional {true};
+    if (!primary_matches || cancelled()) {
       outcome.status = ApplyStatus::Retryable;
       return;
     }
@@ -778,7 +841,7 @@ namespace display_helper::v2 {
       }
     }
     if (ensure_primary && !cancelled()) {
-      const auto primary = display_.is_primary(target.representative_device_id);
+      const auto primary = read_primary_with_retry(display_, target.representative_device_id, cancelled);
       if (!primary || cancelled()) {
         return;
       }
@@ -1067,10 +1130,7 @@ namespace display_helper::v2 {
       }
       if (physical_return && live_target &&
           request.configuration->m_device_prep == SingleDisplayConfiguration::DevicePreparation::EnsurePrimary) {
-        auto primary = display_.is_primary(live_target->representative_device_id);
-        if (!primary && !cancelled()) {
-          primary = display_.is_primary(live_target->representative_device_id);
-        }
+        const auto primary = read_primary_with_retry(display_, live_target->representative_device_id, cancelled);
         primary_verified = primary_verified && primary.value_or(false);
         if (primary && !*primary && virtual_settings_mismatch) {
           *virtual_settings_mismatch = true;

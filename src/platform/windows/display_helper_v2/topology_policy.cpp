@@ -133,7 +133,8 @@ namespace display_helper::v2::topology {
     for (const auto &group : candidate) {
       std::vector<std::string> missing;
       std::ranges::copy_if(group, std::back_inserter(missing), [&](const auto &id) {
-        return admitted.contains(id) && !contains_device(live, id);
+        return !contains_device(live, id) &&
+               std::ranges::any_of(admitted, [&](const auto &other) { return boost::iequals(id, other); });
       });
       if (missing.empty()) {
         continue;

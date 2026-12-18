@@ -1908,7 +1908,16 @@ namespace display_helper::v2 {
       return;
     }
 
-    if (has_deferred_apply_intent()) {
+    const bool replacement_pending = has_deferred_apply_intent();
+    if ((completed.status != ApplyStatus::Ok || replacement_pending) && completed.physical_return_already_active &&
+        completed.physical_return_topology && expected_topology_ && owns_physical_return() &&
+        system_.now() < baseline_topology_repair_deadline_) {
+      // A failed settings repair or queued replacement skips the final gate.
+      // Keep only a layout Windows already restored, never a staging proposal.
+      remember_return_topology(*completed.physical_return_topology);
+    }
+
+    if (replacement_pending) {
       BOOST_LOG(info) << "Display helper: retiring the completed Apply behind a newer queued display identity without publishing its obsolete result.";
       deferred_apply_completion_ = completed;
       drain_deferred_mutation_commands();
@@ -2067,6 +2076,19 @@ namespace display_helper::v2 {
     drain_deferred_mutation_commands();
   }
 
+  void StateMachine::remember_return_topology(const ActiveTopology &live) {
+    auto &incidental = current_request_.incidental_replay_peers.emplace();
+    for (const auto &group : live) {
+      for (const auto &id : group) {
+        if (!topology::contains_device(*expected_topology_, id)) {
+          incidental.insert(id);
+        }
+      }
+    }
+    current_request_.topology = live;
+    current_request_.refresh_settings_baseline = true;
+  }
+
   void StateMachine::finish_physical_return() {
     expected_topology_.reset();
     enter_steady_state();
@@ -2166,16 +2188,7 @@ namespace display_helper::v2 {
     if ((baseline_topology_admission_check || baseline_topology_repair_check) && completed.verified_topology) {
       // The physical layout can be coherent even while EnsurePrimary is
       // unavailable or mismatched. Keep it for the next full replacement.
-      auto &incidental = current_request_.incidental_replay_peers.emplace();
-      for (const auto &group : *completed.verified_topology) {
-        for (const auto &id : group) {
-          if (!topology::contains_device(*expected_topology_, id)) {
-            incidental.insert(id);
-          }
-        }
-      }
-      current_request_.topology = completed.verified_topology;
-      current_request_.refresh_settings_baseline = true;
+      remember_return_topology(*completed.verified_topology);
     }
 
     if (completed.success) {
