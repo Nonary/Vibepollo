@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <csignal>
+#include <exception>
 #include <filesystem>
 #include <iomanip>
 #include <iterator>
@@ -3222,31 +3223,79 @@ static std::string ensureCrLf(const std::string &utf8Str) {
 }
 
 static std::wstring getClipboardData() {
-  if (!OpenClipboard(nullptr)) {
-    BOOST_LOG(warning) << "Failed to open clipboard.";
-    return L"";
+  const auto read_text = [](auto &failure_log) -> std::optional<std::wstring> {
+    if (!OpenClipboard(nullptr)) {
+      const auto winerr = GetLastError();
+      BOOST_LOG(failure_log) << "OpenClipboard failed: " << winerr;
+      return std::nullopt;
+    }
+    auto close_clipboard = util::fail_guard([] {
+      CloseClipboard();
+    });
+
+    SetLastError(ERROR_SUCCESS);
+    HANDLE data = GetClipboardData(CF_UNICODETEXT);
+    if (!data) {
+      const auto winerr = GetLastError();
+      BOOST_LOG(failure_log) << "GetClipboardData(CF_UNICODETEXT) failed: " << winerr;
+      return std::nullopt;
+    }
+
+    const auto *text = static_cast<const wchar_t *>(GlobalLock(data));
+    if (!text) {
+      const auto winerr = GetLastError();
+      BOOST_LOG(failure_log) << "GlobalLock for clipboard text failed: " << winerr;
+      return std::nullopt;
+    }
+    auto unlock_data = util::fail_guard([data] {
+      GlobalUnlock(data);
+    });
+    return std::wstring {text};
+  };
+
+  if (auto text = read_text(debug)) {
+    return std::move(*text);
+  }
+  if (!platf::is_running_as_system()) {
+    return {};
   }
 
-  HANDLE hData = GetClipboardData(CF_UNICODETEXT);
-  if (hData == nullptr) {
-    BOOST_LOG(warning) << "No text data in clipboard or failed to get data.";
-    CloseClipboard();
-    return L"";
+  // The installer service runs this process as SYSTEM in the console session.
+  // Retry as that session's user, even if the active console has since changed.
+  DWORD session_id;
+  if (!ProcessIdToSessionId(GetCurrentProcessId(), &session_id)) {
+    const auto winerr = GetLastError();
+    BOOST_LOG(warning) << "Could not determine the host session for clipboard read: " << winerr;
+    return {};
+  }
+  if (session_id == 0) {
+    return {};
   }
 
-  wchar_t *pszText = static_cast<wchar_t *>(GlobalLock(hData));
-  if (pszText == nullptr) {
-    BOOST_LOG(warning) << "Failed to lock clipboard data.";
-    CloseClipboard();
-    return L"";
+  HANDLE user_token;
+  if (!WTSQueryUserToken(session_id, &user_token)) {
+    const auto winerr = GetLastError();
+    BOOST_LOG(warning) << "Could not get the host session user for clipboard read: " << winerr;
+    return {};
   }
+  auto close_token = util::fail_guard([user_token] {
+    CloseHandle(user_token);
+  });
 
-  std::wstring ret = pszText;
+  if (!ImpersonateLoggedOnUser(user_token)) {
+    const auto winerr = GetLastError();
+    BOOST_LOG(warning) << "Could not impersonate the host session user for clipboard read: " << winerr;
+    return {};
+  }
+  auto revert_user = util::fail_guard([] {
+    if (!RevertToSelf()) {
+      const auto winerr = GetLastError();
+      BOOST_LOG(fatal) << "Failed to revert impersonation after clipboard read: " << winerr;
+      std::terminate();
+    }
+  });
 
-  GlobalUnlock(hData);
-  CloseClipboard();
-
-  return ret;
+  return read_text(warning).value_or(std::wstring {});
 }
 
 static int setClipboardData(const std::wstring &utf16Str) {
