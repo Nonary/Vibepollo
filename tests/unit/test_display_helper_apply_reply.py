@@ -268,16 +268,220 @@ int main(int argc, char **argv) {
 '''
 
 
+def restore_program():
+    # Exercise the real restore poller and event callback. The fake event pump
+    # delivers WM_DISPLAYCHANGE while stop() would be joining its window thread.
+    worker = section(LEGACY, "  class ShellRefreshWorker", "  // Simple framed protocol")
+    pending_exit = ""
+    idle = ""
+    if "void poll_restore_exit()" in LEGACY:
+        pending_exit = section(LEGACY, "    struct RestoreExit {", "    std::mutex recovery_status_mutex")
+        idle = "while (!shell_refresh.idle()) std::this_thread::yield();"
+    exit_methods = section(LEGACY, "    void defer_restore_exit(" if pending_exit else "    bool should_exit_after_restore(",
+                           "    static void restore_poll_proc(")
+    if not pending_exit:
+        exit_methods += "    void poll_restore_exit() {}\n"
+    poller = section(LEGACY, "    static void restore_poll_proc(", "    void on_topology_changed(")
+    cancel = section(LEGACY, "    void request_restore_cancel(", "    bool begin_restore_stage_reconciliation(")
+    stop = section(LEGACY, "    void stop_restore_polling(", "    void clear_disconnect_settlement(")
+    disarm = section(LEGACY, "    void disarm_restore_requests(", "    uint64_t begin_connection_epoch(")
+    event_callback = section(LEGACY, "        event_pump.start([this]", "\n      }\n\n      bool expected")
+    policy_source = (ROOT / "src/platform/windows/display_helper_request_policy.cpp").read_text(encoding="utf-8")
+    admission = section(policy_source, "  bool virtual_display_mutation_allowed(",
+                        "  std::vector<std::vector<std::string>> merge_extended_topology(")
+    return r'''
+#include "src/platform/windows/legacy_restore_event_policy.h"
+#include "src/platform/windows/recovery_status.h"
+
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
+#include <filesystem>
+#include <functional>
+#include <latch>
+#include <sstream>
+#include <string_view>
+#include <thread>
+
+using namespace std::chrono_literals;
+using display_helper::recovery_status::status;
+#define BOOST_LOG(level) std::ostringstream()
+
+bool block_refresh = false;
+std::latch refresh_started {1};
+std::latch release_refresh {1};
+
+void refresh_shell_after_display_change() {
+  refresh_started.count_down();
+  if (block_refresh) release_refresh.wait();
+}
+
+void delete_restore_scheduled_task() {}
+
+struct EventPump {
+  std::function<void(const char *)> callback;
+  bool deliver_on_stop = false;
+  void start(std::function<void(const char *)> cb) { callback = std::move(cb); }
+  void stop() {
+    if (deliver_on_stop && callback) callback("wm_displaychange");
+    callback = {};
+  }
+};
+
+''' + admission + worker + r'''
+struct ServiceState {
+  enum class RestoreWindow { Primary, Event };
+  static constexpr auto kRestoreWindowEvent = 30s;
+
+  ShellRefreshWorker shell_refresh;
+  EventPump event_pump;
+  std::atomic<bool> running {true};
+  std::atomic<bool> *running_flag = &running;
+  std::atomic<bool> event_pump_running {true}, restore_poll_active {true}, restore_requested {true},
+                    restore_stage_running {false}, retry_revert_on_topology {true}, exit_after_revert {true},
+                    direct_revert_bypass_grace {true}, retry_apply_on_topology {false},
+                    disconnect_settlement_pending {false}, restore_attempted_unconfirmed {true},
+                    prefer_golden_if_current_missing {true};
+  std::atomic<uint64_t> restore_cancel_generation {1}, restore_origin_epoch {1};
+  std::atomic<long long> restore_active_until_ms {0}, last_restore_event_ms {0},
+                         recovery_status_failed_at_ms {0}, disconnect_settlement_deadline_ms {0},
+                         deferred_physical_return_ready_ms {0};
+  std::atomic<RestoreWindow> restore_active_window {RestoreWindow::Primary};
+  std::mutex restore_event_mutex, recovery_status_mutex, disconnect_settlement_mutex;
+  uint64_t disconnect_settlement_origin_epoch = 0;
+  std::jthread restore_poll_thread;
+  display_helper::recovery_status::policy recovery_status;
+  display_helper::legacy_restore_event_policy::deferred_physical_return_t deferred_physical_return;
+  std::filesystem::path session_current_path {"."}, session_previous_path, golden_path;
+  uint64_t epoch = 1;
+  bool retry = false;
+  bool fail = false;
+  int restore_attempts = 0;
+  int replacement_pollers = 0;
+  int observed_events = 0;
+
+  uint64_t current_connection_epoch() const { return epoch; }
+  static long long steady_now_ms() { return 3000; }
+  uint64_t current_recovery_ticket() { return 7; }
+  void notify_recovery_status_locked() { ++observed_events; }
+  void publish_recovery_status(status value, uint64_t ticket, uint64_t generation, uint64_t origin) {
+    assert(recovery_status.publish(value, ticket, generation, origin));
+    if (value == status::failed) recovery_status_failed_at_ms = 1;
+  }
+  void clear_restore_origin() {
+    restore_origin_epoch = 0;
+    restore_attempted_unconfirmed = false;
+  }
+  void stop_and_join(std::jthread &thread, const char *) {
+    if (thread.joinable()) {
+      thread.request_stop();
+      thread.join();
+    }
+  }
+  void reset_restore_backoff() {}
+  void reset_pending_golden_session_fallbacks() {}
+  void cancel_delayed_reapply() {}
+  void cancel_post_apply_tasks() {}
+  bool await_restore_backoff(std::stop_token) { return true; }
+  void begin_restore_stage_reconciliation(uint64_t) {}
+  bool finish_restore_stage_reconciliation(uint64_t, bool) { return false; }
+  bool try_restore_once_if_valid(std::stop_token, uint64_t) {
+    ++restore_attempts;
+    return !fail && (!retry || restore_attempts == 2);
+  }
+  bool wait_for_restore_event(std::stop_token, std::chrono::milliseconds) { return !fail; }
+  bool reconcile_deferred_physical_return(uint64_t) { return false; }
+  bool deferred_physical_return_waiting_for_quiet_period() { return false; }
+  void register_restore_failure() {}
+  void register_unresolved_golden_restore_request(const char *) {}
+  void signal_restore_event(const char *, RestoreWindow = RestoreWindow::Event) {}
+  void ensure_restore_polling(RestoreWindow, const char *, bool) { ++replacement_pollers; }
+
+  void enable_event_callback() {
+''' + event_callback + "\n  }\n" + pending_exit + exit_methods + cancel + stop + disarm + poller + r'''
+  void drain_refresh() {
+    release_refresh.count_down();
+    ''' + idle + r'''
+  }
+};
+
+int main(int argc, char **argv) {
+  assert(argc == 2);
+  const std::string_view scenario = argv[1];
+  block_refresh = !scenario.starts_with("event") && scenario != "failed";
+  ServiceState state;
+  state.retry = scenario.ends_with("retry") || scenario == "event-new-epoch";
+  state.fail = scenario == "failed";
+  if (state.fail) state.restore_active_until_ms = -1;
+  if (scenario == "event-new-epoch") state.epoch = 2;
+  if (scenario == "boot") {
+    state.epoch = 0;
+    state.restore_origin_epoch = 0;
+  }
+  state.recovery_status.begin(7, 1, state.restore_origin_epoch);
+  state.enable_event_callback();
+  state.event_pump.deliver_on_stop = scenario.starts_with("event") || scenario == "cancel-teardown";
+  if (scenario == "cancel-teardown") {
+    state.disarm_restore_requests();
+    assert(state.replacement_pollers == 0 && !state.restore_requested);
+    return 0;
+  }
+
+  ServiceState::restore_poll_proc({}, &state);
+  if (state.fail) {
+    assert(state.recovery_status.value() == status::failed && state.event_pump.callback);
+    state.event_pump.callback("wm_displaychange");
+    assert(state.observed_events == 1 && state.recovery_status.event_revision() == 1);
+    assert(!supersede_restore_for_virtual_display([] { /* DISARM is unreachable. */ }, [&] {
+      return state.running && state.recovery_status.value() == status::failed;
+    }));
+    return 0;
+  }
+  assert(state.recovery_status.value() == status::restored);
+  assert(state.restore_attempts == (state.retry ? 2 : 1));
+  assert(state.replacement_pollers == 0);
+  if (!block_refresh) return 0;
+
+  refresh_started.wait();
+  state.poll_restore_exit();
+  const bool pipe_reachable_while_refreshing = state.running.load();
+  if (scenario.starts_with("relaunch")) {
+    bool superseded = false;
+    const bool admitted = supersede_restore_for_virtual_display(
+      [&] {
+        if (pipe_reachable_while_refreshing) {
+          state.disarm_restore_requests();
+          superseded = true;
+        }
+      },
+      [&] { return !superseded; });
+    assert(admitted && superseded);
+  }
+  if (scenario == "apply") {
+    assert(pipe_reachable_while_refreshing);
+    state.stop_restore_polling();  // The first step of APPLY.
+  }
+  if (scenario == "reconnect") state.epoch = 2;
+  state.drain_refresh();
+  state.poll_restore_exit();
+  assert(pipe_reachable_while_refreshing);
+  assert(state.running == (scenario != "exit" && scenario != "boot"));
+}
+'''
+
+
 class ApplyReplyTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         temp = tempfile.TemporaryDirectory(prefix="display-helper-apply-reply-")
         cls.addClassCleanup(temp.cleanup)
         cls.directory = Path(temp.name)
-        for name, program in (("legacy", legacy_program()), ("pipe", pipe_program())):
+        for name, program in (("legacy", legacy_program()), ("pipe", pipe_program()), ("restore", restore_program())):
             source = cls.directory / (name + ".cpp")
             source.write_text(program, encoding="utf-8")
-            subprocess.run([os.environ.get("CXX", "g++"), "-std=c++20", "-pthread",
+            subprocess.run([os.environ.get("CXX", "g++"), "-std=c++20", "-pthread", "-I", str(ROOT),
                             str(source), "-o", str(cls.directory / (name + ".exe"))], check=True)
 
     def run_case(self, executable, scenario):
@@ -309,6 +513,35 @@ class ApplyReplyTests(unittest.TestCase):
 
     def test_cancelled_read_still_times_out(self):
         self.run_case("pipe", "cancelled")
+
+
+    def test_relaunch_can_disarm_during_initial_and_retry_restore_refresh(self):
+        for path in ("initial", "retry"):
+            with self.subTest(path=path):
+                self.run_case("restore", f"relaunch-{path}")
+
+    def test_terminal_restore_exits_after_refresh(self):
+        self.run_case("restore", "exit")
+
+    def test_boot_restore_exits_after_refresh(self):
+        self.run_case("restore", "boot")
+
+    def test_superseding_apply_cancels_terminal_exit(self):
+        self.run_case("restore", "apply")
+
+    def test_reconnect_invalidates_old_terminal_exit(self):
+        self.run_case("restore", "reconnect")
+
+    def test_success_teardown_ignores_replacement_polling(self):
+        for path in ("initial", "retry", "new-epoch"):
+            with self.subTest(path=path):
+                self.run_case("restore", f"event-{path}")
+
+    def test_disarm_teardown_ignores_replacement_polling(self):
+        self.run_case("restore", "cancel-teardown")
+
+    def test_failed_restore_retains_topology_observer_and_admission_guard(self):
+        self.run_case("restore", "failed")
 
 
 if __name__ == "__main__":

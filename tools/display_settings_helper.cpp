@@ -186,21 +186,29 @@ namespace {
       ready_.notify_one();
     }
 
+    bool idle() {
+      std::lock_guard lock(mutex_);
+      return !pending_ && !refreshing_;
+    }
+
   private:
     void run(std::stop_token stop) {
       std::unique_lock lock(mutex_);
       // A stop request still drains any pending refresh after producers exit.
       while (ready_.wait(lock, stop, [this] { return pending_; })) {
         pending_ = false;
+        refreshing_ = true;
         lock.unlock();
         refresh_shell_after_display_change();
         lock.lock();
+        refreshing_ = false;
       }
     }
 
     std::mutex mutex_;
     std::condition_variable_any ready_;
     bool pending_ = false;
+    bool refreshing_ = false;
     std::jthread worker_ {[this](std::stop_token stop) { run(stop); }};
   };
 
@@ -2699,6 +2707,11 @@ namespace {
     // Track whether a revert/restore is currently pending
     std::atomic<bool> restore_requested {false};
     std::atomic<uint64_t> restore_cancel_generation {0};
+    struct RestoreExit {
+      uint64_t generation;
+      uint64_t epoch;
+    };
+    std::optional<RestoreExit> pending_restore_exit;  // protected by restore_event_mutex
     std::mutex recovery_status_mutex;
     std::function<void(std::uint64_t, display_helper::recovery_status::status, std::uint64_t)> recovery_notification;
     display_helper::recovery_status::policy recovery_status;
@@ -3069,9 +3082,10 @@ namespace {
     }
 
     void request_restore_cancel() {
-      restore_cancel_generation.fetch_add(1, std::memory_order_acq_rel);
       {
         std::lock_guard lock(restore_event_mutex);
+        restore_cancel_generation.fetch_add(1, std::memory_order_acq_rel);
+        pending_restore_exit.reset();
         deferred_physical_return.clear();
         deferred_physical_return_ready_ms.store(0, std::memory_order_release);
       }
@@ -4224,18 +4238,19 @@ namespace {
       disconnect_settlement_pending.store(false, std::memory_order_release);
       disconnect_settlement_deadline_ms.store(0, std::memory_order_release);
       disconnect_settlement_origin_epoch = 0;
-      restore_poll_active.store(false, std::memory_order_release);
       request_restore_cancel();
+      restore_requested.store(false, std::memory_order_release);
+      // Let the poller finish its teardown before stopping the event pump here.
+      stop_and_join(restore_poll_thread, "restore-poll");
       event_pump.stop();
       event_pump_running.store(false, std::memory_order_release);
+      restore_poll_active.store(false, std::memory_order_release);
       restore_attempted_unconfirmed.store(false, std::memory_order_release);
       reset_restore_backoff();
       restore_active_until_ms.store(0, std::memory_order_release);
       last_restore_event_ms.store(0, std::memory_order_release);
       restore_active_window.store(RestoreWindow::Event, std::memory_order_release);
       restore_stage_running.store(false, std::memory_order_release);
-      stop_and_join(restore_poll_thread, "restore-poll");
-      restore_requested.store(false, std::memory_order_release);
       restore_origin_epoch.store(0, std::memory_order_release);
       prefer_golden_if_current_missing.store(true, std::memory_order_release);
       reset_pending_golden_session_fallbacks();
@@ -4419,12 +4434,30 @@ namespace {
       reset_pending_golden_session_fallbacks();
     }
 
-    bool should_exit_after_restore() const {
-      const auto origin = restore_origin_epoch.load(std::memory_order_acquire);
-      if (origin == 0) {
-        return true;
+    void defer_restore_exit(uint64_t generation, uint64_t epoch) {
+      std::lock_guard lock(restore_event_mutex);
+      pending_restore_exit = RestoreExit {generation, epoch};
+    }
+
+    // The service loop keeps the pipe open while the cosmetic refresh drains.
+    // APPLY and DISARM can cancel this exit without joining the shell worker.
+    void poll_restore_exit() {
+      std::lock_guard lock(restore_event_mutex);
+      if (!pending_restore_exit) {
+        return;
       }
-      return origin == current_connection_epoch();
+      const auto [generation, epoch] = *pending_restore_exit;
+      if (generation != restore_cancel_generation.load(std::memory_order_acquire) ||
+          (epoch != 0 && epoch != current_connection_epoch()) ||
+          restore_requested.load(std::memory_order_acquire)) {
+        pending_restore_exit.reset();
+        return;
+      }
+      if (shell_refresh.idle()) {
+        pending_restore_exit.reset();
+        BOOST_LOG(info) << "Restore confirmed and shell refresh completed; exiting helper.";
+        running_flag->store(false, std::memory_order_release);
+      }
     }
 
     static void restore_poll_proc(std::stop_token st, ServiceState *self) {
@@ -4546,7 +4579,6 @@ namespace {
           return;
         }
 
-        const bool exit_helper = self->should_exit_after_restore();
         self->event_pump.stop();
         self->event_pump_running.store(false, std::memory_order_release);
         self->restore_poll_active.store(false, std::memory_order_release);
@@ -4560,12 +4592,7 @@ namespace {
           last_attempt_ticket,
           guard_generation,
           status_epoch);
-        if (exit_helper && self->running_flag) {
-          BOOST_LOG(info) << "Restore confirmed (initial attempt); exiting helper.";
-          self->running_flag->store(false, std::memory_order_release);
-        } else if (!exit_helper) {
-          BOOST_LOG(info) << "Restore confirmed (initial attempt); keeping helper alive for newer connection.";
-        }
+        self->defer_restore_exit(guard_generation, status_epoch);
         return;
       }
 
@@ -4701,10 +4728,9 @@ namespace {
             return;
           }
 
-          const bool exit_helper = self->should_exit_after_restore();
-          self->restore_poll_active.store(false, std::memory_order_release);
           self->event_pump.stop();
           self->event_pump_running.store(false, std::memory_order_release);
+          self->restore_poll_active.store(false, std::memory_order_release);
           self->restore_active_until_ms.store(0, std::memory_order_release);
           self->restore_active_window.store(RestoreWindow::Event, std::memory_order_release);
           self->last_restore_event_ms.store(0, std::memory_order_release);
@@ -4715,12 +4741,7 @@ namespace {
             last_attempt_ticket,
             guard_generation,
             status_epoch);
-          if (exit_helper && self->running_flag) {
-            BOOST_LOG(info) << "Restore confirmed; exiting helper.";
-            self->running_flag->store(false, std::memory_order_release);
-          } else if (!exit_helper) {
-            BOOST_LOG(info) << "Restore confirmed while newer connection active; helper remains running.";
-          }
+          self->defer_restore_exit(guard_generation, status_epoch);
           return;
         }
 
@@ -6437,6 +6458,7 @@ int run_legacy_helper(int argc, char *argv[]) {
 
     while (running.load(std::memory_order_acquire)) {
       std::this_thread::sleep_for(500ms);
+      state.poll_restore_exit();
     }
 
     state.restore_poll_thread.join();
@@ -6516,6 +6538,7 @@ int run_legacy_helper(int argc, char *argv[]) {
     factory.set_expected_server_process_id(ipc_endpoint->parent_pid);
     auto raw_pipe = factory.create_client(ipc_endpoint->pipe_name);
     if (!raw_pipe) {
+      state.poll_restore_exit();
       (void) state.poll_disconnect_settlement();
       if (state.reconnect_exit_grace_expired()) break;
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -6537,6 +6560,7 @@ int run_legacy_helper(int argc, char *argv[]) {
     async_pipe.wait_for_client_connection(state.disconnect_settlement_wait_ms());
     (void) state.poll_disconnect_settlement();
     if (!async_pipe.is_connected()) {
+      state.poll_restore_exit();
       if (state.reconnect_exit_grace_expired()) {
         BOOST_LOG(info) << "No client reconnected within the post-disconnect grace window; shutting down.";
         break;
@@ -6670,6 +6694,7 @@ int run_legacy_helper(int argc, char *argv[]) {
     // Stay in this inner loop until the client disconnects or service told to exit
     while (running.load(std::memory_order_acquire) && async_pipe.is_connected() && !broken.load(std::memory_order_acquire)) {
       std::this_thread::sleep_for(200ms);
+      state.poll_restore_exit();
       (void) state.poll_disconnect_settlement();
       if (state.check_heartbeat_timeout() && state.is_connection_epoch_current(connection_epoch)) {
         BOOST_LOG(warning) << "Heartbeat timeout exceeded; applying revert policy.";
