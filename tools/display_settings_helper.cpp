@@ -2726,7 +2726,7 @@ namespace {
     // not yet been confirmed. DISARM/SNAPSHOT_CURRENT from a later stream-start
     // probe must not cancel or overwrite that restore baseline.
     std::atomic<bool> restore_attempted_unconfirmed {false};
-    // Guard: if a session restore succeeded recently, suppress Golden for a cooldown
+    // A recent session restore protects the desktop on session-first requests.
     std::atomic<long long> last_session_restore_success_ms {0};
     // Track confirmed session fallbacks for diagnostics while the configured
     // golden baseline remains pending.
@@ -3679,13 +3679,10 @@ namespace {
     }
 
     // Golden cooldown and device presence pre-checks
-    bool should_skip_golden(const display_device::DisplaySettingsSnapshot &golden) {
-      const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                            std::chrono::steady_clock::now().time_since_epoch()
-      )
-                            .count();
+    bool should_skip_golden(const display_device::DisplaySettingsSnapshot &golden, bool golden_first) {
+      // Repeated session fallbacks must not delay an authoritative golden restore.
       const auto last_ok = last_session_restore_success_ms.load(std::memory_order_acquire);
-      if (last_ok != 0 && (now_ms - last_ok) < 60'000) {
+      if (!golden_first && last_ok != 0 && steady_now_ms() - last_ok < 60'000) {
         BOOST_LOG(info) << "Skipping golden: recent session restore success guard active.";
         return true;
       }
@@ -3734,7 +3731,7 @@ namespace {
     // Performs up to two attempts (initial + one retry) with short pauses to allow
     // Windows to settle. Returns true only if the post-apply signature exactly
     // matches the golden snapshot signature.
-    bool apply_golden_and_confirm(std::stop_token st, uint64_t guard_generation) {
+    bool apply_golden_and_confirm(std::stop_token st, uint64_t guard_generation, bool golden_first, bool &write_attempted) {
       auto golden_loaded = controller.load_display_settings_snapshot_with_metadata(golden_path);
       if (!golden_loaded) {
         BOOST_LOG(warning) << "Golden restore snapshot not found; cannot perform revert.";
@@ -3748,7 +3745,7 @@ namespace {
                         << golden_loaded->snapshot_version << "): no display layout metadata.";
       }
 
-      if (should_skip_golden(golden)) {
+      if (should_skip_golden(golden, golden_first)) {
         return false;
       }
 
@@ -3788,6 +3785,7 @@ namespace {
       if (should_cancel()) {
         return false;
       }
+      write_attempted = true;
       (void) controller.apply_snapshot(golden, require_layout_match ? &golden_layouts : nullptr);
       display_device::DisplaySettingsSnapshot cur;
       const bool got_stable = read_stable_snapshot(cur, 2000ms, 150ms, st);
@@ -3989,13 +3987,13 @@ namespace {
 
     enum class RestoredSnapshot { Golden, Session, CurrentSession };
 
-    void commit_restored_snapshot(RestoredSnapshot snapshot) {
+    void commit_restored_snapshot(RestoredSnapshot snapshot, const char *reason = "restore success") {
       if (snapshot == RestoredSnapshot::Golden) {
         clear_session_restore_snapshots_after_golden();
         clear_golden_restore_status("restore confirmed");
       } else {
         if (snapshot == RestoredSnapshot::CurrentSession) {
-          (void) promote_current_snapshot_to_previous("restore success");
+          (void) promote_current_snapshot_to_previous(reason);
         }
         last_session_restore_success_ms.store(steady_now_ms(), std::memory_order_release);
       }
@@ -4031,7 +4029,9 @@ namespace {
         reset_pending_golden_session_fallbacks();
       }
 
-      // Lambda to try golden restore
+      // A missing monitor can return before we try previous. Allow a second
+      // probe only if we haven't already attempted a golden write this pass.
+      bool golden_write_attempted = false;
       auto try_golden = [&]() -> bool {
         if (cancelled()) {
           return false;
@@ -4053,7 +4053,7 @@ namespace {
             return false;
           }
           if (controller.validate_topology_with_os(golden->m_topology)) {
-            if (apply_golden_and_confirm(st, guard_generation)) {
+            if (apply_golden_and_confirm(st, guard_generation, golden_first, golden_write_attempted)) {
               restored_snapshot = RestoredSnapshot::Golden;
               return true;
             }
@@ -4087,7 +4087,7 @@ namespace {
 
         const bool current_snapshot_unavailable = !attempted_current;
         const bool prefer_golden_before_previous =
-          prefer_golden_if_missing && current_snapshot_unavailable;
+          prefer_golden_if_missing && current_snapshot_unavailable && !golden_write_attempted;
         if (prefer_golden_before_previous) {
           std::error_code ec_prev, ec_golden;
           const bool has_previous = std::filesystem::exists(session_previous_path, ec_prev) && !ec_prev;
@@ -4141,12 +4141,14 @@ namespace {
           return true;
         }
         if (controller.load_display_settings_snapshot(golden_path)) {
-          if (restored_snapshot == RestoredSnapshot::CurrentSession) {
+          {
             std::lock_guard lock(restore_event_mutex);
-            if (!cancelled() && golden_first == always_restore_from_golden.load(std::memory_order_acquire) &&
-                prefer_golden_if_missing == prefer_golden_if_current_missing.load(std::memory_order_acquire)) {
-              // Free the current slot for the next APPLY while keeping golden recovery pending.
-              (void) promote_current_snapshot_to_previous("session fallback");
+            const bool same_preferences = golden_first == always_restore_from_golden.load(std::memory_order_acquire) &&
+                                          prefer_golden_if_missing == prefer_golden_if_current_missing.load(std::memory_order_acquire);
+            if (!cancelled() && same_preferences) {
+              // Protect either verified session tier for a later session-first
+              // REVERT and free the current slot for APPLY. Golden stays pending.
+              commit_restored_snapshot(restored_snapshot, "session fallback");
             }
           }
           const auto fallback_count = note_pending_golden_session_fallback();

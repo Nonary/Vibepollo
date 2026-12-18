@@ -599,14 +599,15 @@ void interim_session_fallback(const fs::path &root, const std::string &name) {
 
   assert(!f.state.run_attempt(retry));
   assert(!f.state.pending_restore_exit);
-  assert(f.state.last_session_restore_success_ms == 0);
   if (cancel || supersede || unconfirmed) {
+    assert(f.state.last_session_restore_success_ms == 0);
     assert(unconfirmed || interrupted);
     assert(contents(f.state.session_current_path) == "current-marker");
     assert(contents(f.state.session_previous_path) == "previous-marker");
     return;
   }
 
+  assert(f.state.last_session_restore_success_ms != 0);
   assert(f.state.restore_requested && f.state.controller.live == current);
   if (name == "fallback_golden_returns") {
     f.state.controller.devices.push_back({"MISSING", "DISPLAY_MISSING", "Physical", {}, 1});
@@ -630,6 +631,70 @@ void interim_session_fallback(const fs::path &root, const std::string &name) {
   assert(f.state.controller.live == desktop);
   assert(contents(f.state.session_previous_path) == "pre-apply");
 }
+
+void retry_after_fallback(const fs::path &root, const std::string &name) {
+  Fixture f(root, name);
+  FixtureClock::value += 100s;
+  auto &state = f.state;
+  auto &display = state.controller;
+  const auto session = snapshot({"B"});
+  const auto golden = snapshot({"G"});
+  const bool previous_only = name == "retry_session_previous";
+  f.save(previous_only ? state.session_previous_path : state.session_current_path, session, "session");
+  f.save(state.golden_path, golden, "golden");
+  state.always_restore_from_golden = true;
+  state.recovery_status.begin(7, 7, 1);
+
+  // G is missing on the first probe but returns while B is restored, so
+  // the golden snapshot is loadable when the helper checks it again.
+  const auto return_monitor = [&] {
+    display.devices.push_back({"G", "DISPLAY_G", "Physical", {}, 1});
+  };
+  display.on_apply = return_monitor;
+  assert(!state.run_attempt(false));
+  assert(state.restore_requested && !state.pending_restore_exit && display.live == session);
+  assert(!fs::exists(state.session_current_path) && contents(state.session_previous_path) == "session");
+  display.on_apply = {};
+  display.applied.clear();
+
+  if (name == "retry_clamped") {
+    display.on_apply = [&] {
+      if (display.live == golden) display.live.m_modes["G"] = 50;
+    };
+    for (int poll = 0; poll < 2; ++poll) {
+      assert(!state.run_attempt(true));
+      assert((display.applied == std::vector<Snapshot> {golden, golden, session}));
+      assert(!state.pending_restore_exit && display.live == session);
+      assert(contents(state.session_previous_path) == "session");
+      display.applied.clear();
+    }
+    return;
+  }
+
+  int probes = 0;
+  const bool during_poll = name == "retry_return_during_poll";
+  const bool expired = name == "retry_session_expired";
+  if (during_poll) {
+    display.devices.pop_back();
+    display.on_snapshot_load = [&](const fs::path &path) {
+      if (path == state.golden_path && ++probes == 2) return_monitor();
+    };
+  } else {
+    // Reissue REVERT during backoff, leaving prefer_golden_if_current_missing enabled.
+    FixtureClock::value += expired ? 60s : 5s;
+    state.always_restore_from_golden = false;
+    if (name == "retry_session_reconnected") state.restore_origin_epoch = 2;
+    state.recovery_status.begin(8, 7, state.restore_origin_epoch);
+  }
+  assert(state.run_attempt(true));
+  assert(state.pending_restore_exit && state.pending_restore_exit->epoch == state.restore_origin_epoch);
+  if (during_poll || expired) {
+    assert(display.live == golden && !fs::exists(state.session_previous_path));
+  } else {
+    assert(display.applied.empty() && display.live == session);
+    assert(contents(state.session_previous_path) == "session");
+  }
+}
 #endif
 
 int main(int argc, char **argv) {
@@ -645,6 +710,7 @@ int main(int argc, char **argv) {
 #ifdef TEST_RESTORE_OPTION_CHANGES
   else if (name.starts_with("options_")) restore_option_change(root, name);
   else if (name.starts_with("fallback_")) interim_session_fallback(root, name);
+  else if (name.starts_with("retry_")) retry_after_fallback(root, name);
 #endif
   else exact_restore_control(root, name);
   std::cout << name << ": pass\n";
@@ -663,6 +729,8 @@ if has_restore_completion:
     cases += [f"options_equivalent_{attempt}" for attempt in ("initial", "retry")]
     cases += [f"fallback_{command}_{attempt}" for command in ("apply", "disarm") for attempt in ("initial", "retry")]
     cases += ["fallback_cancel", "fallback_superseded", "fallback_unconfirmed", "fallback_golden_returns"]
+    cases += ["retry_session_current", "retry_session_reconnected", "retry_session_previous",
+              "retry_session_expired", "retry_clamped", "retry_return_during_poll"]
 if args.cases:
     selected = args.cases.split(",")
     if any(name not in cases for name in selected):
