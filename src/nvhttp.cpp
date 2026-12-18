@@ -3130,7 +3130,6 @@ namespace nvhttp {
             launch_session->gcm_key,
             false
           };
-          launch_session->rtsp_iv_counter = 0;
         }
         launch_session->rtsp_url_scheme = launch_session->rtsp_cipher ? "rtspenc://"s : "rtsp://"s;
 
@@ -3471,7 +3470,6 @@ namespace nvhttp {
           launch_session->gcm_key,
           false
         };
-        launch_session->rtsp_iv_counter = 0;
       }
       launch_session->rtsp_url_scheme = launch_session->rtsp_cipher ? "rtspenc://"s : "rtsp://"s;
       if (request) {
@@ -4923,6 +4921,12 @@ namespace nvhttp {
         }
         remote_session::clear_app_replacement_confirmation(request_client_identity.uuid);
         if (decision.resume && decision.resume_role == remote_session::role_e::game && current_appid > 0) {
+          // The control selects the running game. Carry its app identity into
+          // session construction after dispatch has authorized the resume.
+          args.erase("appid");
+          args.emplace("appid", active_app ? active_app->id : std::to_string(current_appid));
+          args.erase("appuuid");
+          if (active_app && !active_app->uuid.empty()) args.emplace("appuuid", active_app->uuid);
           g.disable();
           resume(host_audio, std::move(response), std::move(request), current_appid, true, true, trace_id, std::move(args));
           return;

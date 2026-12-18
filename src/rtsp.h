@@ -186,7 +186,9 @@ namespace rtsp_stream {
 
     std::optional<crypto::cipher::gcm_t> rtsp_cipher;
     std::string rtsp_url_scheme;
-    uint32_t rtsp_iv_counter;
+    // Same-key replacement routes share the server's nonce sequence. Only
+    // the RTSP I/O thread advances it, including late replies on old sockets.
+    std::shared_ptr<std::uint32_t> rtsp_iv_counter = std::make_shared<std::uint32_t>(0);
 
     std::list<crypto::command_entry_t> client_do_cmds;
     std::list<crypto::command_entry_t> client_undo_cmds;

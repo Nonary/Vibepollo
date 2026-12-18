@@ -65,6 +65,7 @@ class RtspLaunchRetry(unittest.TestCase):
             "namespace remote_session { namespace {", identity, "}",
             extract(catalogue, "control_e identify(const std::int32_t id, const std::string_view uuid)", "  "),
             extract(catalogue, "std::string synthetic_uuid(", "  "),
+            extract(catalogue, "dispatch_t dispatch(", "  "),
             cached, "}",
         ))
         selection = nvhttp.index("      auto requested_app = proc::proc.resolve_app(appid_str, appuuid_str);")
@@ -167,3 +168,30 @@ class RtspLaunchRetry(unittest.TestCase):
 
     def test_unchanged_host_audio(self):
         subprocess.run([str(self.binary), "same-host-audio"], check=True, timeout=10)
+
+    def test_denied_then_retry(self):
+        subprocess.run([str(self.binary), "denied-then-retry"], check=True, timeout=10)
+
+    def test_denied_next(self):
+        subprocess.run([str(self.binary), "denied-next"], check=True, timeout=10)
+
+    def test_expired_new_iv(self):
+        subprocess.run([str(self.binary), "expired-new-iv"], check=True, timeout=10)
+
+    def test_prefs_failure(self):
+        subprocess.run([str(self.binary), "prefs-failure"], check=True, timeout=10)
+
+    def test_prefs_timeout(self):
+        subprocess.run([str(self.binary), "prefs-timeout"], check=True, timeout=10)
+
+    def test_prefs_success(self):
+        subprocess.run([str(self.binary), "prefs-success"], check=True, timeout=10)
+
+    def test_via_resume_tile(self):
+        subprocess.run([str(self.binary), "via-resume"], check=True, timeout=10)
+
+    def test_plain_relaunch(self):
+        subprocess.run([str(self.binary), "plain-relaunch"], check=True, timeout=10)
+
+    def test_synthetic_relaunch(self):
+        subprocess.run([str(self.binary), "synthetic-relaunch"], check=True, timeout=10)

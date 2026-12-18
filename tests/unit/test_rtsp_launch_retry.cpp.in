@@ -64,12 +64,16 @@ struct launch_session_t {
   std::optional<int> rtsp_cipher {0};
   std::vector<std::uint8_t> gcm_key = std::vector<std::uint8_t>(16, 1);
   std::vector<std::uint8_t> iv = std::vector<std::uint8_t>(16, 2);
-  std::uint32_t rtsp_iv_counter {};
+  std::shared_ptr<std::uint32_t> rtsp_iv_counter = std::make_shared<std::uint32_t>(0);
+  bool virtual_display {}, secondary_game_client {};
+  std::uint64_t normal_vdd_identity_token {};
+  std::string normal_vdd_owner_uuid;
   std::array<std::uint8_t, 16> virtual_display_guid_bytes {};
-  std::shared_ptr<void> display_power_guard, exact_target_hold;
+  std::shared_ptr<void> audio_context_guard, display_power_guard, exact_target_hold;
 };
 
 namespace audio {
+  std::mutex launch_audio_guard_mutex;
   void copy_launch_audio_guard(const launch_session_t &, launch_session_t &) {}
 }
 
@@ -134,9 +138,9 @@ std::shared_ptr<launch_session_t> launch(std::uint32_t id) {
 
 bool activates_vulkan_hdr_layer_for_stream(int) { return false; }
 
-int complete_startup(registry_t *server, const std::shared_ptr<launch_session_t> &session, int result, bool throws = false) {
+int complete_startup(registry_t *server, const std::shared_ptr<launch_session_t> &session, int result,
+                     bool throws = false, bool admitted = true) {
   const auto launch_session = std::make_shared<launch_session_t>(*session);
-  constexpr bool admitted = true;
 @WORKER_ADMISSION@
     return 503;
   }
@@ -202,7 +206,7 @@ void test_reserved() {
   auto original = launch(9);
   expect(registry.session_raise(original), "original launch must be admitted");
   expect(registry.reserve_encrypted_launch_session(original) == original, "original route must be reserved");
-  original->rtsp_iv_counter = 3;
+  *original->rtsp_iv_counter = 3;
   original->gcpersist = true;
   original->guide_button = {124, 1};
   original->surround_params = "642012345";
@@ -213,10 +217,13 @@ void test_reserved() {
   expect(registry.claim_launch_startup(original->id, original->unique_id), "startup must be claimed");
 
   registry.launch_time += 9s;
-  expect(registry.session_raise(launch(10)), "retry during startup must be admitted");
+  auto retry = std::make_shared<launch_session_t>(*original);
+  retry->id = 10;
+  retry->client_do_cmds.clear();
+  expect(registry.session_raise(retry), "compatible retry during startup must be admitted");
   expect(registry.launch_route_candidates("local").encrypted == std::vector {original},
          "retry during startup must retain the reserved route");
-  expect(original->rtsp_iv_counter == 3 && !registry.claim_launch_startup(original->id, original->unique_id),
+  expect(*original->rtsp_iv_counter == 3 && !registry.claim_launch_startup(original->id, original->unique_id),
          "retry must preserve the encryption counter and exclusive startup claim");
   expect(original->client_do_cmds == std::list {"claimed-do"s}, "retry must preserve claimed commands");
   expect(original->gcpersist && original->guide_button.key == 124 && original->guide_button.controller == 1 &&
@@ -344,6 +351,98 @@ void test_queued_expiry(std::string_view scenario) {
   }
 }
 
+void test_denied_startup(bool retry_during_claim) {
+  registry_t registry;
+  auto original = launch(9);
+  expect(registry.session_raise(original) && registry.reserve_encrypted_launch_session(original) == original &&
+         registry.claim_launch_startup(original->id, original->unique_id), "claim a queued game launch");
+  host_stream_control::startup_dispatch_t dispatch;
+  std::function<void()> queued;
+  int status = 0;
+  dispatch.submit([&](auto task) { queued = std::move(task); },
+                  [&](bool admitted) { status = complete_startup(&registry, original, 0, false, admitted); },
+                  [] { expect(false, "invalidated worker cannot finalize runtime"); });
+  registry.launch_time += 9s;
+  if (retry_during_claim) expect(registry.session_raise(launch(10)), "remember retry while claimed");
+  int authorization_checks = 0;
+  expect(!host_stream_control::terminate([&] {
+    if (++authorization_checks == 1) return true;
+    if (retry_during_claim) {
+      registry.launch_time += 1500ms;
+      queued();
+    }
+    return false;
+  }, [] { expect(false, "failed recheck cannot terminate"); }), "invalidate the queued ticket and reopen admission");
+  if (!retry_during_claim) {
+    queued();
+    expect(registry.session_raise(launch(10)), "admit the next request after denial");
+    registry.launch_time += 2s;
+  }
+  expect(status == 503 && dispatch.total_count() == 0 && registry.published == 0, "denied startup is finished");
+  expect(registry.launch_route_candidates("local").encrypted == std::vector {original} &&
+         registry.claim_launch_startup(original->id, original->unique_id), "reopened host has a claimable route");
+}
+
+void test_expired_new_iv() {
+  registry_t registry;
+  auto original = launch(9);
+  auto power = std::make_shared<int>(1);
+  original->display_power_guard = power;
+  original->virtual_display = true;
+  original->virtual_display_guid_bytes.front() = 7;
+  expect(registry.session_raise(original), "admit original launch");
+  registry.launch_time += 8s;
+  expect(registry.reserve_encrypted_launch_session(original) == original &&
+         registry.claim_launch_startup(original->id, original->unique_id), "claim old startup");
+  registry.launch_time += 1s;
+  expect(registry.session_raise(launch(10)), "stage first retry");
+  registry.launch_time += 2s;
+  auto latest = launch(11);
+  ++latest->iv.front();
+  const auto iv = latest->iv;
+  expect(registry.session_raise(latest), "replace the expired claim with the new key ID");
+  expect(registry.launch_route_candidates("local").encrypted == std::vector {latest} &&
+         latest->iv == iv && latest->display_power_guard == power && latest->virtual_display &&
+         latest->virtual_display_guid_bytes.front() == 7, "replacement retains prepared display and publishes new IV");
+  expect(complete_startup(&registry, original, 0) == 503 && !registry.reserve_encrypted_launch_session(original),
+         "old worker and sockets cannot start the successor");
+  ++*original->rtsp_iv_counter;
+  expect(*latest->rtsp_iv_counter == 1, "late replies share the same-key nonce sequence");
+  registry.launch_time += 9s;
+  expect(registry.reserve_encrypted_launch_session(latest) == latest &&
+         registry.claim_launch_startup(latest->id, latest->unique_id), "new route survives until its own deadline");
+}
+
+void test_claimed_preferences(std::string_view scenario) {
+  registry_t registry;
+  auto original = launch(9);
+  original->fps = 120000;
+  original->gcpersist = true;
+  original->guide_button = {124, 1};
+  original->surround_params = "642012345";
+  original->continuous_audio = true;
+  original->client_display_mode_override = true;
+  original->client_display_refresh_millihz = 59940;
+  expect(registry.session_raise(original) && registry.reserve_encrypted_launch_session(original) == original &&
+         registry.claim_launch_startup(original->id, original->unique_id), "claim launch with negotiated preferences");
+  registry.launch_time += 9s;
+  auto changed = launch(10);
+  changed->fps = original->fps;
+  expect(!registry.session_raise(changed), "claimed route rejects incompatible controller, audio and limiter preferences");
+  auto compatible = std::make_shared<launch_session_t>(*original);
+  compatible->id = 11;
+  expect(registry.session_raise(compatible), "compatible retry can still wait for recovery");
+  if (scenario == "prefs-timeout") registry.launch_time += 1500ms;
+  const int result = scenario == "prefs-failure" ? -1 : 0;
+  const int expected = scenario == "prefs-timeout" ? 503 : (result ? 500 : 200);
+  expect(complete_startup(&registry, original, result) == expected, "complete original worker");
+  expect(original->gcpersist && original->guide_button.key == 124 && original->guide_button.controller == 1 &&
+         original->surround_params == "642012345" && original->continuous_audio &&
+         original->client_display_mode_override && limiter_rate(*original) == 59940, "retain the negotiated settings");
+  expect(registry.claim_launch_startup(original->id, original->unique_id) == (expected != 200),
+         "only failure or timeout makes the compatible retry claimable");
+}
+
 void test_queued_commands(std::string_view scenario) {
   registry_t registry;
   auto original = launch(9);
@@ -377,7 +476,7 @@ void test_options_reservation() {
   original->continuous_audio = true;
   expect(registry.session_raise(original) && registry.reserve_encrypted_launch_session(original) == original,
          "OPTIONS authenticates without claiming startup");
-  original->rtsp_iv_counter = 1;
+  *original->rtsp_iv_counter = 1;
   auto retry = launch(10);
   expect(!registry.session_raise(retry), "reserved route rejects changed audio preferences");
   retry->surround_params = original->surround_params;
@@ -390,7 +489,7 @@ void test_options_reservation() {
   expect(!registry.session_raise(retry), "reserved route rejects changed limiter preferences");
   retry->client_display_mode_override = false;
   retry->client_display_refresh_millihz = 0;
-  expect(registry.session_raise(retry) && original->rtsp_iv_counter == 1 &&
+  expect(registry.session_raise(retry) && *original->rtsp_iv_counter == 1 &&
          original->surround_params == "642012345" && original->continuous_audio, "identical audio retry keeps the reservation");
 }
 
@@ -486,15 +585,37 @@ namespace cached_tile {
     auto args = request->parse_query_string();
     const struct { std::string uuid {"client"}; } request_client_identity;
 @CACHED_TARGET@
-    if (cached_running_game) {
+    const auto control = cached_running_game ? remote_session::control_e::running_game :
+                         remote_session::identify(std::stoi(appid_str), appuuid_str);
+    const auto decision = remote_session::dispatch({.may_view = true}, {.running = current_appid > 0}, {}, control);
+    if (decision.allowed) {
       bool host_audio = false;
       auto *response = &tree;
       constexpr unsigned trace_id = 0;
-      const struct { bool resume = true; remote_session::role_e resume_role = remote_session::role_e::game; } decision;
+      struct active_app_t { std::string id, uuid; };
+      const auto active_app = current_appid == 42 ? std::optional {active_app_t {"42", "game-uuid"}} : std::nullopt;
       struct { void disable() {} } g;
 @RESUME_HANDOFF@
     }
     tree.args = std::move(args);
+  }
+
+  int resume_tile_app_id() {
+    const request_t request {{{"appid", std::to_string(remote_session::secondary_resume_id)}}};
+    response_t response;
+    route(response, &request, 42);
+    expect(response.status == 0, "running game allows the advertised Resume control");
+    return std::stoi(get_arg(response.args, "appid", "0"));
+  }
+
+  void test_resume_tile() {
+    registry_t registry;
+    auto original = launch(9);
+    auto retry = launch(10);
+    retry->appid = resume_tile_app_id();
+    expect(registry.session_raise(original) && registry.session_raise(retry) &&
+           registry.launch_route_candidates("local").encrypted == std::vector {original},
+           "game launch and secondary Resume control must share a canonical route");
   }
 
   void test_idle_then_running() {
@@ -608,6 +729,28 @@ namespace launch_rollback {
            !registry.reserve_encrypted_launch_session(original), "retire only the prior app execution's route and holds");
   }
 
+  void test_relaunch_and_join(bool plaintext) {
+    auto original = launch(9);
+    if (!plaintext) original->appid = cached_tile::resume_tile_app_id();
+    expect(registry.session_raise(original) && registry.reserve_encrypted_launch_session(original) == original,
+           "reserve old game before its exit");
+    auto fresh = launch(10);
+    fresh->client_uuid = "peer";
+    ++fresh->gcm_key.front();
+    if (plaintext) fresh->rtsp_cipher.reset();
+    response_t tree;
+    run_launch(tree, "42", 0, fresh);
+    expect(tree.status == 200, "fresh execution is admitted");
+    auto join = launch(11);
+    join->appid = plaintext ? 42 : cached_tile::resume_tile_app_id();
+    ++join->iv.front();
+    expect(registry.session_raise(join), "join after relaunch must not match the old reservation");
+    const auto routes = registry.launch_route_candidates("local");
+    expect(!registry.reserve_encrypted_launch_session(original) &&
+           (plaintext ? routes.plaintext == fresh && routes.encrypted == std::vector {join} :
+                        routes.encrypted == std::vector {fresh, join}), "only routes for the new execution survive");
+  }
+
   void test_host_audio(bool play_on_host) {
     auto original = launch(9);
     expect(registry.session_raise(original), "admit original without host playback");
@@ -625,7 +768,7 @@ namespace launch_rollback {
     auto original = launch(9);
     expect(registry.session_raise(original) && registry.reserve_encrypted_launch_session(original) == original,
            "reserve the original game");
-    original->rtsp_iv_counter = 3;
+    *original->rtsp_iv_counter = 3;
     auto attempt = launch(existing_game ? 10 : 9);
     ++attempt->iv.front();
     response_t tree;
@@ -634,7 +777,7 @@ namespace launch_rollback {
     expect(proc::proc.starts == !existing_game && proc::proc.terminations == !existing_game,
            "admission rollback terminates only the application started by the request");
     expect(registry.launch_route_candidates("local").encrypted == std::vector {original} &&
-           original->rtsp_iv_counter == 3 && original->iv.front() == 2, "conflict preserves the reserved route");
+           *original->rtsp_iv_counter == 3 && original->iv.front() == 2, "conflict preserves the reserved route");
   }
 }
 
@@ -653,6 +796,11 @@ int main(int argc, char **argv) {
   else if (test == "filtered-commands" || test == "same-commands" || test == "keep-commands") test_queued_commands(test);
   else if (test == "options") test_options_reservation();
   else if (test == "relaunch") launch_rollback::test_relaunch();
+  else if (test == "denied-then-retry" || test == "denied-next") test_denied_startup(test == "denied-then-retry");
+  else if (test == "expired-new-iv") test_expired_new_iv();
+  else if (test == "prefs-failure" || test == "prefs-timeout" || test == "prefs-success") test_claimed_preferences(test);
+  else if (test == "via-resume") cached_tile::test_resume_tile();
+  else if (test == "plain-relaunch" || test == "synthetic-relaunch") launch_rollback::test_relaunch_and_join(test == "plain-relaunch");
   else if (test == "host-audio" || test == "same-host-audio") launch_rollback::test_host_audio(test == "host-audio");
   else if (test == "alias-conflict") launch_rollback::test_conflict(true);
   else if (test == "new-game-conflict") launch_rollback::test_conflict(false);

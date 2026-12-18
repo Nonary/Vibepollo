@@ -935,7 +935,15 @@ namespace rtsp_stream {
         const bool duplicate_id = std::any_of(_launch_sessions.begin(), _launch_sessions.end(), [launch_session_id](const launch_session_entry_t &entry) {
           return entry.session && entry.session->id == launch_session_id;
         });
-        if (!duplicate_id && new_game_execution && launch_session->rtsp_cipher) {
+        const bool duplicate_plaintext =
+          !launch_session->rtsp_cipher &&
+          std::any_of(_launch_sessions.begin(), _launch_sessions.end(), [&launch_session, now](const launch_session_entry_t &entry) {
+            return entry.session &&
+                   !entry.session->rtsp_cipher &&
+                   entry.expires_at > now &&
+                   entry.session->rtsp_source_address == launch_session->rtsp_source_address;
+          });
+        if (!duplicate_id && !duplicate_plaintext && new_game_execution) {
           // NVHTTP holds the lifecycle gate and has just executed the app.
           // Its older routes must not authenticate against this execution.
           superseded_sessions.reserve(_launch_sessions.size());
@@ -949,14 +957,6 @@ namespace rtsp_stream {
             return true;
           });
         }
-        const bool duplicate_plaintext =
-          !launch_session->rtsp_cipher &&
-          std::any_of(_launch_sessions.begin(), _launch_sessions.end(), [&launch_session, now](const launch_session_entry_t &entry) {
-            return entry.session &&
-                   !entry.session->rtsp_cipher &&
-                   entry.expires_at > now &&
-                   entry.session->rtsp_source_address == launch_session->rtsp_source_address;
-          });
         const auto retry = std::find_if(_launch_sessions.begin(), _launch_sessions.end(), [&launch_session](const launch_session_entry_t &entry) {
           const auto &pending = entry.session;
           return pending && pending->rtsp_cipher && launch_session->rtsp_cipher &&
@@ -968,6 +968,28 @@ namespace rtsp_stream {
         });
         if (duplicate_id) {
           BOOST_LOG(error) << "RTSP pending-launch ID collision for " << launch_session_id;
+        } else if (retry != _launch_sessions.end() && retry->expires_at <= now && !retry->startup_started) {
+          // Replace the expired identity so the old worker and its sockets
+          // cannot reserve the successor. Keep the display prepared for it.
+          auto &pending = *retry->session;
+          superseded_sessions.push_back(retry->session);
+          launch_session->rtsp_iv_counter = pending.rtsp_iv_counter;
+          launch_session->virtual_display = pending.virtual_display;
+          launch_session->virtual_display_guid_bytes = pending.virtual_display_guid_bytes;
+          launch_session->normal_vdd_identity_token = pending.normal_vdd_identity_token;
+          launch_session->normal_vdd_owner_uuid = pending.normal_vdd_owner_uuid;
+          launch_session->secondary_game_client = pending.secondary_game_client;
+          if (pending.display_power_guard) launch_session->display_power_guard.swap(pending.display_power_guard);
+          if (pending.exact_target_hold) launch_session->exact_target_hold.swap(pending.exact_target_hold);
+          {
+            std::lock_guard audio_lock {audio::launch_audio_guard_mutex};
+            if (pending.audio_context_guard) launch_session->audio_context_guard.swap(pending.audio_context_guard);
+          }
+          *retry = launch_session_entry_t {
+            .session = std::move(launch_session),
+            .expires_at = now + config::stream.ping_timeout,
+          };
+          accepted = true;
         } else if (retry != _launch_sessions.end()) {
           auto &pending = *retry->session;
           const bool changed_transport =
@@ -983,7 +1005,7 @@ namespace rtsp_stream {
             pending.continuous_audio != launch_session->continuous_audio ||
             pending.client_display_mode_override != launch_session->client_display_mode_override ||
             pending.client_display_refresh_millihz != launch_session->client_display_refresh_millihz;
-          if (retry->accepted && (changed_transport || (!retry->startup_claimed && changed_preferences))) {
+          if (retry->accepted && (changed_transport || changed_preferences)) {
             BOOST_LOG(warning) << "RTSP retry changed transport settings for a reserved launch " << pending.id;
           } else {
             // Unbound sockets use only the cipher. Refresh these fields before
@@ -1279,15 +1301,11 @@ namespace rtsp_stream {
             entry.session->id == id &&
             entry.session->unique_id == unique_id &&
             entry.startup_claimed) {
-          if (failed_before_control_registration && entry.retry &&
-              entry.retry->expires_at > std::chrono::steady_clock::now()) {
-            entry.expires_at = std::max(entry.expires_at, entry.retry->expires_at);
-            entry.session->client_do_cmds = std::move(entry.retry->client_do_cmds);
-            entry.session->client_undo_cmds = std::move(entry.retry->client_undo_cmds);
+          if (failed_before_control_registration && (host_stream_control::request_ticket() & 1)) {
+            entry.release_when_open = true;
+          } else {
+            entry.release_claim(std::chrono::steady_clock::now(), failed_before_control_registration);
           }
-          entry.retry.reset();
-          entry.startup_claimed = false;
-          entry.startup_started = false;
           return;
         }
       }
@@ -1720,13 +1738,26 @@ namespace rtsp_stream {
       bool accepted = false;
       bool startup_claimed = false;
       bool startup_started = false;
+      bool release_when_open = false;
       std::optional<retry_t> retry;
       std::string remote_address;
 
       // A queued worker may still reject its expired claim. Keep its retry
       // alive until it does, without extending the worker's own deadline.
       std::chrono::steady_clock::time_point removal_deadline() const {
-        return !startup_started && retry ? std::max(expires_at, retry->expires_at) : expires_at;
+        return (!startup_started || release_when_open) && retry ? std::max(expires_at, retry->expires_at) : expires_at;
+      }
+
+      void release_claim(std::chrono::steady_clock::time_point now, bool recover_retry) {
+        if (recover_retry && retry && retry->expires_at > now) {
+          expires_at = std::max(expires_at, retry->expires_at);
+          session->client_do_cmds = std::move(retry->client_do_cmds);
+          session->client_undo_cmds = std::move(retry->client_undo_cmds);
+        }
+        retry.reset();
+        startup_claimed = false;
+        startup_started = false;
+        release_when_open = false;
       }
     };
 
@@ -1960,6 +1991,9 @@ namespace rtsp_stream {
     ) {
       std::vector<std::array<std::uint8_t, 16>> expired_guids;
       for (auto it = _launch_sessions.begin(); it != _launch_sessions.end();) {
+        if (it->release_when_open && !(host_stream_control::request_ticket() & 1)) {
+          it->release_claim(now, true);
+        }
         if (it->removal_deadline() > now) {
           ++it;
           continue;
@@ -2162,8 +2196,8 @@ namespace rtsp_stream {
       // The sequence number is 32 bits long which allows for 2^32 RTSP messages to be
       // sent to each client before the IV repeats.
       crypto::aes_t iv(12);
-      session.rtsp_iv_counter++;
-      std::copy_n((uint8_t *) &session.rtsp_iv_counter, sizeof(session.rtsp_iv_counter), std::begin(iv));
+      const auto sequence = ++*session.rtsp_iv_counter;
+      std::copy_n(reinterpret_cast<const std::uint8_t *>(&sequence), sizeof(sequence), std::begin(iv));
       iv[10] = 'H';  // Host originated
       iv[11] = 'R';  // RTSP
 
@@ -2179,7 +2213,7 @@ namespace rtsp_stream {
       // Initialize the message header
       auto header = (encrypted_rtsp_header_t *) message.data();
       header->typeAndLength = util::endian::big<std::uint32_t>(encrypted_rtsp_header_t::ENCRYPTED_MESSAGE_TYPE_BIT + payload_length);
-      header->sequenceNumber = util::endian::big<std::uint32_t>(session.rtsp_iv_counter);
+      header->sequenceNumber = util::endian::big<std::uint32_t>(sequence);
 
       // Encrypt the RTSP message in place
       session.rtsp_cipher->encrypt(std::string_view {(const char *) header->payload(), (std::size_t) payload_length}, header->tag, &iv);
@@ -2861,9 +2895,9 @@ namespace rtsp_stream {
         // display/config churn cannot stall the RTSP io_context.
         std::unique_lock<std::mutex> lifecycle_lock(nvhttp::stream_lifecycle_mutex());
         if (!admitted || !server->retain_pending_runtime_holds(launch_session)) {
-          // The worker never started. Only a live retry of this exact launch
-          // may take over, and a canceled host admission cannot promote one.
-          if (admitted && launch_session->role == remote_session::role_e::game) {
+          // A rejected worker never started. Release its exact claim when
+          // admission is open, provided terminal cleanup left the entry alive.
+          if (launch_session->role == remote_session::role_e::game) {
             server->release_launch_startup_claim(launch_session->id, launch_session->unique_id, true);
           }
           server->post([server, socket = std::move(socket), session = std::move(session), sequence_number, virtual_display_guid_bytes = launch_session->virtual_display_guid_bytes]() mutable {
