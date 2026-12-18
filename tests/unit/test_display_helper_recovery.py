@@ -394,7 +394,7 @@ struct ServiceState {
   };
   struct ShellRefresh { bool idle() const { return true; } } shell_refresh;
   std::optional<RestoreExit> pending_restore_exit;
-  std::optional<uint64_t> restore_disconnect_epoch;
+  std::optional<uint64_t> restore_exit_origin_epoch;
   std::mutex recovery_status_mutex;
   struct RecoveryStatus {
     std::uint64_t ticket = 0, generation = 0, epoch = 0;

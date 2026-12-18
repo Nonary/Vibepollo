@@ -305,6 +305,8 @@ def restore_program():
     clear_settlement = section(LEGACY, "    void clear_disconnect_settlement(", "    bool begin_disconnect_settlement(")
     revert = section(LEGACY, "  void handle_revert(", "  void handle_misc(")
     disconnect = section(LEGACY, "  void attempt_revert_after_disconnect(", "  void process_incoming_frame(")
+    reset = section(LEGACY, "    } else if (type == MsgType::Reset) {", "    } else if (type == MsgType::Disarm) {")
+    reset = reset.split("\n", 1)[1]
     policy_source = (ROOT / "src/platform/windows/display_helper_request_policy.cpp").read_text(encoding="utf-8")
     admission = section(policy_source, "  bool virtual_display_mutation_allowed(",
                         "  std::vector<std::vector<std::string>> merge_extended_topology(")
@@ -423,7 +425,8 @@ struct ServiceState {
   int observed_events = 0;
   int snapshot_applications = 0;
   int desktop_mode = 144;
-  std::function<void()> before_publication;
+  std::function<void()> before_publication, after_status_invalidation;
+  struct Controller { bool reset_persistence() { return true; } } controller;
   std::optional<uint64_t> expected_status_epoch;
   std::function<void()> on_backoff_sleep;
   std::atomic<long long> restore_next_allowed_ms {0};
@@ -525,8 +528,11 @@ struct ServiceState {
   }
   void reset_golden_restore_request_tracking() {}
   void supersede_recovery_status() {
-    std::lock_guard lock(recovery_status_mutex);
-    recovery_status.supersede();
+    {
+      std::lock_guard lock(recovery_status_mutex);
+      recovery_status.supersede();
+    }
+    if (after_status_invalidation) after_status_invalidation();
   }
 
 ''' + pending_exit + begin_connection + capture_attempt + exit_methods + backoff + cancel + ensure_polling + stop + clear_settlement + disarm + poller + r'''
@@ -551,6 +557,9 @@ RevertOptions parse_revert_payload(std::span<const uint8_t> payload) {
   };
 }
 ''' + disconnect + revert + r'''
+void reset_persistence(ServiceState &state) {
+''' + reset + r'''
+}
 
 int main(int argc, char **argv) {
   assert(argc == 2);
@@ -665,6 +674,47 @@ int main(int argc, char **argv) {
       attempt_revert_after_disconnect(state, state.running, 2);
       assert(state.desktop_mode == 75 && state.snapshot_applications == 1 && state.replacement_pollers == 0);
     }
+    state.drain_refresh();
+    state.poll_restore_exit();
+    assert(state.running == later_connection);
+    return 0;
+  }
+
+  if (scenario.starts_with("invalidated-")) {
+    const bool paused_disconnect = scenario.starts_with("invalidated-disconnect");
+    const bool disconnect_after_restore = scenario.starts_with("invalidated-reset-drop");
+    const bool later_connection = scenario.starts_with("invalidated-reset-live");
+    std::latch invalidated {1}, resume_disconnect {1};
+    std::jthread disconnect_worker;
+    state.before_restore_success = [&] {
+      attempt_revert_after_disconnect(state, state.running, 1);
+      assert(state.begin_connection_epoch() == 2);
+      const uint8_t options = 0; // Reissue the same restore preferences.
+      handle_revert(state, state.running, std::span(&options, 1));
+      assert(state.recovery_status.ticket() == 8 && state.recovery_status.epoch() == 2);
+      if (paused_disconnect) {
+        state.after_status_invalidation = [&] {
+          invalidated.count_down();
+          resume_disconnect.wait();
+        };
+        disconnect_worker = std::jthread([&] { attempt_revert_after_disconnect(state, state.running, 2); });
+        invalidated.wait();
+      } else {
+        reset_persistence(state);
+        if (later_connection) assert(state.begin_connection_epoch() == 3);
+      }
+    };
+    state.before_publication = [] {}; // The invalidated ticket must be rejected.
+    ServiceState::restore_poll_proc({}, &state);
+    refresh_started.wait();
+    assert(state.recovery_status.ticket() == 0 && state.recovery_status.value() == status::unknown);
+    state.desktop_mode = 75;
+    if (paused_disconnect) {
+      resume_disconnect.count_down();
+      disconnect_worker.join();
+    }
+    if (disconnect_after_restore) attempt_revert_after_disconnect(state, state.running, 2);
+    assert(state.snapshot_applications == 1 && state.replacement_pollers == 0 && state.desktop_mode == 75);
     state.drain_refresh();
     state.poll_restore_exit();
     assert(state.running == later_connection);
@@ -1045,6 +1095,13 @@ class ApplyReplyTests(unittest.TestCase):
             for path in ("initial", "retry"):
                 with self.subTest(outcome=outcome, path=path):
                     self.run_case("restore", f"repeat-passive-{outcome}-{path}")
+
+
+    def test_accepted_revert_keeps_exit_ownership_after_status_is_invalidated(self):
+        for event in ("reset", "reset-drop", "disconnect", "reset-live"):
+            for path in ("initial", "retry"):
+                with self.subTest(event=event, path=path):
+                    self.run_case("restore", f"invalidated-{event}-{path}")
 
 
 if __name__ == "__main__":

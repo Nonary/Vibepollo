@@ -272,7 +272,7 @@ struct SuccessfulRestoreState {
   std::uint64_t current_connection_epoch() const { return epoch; }
 ''' + exit_fields + r'''
   std::optional<RestoreExit> pending_restore_exit;
-  std::optional<uint64_t> restore_disconnect_epoch;
+  std::optional<uint64_t> restore_exit_origin_epoch;
   unsigned restore_publications_pending = 0;
 ''' + capture_attempt + confirm_attempt + poll_exit + cancel_restore + publish_restored + r'''
   void clear_restore_origin() {}

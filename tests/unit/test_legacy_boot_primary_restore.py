@@ -88,6 +88,7 @@ if deferred_bookkeeping:
     service_methods = snapshot_declaration + "\n" + service_methods + "\n" + extract("void commit_restored_snapshot(")
 
 restore_types = restore_methods = initial_attempt = retry_attempt = completion = ""
+capture_at_apply = disarm = ""
 has_restore_completion = "bool confirm_restore_attempt(" in legacy
 if has_restore_completion:
     poller = function(legacy, "static void restore_poll_proc(")
@@ -102,7 +103,12 @@ if has_restore_completion:
     restore_methods = "\n".join(extract(signature) for signature in (
         "bool begin_restore_stage_reconciliation(", "RestoreAttempt restore_attempt_locked(",
         "RestoreAttempt current_restore_attempt(", "bool confirm_restore_attempt(",
+        "static bool path_exists(", "bool capture_current_snapshot(", "bool save_snapshot_with_retry(",
     ))
+    capture_at_apply = extract("if (!ServiceState::path_exists(state.session_current_path))")
+    disarm_begin = legacy.index("    } else if (type == MsgType::Disarm) {")
+    disarm_end = legacy.index("    } else if (type == MsgType::SnapshotCurrent) {", disarm_begin)
+    disarm = legacy[legacy.index("\n", disarm_begin):disarm_end]
     for name in ("RestoreAttempt", "RestoreExit"):
         start = legacy.index(f"struct {name} {{")
         restore_types += legacy[start:legacy.index("};", start) + 2] + "\n"
@@ -145,6 +151,7 @@ program = ("#define TEST_RESTORE_OPTION_CHANGES\n" if has_restore_completion els
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <stop_token>
 #include <string>
 #include <utility>
@@ -197,7 +204,7 @@ struct DisplayController {
   static constexpr int snapshot_layout_version_latest = 2;
   Snapshot live;
   display_device::EnumeratedDeviceList devices;
-  std::map<fs::path, LoadedSnapshot> files;
+  std::map<std::string, LoadedSnapshot> files;
   std::vector<std::string> exclusions;
   layout_rotation_map_t live_rotations;
   std::vector<Snapshot> applied;
@@ -206,6 +213,8 @@ struct DisplayController {
   std::function<void(int)> on_capture;
   std::function<void(int)> on_enumerate;
   std::function<void()> on_apply, on_restore_enumeration;
+  std::function<void(const fs::path &)> on_snapshot_load;
+  bool apply_succeeds = true;
   bool enumeration_known = true;
   Snapshot snapshot() const {
     ++captures;
@@ -251,11 +260,14 @@ struct DisplayController {
     return missing;
   }
   std::optional<LoadedSnapshot> load_display_settings_snapshot_with_metadata(const fs::path &path) const {
-    const auto found = files.find(path);
-    if (!fs::exists(path) || found == files.end()) return std::nullopt;
+    std::ifstream input(path);
+    const std::string marker {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    const auto found = files.find(marker);
+    if (found == files.end()) return std::nullopt;
     return found->second;
   }
   std::optional<Snapshot> load_display_settings_snapshot(const fs::path &path) const {
+    if (on_snapshot_load) on_snapshot_load(path);
     const auto loaded = load_display_settings_snapshot_with_metadata(path);
     if (!loaded) return std::nullopt;
     return loaded->snapshot;
@@ -264,10 +276,17 @@ struct DisplayController {
   std::string signature(const Snapshot &) const { return "recorded"; }
   bool current_layout_matches(const layout_rotation_map_t &expected) const { return live_rotations == expected; }
   bool apply_snapshot(const Snapshot &s, const layout_rotation_map_t *rotations = nullptr) {
-    applied.push_back(s); live = s;
+    applied.push_back(s);
+    if (!apply_succeeds) return false;
+    live = s;
     if (rotations) live_rotations = *rotations;
     if (on_apply) on_apply();
     return true;
+  }
+  bool save_display_settings_snapshot_to_file(const fs::path &path) {
+    const std::string marker = "pre-apply";
+    files[marker] = {live, 2, true, live_rotations};
+    return static_cast<bool>(std::ofstream(path) << marker);
   }
 ''' + controller_methods + r'''
 };
@@ -286,7 +305,7 @@ struct ServiceState {
   display_helper::recovery_status::policy recovery_status;
   display_helper::legacy_restore_event_policy::deferred_physical_return_t deferred_physical_return;
   std::optional<RestoreExit> pending_restore_exit;
-  std::optional<uint64_t> restore_disconnect_epoch;
+  std::optional<uint64_t> restore_exit_origin_epoch;
   std::atomic<uint64_t> restore_origin_epoch {1};
   std::atomic<bool> restore_stage_running {false};
   std::atomic<long long> deferred_physical_return_ready_ms {0};
@@ -304,6 +323,14 @@ struct ServiceState {
 ''' + service_methods + r'''
 #ifdef TEST_RESTORE_OPTION_CHANGES
 ''' + restore_methods + r'''
+  void supersede_recovery_status() { recovery_status.supersede(); }
+  void stop_restore_polling() {
+    std::lock_guard lock(restore_event_mutex);
+    ++restore_cancel_generation;
+    restore_requested = false;
+    restore_attempted_unconfirmed = false;
+  }
+  void disarm_restore_requests(const char *) { stop_restore_polling(); }
   bool run_attempt(bool retry) {
     auto *self = this;
     const uint64_t guard_generation = restore_cancel_generation;
@@ -320,6 +347,15 @@ struct ServiceState {
   }
 #endif
 };
+#ifdef TEST_RESTORE_OPTION_CHANGES
+void capture_apply_baseline(ServiceState &state) {
+  state.stop_restore_polling();
+''' + capture_at_apply + r'''
+}
+void disarm_restore(ServiceState &state, std::span<const uint8_t> payload) {
+''' + disarm + r'''
+}
+#endif
 void configure_boot(ServiceState &state) {
 ''' + boot_assignment + r'''
 }
@@ -342,7 +378,7 @@ struct Fixture {
     }
   }
   void save(const fs::path &path, const Snapshot &s, const std::string &marker) {
-    state.controller.files[path] = {s, 2, true, {{"B", 90}}};
+    state.controller.files[marker] = {s, 2, true, {{"B", 90}}};
     std::ofstream(path) << marker;
   }
   bool run() { ''' + try_restore + r''' }
@@ -528,6 +564,72 @@ void restore_option_change(const fs::path &root, const std::string &name) {
     assert(f.state.last_session_restore_success_ms != 0);
   }
 }
+
+void interim_session_fallback(const fs::path &root, const std::string &name) {
+  Fixture f(root, name);
+  FixtureClock::value += 100s;
+  auto current = snapshot({"B"});
+  auto previous = current;
+  previous.m_modes["B"] = 50;
+  const auto golden = snapshot({"MISSING"});
+  f.save(f.state.session_current_path, current, "current-marker");
+  f.save(f.state.session_previous_path, previous, "previous-marker");
+  f.save(f.state.golden_path, golden, "golden-marker");
+  f.state.always_restore_from_golden = true;
+  f.state.recovery_status.begin(7, 7, 1);
+  const bool cancel = name == "fallback_cancel";
+  const bool supersede = name == "fallback_superseded";
+  const bool unconfirmed = name == "fallback_unconfirmed";
+  const bool retry = name.ends_with("_retry");
+  bool interrupted = false;
+  if (cancel || supersede) {
+    f.state.controller.on_snapshot_load = [&](const fs::path &path) {
+      if (!interrupted && path == f.state.golden_path && !f.state.controller.applied.empty()) {
+        interrupted = true;
+        if (cancel) {
+          f.state.stop_restore_polling();
+        } else {
+          std::lock_guard lock(f.state.restore_event_mutex);
+          f.state.prefer_golden_if_current_missing = false;
+        }
+      }
+    };
+  }
+  if (unconfirmed) f.state.controller.apply_succeeds = false;
+
+  assert(!f.state.run_attempt(retry));
+  assert(!f.state.pending_restore_exit);
+  assert(f.state.last_session_restore_success_ms == 0);
+  if (cancel || supersede || unconfirmed) {
+    assert(unconfirmed || interrupted);
+    assert(contents(f.state.session_current_path) == "current-marker");
+    assert(contents(f.state.session_previous_path) == "previous-marker");
+    return;
+  }
+
+  assert(f.state.restore_requested && f.state.controller.live == current);
+  if (name == "fallback_golden_returns") {
+    f.state.controller.devices.push_back({"MISSING", "DISPLAY_MISSING", "Physical", {}, 1});
+    assert(f.state.run_attempt(true));
+    assert(f.state.controller.live == golden);
+    assert(!fs::exists(f.state.session_current_path) && !fs::exists(f.state.session_previous_path));
+    return;
+  }
+  auto desktop = current;
+  desktop.m_modes["B"] = 75;
+  f.state.controller.live = desktop;
+  if (name.starts_with("fallback_disarm")) {
+    const uint8_t force = 1;
+    disarm_restore(f.state, std::span(&force, 1));
+    assert(!f.state.restore_requested);
+  }
+  capture_apply_baseline(f.state);
+  f.state.controller.live.m_modes["B"] = 144;
+  f.state.restore_requested = true;
+  assert(!f.state.run_attempt(true));
+  assert(f.state.controller.live == desktop);
+  assert(contents(f.state.session_previous_path) == "pre-apply");
+}
 #endif
 
 int main(int argc, char **argv) {
@@ -542,6 +644,7 @@ int main(int argc, char **argv) {
   else if (name.starts_with("late_") || name.ends_with("_during_revalidation")) late_preservation_transition(root, name);
 #ifdef TEST_RESTORE_OPTION_CHANGES
   else if (name.starts_with("options_")) restore_option_change(root, name);
+  else if (name.starts_with("fallback_")) interim_session_fallback(root, name);
 #endif
   else exact_restore_control(root, name);
   std::cout << name << ": pass\n";
@@ -558,6 +661,8 @@ if has_restore_completion:
     cases += [f"options_to_{target}_{timing}_{attempt}" for target in ("session", "golden")
               for timing in ("enumeration", "apply") for attempt in ("initial", "retry")]
     cases += [f"options_equivalent_{attempt}" for attempt in ("initial", "retry")]
+    cases += [f"fallback_{command}_{attempt}" for command in ("apply", "disarm") for attempt in ("initial", "retry")]
+    cases += ["fallback_cancel", "fallback_superseded", "fallback_unconfirmed", "fallback_golden_returns"]
 if args.cases:
     selected = args.cases.split(",")
     if any(name not in cases for name in selected):

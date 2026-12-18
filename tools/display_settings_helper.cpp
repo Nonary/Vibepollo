@@ -2715,7 +2715,8 @@ namespace {
       std::optional<uint64_t> passive_epoch = std::nullopt;
     };
     std::optional<RestoreExit> pending_restore_exit;  // protected by restore_event_mutex
-    std::optional<uint64_t> restore_disconnect_epoch;  // protected by restore_event_mutex
+    // Ownership of a terminal restore survives invalidation of its status ticket.
+    std::optional<uint64_t> restore_exit_origin_epoch;  // protected by restore_event_mutex
     unsigned restore_publications_pending = 0;  // protected by restore_event_mutex
     std::mutex recovery_status_mutex;
     std::function<void(std::uint64_t, display_helper::recovery_status::status, std::uint64_t)> recovery_notification;
@@ -3091,7 +3092,7 @@ namespace {
         std::lock_guard lock(restore_event_mutex);
         restore_cancel_generation.fetch_add(1, std::memory_order_acq_rel);
         pending_restore_exit.reset();
-        restore_disconnect_epoch.reset();
+        restore_exit_origin_epoch.reset();
         deferred_physical_return.clear();
         deferred_physical_return_ready_ms.store(0, std::memory_order_release);
       }
@@ -4140,6 +4141,14 @@ namespace {
           return true;
         }
         if (controller.load_display_settings_snapshot(golden_path)) {
+          if (restored_snapshot == RestoredSnapshot::CurrentSession) {
+            std::lock_guard lock(restore_event_mutex);
+            if (!cancelled() && golden_first == always_restore_from_golden.load(std::memory_order_acquire) &&
+                prefer_golden_if_missing == prefer_golden_if_current_missing.load(std::memory_order_acquire)) {
+              // Free the current slot for the next APPLY while keeping golden recovery pending.
+              (void) promote_current_snapshot_to_previous("session fallback");
+            }
+          }
           const auto fallback_count = note_pending_golden_session_fallback();
           BOOST_LOG(info) << "Restore: session fallback applied while golden snapshot remains pending; continuing polling (attempt "
                           << fallback_count << ").";
@@ -4486,7 +4495,7 @@ namespace {
         attempt = accepted;
       }
       const auto origin = restore_origin_epoch.load(std::memory_order_acquire);
-      const auto exit_epoch = restore_disconnect_epoch == origin ? origin : accepted.epoch;
+      const auto exit_epoch = restore_exit_origin_epoch == origin ? origin : accepted.epoch;
       // Keep the saved baselines and cooldown available to a superseding
       // request until the successful attempt owns completion under this lock.
       commit_restored_snapshot(snapshot);
@@ -4541,7 +4550,7 @@ namespace {
       exit_after_revert.store(true, std::memory_order_release);
       restore_requested.store(true, std::memory_order_release);
       restore_origin_epoch.store(epoch, std::memory_order_release);
-      restore_disconnect_epoch = epoch;
+      restore_exit_origin_epoch = epoch;
       return true;
     }
 
@@ -4582,7 +4591,7 @@ namespace {
         last_restore_event_ms.store(0, std::memory_order_release);
         clear_restore_origin();
         pending_restore_exit.reset();
-        restore_disconnect_epoch.reset();
+        restore_exit_origin_epoch.reset();
         restore_requested.store(false, std::memory_order_release);
         restore_poll_active.store(false, std::memory_order_release);
       }
@@ -4595,7 +4604,7 @@ namespace {
       {
         std::lock_guard lock(restore_event_mutex);
         clear_restore_origin();
-        restore_disconnect_epoch.reset();
+        restore_exit_origin_epoch.reset();
         restore_requested.store(false, std::memory_order_release);
         if (pending_restore_exit) {
           pending_restore_exit->cleanup_pending = false;
@@ -6140,7 +6149,6 @@ namespace {
         return !state.completed_restore_cleanup_pending_locked();
       });
       state.pending_restore_exit.reset();
-      state.restore_disconnect_epoch.reset();
       state.direct_revert_bypass_grace.store(true, std::memory_order_release);
       state.exit_after_revert.store(true, std::memory_order_release);
       if (revert_options.always_restore_from_golden.has_value()) {
@@ -6154,6 +6162,7 @@ namespace {
         state.restore_cancel_generation.load(std::memory_order_acquire),
         epoch);
       state.restore_origin_epoch.store(epoch, std::memory_order_release);
+      state.restore_exit_origin_epoch = epoch;
       state.restore_requested.store(true, std::memory_order_release);
     }
 
