@@ -487,9 +487,10 @@ struct ServiceState {
     return try_restore_once_if_valid(st, generation, always_restore_from_golden, prefer_golden_if_current_missing);
   }
   enum class RestoredSnapshot { Golden, Session, CurrentSession };
+  struct GoldenRetry {};
   void commit_restored_snapshot(RestoredSnapshot) {}
   bool try_restore_once_if_valid(std::stop_token st, uint64_t generation, bool golden_first, bool prefer_golden,
-                                 RestoredSnapshot &) {
+                                 RestoredSnapshot &, GoldenRetry = {}) {
     return try_restore_once_if_valid(st, generation, golden_first, prefer_golden);
   }
   bool try_restore_once_if_valid(std::stop_token, uint64_t, bool golden_first, bool prefer_golden) {

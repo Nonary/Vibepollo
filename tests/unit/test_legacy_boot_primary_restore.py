@@ -67,6 +67,12 @@ controller_methods = "\n".join(extract(signature) for signature in (
     "static bool equals_ci(", "static bool is_virtual_display_device(",
     "static bool is_active_display_device(",
 ))
+# Keep the loader's real availability and exclusion filtering after the fake file read.
+loader = function(legacy, "std::optional<LoadedSnapshot> load_display_settings_snapshot_with_metadata(")
+loader_signature = loader[:loader.index("{") + 1]
+loader_filter = loader[loader.index("      if (raw_topology)"):]
+if "static bool is_required_physical_id(" in legacy:
+    controller_methods += extract("static bool is_required_physical_id(")
 if "live_desktop_to_preserve(" in legacy:
     controller_methods += extract(
         "std::optional<display_device::DisplaySettingsSnapshot> live_desktop_to_preserve(")
@@ -85,6 +91,9 @@ deferred_bookkeeping = "enum class RestoredSnapshot" in legacy
 snapshot_declaration = ""
 if deferred_bookkeeping:
     snapshot_declaration = re.search(r"enum class RestoredSnapshot[^;]+;", legacy).group()
+    retry_type = re.search(r"struct GoldenRetry \{.*?\n    \};", legacy, re.S)
+    if retry_type:
+        snapshot_declaration += "\n" + retry_type.group() + "\nGoldenRetry golden_retry;"
     service_methods = snapshot_declaration + "\n" + service_methods + "\n" + extract("void commit_restored_snapshot(")
 
 restore_types = restore_methods = initial_attempt = retry_attempt = completion = ""
@@ -126,9 +135,12 @@ if "bool golden_first, bool prefer_golden_if_missing" in service_methods:
     restore_arguments += ", state.always_restore_from_golden, state.prefer_golden_if_current_missing"
 try_restore = f"return state.try_restore_once_if_valid({restore_arguments});"
 if deferred_bookkeeping:
+    restore_arguments += ", restored_snapshot"
+    if retry_type:
+        restore_arguments += ", state.golden_retry"
     try_restore = f"""
     ServiceState::RestoredSnapshot restored_snapshot {{}};
-    if (!state.try_restore_once_if_valid({restore_arguments}, restored_snapshot)) return false;
+    if (!state.try_restore_once_if_valid({restore_arguments})) return false;
     state.commit_restored_snapshot(restored_snapshot);
     return true;
     """
@@ -259,15 +271,16 @@ struct DisplayController {
     }
     return missing;
   }
-  std::optional<LoadedSnapshot> load_display_settings_snapshot_with_metadata(const fs::path &path) const {
+  auto enumerate_devices(display_device::DeviceEnumerationDetail) const { return devices; }
+  ''' + loader_signature + r'''
+    if (on_snapshot_load) on_snapshot_load(path);
     std::ifstream input(path);
     const std::string marker {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
     const auto found = files.find(marker);
     if (found == files.end()) return std::nullopt;
-    return found->second;
-  }
+    auto [snap, snapshot_version, has_layout_data, layout_rotations] = found->second;
+''' + loader_filter + r'''
   std::optional<Snapshot> load_display_settings_snapshot(const fs::path &path) const {
-    if (on_snapshot_load) on_snapshot_load(path);
     const auto loaded = load_display_settings_snapshot_with_metadata(path);
     if (!loaded) return std::nullopt;
     return loaded->snapshot;
@@ -632,6 +645,60 @@ void interim_session_fallback(const fs::path &root, const std::string &name) {
   assert(contents(f.state.session_previous_path) == "pre-apply");
 }
 
+void golden_after_rejection(const fs::path &root, const std::string &name) {
+  Fixture f(root, name);
+  auto &state = f.state;
+  auto &display = state.controller;
+  const auto session = snapshot({"B"});
+  auto golden = snapshot({"A", "C"});
+  f.save(state.session_current_path, session, "session");
+  f.save(state.golden_path, golden, "golden");
+  state.always_restore_from_golden = true;
+  state.recovery_status.begin(7, 7, 1);
+  display.on_apply = [&] {
+    if (display.live == golden) display.live.m_modes["A"] = 50;
+  };
+  assert(!state.run_attempt(false));
+  assert((display.applied == std::vector<Snapshot> {golden, golden, session}));
+  assert(display.live == session && contents(state.session_previous_path) == "session");
+  display.applied.clear();
+  display.on_apply = {};
+
+  if (name == "rejected_converged") {
+    display.live = golden;
+    assert(state.run_attempt(true));
+    assert(display.applied.empty() && !fs::exists(state.session_previous_path));
+    return;
+  }
+  if (name == "rejected_changed_mode" || name == "rejected_changed_origin") {
+    if (name == "rejected_changed_mode") golden.m_modes["A"] = 75;
+    else golden.m_origins["C"] = {1920, 0};
+    display.files.at("golden").snapshot = golden;
+  } else if (name == "rejected_changed_rotation") {
+    display.files.at("golden").layout_rotations = {{"A", 90}};
+  } else {
+    std::erase_if(display.devices, [](const auto &d) { return d.m_device_id == "C"; });
+    if (name == "rejected_excluded") {
+      display.exclusions = {" c "};
+      golden = snapshot({"A"});
+    } else {
+      if (name == "rejected_all_missing") {
+        std::erase_if(display.devices, [](const auto &d) { return d.m_device_id == "A"; });
+      }
+      assert(!state.run_attempt(true));
+      assert(state.restore_requested && !state.pending_restore_exit);
+      assert(display.applied.empty() && display.live == session);
+      assert(contents(state.session_previous_path) == "session");
+      if (name == "rejected_all_missing") return;
+      display.devices.push_back({"C", "", "Physical", {}, {}});
+    }
+  }
+  assert(state.run_attempt(true));
+  assert(display.applied == std::vector<Snapshot> {golden});
+  assert(display.live == golden && !fs::exists(state.session_previous_path));
+  if (name == "rejected_changed_rotation") assert(display.live_rotations.at("A") == 90);
+}
+
 void retry_after_fallback(const fs::path &root, const std::string &name) {
   Fixture f(root, name);
   FixtureClock::value += 100s;
@@ -661,13 +728,23 @@ void retry_after_fallback(const fs::path &root, const std::string &name) {
     display.on_apply = [&] {
       if (display.live == golden) display.live.m_modes["G"] = 50;
     };
+    assert(!state.run_attempt(true));
+    assert((display.applied == std::vector<Snapshot> {golden, golden, session}));
+    display.applied.clear();
+    const auto fallback_time = FixtureClock::now();
     for (int poll = 0; poll < 2; ++poll) {
+      FixtureClock::value += 5s;
       assert(!state.run_attempt(true));
-      assert((display.applied == std::vector<Snapshot> {golden, golden, session}));
-      assert(!state.pending_restore_exit && display.live == session);
+      assert(display.applied.empty() && display.live == session);
+      assert(state.restore_requested && !state.pending_restore_exit);
       assert(contents(state.session_previous_path) == "session");
-      display.applied.clear();
     }
+    // Confirming B again must not slide the deadline forward.
+    FixtureClock::value = fallback_time + 60s;
+    display.on_apply = {};
+    assert(state.run_attempt(true));
+    assert(display.applied == std::vector<Snapshot> {golden});
+    assert(display.live == golden && !fs::exists(state.session_previous_path));
     return;
   }
 
@@ -710,6 +787,7 @@ int main(int argc, char **argv) {
 #ifdef TEST_RESTORE_OPTION_CHANGES
   else if (name.starts_with("options_")) restore_option_change(root, name);
   else if (name.starts_with("fallback_")) interim_session_fallback(root, name);
+  else if (name.starts_with("rejected_")) golden_after_rejection(root, name);
   else if (name.starts_with("retry_")) retry_after_fallback(root, name);
 #endif
   else exact_restore_control(root, name);
@@ -729,6 +807,8 @@ if has_restore_completion:
     cases += [f"options_equivalent_{attempt}" for attempt in ("initial", "retry")]
     cases += [f"fallback_{command}_{attempt}" for command in ("apply", "disarm") for attempt in ("initial", "retry")]
     cases += ["fallback_cancel", "fallback_superseded", "fallback_unconfirmed", "fallback_golden_returns"]
+    cases += ["rejected_partial", "rejected_all_missing", "rejected_excluded",
+              "rejected_changed_mode", "rejected_changed_rotation", "rejected_changed_origin", "rejected_converged"]
     cases += ["retry_session_current", "retry_session_reconnected", "retry_session_previous",
               "retry_session_expired", "retry_clamped", "retry_return_during_poll"]
 if args.cases:

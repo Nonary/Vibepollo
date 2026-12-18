@@ -53,6 +53,14 @@ event_callback = "{ ++event_callback_count; " + event_callback[1:]
 notify = function(legacy, "void notify_recovery_status_locked()")
 monitor_guid = re.search(r"static const GUID kMonitorInterfaceGuid = .*?;", legacy).group()
 event_pump = block_after(legacy, "class DisplayEventPump") + ";"
+refresh = function(legacy, "inline void refresh_shell_after_display_change()")
+worker = block_after(legacy, "class ShellRefreshWorker") + ";"
+event_fields = legacy[legacy.index("    std::mutex restore_event_mutex;"):legacy.index("    std::atomic<bool> retry_apply_on_topology")]
+event_fields += legacy[legacy.index("    static constexpr auto kRestoreWindowPrimary"):legacy.index("    static constexpr auto kReconnectExitGrace")]
+event_fields += legacy[legacy.index("    std::atomic<size_t> restore_backoff_index"):legacy.index("    // IPC command queue")]
+event_methods = function(legacy, "void register_restore_failure()") + function(legacy, "void reset_restore_backoff()")
+event_methods += function(legacy, "void signal_restore_event(").replace(
+    "std::chrono::steady_clock::now()", "std::chrono::steady_clock::time_point(std::chrono::milliseconds(now_ms))")
 terminal_blocks = [block_after(legacy, "if (!restore_attempt_completed)", index) for index in range(legacy.count("if (!restore_attempt_completed)"))]
 assert len(terminal_blocks) == 2
 lifecycle_start = legacy.index("    // Ensure the worker thread is stopped and the server handle is")
@@ -76,6 +84,7 @@ publish_restored = function(legacy, "void publish_restored_status(uint64_t ticke
 
 
 program = r'''
+#include <array>
 #include <atomic>
 #include <algorithm>
 #include <cassert>
@@ -86,12 +95,14 @@ program = r'''
 #include <deque>
 #include <functional>
 #include <iterator>
+#include <latch>
 #include <mutex>
 #include <optional>
 #include <stop_token>
 #include <string>
 #include <thread>
 #include <vector>
+#include "src/platform/windows/legacy_restore_event_policy.h"
 #include "src/platform/windows/recovery_status.h"
 
 using DWORD = std::uint32_t;
@@ -129,6 +140,10 @@ namespace win_stub {
   inline std::mutex mutex;
   inline std::deque<MSG> messages;
   inline WNDPROC wnd_proc = nullptr;
+  inline std::function<void()> on_message_wait;
+  inline std::latch settings_started {1}, window_ready {1};
+  inline int settings = 0, external_displays = 0;
+  inline HWND external = reinterpret_cast<HWND>(0x2);
   inline void *user_data = nullptr;
   inline HWND hwnd = reinterpret_cast<HWND>(0x1);
   inline HWND parent = reinterpret_cast<HWND>(0x1);
@@ -151,6 +166,7 @@ inline LONG_PTR SetWindowLongPtrW(HWND, int, LONG_PTR value) { win_stub::user_da
 inline LONG_PTR GetWindowLongPtrW(HWND, int) { return reinterpret_cast<LONG_PTR>(win_stub::user_data); }
 inline LRESULT DefWindowProcW(HWND, UINT, WPARAM, LPARAM) { return 0; }
 inline BOOL GetMessageW(MSG *message, HWND, UINT, UINT) {
+  if (win_stub::on_message_wait) win_stub::on_message_wait();
   std::lock_guard lock(win_stub::mutex);
   if (win_stub::messages.empty()) return 0;
   *message = win_stub::messages.front(); win_stub::messages.pop_front(); return 1;
@@ -169,8 +185,45 @@ inline BOOL DestroyWindow(HWND) { return 1; }
 inline BOOL UnregisterClassW(const wchar_t *, HINSTANCE) { return 1; }
 ''' + monitor_guid + r'''
 
+using DWORD_PTR = std::uintptr_t;
+using HDC = void *;
+const HWND HWND_BROADCAST = reinterpret_cast<HWND>(0xffff);
+constexpr UINT WM_SETTINGCHANGE = 26, SMTO_ABORTIFHUNG = 2, SMTO_NORMAL = 0;
+constexpr int SHCNE_ASSOCCHANGED = 1, SHCNF_IDLIST = 2, SHCNF_FLUSHNOWAIT = 4, SPI_SETICONS = 5,
+              SPIF_SENDCHANGE = 6, PLANES = 7, BITSPIXEL = 8, SM_CXSCREEN = 9, SM_CYSCREEN = 10;
+inline void SHChangeNotify(int, int, void *, void *) {}
+inline void SystemParametersInfoW(int, int, void *, int) {}
+inline HDC GetDC(HWND) { return nullptr; }
+inline int GetDeviceCaps(HDC, int) { return 0; }
+inline void ReleaseDC(HWND, HDC) {}
+inline int GetSystemMetrics(int metric) { return metric == SM_CXSCREEN ? 1920 : 1080; }
+inline LPARAM MAKELPARAM(int x, int y) { return x | (y << 16); }
+inline DWORD GetCurrentProcessId() { return 10; }
+inline DWORD GetWindowThreadProcessId(HWND window, DWORD *process) {
+  *process = window == win_stub::hwnd ? GetCurrentProcessId() : 20;
+  return 1;
+}
+inline BOOL EnumWindows(BOOL (CALLBACK *callback)(HWND, LPARAM), LPARAM data) {
+  return callback(win_stub::hwnd, data) && callback(win_stub::external, data);
+}
+inline void SendMessageTimeoutW(HWND window, UINT msg, WPARAM depth, LPARAM data, UINT, UINT, DWORD_PTR *) {
+  using namespace win_stub;
+  if (msg == WM_SETTINGCHANGE) {
+    assert(window == HWND_BROADCAST);
+    if (++settings == 1) {
+      settings_started.count_down();
+      window_ready.wait();
+    }
+  } else if (msg == WM_DISPLAYCHANGE) {
+    assert(depth == 32 && data == MAKELPARAM(1920, 1080));
+    if (window == HWND_BROADCAST || window == hwnd) wnd_proc(hwnd, msg, depth, data);
+    if (window == HWND_BROADCAST || window == external) ++external_displays;
+  }
+}
+struct SuccessLog { template<class T> SuccessLog &operator<<(const T &) { return *this; } };
+#define BOOST_LOG(level) SuccessLog {}
 namespace legacy {
-''' + event_pump + r'''
+''' + "\n".join((refresh, worker, event_pump)) + r'''
   enum class RestoreWindow { Event, Primary };
   class ObserverState {
   public:
@@ -181,13 +234,13 @@ namespace legacy {
     std::mutex recovery_status_mutex;
     display_helper::recovery_status::policy recovery_status;
     std::function<void(std::uint64_t, display_helper::recovery_status::status, std::uint64_t)> recovery_notification;
-    unsigned polling_starts = 0, signaled_events = 0;
+    unsigned polling_starts = 0;
     std::atomic<unsigned> event_callback_count {0};
     std::int64_t steady_now_ms() const { return now_ms; }
     std::uint64_t current_connection_epoch() const { return 3; }
     void ensure_restore_polling(RestoreWindow, const char *, bool) { ++polling_starts; }
-    void signal_restore_event(const char *, RestoreWindow) { ++signaled_events; }
-''' + notify + r'''
+    std::atomic<std::uint64_t> restore_cancel_generation {9};
+''' + event_fields + event_methods + notify + r'''
     void start_observer() {
       event_pump.start([this](const char *event_reason) ''' + event_callback + r''');
     }
@@ -246,8 +299,6 @@ static POWERBROADCAST_SETTING power_setting(DWORD data, DWORD length = sizeof(DW
 
 // Execute each production terminal success sequence with pipe retirement
 // modeled by running_flag. Both paths must publish while the pipe stays live.
-struct SuccessLog { template<class T> SuccessLog &operator<<(const T &) { return *this; } };
-#define BOOST_LOG(level) SuccessLog {}
 struct SuccessfulRestoreState {
   std::atomic<bool> running {true};
   std::atomic<bool> *running_flag {&running};
@@ -354,6 +405,38 @@ int main() {
     TeardownPipe pipe {&state};
     teardown(state, pipe);
     assert(pipe.stopped);
+  }
+  {
+    win_stub::reset();
+    legacy::ObserverState observer;
+    std::latch drained {1};
+    win_stub::on_message_wait = [&] {
+      // A physical change during APPLY's blocked refresh still wakes REVERT.
+      win_stub::wnd_proc(win_stub::hwnd, WM_DISPLAYCHANGE, 32, MAKELPARAM(1920, 1080));
+      assert(observer.restore_backoff_index == 0 && observer.restore_event_flag);
+      observer.restore_event_flag = false;
+      observer.now_ms += 1000;
+      observer.register_restore_failure();
+      win_stub::window_ready.count_down();
+      drained.wait();
+    };
+    {
+      legacy::ShellRefreshWorker worker;
+      worker.request();
+      win_stub::settings_started.wait();
+      observer.restore_requested = true;
+      observer.restore_poll_active = true;
+      observer.register_restore_failure();
+      observer.start_observer();
+    }
+    // The older cosmetic message reaches the other window, leaving the new
+    // failure's backoff and event queue alone.
+    assert(win_stub::settings == 2 && win_stub::external_displays == 1);
+    assert(observer.restore_backoff_index == 1 && !observer.restore_event_flag);
+    assert(observer.restore_next_allowed_ms == observer.now_ms + 1000);
+    drained.count_down();
+    observer.event_pump.stop();
+    win_stub::on_message_wait = {};
   }
   {
     legacy::ObserverState observer;

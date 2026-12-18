@@ -171,7 +171,21 @@ namespace {
       ReleaseDC(nullptr, hdc);
     }
     const LPARAM res = MAKELPARAM(GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-    broadcast(WM_DISPLAYCHANGE, static_cast<WPARAM>(bpp), res);
+    // A later REVERT may have opened our hidden top-level observer while
+    // the settings broadcasts were in flight. Only nudge other processes.
+    struct DisplayChange {
+      WPARAM depth;
+      LPARAM resolution;
+    } change {static_cast<WPARAM>(bpp), res};
+    EnumWindows([](HWND hwnd, LPARAM data) -> BOOL {
+      DWORD pid = 0;
+      if (GetWindowThreadProcessId(hwnd, &pid) && pid != GetCurrentProcessId()) {
+        const auto &metrics = *reinterpret_cast<const DisplayChange *>(data);
+        DWORD_PTR result = 0;
+        SendMessageTimeoutW(hwnd, WM_DISPLAYCHANGE, metrics.depth, metrics.resolution, SMTO_ABORTIFHUNG | SMTO_NORMAL, 100, &result);
+      }
+      return TRUE;
+    }, reinterpret_cast<LPARAM>(&change));
   }
 
   // Serialize cosmetic notifications so a late APPLY broadcast cannot
@@ -1288,11 +1302,21 @@ namespace {
       return write_snapshot_text_atomically(out, path);
     }
 
+    static bool is_required_physical_id(
+      const std::string &normalized, const std::set<std::string> &exclusions, const std::set<std::string> &known_virtual
+    ) {
+      return !normalized.empty() && !exclusions.contains(normalized) && !known_virtual.contains(normalized) &&
+             normalized.find("sunshinevirtualdisplay") == std::string::npos &&
+             normalized.find("sunshine virtual display") == std::string::npos;
+    }
+
     // Load snapshot from file with compatibility metadata.
     std::optional<LoadedSnapshot> load_display_settings_snapshot_with_metadata(
       const std::filesystem::path &path,
-      display_device::ActiveTopology *raw_topology = nullptr
+      display_device::ActiveTopology *raw_topology = nullptr,
+      bool *missing_physical = nullptr
     ) const {
+      if (missing_physical) *missing_physical = false;
       std::error_code ec;
       if (!std::filesystem::exists(path, ec)) {
         return std::nullopt;
@@ -1356,6 +1380,7 @@ namespace {
       };
       std::set<std::string> valid_devices_norm;
       std::set<std::string> virtual_devices_norm;
+      std::set<std::string> known_virtual;
       std::vector<std::string> filtered_out_excluded;
       std::vector<std::string> enumerated_devices;
       const auto exclusions = snapshot_exclusions_copy();
@@ -1372,6 +1397,7 @@ namespace {
         enumerated_devices.push_back(id);
         auto norm = normalize_device_id(id);
         if (is_virtual_display_device(d)) {
+          if (missing_physical) known_virtual.insert(norm);
           if (is_active_display_device(d)) {
             virtual_devices_norm.insert(std::move(norm));
           }
@@ -1382,6 +1408,19 @@ namespace {
           continue;
         }
         valid_devices_norm.insert(std::move(norm));
+      }
+
+      // Check the saved topology against this same enumeration before filtering
+      // can turn a partial golden layout into an apparent exact match.
+      if (missing_physical) {
+        for (const auto &group : snap.m_topology) {
+          for (const auto &id : group) {
+            const auto norm = normalize_device_id(id);
+            if (!valid_devices_norm.contains(norm) && is_required_physical_id(norm, exclusions_norm, known_virtual)) {
+              *missing_physical = true;
+            }
+          }
+        }
       }
 
       if (!virtual_devices_norm.empty()) {
@@ -1547,10 +1586,7 @@ namespace {
         for (const auto &group : raw_topology) {
           for (const auto &id : group) {
             const auto normalized = normalize_device_id(id);
-            if (normalized.empty() || exclusions.contains(normalized) || known_virtual.contains(normalized)) continue;
-            if (normalized.find("sunshinevirtualdisplay") != std::string::npos ||
-                normalized.find("sunshine virtual display") != std::string::npos) continue;
-            required.insert(normalized);
+            if (is_required_physical_id(normalized, exclusions, known_virtual)) required.insert(normalized);
           }
         }
       }
@@ -3678,6 +3714,12 @@ namespace {
       return result;
     }
 
+    // Keep the rejection and its deadline local to one restore poller.
+    struct GoldenRetry {
+      std::optional<DisplayController::LoadedSnapshot> rejected;
+      long long retry_at_ms = 0;
+    };
+
     // Golden cooldown and device presence pre-checks
     bool should_skip_golden(const display_device::DisplaySettingsSnapshot &golden, bool golden_first) {
       // Repeated session fallbacks must not delay an authoritative golden restore.
@@ -3731,21 +3773,20 @@ namespace {
     // Performs up to two attempts (initial + one retry) with short pauses to allow
     // Windows to settle. Returns true only if the post-apply signature exactly
     // matches the golden snapshot signature.
-    bool apply_golden_and_confirm(std::stop_token st, uint64_t guard_generation, bool golden_first, bool &write_attempted) {
-      auto golden_loaded = controller.load_display_settings_snapshot_with_metadata(golden_path);
-      if (!golden_loaded) {
-        BOOST_LOG(warning) << "Golden restore snapshot not found; cannot perform revert.";
-        return false;
-      }
-      const auto &golden = golden_loaded->snapshot;
-      const auto &golden_layouts = golden_loaded->layout_rotations;
-      const bool require_layout_match = golden_loaded->has_layout_data;
-      if (!require_layout_match && golden_loaded->snapshot_version < DisplayController::snapshot_layout_version_latest) {
+    bool apply_golden_and_confirm(
+      std::stop_token st, uint64_t guard_generation, bool golden_first, const DisplayController::LoadedSnapshot &loaded,
+      GoldenRetry &retry, std::optional<DisplayController::LoadedSnapshot> &written
+    ) {
+      const auto &golden = loaded.snapshot;
+      const auto &golden_layouts = loaded.layout_rotations;
+      const bool require_layout_match = loaded.has_layout_data;
+      if (!require_layout_match && loaded.snapshot_version < DisplayController::snapshot_layout_version_latest) {
         BOOST_LOG(info) << "Golden restore snapshot uses legacy schema (version "
-                        << golden_loaded->snapshot_version << "): no display layout metadata.";
+                        << loaded.snapshot_version << "): no display layout metadata.";
       }
 
       if (should_skip_golden(golden, golden_first)) {
+        retry = {};
         return false;
       }
 
@@ -3785,7 +3826,15 @@ namespace {
       if (should_cancel()) {
         return false;
       }
-      write_attempted = true;
+      // Allow confirmation without writing. Unlike live verification, a change
+      // from unspecified to explicit origins also makes this a new saved target.
+      if (retry.rejected && steady_now_ms() < retry.retry_at_ms &&
+          equal_snapshots_strict(retry.rejected->snapshot, golden) &&
+          retry.rejected->snapshot.m_origins == golden.m_origins &&
+          retry.rejected->layout_rotations == golden_layouts) {
+        return false;
+      }
+      written = loaded;
       (void) controller.apply_snapshot(golden, require_layout_match ? &golden_layouts : nullptr);
       display_device::DisplaySettingsSnapshot cur;
       const bool got_stable = read_stable_snapshot(cur, 2000ms, 150ms, st);
@@ -4007,7 +4056,7 @@ namespace {
     // Otherwise, prefers session baseline chain, then golden.
     bool try_restore_once_if_valid(
       std::stop_token st, uint64_t guard_generation, bool golden_first, bool prefer_golden_if_missing,
-      RestoredSnapshot &restored_snapshot
+      RestoredSnapshot &restored_snapshot, GoldenRetry &golden_retry
     ) {
       const auto cancelled = [&]() {
         if (restore_cancel_generation.load(std::memory_order_acquire) != guard_generation) {
@@ -4026,21 +4075,30 @@ namespace {
       restore_attempted_unconfirmed.store(true, std::memory_order_release);
 
       if (!golden_first) {
+        golden_retry = {};
         reset_pending_golden_session_fallbacks();
       }
 
       // A missing monitor can return before we try previous. Allow a second
       // probe only if we haven't already attempted a golden write this pass.
-      bool golden_write_attempted = false;
+      std::optional<DisplayController::LoadedSnapshot> written_golden;
       auto try_golden = [&]() -> bool {
         if (cancelled()) {
           return false;
         }
-        if (auto golden = controller.load_display_settings_snapshot(golden_path)) {
-          if (cancelled()) {
-            return false;
-          }
-          if (auto missing = controller.missing_devices_for_topology(golden->m_topology); !missing.empty()) {
+        bool missing_physical = false;
+        const auto golden = controller.load_display_settings_snapshot_with_metadata(golden_path, nullptr, &missing_physical);
+        if (cancelled()) {
+          return false;
+        }
+        if (golden_first && missing_physical) {
+          golden_retry = {};
+          note_golden_restore_issue("missing_devices");
+          return false;
+        }
+        if (golden) {
+          if (auto missing = controller.missing_devices_for_topology(golden->snapshot.m_topology); !missing.empty()) {
+            golden_retry = {};
             std::string joined;
             for (size_t i = 0; i < missing.size(); ++i) {
               if (i > 0) {
@@ -4052,8 +4110,8 @@ namespace {
             note_golden_restore_issue("missing_devices");
             return false;
           }
-          if (controller.validate_topology_with_os(golden->m_topology)) {
-            if (apply_golden_and_confirm(st, guard_generation, golden_first, golden_write_attempted)) {
+          if (controller.validate_topology_with_os(golden->snapshot.m_topology)) {
+            if (apply_golden_and_confirm(st, guard_generation, golden_first, *golden, golden_retry, written_golden)) {
               restored_snapshot = RestoredSnapshot::Golden;
               return true;
             }
@@ -4087,7 +4145,7 @@ namespace {
 
         const bool current_snapshot_unavailable = !attempted_current;
         const bool prefer_golden_before_previous =
-          prefer_golden_if_missing && current_snapshot_unavailable && !golden_write_attempted;
+          prefer_golden_if_missing && current_snapshot_unavailable && !written_golden;
         if (prefer_golden_before_previous) {
           std::error_code ec_prev, ec_golden;
           const bool has_previous = std::filesystem::exists(session_previous_path, ec_prev) && !ec_prev;
@@ -4132,6 +4190,7 @@ namespace {
         // they cannot complete a request whose configured authoritative
         // baseline is still pending.
         if (!try_session_snapshots()) {
+          golden_retry = {};
           reset_pending_golden_session_fallbacks();
           return false;
         }
@@ -4140,7 +4199,8 @@ namespace {
           reset_pending_golden_session_fallbacks();
           return true;
         }
-        if (controller.load_display_settings_snapshot(golden_path)) {
+        bool missing_physical = false;
+        if (controller.load_display_settings_snapshot_with_metadata(golden_path, nullptr, &missing_physical) || missing_physical) {
           {
             std::lock_guard lock(restore_event_mutex);
             const bool same_preferences = golden_first == always_restore_from_golden.load(std::memory_order_acquire) &&
@@ -4149,6 +4209,13 @@ namespace {
               // Protect either verified session tier for a later session-first
               // REVERT and free the current slot for APPLY. Golden stays pending.
               commit_restored_snapshot(restored_snapshot, "session fallback");
+              // A returning display can make the same target viable. Otherwise
+              // only a failed write starts the cooldown, never a fallback recheck.
+              if (missing_physical) {
+                golden_retry = {};
+              } else if (written_golden) {
+                golden_retry = {std::move(written_golden), steady_now_ms() + 60'000};
+              }
             }
           }
           const auto fallback_count = note_pending_golden_session_fallback();
@@ -4698,13 +4765,14 @@ namespace {
       bool initial_attempted = false;
       bool initial_success = false;
       RestoredSnapshot restored_snapshot {};
+      GoldenRetry golden_retry;
       try {
         if (!cancelled() && self->await_restore_backoff(st) && !cancelled()) {
           initial_attempted = true;
           self->begin_restore_stage_reconciliation(guard_generation);
           attempt = self->current_restore_attempt(guard_generation, attempt.epoch);
           initial_success = self->try_restore_once_if_valid(
-            st, guard_generation, attempt.golden_first, attempt.prefer_golden_if_missing, restored_snapshot);
+            st, guard_generation, attempt.golden_first, attempt.prefer_golden_if_missing, restored_snapshot, golden_retry);
           restore_attempt_completed = true;
           (void) self->finish_restore_stage_reconciliation(guard_generation, !initial_success);
         }
@@ -4830,7 +4898,7 @@ namespace {
         bool success = false;
         try {
           success = self->try_restore_once_if_valid(
-            st, guard_generation, attempt.golden_first, attempt.prefer_golden_if_missing, restored_snapshot);
+            st, guard_generation, attempt.golden_first, attempt.prefer_golden_if_missing, restored_snapshot, golden_retry);
           restore_attempt_completed = true;
         } catch (...) {
           (void) self->finish_restore_stage_reconciliation(guard_generation, true);
