@@ -32,6 +32,9 @@ class RtspLaunchRetry(unittest.TestCase):
             "void retire_failed_monitor_start_locked(",
             "std::vector<std::array<std::uint8_t, 16>> expire_launch_sessions_locked(",
         ))
+        for signature in ("void collect_superseded_game_launches_locked(", "void retire_pending_game_launches("):
+            if "    " + signature in source:
+                methods += "\n" + extract(source, signature)
         entries = "\n".join(extract(source, signature) + ";" for signature in (
             "struct launch_session_entry_t {",
             "struct route_candidates_t {",
@@ -66,6 +69,8 @@ class RtspLaunchRetry(unittest.TestCase):
             extract(catalogue, "control_e identify(const std::int32_t id, const std::string_view uuid)", "  "),
             extract(catalogue, "std::string synthetic_uuid(", "  "),
             extract(catalogue, "dispatch_t dispatch(", "  "),
+            extract(catalogue, "bool is_secondary_game_client(", "  "),
+            extract(catalogue, "std::string_view stream_start_response_key(", "  "),
             cached, "}",
         ))
         selection = nvhttp.index("      auto requested_app = proc::proc.resolve_app(appid_str, appuuid_str);")
@@ -86,7 +91,22 @@ class RtspLaunchRetry(unittest.TestCase):
         process = (root / "src/process.cpp").read_text()
         lossless_end = process.index("    _app_prep_begin =", process.index("    std::optional<double> effective_lossless_target"))
         lossless_start = process.rindex("    }\n", 0, process.index("    std::optional<double> effective_lossless_target")) + len("    }\n")
+        web = (root / "src/confighttp.cpp").read_text()
+        web_start = web.index("          auto err = proc::proc.execute(app, launch_session);", web.index("  void launchApp("))
+        web_end = web.index("          return;", web_start)
+        retire = "void retire_pending_game_launches("
+        retire_start = source.find("\n  " + retire)
+        retire_forward = extract(source[retire_start:], retire, "  ").splitlines()[1] if retire_start >= 0 else "    (void) appid;"
+        response = nvhttp.index("remote_session::stream_start_response_key(launched_from_applist)", resume)
+        response_line = nvhttp[nvhttp.rindex("\n", 0, response) + 1:nvhttp.index("\n", response)]
+        resume_admit = nvhttp.index("    const bool session_admitted = rtsp_stream::launch_session_raise(", response)
+        resume_admit_end = nvhttp.index("#ifdef _WIN32", resume_admit)
+        resume_admit_code = nvhttp[resume_admit:resume_admit_end].replace("#endif\n", "")
         cpp.write_text(template.replace("@ENTRIES@", entries).replace("@METHODS@", methods)
+                       .replace("@WEB_EXECUTE@", web[web_start:web_end].rstrip())
+                       .replace("@RETIRE_FORWARD@", retire_forward.replace("server.", "registry."))
+                       .replace("@RESUME_RESPONSE@", response_line)
+                       .replace("@RESUME_ADMISSION@", resume_admit_code.rstrip())
                        .replace("@STARTUP_RESULT@", source[start:end]).replace("@CACHED_TARGET@", cached_target)
                        .replace("@RESUME_HANDOFF@", handoff).replace("@RESUME_ARGS@", args)
                        .replace("@CACHED_LOOKUP@", lookup)
@@ -236,3 +256,26 @@ class RtspLaunchRetry(unittest.TestCase):
 
     def test_unchanged_device_name(self):
         subprocess.run([str(self.binary), "same-name"], check=True, timeout=10)
+
+    def test_allocation_failure_retry(self):
+        for scenario in ("allocation-before", "allocation-after", "allocation-alone"):
+            with self.subTest(scenario=scenario):
+                subprocess.run([str(self.binary), scenario], check=True, timeout=10)
+
+    def test_web_relaunch_retires_previous_execution(self):
+        for scenario in ("web-relaunch", "web-same-iv"):
+            with self.subTest(scenario=scenario):
+                subprocess.run([str(self.binary), scenario], check=True, timeout=10)
+
+    def test_secondary_playback_preference_preserves_owner_retry(self):
+        for scenario in ("mixed-audio", "same-audio"):
+            with self.subTest(scenario=scenario):
+                subprocess.run([str(self.binary), scenario], check=True, timeout=10)
+
+    def test_resume_admission_sets_correct_response_indicator(self):
+        for scenario in ("xml-permission", "xml-launch-conflict", "xml-resume-conflict", "xml-launch-success"):
+            with self.subTest(scenario=scenario):
+                subprocess.run([str(self.binary), scenario], check=True, timeout=10)
+
+    def test_options_only_can_refresh_device_name(self):
+        subprocess.run([str(self.binary), "options-name"], check=True, timeout=10)

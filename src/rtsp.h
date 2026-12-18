@@ -345,6 +345,9 @@ namespace rtsp_stream {
   // A fresh game execution retires pending encrypted routes for that app.
   bool launch_session_raise(std::shared_ptr<launch_session_t> launch_session, bool new_game_execution = false);
 
+  // Caller holds the lifecycle gate after successfully replacing this app.
+  void retire_pending_game_launches(int appid);
+
   // Surface the actual plaintext admission warning in the topology UI without
   // giving that UI a second, divergent notion of RTSP routing state.
   std::string plaintext_route_warning();

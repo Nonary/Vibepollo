@@ -93,7 +93,11 @@ namespace stream::session {
   constexpr int START_PACING_REJECTED = 2;
   int start_result {};
   bool start_throws {};
-  auto alloc(const config_t &, const launch_session_t &) { return std::make_shared<session_t>(); }
+  bool alloc_throws {};
+  auto alloc(const config_t &, const launch_session_t &) {
+    if (alloc_throws) throw std::runtime_error("allocation failed before start");
+    return std::make_shared<session_t>();
+  }
   int start(session_t &, const std::string &) {
     if (start_throws) throw std::runtime_error("partial startup");
     return start_result;
@@ -379,6 +383,54 @@ void test_device_name(bool renamed) {
   after_claim->device_name = "After claim";
   expect(registry.session_raise(after_claim) && reserved->device_name == expected_name,
          "a claimed route keeps its device name");
+}
+
+void test_allocation_failure(std::string_view scenario) {
+  registry_t registry;
+  auto original = launch(9);
+  original->client_do_cmds = {"do"};
+  original->client_undo_cmds = {"undo"};
+  expect(registry.session_raise(original), "publish original launch");
+  registry.launch_time += 8s;
+  expect(registry.reserve_encrypted_launch_session(original) == original &&
+         registry.claim_launch_startup(original->id, original->unique_id), "claim original game");
+  if (scenario == "allocation-after") {
+    registry.launch_time += 1s;
+    expect(registry.session_raise(launch(10)), "accept a retry before allocation fails");
+  }
+  stream::session::alloc_throws = true;
+  expect(complete_startup(&registry, original, 0) == 500 && registry.published == 0,
+         "allocation failure leaves no registered session");
+  if (scenario == "allocation-before") {
+    registry.launch_time += 1s;
+    expect(registry.session_raise(launch(10)), "accept a retry after allocation fails");
+  }
+  registry.launch_time = std::chrono::steady_clock::time_point {111s};
+  auto routes = registry.launch_route_candidates("local").encrypted;
+  if (scenario == "allocation-alone") {
+    expect(routes.empty(), "allocation failure alone does not renew the route");
+  } else {
+    expect(routes == std::vector {original} && registry.claim_launch_startup(original->id, original->unique_id) &&
+           original->client_do_cmds.empty() && original->client_undo_cmds.empty(),
+           "the accepted retry remains claimable with filtered commands");
+  }
+}
+
+void test_options_name() {
+  registry_t registry;
+  auto original = launch(9);
+  original->device_name = "Before";
+  expect(registry.session_raise(original) && registry.reserve_encrypted_launch_session(original) == original,
+         "reserve with OPTIONS before startup is claimed");
+  *original->rtsp_iv_counter = 3;
+  registry.launch_time += 9s;
+  auto retry = launch(10);
+  retry->device_name = "After";
+  expect(registry.session_raise(retry), "admit renamed client");
+  registry.launch_time += 2s;
+  expect(registry.claim_launch_startup(original->id, original->unique_id) &&
+         original->device_name == "After" && *original->rtsp_iv_counter == 3,
+         "startup sees the updated name and the reserved cipher counter");
 }
 
 void test_retry_after_startup_failure() {
@@ -789,13 +841,19 @@ namespace launch_rollback {
       bool allow_client_commands = true;
     };
     struct {
-      int starts {}, terminations {};
+      int starts {}, terminations {}, execute_result {};
+      std::string owner {"client"};
       bool allow_client_commands = true, virtual_display = false;
       std::optional<app_t> resolve_app(const std::string &id, const std::string &) {
         return id == "142" || id == "42" ? std::optional {app_t {}} : std::nullopt;
       }
       void launch_input_only() { ++starts; }
-      int execute(const app_t &, const std::shared_ptr<launch_session_t> &, bool) { ++starts; return 0; }
+      int execute(const app_t &, const std::shared_ptr<launch_session_t> &, bool = false) { ++starts; return execute_result; }
+      int current_app_id() const { return 42; }
+      auto active_session_guard() const {
+        struct active_game_t { std::string client_uuid; };
+        return active_game_t {owner};
+      }
       void terminate(bool, bool, bool, bool, bool) { ++terminations; }
       std::string get_last_run_app_name() { return "Game"; }
     } proc;
@@ -806,13 +864,18 @@ namespace launch_rollback {
     bool launch_session_raise(std::shared_ptr<launch_session_t> launch_session, [[maybe_unused]] bool new_game_execution = false) {
 @RAISE_FORWARD@
     }
+    void retire_pending_game_launches(int appid) {
+@RETIRE_FORWARD@
+    }
   }
   struct response_t {
     int status {200};
-    void put(const char *key, int value) {
+    std::map<std::string, int> indicators;
+    void put(std::string_view key, int value) {
       if (key == "root.<xmlattr>.status_code"sv) status = value;
+      else indicators[std::string {key}] = value;
     }
-    void put(const char *, const char *) {}
+    void put(std::string_view, const char *) {}
   };
   bool paired_client_uuid_enabled(const std::string &, int) { return true; }
 
@@ -910,6 +973,96 @@ namespace launch_rollback {
            "follow-up keeps the original playback route alive");
   }
 
+  void run_resume(response_t &tree, const std::shared_ptr<launch_session_t> &launch_session,
+                  bool launched_from_applist) {
+    const bool no_active_sessions = registry.launch_route_candidates("local").encrypted.empty();
+    const cached_tile::args_t args {{"localAudioPlayMode", "0"}};
+    using cached_tile::get_arg;
+@RESUME_AUDIO@
+    launch_session->host_audio = host_audio;
+@RESUME_RESPONSE@
+@RESUME_ADMISSION@
+  }
+
+  void test_resume_xml(std::string_view scenario) {
+    auto original = launch(9);
+    expect(registry.session_raise(original) && registry.reserve_encrypted_launch_session(original) == original,
+           "reserve route before the retry");
+    auto retry = launch(10);
+    const bool success = scenario == "xml-launch-success";
+    const bool from_applist = scenario != "xml-resume-conflict";
+    if (scenario == "xml-permission") retry->perm = 1;
+    else if (!success) ++retry->iv.front();
+    response_t response;
+    run_resume(response, retry, from_applist);
+    const std::string key = from_applist ? "root.gamesession" : "root.resume";
+    expect(response.status == (success ? 200 : 409) &&
+           response.indicators == std::map<std::string, int> {{key, success}},
+           "response reports admission under the launching route's indicator");
+  }
+
+  void test_viewer_playback(bool play_on_host) {
+    auto owner = launch(9);
+    expect(registry.session_raise(owner) && registry.reserve_encrypted_launch_session(owner) == owner,
+           "reserve game owner's route with host playback off");
+    registry.launch_time += 8s;
+    auto viewer = launch(10);
+    viewer->client_uuid = "viewer";
+    ++viewer->gcm_key.front();
+    response_t joined;
+    run_launch(joined, "142", 42, viewer, play_on_host);
+    expect(joined.status == 200 && viewer->host_audio == play_on_host, "viewer receives requested playback");
+    registry.launch_time += 1s;
+    response_t retried;
+    run_resume(retried, launch(11), true);
+    registry.launch_time += 2s;
+    expect(retried.status == 200 && registry.launch_route_candidates("local").encrypted == std::vector {owner, viewer} &&
+           !owner->host_audio, "both viewers remain admitted with the owner's playback off");
+  }
+
+  bool run_web_launch() {
+    proc::app_t app;
+    auto launch_session = launch(100);
+    std::map<std::string, bool> output_tree;
+    auto response = &output_tree;
+    constexpr int request = 0;
+    const auto bad_request = [](auto, auto, const char *) {};
+    const auto send_response = [](auto, const auto &) {};
+    std::lock_guard lifecycle_lock(nvhttp::stream_lifecycle_mutex());
+@WEB_EXECUTE@
+    return output_tree.contains("status") && output_tree.at("status");
+  }
+
+  void test_web_relaunch(bool same_iv) {
+    auto original = launch(9);
+    original->display_power_guard = std::make_shared<int>(1);
+    auto monitor = launch(12);
+    monitor->role = remote_session::role_e::monitor;
+    auto unrelated = launch(13);
+    ++unrelated->appid;
+    ++unrelated->gcm_key.front();
+    ++monitor->gcm_key.back();
+    expect(registry.session_raise(original) && registry.reserve_encrypted_launch_session(original) == original,
+           "reserve route for old execution");
+    registry.launch_time += 8s;
+    expect(registry.session_raise(monitor) && registry.session_raise(unrelated), "admit unrelated routes");
+    proc::proc.execute_result = 503;
+    expect(!run_web_launch() && registry.reserve_encrypted_launch_session(original) == original,
+           "failed replacement keeps current pending routes");
+    proc::proc.execute_result = 0;
+    expect(run_web_launch(), "Web UI starts the next execution");
+    auto join = launch(10);
+    join->display_power_guard = std::make_shared<int>(2);
+    if (!same_iv) ++join->iv.front();
+    response_t response;
+    run_resume(response, join, false);
+    registry.launch_time += 3s;
+    expect(response.status == 200 && registry.launch_route_candidates("local").encrypted == std::vector {monitor, unrelated, join} &&
+           !original->display_power_guard && !registry.reserve_encrypted_launch_session(original) &&
+           registry.reserve_encrypted_launch_session(join) == join && join->display_power_guard,
+           "resume uses the new execution and preserves unrelated routes");
+  }
+
   void test_conflict(bool existing_game) {
     auto original = launch(9);
     expect(registry.session_raise(original) && registry.reserve_encrypted_launch_session(original) == original,
@@ -938,6 +1091,11 @@ int main(int argc, char **argv) {
   else if (test.starts_with("lossless-")) test_lossless_rate(test);
   else if (test == "rename" || test == "same-name") test_device_name(test == "rename");
   else if (test == "failed-start") test_retry_after_startup_failure();
+  else if (test.starts_with("allocation-")) test_allocation_failure(test);
+  else if (test.starts_with("xml-")) launch_rollback::test_resume_xml(test);
+  else if (test == "mixed-audio" || test == "same-audio") launch_rollback::test_viewer_playback(test == "mixed-audio");
+  else if (test == "web-relaunch" || test == "web-same-iv") launch_rollback::test_web_relaunch(test == "web-same-iv");
+  else if (test == "options-name") test_options_name();
   else if (test == "cached-tile") cached_tile::test_idle_then_running();
   else if (test == "retry-before-failure") test_retry_during_startup(true, stream::session::START_PACING_REJECTED);
   else if (test == "startup-success") test_retry_during_startup(true, 0);

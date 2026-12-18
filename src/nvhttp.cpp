@@ -5939,7 +5939,11 @@ launch_session->exact_target_hold.reset();
         tree.put("root.gamesession", 0);
         return;
       }
-      host_audio = requested_host_audio;
+      if (app_started_here || is_input_only || !remote_session::is_secondary_game_client(
+            proc::proc.active_session_guard().client_uuid, launch_session->client_uuid
+          )) {
+        host_audio = requested_host_audio;
+      }
 #if defined(_WIN32) || defined(__linux__)
       virtual_display_teardown_guard.disable();
 #endif
@@ -6652,7 +6656,7 @@ launch_session->exact_target_hold.reset();
         static_cast<int>(net::map_port(rtsp_stream::RTSP_SETUP_PORT))
       )
     );
-    tree.put(std::string {"root."} + std::string {remote_session::stream_start_response_key(launched_from_applist)}, 1);
+    const auto response_key = std::string {"root."} + std::string {remote_session::stream_start_response_key(launched_from_applist)};
 #ifdef _WIN32
     tree.put("root.VirtualDisplayDriverReady", proc::vDisplayDriverStatus.load(std::memory_order_acquire) == VDISPLAY::DRIVER_STATUS::OK);
 #elif defined(__linux__)
@@ -6680,11 +6684,12 @@ launch_session->exact_target_hold.reset();
     const bool session_admitted = rtsp_stream::launch_session_raise(launch_session);
 #endif
     if (!session_admitted) {
-      tree.put("root.resume", 0);
+      tree.put(response_key, 0);
       tree.put("root.<xmlattr>.status_code", 409);
       tree.put("root.<xmlattr>.status_message", "RTSP pending session admission was rejected");
       return;
     }
+    tree.put(response_key, 1);
 #ifdef _WIN32
     if (retained_recovery_pending) {
       // The handler owns stream_lifecycle_mutex() from before the old capture

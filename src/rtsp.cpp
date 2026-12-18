@@ -946,16 +946,7 @@ namespace rtsp_stream {
         if (!duplicate_id && !duplicate_plaintext && new_game_execution) {
           // NVHTTP holds the lifecycle gate and has just executed the app.
           // Its older routes must not authenticate against this execution.
-          superseded_sessions.reserve(_launch_sessions.size());
-          std::erase_if(_launch_sessions, [&](const launch_session_entry_t &entry) {
-            const auto &pending = entry.session;
-            if (!pending || !pending->rtsp_cipher || pending->role != remote_session::role_e::game ||
-                pending->appid != launch_session->appid) {
-              return false;
-            }
-            superseded_sessions.push_back(pending);
-            return true;
-          });
+          collect_superseded_game_launches_locked(launch_session->appid, superseded_sessions);
         }
         const auto retry = std::find_if(_launch_sessions.begin(), _launch_sessions.end(), [&launch_session](const launch_session_entry_t &entry) {
           const auto &pending = entry.session;
@@ -1021,7 +1012,6 @@ namespace rtsp_stream {
             // Unbound sockets use only the cipher. Refresh these fields before
             // reservation while keeping the prepared display and runtime holds.
             if (!retry->accepted) {
-              pending.device_name = std::move(launch_session->device_name);
               pending.fps = launch_session->fps;
               pending.client_display_mode_override = launch_session->client_display_mode_override;
               pending.client_display_refresh_millihz = launch_session->client_display_refresh_millihz;
@@ -1044,6 +1034,7 @@ namespace rtsp_stream {
                 .client_undo_cmds = std::move(launch_session->client_undo_cmds),
               };
             } else {
+              pending.device_name = std::move(launch_session->device_name);
               pending.client_do_cmds = std::move(launch_session->client_do_cmds);
               pending.client_undo_cmds = std::move(launch_session->client_undo_cmds);
               retry->expires_at = now + config::stream.ping_timeout;
@@ -1081,6 +1072,22 @@ namespace rtsp_stream {
         });
       }
       return accepted;
+    }
+
+    void retire_pending_game_launches(int appid) {
+      std::vector<std::shared_ptr<launch_session_t>> retired;
+      bool pending_launches_remain = false;
+      {
+        std::lock_guard lock {_launch_sessions_mutex};
+        collect_superseded_game_launches_locked(appid, retired);
+        if (retired.empty()) return;
+        pending_launches_remain = !_launch_sessions.empty();
+        arm_launch_timer_locked();
+      }
+      for (const auto &launch : retired) {
+        release_pending_runtime_holds(launch);
+      }
+      if (!pending_launches_remain) set_pending_vulkan_hdr_layer_stream(false);
     }
 
     std::string plaintext_warning() {
@@ -2027,6 +2034,18 @@ namespace rtsp_stream {
       return expired_guids;
     }
 
+    void collect_superseded_game_launches_locked(int appid, std::vector<std::shared_ptr<launch_session_t>> &retired) {
+      retired.reserve(_launch_sessions.size());
+      std::erase_if(_launch_sessions, [&](const launch_session_entry_t &entry) {
+        const auto &pending = entry.session;
+        if (!pending || !pending->rtsp_cipher || pending->role != remote_session::role_e::game || pending->appid != appid) {
+          return false;
+        }
+        retired.push_back(pending);
+        return true;
+      });
+    }
+
     void arm_launch_timer_locked() {
       raised_timer.cancel();
       if (_launch_sessions.empty()) {
@@ -2081,6 +2100,10 @@ namespace rtsp_stream {
 
   bool launch_session_raise(std::shared_ptr<launch_session_t> launch_session, bool new_game_execution) {
     return server.session_raise(std::move(launch_session), new_game_execution);
+  }
+
+  void retire_pending_game_launches(int appid) {
+    server.retire_pending_game_launches(appid);
   }
 
   std::string plaintext_route_warning() { return server.plaintext_warning(); }
@@ -2942,11 +2965,13 @@ namespace rtsp_stream {
         std::shared_ptr<stream::session_t> stream_session;
         bool startup_failed = true;
         int startup_status = 500;
-        bool failed_before_control_registration = false;
+        // Allocation failure cannot have registered a game session.
+        bool failed_before_control_registration = launch_session->role == remote_session::role_e::game;
         std::string startup_error;
 
         try {
           stream_session = stream::session::alloc(config, *launch_session);
+          failed_before_control_registration = false;
           const auto result = stream::session::start(*stream_session, remote_address);
           startup_failed = result != 0;
           // Both explicit error returns precede control registration.
