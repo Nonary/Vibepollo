@@ -4,6 +4,7 @@
  */
 // standard includes
 #include <algorithm>
+#include <cerrno>
 #include <cstdlib>
 
 // platform includes
@@ -287,6 +288,9 @@ namespace wl {
     // its reply on this connection so we can destroy that buffer.
     if (pending_params) {
       abandoned_params.push_back(std::exchange(pending_params, nullptr));
+    } else if (using_explicit_bo && current_wl_buffer) {
+      // Only a submitted copy can time out on the selected layout.
+      reject_current_modifier(true);
     }
     cancel_frame();
   }
@@ -430,7 +434,7 @@ namespace wl {
     return std::nullopt;
   }
 
-  std::optional<std::vector<std::uint64_t>> dmabuf_t::query_egl_modifiers() {
+  std::optional<dmabuf_t::egl_modifiers_t> dmabuf_t::query_egl_modifiers() {
     auto *device = gbm_device;
 #ifdef SUNSHINE_BUILD_CUDA
     file_t cuda_fd;
@@ -453,27 +457,24 @@ namespace wl {
         !eglQueryDmaBufModifiersEXT(display.get(), dmabuf_info.format, 0, nullptr, nullptr, &count) || count < 0) {
       return std::nullopt;
     }
+    egl_modifiers_t importable;
     if (count == 0) {
-      return std::vector<std::uint64_t> {};
+      return importable;
     }
     std::vector<EGLuint64KHR> modifiers(count);
     std::vector<EGLBoolean> external_only(count);
     if (!eglQueryDmaBufModifiersEXT(display.get(), dmabuf_info.format, count, modifiers.data(), external_only.data(), &count)) {
       return std::nullopt;
     }
-    std::vector<std::uint64_t> importable;
     for (EGLint i = 0; i < count && static_cast<std::size_t>(i) < modifiers.size(); ++i) {
-      // The conversion binds a regular GL_TEXTURE_2D.
-      if (!external_only[i]) {
-        importable.push_back(modifiers[i]);
-      }
+      importable.emplace(modifiers[i], external_only[i] ? egl_import_e::external_only : egl_import_e::direct);
     }
     return importable;
   }
 
-  std::optional<bool> dmabuf_t::egl_modifier_support(std::uint64_t modifier) {
+  std::optional<dmabuf_t::egl_import_e> dmabuf_t::egl_modifier_support(std::uint64_t modifier) {
     if (!egl_consumer) {
-      return true;
+      return egl_import_e::direct;
     }
     auto [entry, inserted] = egl_modifiers.try_emplace(dmabuf_info.format);
     if (inserted) {
@@ -483,14 +484,16 @@ namespace wl {
       return std::nullopt;
     }
     const auto &modifiers = *entry->second;
-    return std::ranges::find(modifiers, modifier) != modifiers.end();
+    const auto it = modifiers.find(modifier);
+    return it == modifiers.end() ? egl_import_e::unsupported : it->second;
   }
 
   bool dmabuf_t::keep_default_bo(gbm_bo *bo) {
     const auto modifier = gbm_bo_get_modifier(bo);
     return modifier != DRM_FORMAT_MOD_INVALID && gbm_bo_get_plane_count(bo) == 1 && !modifier_rejected(modifier) &&
            capture_interface->supports_dmabuf_modifier(dmabuf_info.format, modifier) &&
-           probed_modifier_support(modifier).value_or(true) && egl_modifier_support(modifier).value_or(true);
+           probed_modifier_support(modifier).value_or(true) &&
+           egl_modifier_support(modifier).value_or(egl_import_e::direct) == egl_import_e::direct;
   }
 
   bool dmabuf_t::modifier_rejected(std::uint64_t modifier) const {
@@ -506,10 +509,11 @@ namespace wl {
     return layout != format->second.layouts.end() && layout->second.rejected;
   }
 
-  void dmabuf_t::reject_current_modifier() {
+  void dmabuf_t::reject_current_modifier(bool timed_out) {
     const auto key = std::pair {dmabuf_info.format, get_next_frame()->sd.modifier};
+    // Even a new layout gets one missed deadline. ready() resets the retry.
     auto [state, first_failure] = modifier_states.try_emplace(
-      key, using_compatible_default ? modifier_state_e::retrying : modifier_state_e::rejected
+      key, (timed_out || using_compatible_default) ? modifier_state_e::retrying : modifier_state_e::rejected
     );
     if (!first_failure) {
       // Screencopy can fail transiently. Give a previously working layout one retry.
@@ -528,14 +532,18 @@ namespace wl {
         continue;
       }
 
-      // A new failure supersedes acknowledgements from previously queued frames.
-      recovery = std::make_shared<std::atomic_bool>(false);
       if (layout.signal->worked_for(consumer)) {
         // Only the failing encoder's own success earns a fresh attempt. Queued
         // frames retain the failed signal even if we select this modifier again.
         layout.signal = std::make_shared<egl::wayland_layout_retry_t>();
       } else {
         layout.rejected = true;
+      }
+
+      // Only a rejection starts recovery. A new failure during recovery still
+      // supersedes acknowledgements from previously queued frames.
+      if (layout.rejected || recovery) {
+        recovery = std::make_shared<std::atomic_bool>(false);
       }
     }
   }
@@ -549,28 +557,46 @@ namespace wl {
       return;
     }
 
-    current_bo = gbm_bo_create(gbm_device, dmabuf_info.width, dmabuf_info.height, dmabuf_info.format, GBM_BO_USE_RENDERING);
-    int fd = current_bo ? gbm_bo_get_fd(current_bo) : -1;
+    auto allocate_default = [&] {
+      current_bo = gbm_bo_create(gbm_device, dmabuf_info.width, dmabuf_info.height, dmabuf_info.format, GBM_BO_USE_RENDERING);
+      return current_bo ? gbm_bo_get_fd(current_bo) : -1;
+    };
+    int fd = allocate_default();
     constexpr std::uint64_t linear = DRM_FORMAT_MOD_LINEAR;
     auto &format = consumer_formats[dmabuf_info.format];
     format.update_recovery();
     const auto advertised = capture_interface->advertised_dmabuf_modifiers();
     const bool linear_allowed = capture_interface->supports_dmabuf_modifier(dmabuf_info.format, linear) && !modifier_rejected(linear);
-    const bool default_linear = fd >= 0 && gbm_bo_get_modifier(current_bo) == linear && gbm_bo_get_plane_count(current_bo) == 1;
     const bool has_default = fd >= 0;
-    const bool compatible_default = has_default && !advertised.empty() && keep_default_bo(current_bo);
-    auto can_try_direct = [&](std::uint64_t modifier) {
-      return !modifier_rejected(modifier) && probed_modifier_support(modifier).value_or(false) &&
-             egl_modifier_support(modifier).value_or(false);
+    using_compatible_default = has_default && !advertised.empty() && keep_default_bo(current_bo);
+    auto candidate_import = [&](std::uint64_t modifier) {
+      if (modifier_rejected(modifier) || !probed_modifier_support(modifier).value_or(false)) {
+        return egl_import_e::unsupported;
+      }
+      return egl_modifier_support(modifier).value_or(egl_import_e::unsupported);
     };
-    bool allocated_explicit = false;
-    using_explicit_bo = compatible_default;
+    using_explicit_bo = using_compatible_default;
     if (!advertised.empty() && !using_explicit_bo) {
+      auto release_default = [&] {
+        if (fd >= 0) {
+          close(std::exchange(fd, -1));
+        }
+        cleanup_gbm();
+      };
       auto try_modifier = [&](std::uint64_t modifier) {
-        std::unique_ptr<gbm_bo, decltype(&gbm_bo_destroy)> candidate {
-          gbm_bo_create_with_modifiers2(gbm_device, dmabuf_info.width, dmabuf_info.height, dmabuf_info.format, &modifier, 1, GBM_BO_USE_RENDERING),
-          gbm_bo_destroy
+        if (fd >= 0 && gbm_bo_get_modifier(current_bo) == modifier && gbm_bo_get_plane_count(current_bo) == 1) {
+          return true;
+        }
+        auto allocate = [&] {
+          errno = 0;
+          return gbm_bo_create_with_modifiers2(gbm_device, dmabuf_info.width, dmabuf_info.height, dmabuf_info.format, &modifier, 1, GBM_BO_USE_RENDERING);
         };
+        std::unique_ptr<gbm_bo, decltype(&gbm_bo_destroy)> candidate {allocate(), gbm_bo_destroy};
+        if (!candidate && errno == ENOMEM && current_bo && gbm_bo_get_modifier(current_bo) == DRM_FORMAT_MOD_INVALID) {
+          // The implicit buffer and its export may occupy the last free slot.
+          release_default();
+          candidate.reset(allocate());
+        }
         if (!candidate || gbm_bo_get_modifier(candidate.get()) != modifier || gbm_bo_get_plane_count(candidate.get()) != 1) {
           return false;
         }
@@ -578,34 +604,38 @@ namespace wl {
         if (candidate_fd < 0) {
           return false;
         }
-        if (fd >= 0) {
-          close(fd);
-        }
-        cleanup_gbm();
+        release_default();
         current_bo = candidate.release();
         fd = candidate_fd;
-        allocated_explicit = true;
         return true;
       };
 
-      const bool try_linear_first = linear_allowed && can_try_direct(linear);
-      using_explicit_bo = try_linear_first && try_modifier(linear);
-      if (!using_explicit_bo) {
+      auto try_tiled = [&](egl_import_e import) {
         for (const auto &[format, modifier] : advertised) {
           if (format == dmabuf_info.format && modifier != linear && modifier != DRM_FORMAT_MOD_INVALID &&
-              can_try_direct(modifier) && try_modifier(modifier)) {
-            using_explicit_bo = true;
-            break;
+              candidate_import(modifier) == import && try_modifier(modifier)) {
+            return true;
           }
         }
-      }
+        return false;
+      };
+
+      const bool try_linear_first = linear_allowed && candidate_import(linear) == egl_import_e::direct;
+      using_explicit_bo = (try_linear_first && try_modifier(linear)) || try_tiled(egl_import_e::direct);
 
       // Preserve the linear upload fallback when no known direct layout works.
-      if (!using_explicit_bo && linear_allowed) {
-        using_explicit_bo = default_linear || (!try_linear_first && try_modifier(linear));
+      if (!using_explicit_bo && linear_allowed && !try_linear_first) {
+        using_explicit_bo = try_modifier(linear);
+      }
+      if (!using_explicit_bo && egl_consumer) {
+        // The GPU snapshot can sample GL_TEXTURE_EXTERNAL_OES after a 2D import fails.
+        using_explicit_bo = try_tiled(egl_import_e::external_only);
+      }
+      if (has_default && !current_bo) {
+        // All explicit candidates failed after we freed the implicit fallback.
+        fd = allocate_default();
       }
     }
-    using_compatible_default = using_explicit_bo && !allocated_explicit && compatible_default;
     if (fd < 0) {
       BOOST_LOG(error) << "Failed to allocate or export GBM buffer"sv;
       cancel_frame();
@@ -632,7 +662,7 @@ namespace wl {
       next_frame->layout_retry_allowed = has_default || (linear_allowed && modifier != linear) ||
         std::ranges::any_of(advertised, [&](const auto &entry) {
           return entry.first == dmabuf_info.format && entry.second != modifier &&
-                 entry.second != DRM_FORMAT_MOD_INVALID && can_try_direct(entry.second);
+                 entry.second != DRM_FORMAT_MOD_INVALID && candidate_import(entry.second) != egl_import_e::unsupported;
         });
     }
 

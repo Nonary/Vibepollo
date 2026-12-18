@@ -154,7 +154,8 @@ gbm_bo tiled_bo {tiled, 1, 13};
 gbm_bo alternate_bo {tiled_alt, 1, 14};
 uint32_t legacy_offset = 64;
 int tiled_attempts = 0, tiled_destroys = 0;
-bool fail_allocation = false, fail_default = false;
+bool fail_allocation = false, fail_default = false, one_buffer = false;
+int legacy_destroys = 0;
 int linear_attempts = 0, legacy_attempts = 0, linear_destroys = 0, legacy_closes = 0;
 
 gbm_bo *gbm_bo_create(gbm_device *, uint32_t w, uint32_t h, uint32_t format, uint32_t use) {
@@ -176,9 +177,14 @@ gbm_bo *gbm_bo_create_with_modifiers2(gbm_device *, uint32_t w, uint32_t h, uint
   }
   assert(modifiers[0] == DRM_FORMAT_MOD_LINEAR);
   ++linear_attempts;
+  if (one_buffer && (legacy_destroys < legacy_attempts || legacy_closes < legacy_attempts)) {
+    errno = ENOMEM;
+    return nullptr;
+  }
   return fail_allocation ? nullptr : &linear;
 }
 void gbm_bo_destroy(gbm_bo *bo) {
+  legacy_destroys += bo == &legacy;
   linear_destroys += bo == &linear;
   tiled_destroys += bo == &tiled_bo;
 }
@@ -290,8 +296,8 @@ struct dmabuf_t {
   std::vector<std::pair<std::uint32_t, std::uint64_t>> rejected_modifiers;
   enum class modifier_state_e { ready, retrying, rejected };
   std::map<std::pair<std::uint32_t, std::uint64_t>, modifier_state_e> modifier_states;
-  std::optional<platf::mem_type_e> egl_consumer;
-  std::map<std::uint32_t, std::optional<std::vector<std::uint64_t>>> egl_modifiers;
+  @MODIFIER_API@
+  @EGL_CACHE@
   std::map<std::uint32_t, std::shared_ptr<retry_state_t>> linear_retries;
   struct layout_retries_t {
     std::shared_ptr<retry_state_t> linear, gbm_default;
@@ -324,13 +330,6 @@ struct dmabuf_t {
     status = WAITING;
   }
   void ready(zwlr_screencopy_frame_v1 *, std::uint32_t, std::uint32_t, std::uint32_t);
-  std::optional<bool> probed_modifier_support(std::uint64_t modifier) const;
-  bool keep_default_bo(gbm_bo *) @KEEP_CONST@;
-  std::optional<bool> egl_modifier_support(std::uint64_t);
-  std::optional<std::vector<std::uint64_t>> query_egl_modifiers();
-  bool modifier_rejected(std::uint64_t modifier @CHECK_CONSUMERS@) const;
-  bool use_compatible_default(gbm_bo *bo);
-  void reject_current_modifier();
   void create_and_copy_dmabuf(zwlr_screencopy_frame_v1 *);
   void create_and_copy_dmabuf();
   static void buffer_params_created(void *, zwp_linux_buffer_params_v1 *, wl_buffer *);
@@ -726,13 +725,17 @@ void test_linear_recovery(dmabuf_t &capture, zwlr_screencopy_frame_v1 &first, st
 struct egl_converter_t {
   struct { int *get() const { return nullptr; } } display, gbm;
   struct {
-    int attempts = 0;
+    int attempts = 0, external_copies = 0;
     bool fail_tiled = false;
     bool can_retry_layout() const { return true; }
     std::uint64_t id = 2;
     std::uint64_t layout_consumer_id() const { return id; }
     std::optional<int> prepare(int *, int *, const egl::surface_descriptor_t &sd) {
       ++attempts;
+      if (sd.modifier == tiled && egl_tiled_external) {
+        ++external_copies;
+        return fail_tiled ? std::nullopt : std::optional(1);
+      }
       const bool direct = (sd.modifier == tiled || sd.modifier == tiled_alt) ?
         egl_tiled && !(sd.modifier == tiled && fail_tiled) : egl_linear;
       return direct || (sd.modifier == DRM_FORMAT_MOD_LINEAR && !cpu_fails) ? std::optional(1) : std::nullopt;
@@ -919,6 +922,91 @@ platf::capture_e allocation_failure(dmabuf_t &capture) {
   };
   std::shared_ptr<platf::img_t> image;
   return grab.snapshot(0, image, 1s, false);
+}
+
+void test_one_buffer(dmabuf_t &capture, bool unavailable) {
+  one_buffer = true;
+  fail_allocation = snapshot_succeeds = unavailable;
+  const auto frame = capture_one(capture);
+  assert(frame.sd.modifier == (unavailable ? implicit : DRM_FORMAT_MOD_LINEAR));
+  assert(linear_attempts == 2 && legacy_closes == 1 && legacy_attempts == (unavailable ? 2 : 1));
+  encode_fixture_t pyro;
+  assert(pyro.encode(frame) == 0 && pyro.encoder.snapshots == int(unavailable));
+}
+
+void test_external_tile(dmabuf_t &capture, std::string_view scenario) {
+  capture.egl_consumer = platf::mem_type_e::vaapi;
+  importable_modifier = tiled;
+  egl_tiled_external = true;
+  encode_fixture_t pyro;
+  egl_converter_t egl;
+  if (scenario == "gbm-external-alternative") {
+    // With no default, the external-only tile is the only remaining retry.
+    fail_default = alt_advertised = alt_import_fails = true;
+    announce_modifier(capture.capture, ab24, tiled_alt);
+    const auto direct = capture_one(capture);
+    assert(direct.sd.modifier == tiled_alt && pyro.encode(direct) == 1);
+  }
+  const auto tile = capture_one(capture);
+  assert(tile.sd.modifier == tiled && pyro.encode(tile) == 0);
+  const bool failed = scenario == "gbm-external-failed";
+  egl.rgb_import.fail_tiled = failed;
+  assert(egl.convert(tile) == 0 && egl.converted_frame.repeats_previous == failed);
+  assert(egl.rgb_import.external_copies == 1 && cpu_uploads == 0);
+  if (failed) {
+    implicit_snapshot_succeeds = true;
+    const auto fallback = capture_one(capture);
+    assert(fallback.sd.modifier == implicit && tiled_attempts == 1);
+    assert(pyro.encode(fallback) == 0 && pyro.encoder.snapshots == 1);
+    assert(egl.convert(fallback) == 0 && !egl.converted_frame.repeats_previous);
+  }
+}
+
+void test_allocation_during_retry(dmabuf_t &capture) {
+  capture.egl_consumer = platf::mem_type_e::vaapi;
+  legacy.modifier = tiled;
+  importable_modifier = tiled;
+  encode_fixture_t pyro;
+  egl_converter_t egl;
+  const auto first = capture_one(capture);
+  assert(first.sd.fds[0] == legacy.fd && pyro.encode(first) == 0 && egl.convert(first) == 0);
+  egl.rgb_import.fail_tiled = true;
+  const auto next = capture_one(capture);
+  assert(pyro.encode(next) == 0 && egl.convert(next) == 0 && egl.converted_frame.repeats_previous);
+  assert(allocation_failure(capture) == platf::capture_e::reinit);
+}
+
+void test_copy_timeouts(dmabuf_t &capture, bool persistent) {
+  legacy.modifier = DRM_FORMAT_MOD_LINEAR;
+  importable_modifier = tiled;
+  encode_fixture_t pyro;
+  for (int i = 0; i < 5; ++i) {
+    zwlr_screencopy_frame_v1 frame {&capture};
+    wl_output output {&frame};
+    wlr_t grab {capture, capture.capture, &output};
+    const bool late_tile = persistent || i % 2 == 0;
+    grab.display.next_event = [&] {
+      if (submissions == i) {
+        start(capture, frame);
+        deliver_created(params[i]);
+        return true;
+      }
+      if (submitted.modifier == tiled && late_tile) return false;
+      capture.ready(&frame, 0, 0, 0);
+      return true;
+    };
+    std::shared_ptr<platf::img_t> image;
+    const auto status = grab.snapshot(0, image, 1s, false);
+    assert(frame.destroyed && params[i].buffer.copies == 1 && params[i].buffer.destroys == 1);
+    const bool fallback = persistent && i >= 2;
+    assert(submitted.modifier == (fallback ? DRM_FORMAT_MOD_LINEAR : tiled));
+    if (fallback || !late_tile) {
+      assert(status == platf::capture_e::ok && pyro.encode(*capture.current_frame) == 0);
+    } else {
+      assert(status == platf::capture_e::timeout && capture.get_next_frame()->sd.fds[0] == -1);
+    }
+  }
+  assert(cpu_uploads == (persistent ? 3 : 0));
 }
 
 void test_subscriber_departure(dmabuf_t &capture, bool retire) {
@@ -1265,6 +1353,22 @@ int main(int argc, const char **argv) {
   alt_advertised = scenario == "prefer-persistent" || scenario == "prefer-both-tiles-fail" || scenario == "prefer-linear-default" ||
                    scenario == "consumer-default-persistent" || scenario.starts_with("no-default-alt") || scenario == "after-alt" || scenario == "rearm-peer" || scenario == "old-success";
   if (alt_advertised) announce_modifier(capture.capture, ab24, tiled_alt);
+  if (scenario.starts_with("one-buffer-")) {
+    test_one_buffer(capture, scenario == "one-buffer-unavailable");
+    return 0;
+  }
+  if (scenario.starts_with("gbm-external-")) {
+    test_external_tile(capture, scenario);
+    return 0;
+  }
+  if (scenario == "allocation-during-retry") {
+    test_allocation_during_retry(capture);
+    return 0;
+  }
+  if (scenario.starts_with("copy-timeout-")) {
+    test_copy_timeouts(capture, scenario == "copy-timeout-persistent");
+    return 0;
+  }
   if (scenario == "retire" || scenario == "stay") {
     test_subscriber_departure(capture, scenario == "retire");
     return 0;
@@ -1468,11 +1572,13 @@ class WlgrabDmabufTest(unittest.TestCase):
             "bool dmabuf_t::keep_default_bo(", "bool dmabuf_t::use_compatible_default(", "void dmabuf_t::consumer_format_t::update_recovery(", "void dmabuf_t::consumer_format_t::note_ready(", "bool dmabuf_t::finish_params(", "void dmabuf_t::abandon_frame(",
             "bool interface_t::supports_dmabuf_modifier(", "bool interface_t::supports_linear_dmabuf(",
             "std::optional<bool> dmabuf_t::probed_modifier_support(", "bool dmabuf_t::modifier_rejected(",
-            "void dmabuf_t::reject_current_modifier(", "std::optional<bool> dmabuf_t::egl_modifier_support(",
-            "std::optional<std::vector<std::uint64_t>> dmabuf_t::query_egl_modifiers(",
+            "void dmabuf_t::reject_current_modifier(",
         ):
             if signature in source:
                 methods.append(method(source, signature))
+        for name in ("egl_modifier_support", "query_egl_modifiers"):
+            signature = next(line.strip() for line in source.splitlines() if f" dmabuf_t::{name}(" in line)
+            methods.append(method(source, signature))
         create = "create_and_copy_dmabuf()" if "void dmabuf_t::create_and_copy_dmabuf()" in source else "create_and_copy_dmabuf(&frame)"
         importer = (source_root / "src/platform/linux/pyrowave_core.cpp").read_text()
         methods.append(method(importer, "Vulkan::ImageHandle prepare_surface(").replace("prepare_surface(", "consumer_t::prepare_surface(", 1))
@@ -1505,7 +1611,8 @@ class WlgrabDmabufTest(unittest.TestCase):
             if signature in descriptor
         )
         header = (source_root / "src/platform/linux/wayland.h").read_text()
-        check_consumers = ", bool check_consumers = true" if "bool check_consumers" in source else ""
+        modifier_api = header[header.index("    std::optional<bool> probed_modifier_support("):header.index("    void create_and_copy_dmabuf(")]
+        egl_cache = header[header.index("    std::optional<platf::mem_type_e> egl_consumer;"):header.index("    struct consumer_layout_t")]
         method_code = "\n".join(methods).replace("->layout_retry", "->linear_retry").replace("->linear_retry_allowed", "->layout_retry_allowed")
         vaapi = (source_root / "src/platform/linux/vaapi.cpp").read_text().split("class va_vram_t:", 1)[1]
         convert = method(vaapi, "int convert(")
@@ -1518,10 +1625,9 @@ class WlgrabDmabufTest(unittest.TestCase):
         cls.addClassCleanup(tmp.cleanup)
         fixture = Path(tmp.name) / "fixture.cpp"
         cls.binary = Path(tmp.name) / "fixture"
-        keep_const = "const" if "bool dmabuf_t::keep_default_bo(gbm_bo *bo) const" in source else ""
         fixture.write_text(PROGRAM.replace("@METHODS@", method_code).replace("@CREATE@", create)
-                           .replace("@CHECK_CONSUMERS@", check_consumers).replace("@ENCODE_SUCCESS@", encode_success)
-                           .replace("@KEEP_CONST@", keep_const)
+                           .replace("@MODIFIER_API@", modifier_api).replace("@EGL_CACHE@", egl_cache)
+                           .replace("@ENCODE_SUCCESS@", encode_success)
                            .replace("@TRANSFER@", transfer.replace("->layout_retry)", "->linear_retry)"))
                            .replace("@RETRY_STATE@", method(descriptor, "struct wayland_layout_retry_t {"))
                            .replace("@CONSUMER_LAYOUT@", method(header, "struct consumer_layout_t {"))
@@ -1769,6 +1875,30 @@ class WlgrabDmabufTest(unittest.TestCase):
 
     def test_old_success_does_not_complete_recovery(self):
         self.exercise("old-success")
+
+    def test_one_buffer_fits_explicit_allocation(self):
+        self.exercise("one-buffer-linear")
+
+    def test_one_buffer_reacquires_legacy_for_snapshot(self):
+        self.exercise("one-buffer-unavailable")
+
+    def test_mixed_external_tile_without_linear(self):
+        self.exercise("gbm-external-only")
+
+    def test_external_tile_counts_as_a_retry_after_direct_failure(self):
+        self.exercise("gbm-external-alternative")
+
+    def test_failed_external_copy_returns_to_default(self):
+        self.exercise("gbm-external-failed")
+
+    def test_allocation_failure_during_proven_layout_retry(self):
+        self.exercise("allocation-during-retry")
+
+    def test_consecutive_copy_timeouts_fall_back_to_linear(self):
+        self.exercise("copy-timeout-persistent")
+
+    def test_success_resets_copy_timeout_retry(self):
+        self.exercise("copy-timeout-transient")
 
     def test_retire(self):
         self.exercise("retire")

@@ -94,10 +94,12 @@ namespace wl {
     void cleanup_gbm();
     std::optional<bool> probed_modifier_support(std::uint64_t modifier) const;
     bool keep_default_bo(struct gbm_bo *bo);
-    std::optional<bool> egl_modifier_support(std::uint64_t modifier);
-    std::optional<std::vector<std::uint64_t>> query_egl_modifiers();
+    enum class egl_import_e { unsupported, direct, external_only };
+    using egl_modifiers_t = std::map<std::uint64_t, egl_import_e>;
+    std::optional<egl_import_e> egl_modifier_support(std::uint64_t modifier);
+    std::optional<egl_modifiers_t> query_egl_modifiers();
     bool modifier_rejected(std::uint64_t modifier) const;
-    void reject_current_modifier();
+    void reject_current_modifier(bool timed_out = false);
     void create_and_copy_dmabuf();
 
     const interface_t *capture_interface {nullptr};
@@ -106,7 +108,7 @@ namespace wl {
     enum class modifier_state_e { ready, retrying, rejected };
     std::map<std::pair<std::uint32_t, std::uint64_t>, modifier_state_e> modifier_states;
     std::optional<platf::mem_type_e> egl_consumer;
-    std::map<std::uint32_t, std::optional<std::vector<std::uint64_t>>> egl_modifiers;
+    std::map<std::uint32_t, std::optional<egl_modifiers_t>> egl_modifiers;
     struct consumer_layout_t {
       std::shared_ptr<egl::wayland_layout_retry_t> signal = std::make_shared<egl::wayland_layout_retry_t>();
       bool rejected = false;
