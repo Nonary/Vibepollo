@@ -1,5 +1,8 @@
+#include "packaging/linux/vibepollo-session-protocol.h"
 #include "src/audio_context.h"
 
+#include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <gio/gio.h>
@@ -9,6 +12,18 @@
 #include <string_view>
 
 #define BOOST_LOG(level) std::clog
+
+namespace fixture_std {
+  using namespace std;
+  namespace chrono {
+    using namespace std::chrono;
+    struct steady_clock {
+      using time_point = std::chrono::steady_clock::time_point;
+      static inline time_point current {};
+      static time_point now() { return current; }
+    };
+  }  // namespace chrono
+}  // namespace fixture_std
 
 namespace platf {
   namespace {
@@ -25,8 +40,13 @@ namespace platf {
     struct {
       bool pipewire = true;
       bool hdmi_present = true;
-      bool assignment_fails = false;
+      int assignment_status = 0;
+      bool apply_assignment = true;
+      bool change_before_ack = false;
+      bool slow_snapshot = false;
       bool streaming_sink_present = false;
+      unsigned ownership_failures = 0;
+      unsigned ownership_reads = 0;
       std::string effective = hdmi;
       std::string preference = hdmi;
       std::vector<std::string> default_writes;
@@ -34,9 +54,9 @@ namespace platf {
       unsigned unloaded = 0;
 
       void rescan() {
-        if (preference == hdmi && hdmi_present) {
+        if (pipewire && preference == hdmi && hdmi_present) {
           effective = hdmi;
-        } else if (preference == streaming_sink && streaming_sink_present) {
+        } else if (pipewire && preference == streaming_sink && streaming_sink_present) {
           effective = streaming_sink;
         } else {
           effective = "controller";
@@ -44,27 +64,36 @@ namespace platf {
       }
     } desktop;
 
-    struct session_command_result_t {
-      bool success = false;
+    struct broker_reply_t {
+      int status = 0;
       std::string stdout_text;
       std::string stderr_text;
     };
 
-    session_command_result_t run_session_command(const std::vector<std::string> &command) {
+    broker_reply_t broker_reply(const std::vector<std::string> &command) {
       const auto &verb = command[0];
+      const bool reads_route = verb == "audio-get-default" ||
+        (verb == "audio-default-preference" && command.size() == 1);
+      if (reads_route && !desktop.default_writes.empty()) {
+        ++desktop.ownership_reads;
+        if (desktop.ownership_failures) {
+          --desktop.ownership_failures;
+          return {1, {}, "No reply"};
+        }
+      }
       if (verb == "audio-server-info") {
-        return {true, desktop.pipewire ? "Server String: fake\nServer Name: PulseAudio (on PipeWire 1.6.12)\n" :
+        return {0, desktop.pipewire ? "Server String: fake\nServer Name: PulseAudio (on PipeWire 1.6.12)\n" :
                                         "Server String: fake\nServer Name: pulseaudio\n", {}};
       }
       if (verb == "audio-get-default") {
-        return {true, desktop.effective + '\n', {}};
+        return {0, desktop.effective + '\n', {}};
       }
       if (verb == "audio-list-sinks") {
-        return {true, {}, {}};
+        return {0, "142\tother-speaker\tfake\n42\theadset\tfake\n", {}};
       }
       if (verb == "audio-create-null") {
         if (command[1] == "stereo") desktop.streaming_sink_present = true;
-        return {true, command[1] == "stereo" ? "101\n" : command[1] == "surround51" ? "102\n" : "103\n", {}};
+        return {0, command[1] == "stereo" ? "101\n" : command[1] == "surround51" ? "102\n" : "103\n", {}};
       }
       if (verb == "audio-remove-null") {
         ++desktop.unloaded;
@@ -72,18 +101,24 @@ namespace platf {
           desktop.streaming_sink_present = false;
           if (desktop.effective == streaming_sink) desktop.rescan();
         }
-        return {true, {}, {}};
+        return {0, {}, {}};
       }
       if (verb == "audio-set-default") {
-        const auto &sink = command[1];
-        desktop.default_writes.push_back(sink);
-        if (sink == "auto_null" || (sink == hdmi && !desktop.hdmi_present) ||
-            (sink == streaming_sink && desktop.assignment_fails)) {
-          return {false, {}, "No such entity"};
+        const bool assignment = desktop.default_writes.empty();
+        desktop.default_writes.push_back(command[1]);
+        const auto sink = command[1] == "42" ? "headset" : command[1];
+        if (sink == "99" || sink == "auto_null" || (sink == hdmi && !desktop.hdmi_present)) {
+          return {1, {}, "No such entity"};
         }
-        desktop.effective = sink;
-        if (desktop.pipewire) desktop.preference = sink;
-        return {true, {}, {}};
+        if (!assignment || desktop.apply_assignment) {
+          desktop.effective = sink;
+          if (desktop.pipewire) desktop.preference = sink;
+        }
+        if (assignment && desktop.change_before_ack) {
+          desktop.preference = "unavailable.headset";
+        }
+        const auto status = assignment ? desktop.assignment_status : 0;
+        return {status, {}, status ? "Assignment acknowledgement failed" : ""};
       }
       if (verb == "audio-default-preference" && desktop.pipewire) {
         if (command.size() == 1) {
@@ -92,21 +127,60 @@ namespace platf {
             output += "update: id:0 key:'default.configured.audio.sink' value:'{ \"name\": \"" +
                       desktop.preference + "\" }' type:'Spa:String:JSON'\n";
           }
-          return {true, std::move(output), {}};
+          return {0, std::move(output), {}};
         }
         desktop.preference = command[1];
         ++desktop.preference_writes;
         desktop.rescan();
-        return {true, {}, {}};
+        return {0, {}, {}};
       }
       std::abort();
     }
 
+    // Let the production command runner interpret exit status, including 125.
+    GSubprocess *fixture_spawn(const gchar *const *argv, GSubprocessFlags, GError **) {
+      std::vector<std::string> command;
+      for (auto arg = argv + 1; *arg; ++arg) command.emplace_back(*arg);
+      return reinterpret_cast<GSubprocess *>(new broker_reply_t {broker_reply(command)});
+    }
+
+    gboolean fixture_communicate(GSubprocess *process, const gchar *, GCancellable *,
+                                 gchar **out, gchar **err, GError **) {
+      const auto &reply = *reinterpret_cast<broker_reply_t *>(process);
+      *out = g_strdup(reply.stdout_text.c_str());
+      *err = g_strdup(reply.stderr_text.c_str());
+      return true;
+    }
+
+    [[maybe_unused]] gboolean fixture_exited(GSubprocess *) { return true; }
+
+    int fixture_status(GSubprocess *process) {
+      return reinterpret_cast<broker_reply_t *>(process)->status;
+    }
+
+    gboolean fixture_success(GSubprocess *process) { return fixture_status(process) == 0; }
+
+    void fixture_unref(GSubprocess *process) {
+      delete reinterpret_cast<broker_reply_t *>(process);
+    }
+
     namespace audio_sink_status {
-      constexpr auto query_budget = std::chrono::milliseconds {250};
-      [[maybe_unused]] session_command_result_t query_until(
-        const std::vector<std::string> &args, std::chrono::steady_clock::time_point) {
-        return run_session_command({args.begin() + 1, args.end()});
+      [[maybe_unused]] constexpr auto query_budget = std::chrono::milliseconds {250};
+      struct query_result_t {
+        bool success;
+        std::string stdout_text;
+      };
+
+      query_result_t query_until(const std::vector<std::string> &args, std::chrono::steady_clock::time_point deadline) {
+        using clock = fixture_std::chrono::steady_clock;
+        if (desktop.slow_snapshot && desktop.default_writes.empty()) {
+          clock::current += std::chrono::milliseconds {160};
+        }
+        if (clock::now() >= deadline) {
+          return {false, {}};
+        }
+        auto reply = broker_reply({args.begin() + 1, args.end()});
+        return {reply.status == 0, std::move(reply.stdout_text)};
       }
 
       template<class Query, class Warn>
@@ -124,7 +198,21 @@ namespace platf {
       capture_e sample(std::vector<float> &) override { return capture_e::error; }
     };
 
+#define std fixture_std
+#define g_subprocess_newv fixture_spawn
+#define g_subprocess_communicate_utf8 fixture_communicate
+#define g_subprocess_get_if_exited fixture_exited
+#define g_subprocess_get_exit_status fixture_status
+#define g_subprocess_get_successful fixture_success
+#define g_object_unref fixture_unref
 #include "session_audio_control.inc"
+#undef g_object_unref
+#undef g_subprocess_get_successful
+#undef g_subprocess_get_exit_status
+#undef g_subprocess_get_if_exited
+#undef g_subprocess_communicate_utf8
+#undef g_subprocess_newv
+#undef std
   }  // namespace
 }  // namespace platf
 
@@ -140,16 +228,26 @@ int main(int argc, char **argv) {
   const std::string_view scenario {argv[1]};
   using namespace platf;
 
-  if (scenario == "delayed-hdmi" || scenario == "empty-effective") {
-    desktop.effective = scenario == "delayed-hdmi" ? "auto_null" : "";
+  const bool delayed_hdmi = scenario == "delayed-hdmi" || scenario == "slow-delayed-hdmi";
+  const bool numeric = scenario.starts_with("numeric");
+  const bool lost_ack = scenario.starts_with("lost-ack");
+  const bool expects_assignment = scenario != "assignment-failed" && scenario != "lost-ack-unapplied" &&
+    scenario != "lost-ack-new-preference" && scenario != "numeric-missing";
+  const std::string target = scenario == "numeric-missing" ? "99" : numeric ? "42" : streaming_sink;
+
+  desktop.pipewire = !scenario.starts_with("pulse") && !scenario.ends_with("-pulse");
+  desktop.slow_snapshot = scenario == "slow-delayed-hdmi";
+  if (delayed_hdmi || scenario == "empty-effective") {
+    desktop.effective = delayed_hdmi ? "auto_null" : "";
     desktop.hdmi_present = false;
   } else if (scenario == "automatic") {
     desktop.effective = "controller";
     desktop.preference.clear();
-  } else if (scenario == "pulse" || scenario == "pulse-new-output") {
-    desktop.pipewire = false;
-  } else if (scenario == "assignment-failed") {
-    desktop.assignment_fails = true;
+  }
+  if (lost_ack || scenario == "assignment-failed") {
+    desktop.assignment_status = lost_ack ? VIBEPOLLO_SESSION_COMPLETION_UNKNOWN : 1;
+    desktop.apply_assignment = scenario != "assignment-failed" && scenario != "lost-ack-unapplied";
+    desktop.change_before_ack = scenario == "lost-ack-new-preference";
   }
 
   bool app_active = true;
@@ -160,50 +258,78 @@ int main(int argc, char **argv) {
     [](std::string_view) {}
   }};
   manager.app_started();
+  int assignment_result;
   {
     auto owner = manager.acquire();
     manager.owner_acquired();
-    const int result = manager.assign(*owner.get(), streaming_sink, false);
-    check(result == (desktop.assignment_fails ? -1 : 0), "unexpected sink assignment result");
+    assignment_result = manager.assign(*owner.get(), target, false);
     manager.owner_released();
   }
   check(desktop.unloaded == 0, "a resumable disconnect must retain the audio control");
-  if (scenario == "delayed-hdmi") {
+  if (delayed_hdmi) {
     auto owner = manager.acquire();
     manager.owner_acquired();
     check(manager.assign(*owner.get(), streaming_sink, false) == 0 && desktop.default_writes.size() == 1,
           "a resume must reclaim the existing route without taking a new snapshot");
     manager.owner_released();
   }
-  if (scenario == "new-preference") {
+  if (scenario.starts_with("retry-")) {
+    desktop.ownership_failures = scenario == "retry-unavailable" ? 3 : 1;
+  }
+  if (scenario == "new-preference" || scenario == "retry-new-preference" ||
+      scenario == "lost-ack-applied-then-new-preference") {
     // The user selected a different output, but it is unavailable and the
     // effective sink has not changed yet.
     desktop.preference = "unavailable.headset";
   } else if (scenario == "pulse-new-output") {
     desktop.effective = "headset";
+  } else if (scenario.starts_with("numeric-new-output")) {
+    desktop.effective = "other-speaker";
+    if (desktop.pipewire) desktop.preference = "other-speaker";
   }
 
   app_active = false;
   manager.app_termination_requested();
   check(desktop.unloaded == 3, "terminal cleanup must unload its three virtual sinks");
-  if (scenario == "delayed-hdmi" || scenario == "empty-effective") {
+  if (delayed_hdmi || scenario == "empty-effective") {
     check(desktop.preference == hdmi, "terminal cleanup lost the original HDMI preference");
     check(desktop.effective == "controller", "the fake policy should use a fallback while HDMI is absent");
     desktop.hdmi_present = true;
     desktop.rescan();
     check(desktop.effective == hdmi, "the fake policy should select HDMI when it returns");
-  } else if (scenario == "new-preference") {
-    check(desktop.preference == "unavailable.headset", "restore overwrote a newer configured preference");
+  } else if (scenario == "new-preference" || scenario == "retry-new-preference" ||
+             scenario == "lost-ack-new-preference" || scenario == "lost-ack-applied-then-new-preference") {
+    check(desktop.preference == "unavailable.headset" && desktop.preference_writes == 0,
+          "restore overwrote a newer configured preference");
   } else if (scenario == "automatic") {
     check(desktop.preference.empty(), "restore replaced the original automatic output policy");
-  } else if (scenario == "pulse") {
-    check(desktop.effective == hdmi, "PulseAudio lost the available saved output");
+  } else if (scenario == "pulse" || scenario.starts_with("retry-owned") ||
+             scenario.starts_with("numeric-owned") || scenario.starts_with("lost-ack-applied")) {
+    check(desktop.effective == hdmi, "terminal cleanup lost the available HDMI output");
   } else if (scenario == "pulse-new-output") {
     check(desktop.effective == "headset", "restore overwrote a newer PulseAudio output");
-  } else if (scenario == "assignment-failed") {
+  } else if (scenario == "numeric-missing") {
+    check(desktop.default_writes.empty() && desktop.preference_writes == 0,
+          "an absent index must not change the output");
+  } else if (scenario.starts_with("numeric-new-output")) {
+    check(desktop.effective == "other-speaker" && desktop.default_writes.size() == 1 && desktop.preference_writes == 0,
+          "restore overwrote a newer output after numeric assignment");
+  } else if (scenario == "retry-unavailable" || scenario == "assignment-failed" || scenario == "lost-ack-unapplied") {
     check(desktop.default_writes.size() == 1 && desktop.preference_writes == 0,
-          "a failed sink assignment must not claim restoration ownership");
+          "unconfirmed ownership must not cause a restorative write");
   } else {
     return 2;
+  }
+
+  check(assignment_result == (expects_assignment ? 0 : -1), "unexpected sink assignment result");
+  if (scenario.starts_with("retry-")) {
+    check(desktop.ownership_reads == 2, "expected exactly one ownership retry");
+  }
+  if (lost_ack) {
+    check(std::count(desktop.default_writes.begin(), desktop.default_writes.end(), streaming_sink) == 1,
+          "a lost acknowledgement must not repeat the assignment");
+  }
+  if (numeric && expects_assignment) {
+    check(desktop.default_writes.front() == "headset", "assignment must use the resolved sink name");
   }
 }

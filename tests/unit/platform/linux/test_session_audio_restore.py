@@ -18,11 +18,10 @@ class SessionAudioRestore(unittest.TestCase):
             begin = source.find(start)
             return "" if begin == -1 else source[begin:source.index(end, begin)]
 
-        # Keep the production adapter intact. The fixture supplies just the
-        # session command transport, microphone process, and speaker tables.
+        # Compile the production command runner and adapter with fake broker
+        # replies, time, and microphone boundaries.
         production = (
-            section("    std::string trim_session_output(", "    session_command_result_t run_session_command(")
-            + section("    auto query_session_audio(", "    std::optional<std::string> session_channel_mapping(")
+            section("    struct session_command_result_t {", "    std::optional<std::string> session_channel_mapping(")
             + section("    class session_audio_control_t final:", "  }  // namespace")
         )
         temporary = tempfile.TemporaryDirectory(prefix="session-audio-restore-")
@@ -39,8 +38,9 @@ class SessionAudioRestore(unittest.TestCase):
                        check=True, timeout=60)
 
     def scenario(self, name):
-        result = subprocess.run([self.binary, name], capture_output=True, text=True, timeout=5)
-        self.assertEqual(result.returncode, 0, result.stderr)
+        with self.subTest(scenario=name):
+            result = subprocess.run([self.binary, name], capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_hdmi_returns_after_terminal_cleanup(self):
         self.scenario("delayed-hdmi")
@@ -62,6 +62,39 @@ class SessionAudioRestore(unittest.TestCase):
 
     def test_failed_assignment_does_not_restore(self):
         self.scenario("assignment-failed")
+
+    def test_each_snapshot_read_has_time_for_a_slow_broker_reply(self):
+        self.scenario("slow-delayed-hdmi")
+
+    def test_transient_ownership_read_is_retried(self):
+        self.scenario("retry-owned")
+        self.scenario("retry-owned-pulse")
+
+    def test_retry_respects_newer_unavailable_preference(self):
+        self.scenario("retry-new-preference")
+
+    def test_persistently_unavailable_ownership_is_bounded(self):
+        self.scenario("retry-unavailable")
+
+    def test_numeric_sink_is_restored_by_resolved_name(self):
+        self.scenario("numeric-owned")
+        self.scenario("numeric-owned-pulse")
+
+    def test_missing_numeric_sink_does_not_change_routing(self):
+        self.scenario("numeric-missing")
+
+    def test_numeric_sink_preserves_newer_output(self):
+        self.scenario("numeric-new-output")
+        self.scenario("numeric-new-output-pulse")
+
+    def test_applied_assignment_with_lost_ack_is_restored(self):
+        self.scenario("lost-ack-applied")
+        self.scenario("lost-ack-applied-pulse")
+
+    def test_lost_ack_without_owned_route_does_not_restore(self):
+        self.scenario("lost-ack-unapplied")
+        self.scenario("lost-ack-new-preference")
+        self.scenario("lost-ack-applied-then-new-preference")
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@
  */
 // standard includes
 #include <bitset>
+#include <charconv>
 #include <optional>
 #include <regex>
 #include <sstream>
@@ -16,6 +17,7 @@
 #include <pulse/simple.h>
 
 // local includes
+#include "packaging/linux/vibepollo-session-protocol.h"
 #include "src/config.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
@@ -85,6 +87,7 @@ namespace platf {
 
     struct session_command_result_t {
       bool success {false};
+      bool completion_unknown {false};
       std::string stdout_text;
       std::string stderr_text;
     };
@@ -143,6 +146,8 @@ namespace platf {
         g_error_free(error);
       }
       result.success = communicated && g_subprocess_get_successful(process);
+      result.completion_unknown = !communicated || !g_subprocess_get_if_exited(process) ||
+        g_subprocess_get_exit_status(process) == VIBEPOLLO_SESSION_COMPLETION_UNKNOWN;
       g_object_unref(process);
       return result;
     }
@@ -153,8 +158,14 @@ namespace platf {
       return audio_sink_status::query_until(arguments, deadline);
     }
 
-    std::optional<std::string> configured_session_sink(std::chrono::steady_clock::time_point deadline) {
-      const auto result = query_session_audio({"audio-default-preference"}, deadline);
+    auto session_routing_deadline() {
+      // The broker can poll for another 200 ms after draining a worker's output.
+      constexpr auto reply_budget = std::chrono::milliseconds {300};
+      return std::chrono::steady_clock::now() + reply_budget;
+    }
+
+    std::optional<std::string> configured_session_sink() {
+      const auto result = query_session_audio({"audio-default-preference"}, session_routing_deadline());
       std::istringstream lines {result.stdout_text};
       std::string line;
       if (!result.success || !std::getline(lines, line) || !line.starts_with("Found \"default\" metadata ")) {
@@ -175,6 +186,54 @@ namespace platf {
         return std::nullopt;
       }
       return match.str(1);
+    }
+
+    std::optional<std::string> current_session_sink(bool configured) {
+      // Retry an unavailable observation once. An observed choice, including
+      // an unset PipeWire preference, answers the ownership question.
+      for (int attempt = 0; attempt < 2; ++attempt) {
+        if (configured) {
+          if (auto sink = configured_session_sink()) {
+            return sink;
+          }
+        } else {
+          const auto result = query_session_audio({"audio-get-default"}, session_routing_deadline());
+          if (result.success) {
+            auto sink = trim_session_output(result.stdout_text);
+            if (!sink.empty()) {
+              return sink;
+            }
+          }
+        }
+      }
+      return std::nullopt;
+    }
+
+    std::optional<std::string> resolve_session_sink(const std::string &sink) {
+      std::uint32_t index {};
+      const auto end = sink.data() + sink.size();
+      const auto parsed = std::from_chars(sink.data(), end, index);
+      if (parsed.ptr != end || parsed.ec == std::errc::invalid_argument) {
+        return sink;
+      }
+      if (parsed.ec != std::errc {} || index == PA_INVALID_INDEX) {
+        return std::nullopt;
+      }
+
+      const auto inventory = query_session_audio({"audio-list-sinks"}, session_routing_deadline());
+      if (inventory.success) {
+        const auto prefix = std::to_string(index) + '\t';
+        std::istringstream lines {inventory.stdout_text};
+        for (std::string line; std::getline(lines, line);) {
+          if (line.starts_with(prefix)) {
+            const auto name_end = line.find('\t', prefix.size());
+            if (name_end != std::string::npos && name_end != prefix.size()) {
+              return line.substr(prefix.size(), name_end - prefix.size());
+            }
+          }
+        }
+      }
+      return std::nullopt;
     }
 
     std::optional<std::string> session_channel_mapping(const std::uint8_t *mapping, const int channels) {
@@ -236,23 +295,32 @@ namespace platf {
     class session_audio_control_t final: public audio_control_t {
     public:
       int set_sink(const std::string &sink) override {
-        const auto deadline = std::chrono::steady_clock::now() + audio_sink_status::query_budget;
-        const auto server = query_session_audio({"audio-server-info"}, deadline);
+        auto target = resolve_session_sink(sink);
+        if (!target) {
+          BOOST_LOG(error) << "Couldn't resolve session audio sink index [" << sink << "]";
+          return -1;
+        }
+
+        const auto server = query_session_audio({"audio-server-info"}, session_routing_deadline());
         std::optional<std::string> preference;
         if (server.success && server.stdout_text.find("\nServer Name: PulseAudio (on PipeWire ") != std::string::npos) {
           // The configured output can survive a display transition even when
           // the effective default has already changed to auto_null.
-          preference = configured_session_sink(deadline);
+          preference = configured_session_sink();
           if (preference == "auto_null") {
             preference = std::string {};
           }
         }
 
-        if (write_default_sink(sink) != 0) {
+        // Apply and track the same symbolic name, even if the caller supplied
+        // an index. Never replay a write whose acknowledgement was lost.
+        const auto result = write_default_sink(*target);
+        if (!result.success &&
+            (!result.completion_unknown || current_session_sink(preference.has_value()) != target)) {
           return -1;
         }
         configured_before_ = std::move(preference);
-        assigned_sink_ = sink;
+        assigned_sink_ = std::move(*target);
         return 0;
       }
 
@@ -260,12 +328,21 @@ namespace platf {
         if (assigned_sink_.empty()) {
           return 0;
         }
-        if (configured_before_) {
-          const auto current = configured_session_sink(std::chrono::steady_clock::now() + audio_sink_status::query_budget);
-          if (!current || *current != assigned_sink_ || *current == *configured_before_) {
-            return 0;
-          }
+        // PulseAudio and older brokers only expose the effective default.
+        const auto &original = configured_before_ ? *configured_before_ : sink;
+        if (original == assigned_sink_ || (!configured_before_ && (sink.empty() || sink == "auto_null"))) {
+          return 0;
+        }
+        const auto current = current_session_sink(configured_before_.has_value());
+        if (!current) {
+          BOOST_LOG(warning) << "Couldn't verify session audio routing before restore";
+          return -1;
+        }
+        if (*current != assigned_sink_) {
+          return 0;
+        }
 
+        if (configured_before_) {
           // Restore the preference even if its node is absent. WirePlumber
           // can select that output when it reappears.
           const auto result = run_session_command({"audio-default-preference", *configured_before_});
@@ -276,15 +353,7 @@ namespace platf {
           return 0;
         }
 
-        // PulseAudio and older brokers only expose the effective default.
-        if (sink.empty() || sink == "auto_null") {
-          return 0;
-        }
-        const auto current = run_session_command({"audio-get-default"});
-        if (!current.success || trim_session_output(current.stdout_text) != assigned_sink_) {
-          return 0;
-        }
-        return write_default_sink(sink);
+        return write_default_sink(sink).success ? 0 : -1;
       }
 
       void reset_default_device(const std::string &sink) override {
@@ -398,13 +467,14 @@ namespace platf {
       std::optional<std::string> configured_before_;
       std::string assigned_sink_;
 
-      int write_default_sink(const std::string &sink) {
-        const auto result = run_session_command({"audio-set-default", sink});
-        if (!result.success) {
+      session_command_result_t write_default_sink(const std::string &sink) {
+        auto result = run_session_command({"audio-set-default", sink});
+        if (result.completion_unknown) {
+          BOOST_LOG(warning) << "Couldn't confirm session default sink [" << sink << "]: " << result.stderr_text;
+        } else if (!result.success) {
           BOOST_LOG(error) << "Couldn't set session default sink [" << sink << "]: " << result.stderr_text;
-          return -1;
         }
-        return 0;
+        return result;
       }
 
       struct {
