@@ -131,6 +131,7 @@ program = r'''
 #include <chrono>
 #include <cstdint>
 #include <iostream>
+#include <condition_variable>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -384,7 +385,8 @@ struct ServiceState {
   std::atomic<long long> disconnect_settlement_deadline_ms {0};
   std::mutex disconnect_settlement_mutex;
   std::mutex restore_event_mutex;
-  struct RestoreExit { std::uint64_t generation, epoch; };
+  std::condition_variable restore_event_cv;
+  struct RestoreExit { std::uint64_t generation, epoch; bool exit_cancelled = false; };
   std::optional<RestoreExit> pending_restore_exit;
   std::mutex recovery_status_mutex;
   struct RecoveryStatus {

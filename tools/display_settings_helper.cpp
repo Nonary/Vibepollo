@@ -2710,6 +2710,7 @@ namespace {
     struct RestoreExit {
       uint64_t generation;
       uint64_t epoch;
+      bool exit_cancelled = false;
     };
     std::optional<RestoreExit> pending_restore_exit;  // protected by restore_event_mutex
     unsigned restore_publications_pending = 0;  // protected by restore_event_mutex
@@ -3090,6 +3091,7 @@ namespace {
         deferred_physical_return.clear();
         deferred_physical_return_ready_ms.store(0, std::memory_order_release);
       }
+      restore_event_cv.notify_all();
       signal_restore_event(nullptr);
     }
 
@@ -4272,7 +4274,10 @@ namespace {
       disconnect_settlement_origin_epoch = 0;
       {
         std::lock_guard lock(restore_event_mutex);
-        pending_restore_exit.reset();
+        if (pending_restore_exit) {
+          // Preserve the completed restore until the new REVERT is armed.
+          pending_restore_exit->exit_cancelled = true;
+        }
       }
       direct_revert_bypass_grace.store(true, std::memory_order_release);
     }
@@ -4476,13 +4481,13 @@ namespace {
     // APPLY and DISARM can cancel this exit without joining the shell worker.
     void poll_restore_exit() {
       std::lock_guard lock(restore_event_mutex);
-      if (!pending_restore_exit || restore_poll_active.load(std::memory_order_acquire) ||
-          restore_publications_pending != 0) {
+      if (!pending_restore_exit || pending_restore_exit->exit_cancelled ||
+          restore_poll_active.load(std::memory_order_acquire) || restore_publications_pending != 0) {
         return;
       }
-      const auto [generation, epoch] = *pending_restore_exit;
-      if (generation != restore_cancel_generation.load(std::memory_order_acquire) ||
-          (epoch != 0 && epoch != current_connection_epoch()) ||
+      const auto &exit = *pending_restore_exit;
+      if (exit.generation != restore_cancel_generation.load(std::memory_order_acquire) ||
+          (exit.epoch != 0 && exit.epoch != current_connection_epoch()) ||
           restore_requested.load(std::memory_order_acquire)) {
         pending_restore_exit.reset();
         return;
@@ -4502,6 +4507,7 @@ namespace {
         ++restore_publications_pending;
         restore_poll_active.store(false, std::memory_order_release);
       }
+      restore_event_cv.notify_all();
       publish_recovery_status(display_helper::recovery_status::status::restored, ticket, generation, epoch);
       {
         std::lock_guard lock(restore_event_mutex);
@@ -6065,15 +6071,25 @@ namespace {
     state.retry_apply_on_topology.store(false, std::memory_order_release);
     state.cancel_delayed_reapply();
     state.cancel_post_apply_tasks();
-    state.direct_revert_bypass_grace.store(true, std::memory_order_release);
-    state.exit_after_revert.store(true, std::memory_order_release);
     state.reset_golden_restore_request_tracking();
-    state.restore_requested.store(true, std::memory_order_release);
-    if (revert_options.always_restore_from_golden.has_value()) {
-      state.always_restore_from_golden.store(*revert_options.always_restore_from_golden, std::memory_order_release);
+    {
+      std::unique_lock lock(state.restore_event_mutex);
+      // Once the poller has confirmed a restore, let it clear its request
+      // before arming the new REVERT. Publication itself can still overlap.
+      state.restore_event_cv.wait(lock, [&] {
+        return !state.restore_poll_active.load(std::memory_order_acquire) ||
+               !state.completed_restore_for_epoch_locked(state.restore_origin_epoch.load(std::memory_order_acquire));
+      });
+      state.pending_restore_exit.reset();
+      state.direct_revert_bypass_grace.store(true, std::memory_order_release);
+      state.exit_after_revert.store(true, std::memory_order_release);
+      if (revert_options.always_restore_from_golden.has_value()) {
+        state.always_restore_from_golden.store(*revert_options.always_restore_from_golden, std::memory_order_release);
+      }
+      state.prefer_golden_if_current_missing.store(revert_options.prefer_golden_if_current_missing, std::memory_order_release);
+      state.restore_origin_epoch.store(state.current_connection_epoch(), std::memory_order_release);
+      state.restore_requested.store(true, std::memory_order_release);
     }
-    state.prefer_golden_if_current_missing.store(revert_options.prefer_golden_if_current_missing, std::memory_order_release);
-    state.restore_origin_epoch.store(state.current_connection_epoch(), std::memory_order_release);
 
     // Give Sunshine a short window to immediately start a new session and DISARM,
     // avoiding costly restore/apply thrash during fast client switching.

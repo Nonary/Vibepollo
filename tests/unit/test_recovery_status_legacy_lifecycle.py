@@ -255,6 +255,7 @@ struct SuccessfulRestoreState {
   struct Pump { void stop() {} } event_pump;
   struct ShellRefresh { bool drained = false; bool idle() const { return drained; } } shell_refresh;
   std::mutex restore_event_mutex;
+  std::condition_variable restore_event_cv;
   std::atomic<std::uint64_t> restore_cancel_generation {9};
   std::atomic<bool> exit_after_revert {true};
   std::uint64_t epoch = 3;

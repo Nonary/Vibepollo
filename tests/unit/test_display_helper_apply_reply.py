@@ -330,11 +330,36 @@ void refresh_shell_after_display_change() {
 
 void delete_restore_scheduled_task() {}
 
+// Report where the REVERT thread stops so the old cleanup can proceed
+// without a timed wait or a scheduling assumption.
+struct RestoreMutex {
+  std::mutex mutex;
+  std::function<void()> on_contention;
+  void lock() {
+    if (mutex.try_lock()) return;
+    if (on_contention) on_contention();
+    mutex.lock();
+  }
+  void unlock() { mutex.unlock(); }
+};
+
+struct RestoreEvent {
+  std::condition_variable_any cv;
+  std::function<void()> on_wait;
+  void wait(std::unique_lock<RestoreMutex> &lock, auto ready) {
+    if (!ready() && on_wait) on_wait();
+    cv.wait(lock, ready);
+  }
+  void notify_all() { cv.notify_all(); }
+};
+
 struct EventPump {
   std::function<void(const char *)> callback;
+  std::function<void()> before_stop;
   bool deliver_on_stop = false;
   void start(std::function<void(const char *)> cb) { callback = std::move(cb); }
   void stop() {
+    if (before_stop) before_stop();
     if (deliver_on_stop && callback) callback("wm_displaychange");
     callback = {};
   }
@@ -362,7 +387,9 @@ struct ServiceState {
                          recovery_status_failed_at_ms {0}, disconnect_settlement_deadline_ms {0},
                          deferred_physical_return_ready_ms {0};
   std::atomic<RestoreWindow> restore_active_window {RestoreWindow::Primary};
-  std::mutex restore_event_mutex, recovery_status_mutex, disconnect_settlement_mutex;
+  RestoreMutex restore_event_mutex;
+  RestoreEvent restore_event_cv;
+  std::mutex recovery_status_mutex, disconnect_settlement_mutex;
   uint64_t disconnect_settlement_origin_epoch = 0;
   std::jthread restore_poll_thread;
   display_helper::recovery_status::policy recovery_status;
@@ -377,16 +404,20 @@ struct ServiceState {
   int snapshot_applications = 0;
   int desktop_mode = 144;
   std::function<void()> before_publication;
+  std::function<void()> before_restore_success;
+  std::function<void()> after_origin_reset;
+  std::function<void()> after_cancel_post_apply;
+  std::function<void()> after_arm_restore;
 
   uint64_t current_connection_epoch() const { return epoch; }
   bool is_connection_epoch_current(uint64_t wanted) const { return epoch == wanted; }
   static long long steady_now_ms() { return 3000; }
-  uint64_t current_recovery_ticket() { return 7; }
+  uint64_t current_recovery_ticket() { return recovery_status.ticket(); }
   void notify_recovery_status_locked() { ++observed_events; }
   void publish_recovery_status(status value, uint64_t ticket, uint64_t generation, uint64_t origin) {
     if (before_publication) before_publication();
     const bool published = recovery_status.publish(value, ticket, generation, origin);
-    if (before_publication) {
+    if (before_publication || after_cancel_post_apply) {
       assert(!published); // The superseding request invalidated the old ticket.
     } else {
       assert(published);
@@ -395,6 +426,8 @@ struct ServiceState {
   }
   void clear_restore_origin() {
     restore_origin_epoch = 0;
+    if (after_origin_reset) after_origin_reset();
+    prefer_golden_if_current_missing = true;
     restore_attempted_unconfirmed = false;
   }
   void stop_and_join(std::jthread &thread, const char *) {
@@ -406,13 +439,16 @@ struct ServiceState {
   void reset_restore_backoff() {}
   void reset_pending_golden_session_fallbacks() {}
   void cancel_delayed_reapply() {}
-  void cancel_post_apply_tasks() {}
+  void cancel_post_apply_tasks() {
+    if (after_cancel_post_apply) after_cancel_post_apply();
+  }
   bool await_restore_backoff(std::stop_token) { return true; }
   void begin_restore_stage_reconciliation(uint64_t) {}
   bool finish_restore_stage_reconciliation(uint64_t, bool) { return false; }
   bool try_restore_once_if_valid(std::stop_token, uint64_t) {
     ++restore_attempts;
     if (fail || (retry && restore_attempts == 1)) return false;
+    if (before_restore_success) before_restore_success();
     apply_snapshot();
     return true;
   }
@@ -433,7 +469,9 @@ struct ServiceState {
   bool preserve_pending_disconnect_settlement(uint64_t) { return false; }
   bool begin_disconnect_settlement(uint64_t) { assert(false); return false; }
   void arm_reconnect_exit_grace(const char *) {}
-  void arm_restore_grace(std::chrono::milliseconds, const char *) {}
+  void arm_restore_grace(std::chrono::milliseconds, const char *) {
+    if (after_arm_restore) after_arm_restore();
+  }
   void reset_golden_restore_request_tracking() {}
   void supersede_recovery_status() { recovery_status.supersede(); }
 
@@ -447,8 +485,8 @@ struct ServiceState {
 constexpr auto kApplyDisconnectGrace = 5s;
 struct RevertOptions {
   uint64_t restore_ticket = 8;
-  bool prefer_golden_if_current_missing = true;
-  std::optional<bool> always_restore_from_golden;
+  bool prefer_golden_if_current_missing = false;
+  std::optional<bool> always_restore_from_golden {true};
 };
 RevertOptions parse_revert_payload(std::span<const uint8_t>) { return {}; }
 ''' + disconnect + revert + r'''
@@ -484,6 +522,59 @@ int main(int argc, char **argv) {
     state.direct_revert_bypass_grace = false;
     attempt_revert_after_disconnect(state, state.running, state.epoch);
     assert(state.replacement_pollers == 1 && state.snapshot_applications == 1);
+    return 0;
+  }
+
+  if (scenario.starts_with("origin-")) {
+    std::latch old_attempt_running {1};
+    std::latch revert_prepared {1};
+    std::latch cleanup_reached {1};
+    std::latch revert_progressed {1};
+    std::latch cleanup_finished {1};
+    std::atomic<bool> progress_reported {false};
+    const auto record_revert_progress = [&] {
+      if (!progress_reported.exchange(true)) revert_progressed.count_down();
+    };
+    const auto overlap_cleanup = [&] {
+      cleanup_reached.count_down();
+      revert_progressed.wait();
+    };
+
+    state.before_restore_success = [&] {
+      old_attempt_running.count_down();
+      revert_prepared.wait();
+    };
+    state.after_cancel_post_apply = [&] {
+      revert_prepared.count_down();
+      cleanup_reached.wait();
+    };
+    state.restore_event_mutex.on_contention = record_revert_progress;
+    state.restore_event_cv.on_wait = record_revert_progress;
+    state.after_arm_restore = [&] {
+      // On the pinned head the request is already written at this point.
+      record_revert_progress();
+      cleanup_finished.wait();
+    };
+    if (scenario.starts_with("origin-before")) {
+      state.event_pump.before_stop = overlap_cleanup;
+    } else {
+      state.after_origin_reset = overlap_cleanup;
+    }
+
+    std::jthread old_poller([&] { ServiceState::restore_poll_proc({}, &state); });
+    old_attempt_running.wait();
+    ++state.epoch;
+    std::jthread revert_worker([&] { handle_revert(state, state.running, {}); });
+    old_poller.join();
+    cleanup_finished.count_down();
+    revert_worker.join();
+    state.drain_refresh();
+    state.poll_restore_exit();
+    assert(state.running && state.replacement_pollers == 1);
+    assert(state.restore_requested && state.restore_poll_active && state.restore_origin_epoch == 2);
+    assert(state.always_restore_from_golden && !state.prefer_golden_if_current_missing);
+    assert(state.recovery_status.ticket() == 8 && state.recovery_status.epoch() == 2);
+    assert(state.recovery_status.value() == status::active);
     return 0;
   }
 
@@ -656,6 +747,13 @@ class ApplyReplyTests(unittest.TestCase):
             for path in ("initial", "retry"):
                 with self.subTest(request=request, path=path):
                     self.run_case("restore", f"handoff-{request}-{path}")
+
+
+    def test_revert_state_survives_overlapping_restore_origin_cleanup(self):
+        for timing in ("before", "during"):
+            for path in ("initial", "retry"):
+                with self.subTest(timing=timing, path=path):
+                    self.run_case("restore", f"origin-{timing}-{path}")
 
 
 if __name__ == "__main__":
