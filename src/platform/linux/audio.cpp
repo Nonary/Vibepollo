@@ -252,7 +252,9 @@ namespace platf {
           if (port["availability"] == "not available") {
             return sink_route_e::unavailable;
           }
-          if (port["availability"] == "available") {
+          // WirePlumber can select a matching active route whose
+          // availability is explicitly unknown.
+          if (port["availability"] == "available" || port["availability"] == "availability unknown") {
             return sink_route_e::available;
           }
         }

@@ -65,6 +65,7 @@ namespace platf {
       bool lose_host_verification = false;
       std::string_view preferred_port_availability;
       std::string_view hdmi_port_availability = "available";
+      bool malformed_hdmi_availability = false;
       bool slow_inventory = false;
       unsigned inventory_failures = 0;
       unsigned inventory_reads = 0;
@@ -79,7 +80,8 @@ namespace platf {
       unsigned unloaded = 0;
 
       bool available(const std::string &sink) const {
-        return (sink == hdmi && hdmi_present) || (sink == preferred && preferred_present) ||
+        return (sink == hdmi && hdmi_present && hdmi_port_availability != "not available") ||
+               (sink == preferred && preferred_present) ||
                (sink == streaming_sink && streaming_sink_present) ||
                (!existing_virtual.empty() && sink == existing_virtual) ||
                sink == "controller" || sink == "headset" || sink == "other-speaker";
@@ -116,10 +118,15 @@ namespace platf {
       std::string stderr_text;
     };
 
-    std::string sink_with_port(std::string_view name, std::string_view availability) {
-      return R"({"name":")" + std::string {name} +
-        R"(","active_port":"main","ports":[{"name":"aux","availability":"available"},{"name":"main","availability":")" +
-        std::string {availability} + R"("}]})";
+    std::string sink_with_port(std::string_view name, std::string_view availability, bool malformed = false) {
+      auto entry = R"({"name":")" + std::string {name} +
+        R"(","active_port":"main","ports":[{"name":"aux","availability":"available"},{"name":"main")";
+      if (malformed) {
+        entry += R"(,"availability":false)";
+      } else if (!availability.empty()) {
+        entry += R"(,"availability":")" + std::string {availability} + '"';
+      }
+      return entry + "}]}";
     }
 
     broker_reply_t broker_reply(const std::vector<std::string> &command) {
@@ -143,7 +150,9 @@ namespace platf {
       if (verb == "audio-list-sinks" && command.size() == 2 && command[1] == "details") {
         if (desktop.malformed_restore_inventory) return {0, "[", {}};
         std::string inventory = R"([{"name":"other-speaker","active_port":null,"ports":[]},{"name":"headset","active_port":null,"ports":[]})";
-        if (desktop.hdmi_present) inventory += "," + sink_with_port(hdmi, desktop.hdmi_port_availability);
+        if (desktop.hdmi_present) {
+          inventory += "," + sink_with_port(hdmi, desktop.hdmi_port_availability, desktop.malformed_hdmi_availability);
+        }
         if (!desktop.preferred_port_availability.empty()) {
           inventory += "," + sink_with_port(preferred, desktop.preferred_port_availability);
         }
@@ -345,9 +354,11 @@ int main(int argc, char **argv) {
   const bool fallback = scenario.starts_with("fallback-");
   const bool fallback_available = scenario == "fallback-preferred-available";
   const bool fallback_temporary = scenario == "fallback-temporary";
-  const bool fallback_newer = scenario == "fallback-newer";
+  const bool fallback_newer = scenario == "fallback-newer" || scenario == "fallback-host-unknown-newer";
   const bool fallback_unverified = scenario == "fallback-host-absent" || scenario == "fallback-inventory-unavailable" ||
-    scenario == "fallback-preferred-unknown" || scenario == "fallback-host-unknown" || scenario == "fallback-inventory-malformed";
+    scenario == "fallback-preferred-unknown" || scenario == "fallback-inventory-malformed" ||
+    scenario == "fallback-host-disconnected" || scenario == "fallback-host-port-missing" ||
+    scenario == "fallback-host-port-malformed";
   const bool restore_ack = scenario.starts_with("fallback-ack-");
   const bool numeric = scenario.starts_with("numeric");
   const bool lost_ack = scenario.starts_with("lost-ack");
@@ -463,7 +474,10 @@ int main(int argc, char **argv) {
   if (fallback_available) desktop.preferred_port_availability = "available";
   if (scenario.starts_with("fallback-route-unavailable")) desktop.preferred_port_availability = "not available";
   if (scenario == "fallback-preferred-unknown") desktop.preferred_port_availability = "availability unknown";
-  if (scenario == "fallback-host-unknown") desktop.hdmi_port_availability = "availability unknown";
+  if (scenario.starts_with("fallback-host-unknown")) desktop.hdmi_port_availability = "availability unknown";
+  if (scenario == "fallback-host-disconnected") desktop.hdmi_port_availability = "not available";
+  if (scenario == "fallback-host-port-missing") desktop.hdmi_port_availability = {};
+  desktop.malformed_hdmi_availability = scenario == "fallback-host-port-malformed";
   if (scenario == "fallback-inventory-unavailable") desktop.restore_inventory_failures = 2;
   if (scenario.starts_with("fallback-inventory-retry")) desktop.restore_inventory_failures = 1;
   desktop.slow_restore_inventory = scenario.starts_with("fallback-inventory-timeout");
@@ -494,6 +508,9 @@ int main(int argc, char **argv) {
     if (scenario == "fallback-inventory-unavailable") {
       check(desktop.restore_inventory_reads == 2 && desktop.effective == target,
             "a persistent inventory failure must stop after one retry and leave fallback selection to the desktop");
+    }
+    if (scenario == "fallback-host-disconnected") {
+      check(desktop.effective == target, "cleanup must not promote a listed host with a disconnected active port");
     }
   } else if (restore_ack) {
     if (scenario.starts_with("fallback-ack-applied")) {

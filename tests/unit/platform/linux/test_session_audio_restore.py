@@ -146,9 +146,15 @@ class SessionAudioRestore(unittest.TestCase):
         self.scenario("fallback-route-unavailable-headset")
         self.scenario("fallback-route-unavailable-virtual")
 
-    def test_unknown_port_or_malformed_inventory_keeps_one_write(self):
-        self.scenario("fallback-preferred-unknown")
+    def test_captured_host_with_unknown_active_port_availability_is_restored(self):
         self.scenario("fallback-host-unknown")
+        self.scenario("fallback-host-unknown-virtual")
+
+    def test_unavailable_or_unverified_host_port_keeps_one_write(self):
+        self.scenario("fallback-host-disconnected")
+        self.scenario("fallback-host-port-missing")
+        self.scenario("fallback-host-port-malformed")
+        self.scenario("fallback-preferred-unknown")
         self.scenario("fallback-inventory-malformed")
 
     def test_lost_intermediate_ack_preserves_hdmi_preference(self):
@@ -163,6 +169,7 @@ class SessionAudioRestore(unittest.TestCase):
 
     def test_new_selection_between_restoration_writes_is_preserved(self):
         self.scenario("fallback-newer")
+        self.scenario("fallback-host-unknown-newer")
 
     def test_startup_retries_server_identification_and_preference(self):
         self.scenario("snapshot-server-failure")
