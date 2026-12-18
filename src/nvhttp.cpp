@@ -4776,7 +4776,7 @@ namespace nvhttp {
       }
     }
 
-    void resume(bool &host_audio, resp_https_t response, req_https_t request, int current_appid, bool normal_app_transition = true, bool launched_from_applist = false, std::uint64_t trace_id = 0);
+    void resume(bool &host_audio, resp_https_t response, req_https_t request, int current_appid, bool normal_app_transition = true, bool launched_from_applist = false, std::uint64_t trace_id = 0, std::optional<args_t> launch_args = std::nullopt);
     void cancel(resp_https_t response, req_https_t request);
 
     void launch(bool &host_audio, resp_https_t response, req_https_t request, int current_appid, std::uint64_t trace_id = 0) {
@@ -4847,10 +4847,9 @@ namespace nvhttp {
         return;
       }
       const bool cached_running_game = cached_game.app && current_appid > 0 && cached_game.app->id == current_appid;
-      if (cached_game.app && !cached_running_game) {
-        // The temporary row may outlive the stream it represented. Route the
-        // request through normal app admission, including replacement checks and
-        // the app's settings in make_launch_session().
+      if (cached_game.app) {
+        // Use the validated target for session construction, including when
+        // the same cached tile starts the app first and then resumes it.
         appid_str = std::to_string(cached_game.app->id);
         appuuid_str = cached_game.app->uuid;
         args.erase("appid");
@@ -4925,7 +4924,7 @@ namespace nvhttp {
         remote_session::clear_app_replacement_confirmation(request_client_identity.uuid);
         if (decision.resume && decision.resume_role == remote_session::role_e::game && current_appid > 0) {
           g.disable();
-          resume(host_audio, std::move(response), std::move(request), current_appid, true, true, trace_id);
+          resume(host_audio, std::move(response), std::move(request), current_appid, true, true, trace_id, std::move(args));
           return;
         }
         if (decision.terminate) {
@@ -5945,7 +5944,7 @@ launch_session->exact_target_hold.reset();
       add_client_display_warning(tree, *launch_session, !no_active_sessions || is_input_only);
     }
 
-  void resume(bool &host_audio, resp_https_t response, req_https_t request, int current_appid, const bool normal_app_transition, const bool launched_from_applist, const std::uint64_t trace_id) {
+  void resume(bool &host_audio, resp_https_t response, req_https_t request, int current_appid, const bool normal_app_transition, const bool launched_from_applist, const std::uint64_t trace_id, std::optional<args_t> launch_args) {
     // Trace-enabled launch/resume routes correlate with a private trace ID;
     // do not emit raw request headers or query values into verbose logs.
     if (dispatch::include_request_identity_log_fields(trace_id)) {
@@ -6018,7 +6017,7 @@ launch_session->exact_target_hold.reset();
       return;
     }
 
-    auto args = request->parse_query_string();
+    auto args = launch_args ? std::move(*launch_args) : request->parse_query_string();
     if (
       args.find("rikey"s) == std::end(args) ||
       args.find("rikeyid"s) == std::end(args)

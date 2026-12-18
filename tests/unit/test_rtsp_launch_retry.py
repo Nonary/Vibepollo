@@ -26,6 +26,8 @@ class RtspLaunchRetry(unittest.TestCase):
             "route_candidates_t launch_route_candidates(",
             "std::shared_ptr<launch_session_t> reserve_encrypted_launch_session(",
             "bool claim_launch_startup(",
+            "void release_launch_startup_claim(",
+            "void retire_failed_monitor_start_locked(",
             "std::vector<std::array<std::uint8_t, 16>> expire_launch_sessions_locked(",
         ))
         entries = "\n".join(extract(source, signature) + ";" for signature in (
@@ -39,7 +41,30 @@ class RtspLaunchRetry(unittest.TestCase):
         work = Path(temporary.name)
         cpp = work / "rtsp_launch_retry.cpp"
         cls.binary = work / "rtsp_launch_retry"
-        cpp.write_text(template.replace("@ENTRIES@", entries).replace("@METHODS@", methods))
+        start = source.index("        bool failed_before_control_registration", source.index("    const auto response_socket = socket;"))
+        end = source.index("        // Ownership is published", start)
+        nvhttp = (root / "src/nvhttp.cpp").read_text()
+        route = nvhttp.index("      const auto configured_apps = remote_configured_catalogue", nvhttp.index("    void launch("))
+        begin = nvhttp.rindex("      auto appid_str =", 0, route)
+        cached_target = nvhttp[begin:nvhttp.index("      // Synthetic controls", route)]
+        handoff = extract(nvhttp, "if (decision.resume && decision.resume_role == remote_session::role_e::game", "        ")
+        resume = nvhttp.index("const bool launched_from_applist, const std::uint64_t trace_id")
+        args = nvhttp.index("    auto args =", resume)
+        args = nvhttp[args:nvhttp.index("\n", args)]
+        catalogue = (root / "src/remote_session.cpp").read_text()
+        identity = catalogue[catalogue.index("    bool contains("):catalogue.index("    std::string ranked_title(")]
+        cached = catalogue[catalogue.index("  void cached_game_tiles_t::remember("):
+                           catalogue.index("  std::optional<std::string_view> synthetic_artwork_filename(")]
+        lookup = "\n".join((
+            "namespace remote_session { namespace {", identity, "}",
+            extract(catalogue, "control_e identify(const std::int32_t id, const std::string_view uuid)", "  "),
+            extract(catalogue, "std::string synthetic_uuid(", "  "),
+            cached, "}",
+        ))
+        cpp.write_text(template.replace("@ENTRIES@", entries).replace("@METHODS@", methods)
+                       .replace("@STARTUP_RESULT@", source[start:end]).replace("@CACHED_TARGET@", cached_target)
+                       .replace("@RESUME_HANDOFF@", handoff).replace("@RESUME_ARGS@", args)
+                       .replace("@CACHED_LOOKUP@", lookup))
         subprocess.run([
             os.environ.get("CXX", "c++"), "-std=c++23", "-pthread", "-I", str(root),
             str(cpp), "-o", str(cls.binary),
@@ -53,3 +78,18 @@ class RtspLaunchRetry(unittest.TestCase):
 
     def test_independent_attempts_and_plaintext(self):
         subprocess.run([str(self.binary), "independent"], check=True, timeout=10)
+
+    def test_retry_after_unpublished_game_failure(self):
+        subprocess.run([str(self.binary), "failed-start"], check=True, timeout=10)
+
+    def test_changed_command_preferences(self):
+        subprocess.run([str(self.binary), "commands"], check=True, timeout=10)
+
+    def test_updated_launch_preferences(self):
+        subprocess.run([str(self.binary), "video"], check=True, timeout=10)
+
+    def test_different_key_id_same_game(self):
+        subprocess.run([str(self.binary), "key-id"], check=True, timeout=10)
+
+    def test_cached_tile_idle_then_running(self):
+        subprocess.run([str(self.binary), "cached-tile"], check=True, timeout=10)

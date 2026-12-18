@@ -949,17 +949,35 @@ namespace rtsp_stream {
                  pending->appid > 0 && pending->appid == launch_session->appid &&
                  !pending->client_uuid.empty() && pending->client_uuid == launch_session->client_uuid &&
                  pending->perm == launch_session->perm && pending->input_only == launch_session->input_only &&
-                 pending->gcm_key == launch_session->gcm_key && pending->iv == launch_session->iv;
+                 pending->gcm_key == launch_session->gcm_key;
         });
         if (duplicate_id) {
           BOOST_LOG(error) << "RTSP pending-launch ID collision for " << launch_session_id;
         } else if (retry != _launch_sessions.end()) {
-          // An encrypted retry reuses the prepared launch and its RTSP cipher state
-          // across the separate RTSP sockets. Only renew the wait for ANNOUNCE.
-          if (!retry->startup_claimed) {
-            retry->expires_at = now + config::stream.ping_timeout;
+          auto &pending = *retry->session;
+          if (retry->accepted &&
+              (pending.iv != launch_session->iv || pending.fps != launch_session->fps ||
+               pending.enable_hdr != launch_session->enable_hdr || pending.prefer_sdr_10bit != launch_session->prefer_sdr_10bit ||
+               pending.force_sdr != launch_session->force_sdr || pending.client_vrr_requested != launch_session->client_vrr_requested)) {
+            BOOST_LOG(warning) << "RTSP retry changed transport settings for a reserved launch " << pending.id;
+          } else {
+            // Unbound sockets use only the cipher. Refresh these fields before
+            // reservation while keeping the prepared display and runtime holds.
+            if (!retry->accepted) {
+              pending.fps = launch_session->fps;
+              pending.enable_hdr = launch_session->enable_hdr;
+              pending.prefer_sdr_10bit = launch_session->prefer_sdr_10bit;
+              pending.force_sdr = launch_session->force_sdr;
+              pending.client_vrr_requested = launch_session->client_vrr_requested;
+              pending.iv = std::move(launch_session->iv);
+            }
+            if (!retry->startup_claimed) {
+              pending.client_do_cmds = std::move(launch_session->client_do_cmds);
+              pending.client_undo_cmds = std::move(launch_session->client_undo_cmds);
+              retry->expires_at = now + config::stream.ping_timeout;
+            }
+            accepted = true;
           }
-          accepted = true;
         } else if (_launch_sessions.size() >= remote_session::max_client_vdds * 2) {
           BOOST_LOG(error) << "RTSP pending-launch registry is full; refusing launch " << launch_session_id;
         } else if (duplicate_plaintext) {
@@ -2831,7 +2849,15 @@ namespace rtsp_stream {
           server->insert(stream_session, client_uuid, stream_session && stream_hdr_enabled);
           if (session->role == remote_session::role_e::monitor) session->monitor_stream_published = true;
         }
-        if (failed_before_control_registration) server->retire_failed_monitor_start_locked(launch_session);
+        if (failed_before_control_registration) {
+          if (launch_session->role == remote_session::role_e::game) {
+            // A retry may renew this negotiation once the failed worker has
+            // released its claim. Keep the prepared route and its cipher state.
+            server->release_launch_startup_claim(launch_session->id, launch_session->unique_id);
+          } else {
+            server->retire_failed_monitor_start_locked(launch_session);
+          }
+        }
         // Ownership is published, so drop the gate before the local reference goes out of
         // scope. A failed start can hold the last reference, and ~session_t may then run
         // end_broadcast(), which joins a control thread that itself waits on this gate.

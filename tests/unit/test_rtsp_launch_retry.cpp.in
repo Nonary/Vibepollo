@@ -7,15 +7,19 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <stdexcept>
 #include <string_view>
 #include <vector>
 
 using namespace std::chrono_literals;
 using namespace std::string_view_literals;
+using namespace std::string_literals;
 namespace pending_policy = rtsp_stream::pending_policy;
 
 #define BOOST_LOG(level) std::clog
@@ -44,7 +48,10 @@ struct launch_session_t {
   std::uint64_t role_generation {};
   int appid {42};
   int perm {};
-  bool input_only {};
+  bool input_only {}, monitor_stream_published {};
+  int fps {60000};
+  bool enable_hdr {true}, prefer_sdr_10bit {}, force_sdr {}, client_vrr_requested {};
+  std::list<std::string> client_do_cmds, client_undo_cmds;
   std::optional<int> rtsp_cipher {0};
   std::vector<std::uint8_t> gcm_key = std::vector<std::uint8_t>(16, 1);
   std::vector<std::uint8_t> iv = std::vector<std::uint8_t>(16, 2);
@@ -53,6 +60,18 @@ struct launch_session_t {
   std::shared_ptr<void> display_power_guard;
 };
 
+namespace stream::session {
+  struct config_t { int monitor {}; };
+  struct session_t {};
+  constexpr int START_PACING_REJECTED = 2;
+  int start_result {};
+  bool start_throws {};
+  auto alloc(const config_t &, const launch_session_t &) { return std::make_shared<session_t>(); }
+  int start(session_t &, const std::string &) {
+    if (start_throws) throw std::runtime_error("partial startup");
+    return start_result;
+  }
+}
 struct registry_t {
   std::chrono::steady_clock::time_point launch_time {100s};
   int io_context {};
@@ -64,6 +83,12 @@ struct registry_t {
   void finalize_expired_launch_sessions(const auto &, bool, const auto &, const auto &) {}
   void arm_launch_timer() {}
   void arm_launch_timer_locked() {}
+  void set_pending_vulkan_hdr_layer_stream(bool) {}
+  int monitor_retirements {};
+  void release_pending_runtime_holds(const auto &) {}
+  void reconcile_abandoned_monitor_locked(const auto &) { ++monitor_retirements; }
+  int published {};
+  void insert(const auto &, const auto &, bool) { ++published; }
 @METHODS@
 };
 
@@ -83,18 +108,42 @@ std::shared_ptr<launch_session_t> launch(std::uint32_t id) {
   return session;
 }
 
+bool activates_vulkan_hdr_layer_for_stream(int) { return false; }
+
+int complete_startup(registry_t *server, const std::shared_ptr<launch_session_t> &session, int result, bool throws = false) {
+  const auto launch_session = session;
+  const auto client_uuid = session->client_uuid;
+  const std::string remote_address = "local";
+  const stream::session::config_t config {};
+  std::shared_ptr<stream::session::session_t> stream_session;
+  bool startup_failed = true;
+  int startup_status = 500;
+  stream::session::start_result = result;
+  stream::session::start_throws = throws;
+@STARTUP_RESULT@
+  return startup_failed ? startup_status : 200;
+}
+
 void test_retry() {
   registry_t registry;
   auto original = launch(9);
   original->display_power_guard = std::make_shared<int>(1);
+  original->client_do_cmds = {"enabled-do"};
+  original->client_undo_cmds = {"enabled-undo"};
   expect(registry.session_raise(original), "original launch must be admitted");
   registry.launch_time += 9s;
-  expect(registry.session_raise(launch(10)), "retry must be admitted");
+  auto retry = launch(10);
+  retry->client_do_cmds = original->client_do_cmds;
+  retry->client_undo_cmds = original->client_undo_cmds;
+  expect(registry.session_raise(retry), "retry must be admitted");
   expect(registry.launch_route_candidates("local").encrypted == std::vector {original},
          "the retry must expose exactly one encrypted route, with the prepared launch");
   registry.launch_time += 2s;
   expect(registry.reserve_encrypted_launch_session(original) == original && original->display_power_guard,
          "the prepared route must still be reservable past its original deadline");
+  expect(original->client_do_cmds == std::list {"enabled-do"s} &&
+         original->client_undo_cmds == std::list {"enabled-undo"s} &&
+         original->fps == 60000 && original->enable_hdr, "identical retry retains enabled commands and video settings");
 }
 
 void test_reserved() {
@@ -103,6 +152,7 @@ void test_reserved() {
   expect(registry.session_raise(original), "original launch must be admitted");
   expect(registry.reserve_encrypted_launch_session(original) == original, "original route must be reserved");
   original->rtsp_iv_counter = 3;
+  original->client_do_cmds = {"claimed-do"};
   expect(registry.claim_launch_startup(original->id, original->unique_id), "startup must be claimed");
 
   registry.launch_time += 9s;
@@ -111,6 +161,7 @@ void test_reserved() {
          "retry during startup must retain the reserved route");
   expect(original->rtsp_iv_counter == 3 && !registry.claim_launch_startup(original->id, original->unique_id),
          "retry must preserve the encryption counter and exclusive startup claim");
+  expect(original->client_do_cmds == std::list {"claimed-do"s}, "retry must preserve claimed commands");
   registry.launch_time += 1s;
   expect(registry.launch_route_candidates("local").encrypted.empty(),
          "retry after startup claim must preserve the existing deadline");
@@ -128,7 +179,6 @@ void test_independent() {
   check_separate([](auto &session) { session.client_uuid = "peer"; }, "different clients have separate routes");
   check_separate([](auto &session) { ++session.appid; }, "different games have separate routes");
   check_separate([](auto &session) { ++session.gcm_key.front(); }, "different keys have separate routes");
-  check_separate([](auto &session) { ++session.iv.front(); }, "different key IDs have separate routes");
   check_separate([](auto &session) { ++session.perm; }, "different permissions have separate routes");
   check_separate([](auto &session) { session.role = remote_session::role_e::monitor; }, "remote roles have separate routes");
 
@@ -140,11 +190,165 @@ void test_independent() {
   expect(registry.session_raise(first) && !registry.session_raise(second), "plaintext still conflicts on source address");
 }
 
+void test_retry_after_startup_failure() {
+  for (auto result : {-1, stream::session::START_PACING_REJECTED}) {
+    registry_t registry;
+    auto original = launch(9);
+    expect(registry.session_raise(original) && registry.reserve_encrypted_launch_session(original) == original &&
+           registry.claim_launch_startup(original->id, original->unique_id), "claim the first game startup");
+    expect(complete_startup(&registry, original, result) == (result == -1 ? 500 : 400) &&
+           registry.published == 0, "pre-registration error leaves no published game");
+    registry.launch_time += 9s;
+    expect(registry.session_raise(launch(10)), "game retry after pre-registration failure must be admitted");
+    registry.launch_time += 2s;
+    const auto routes = registry.launch_route_candidates("local").encrypted;
+    expect(routes == std::vector {original} && registry.claim_launch_startup(original->id, original->unique_id),
+           "failed game startup must leave a claimable route past the original deadline");
+  }
+  for (auto role : {remote_session::role_e::game, remote_session::role_e::monitor}) {
+    registry_t registry;
+    auto original = launch(9);
+    original->role = role;
+    expect(registry.session_raise(original) && registry.reserve_encrypted_launch_session(original) == original &&
+           registry.claim_launch_startup(original->id, original->unique_id), "claim the original startup");
+    if (role == remote_session::role_e::monitor) {
+      expect(complete_startup(&registry, original, -1) == 500 && registry.monitor_retirements == 1 &&
+             registry.launch_route_candidates("local").encrypted.empty(), "failed monitor still retires its exact route");
+    } else {
+      expect(complete_startup(&registry, original, 0, true) == 500 &&
+             !registry.claim_launch_startup(original->id, original->unique_id), "unknown game failure keeps the claim");
+      expect(complete_startup(&registry, original, 0) == 200 && registry.published == 1 &&
+             !registry.claim_launch_startup(original->id, original->unique_id), "published game keeps the claim");
+    }
+  }
+}
+
+void test_changed_preferences(std::string_view setting) {
+  registry_t registry;
+  auto original = launch(9);
+  original->client_do_cmds = {"old-do"};
+  original->client_undo_cmds = {"old-undo"};
+  auto power = std::make_shared<int>(1);
+  original->display_power_guard = power;
+  expect(registry.session_raise(original), "original prepared game must be admitted");
+  auto retry = launch(10);
+  if (setting == "video") {
+    retry->fps = 120000;
+    retry->enable_hdr = false;
+  } else if (setting == "key-id") {
+    ++retry->iv.front();
+  }
+  const auto expected_iv = retry->iv;
+  registry.launch_time += 9s;
+  expect(registry.session_raise(retry), "updated unreserved game retry must be admitted");
+  const auto routes = registry.launch_route_candidates("local").encrypted;
+  expect(routes == std::vector {original}, "updated game retry must expose exactly one prepared route");
+  registry.launch_time += 2s;
+  auto reserved = registry.reserve_encrypted_launch_session(original);
+  expect(reserved && reserved->display_power_guard == power, "original display hold must survive the retry");
+  if (setting == "commands") {
+    expect(reserved->client_do_cmds.empty() && reserved->client_undo_cmds.empty(), "disabled commands must stay cleared");
+  } else if (setting == "video") {
+    expect(reserved->fps == 120000 && !reserved->enable_hdr, "retry must use the new cadence and SDR intent");
+    expect(!registry.session_raise(launch(11)) && reserved->fps == 120000 && !reserved->enable_hdr,
+           "reserved route rejects changed video settings");
+  } else {
+    expect(reserved->iv == expected_iv, "the sole route must use the new key ID");
+    expect(!registry.session_raise(launch(11)) && reserved->iv == expected_iv,
+           "reserved route rejects a different key ID");
+  }
+}
+
+@CACHED_LOOKUP@
+
+namespace cached_tile {
+  using args_t = std::multimap<std::string, std::string>;
+  struct request_t {
+    args_t query;
+    args_t parse_query_string() const { return query; }
+  };
+  std::string get_arg(const args_t &args, const char *name, const char *fallback) {
+    const auto it = args.find(name);
+    return it == args.end() ? fallback : it->second;
+  }
+  namespace util {
+    int from_view(const std::string &value) { return std::stoi(value); }
+  }
+  namespace proc {
+    struct {
+      std::vector<remote_session::app_t> apps;
+      auto get_apps() const { return apps; }
+    } proc;
+  }
+  auto remote_configured_catalogue(std::vector<remote_session::app_t> apps) { return apps; }
+  remote_session::cached_game_tiles_t cached_running_game_tiles;
+  struct response_t {
+    int status {};
+    args_t args;
+    void put(const char *, int code) { status = code; }
+    void put(const char *, const char *) {}
+  };
+  void resume(bool &, response_t *response, const request_t *request, int, bool, bool, unsigned,
+              [[maybe_unused]] std::optional<args_t> launch_args = std::nullopt) {
+@RESUME_ARGS@
+    response->args = std::move(args);
+  }
+  void route(response_t &tree, const request_t *request, int current_appid) {
+    auto args = request->parse_query_string();
+    const struct { std::string uuid {"client"}; } request_client_identity;
+@CACHED_TARGET@
+    if (cached_running_game) {
+      bool host_audio = false;
+      auto *response = &tree;
+      constexpr unsigned trace_id = 0;
+      const struct { bool resume = true; remote_session::role_e resume_role = remote_session::role_e::game; } decision;
+      struct { void disable() {} } g;
+@RESUME_HANDOFF@
+    }
+    tree.args = std::move(args);
+  }
+
+  void test_idle_then_running() {
+    const remote_session::app_t game {42, "game-uuid", "Game", false};
+    proc::proc.apps = {game};
+    constexpr int tile_id = 1073741866;
+    cached_running_game_tiles.remember("client", tile_id, game);
+    const request_t request {{{"appid", std::to_string(tile_id)},
+                              {"appuuid", remote_session::synthetic_uuid(remote_session::control_e::running_game)},
+                              {"mode", "1920x1080x60"}}};
+    response_t idle, running;
+    route(idle, &request, 0);
+    route(running, &request, game.id);
+    expect(idle.status == 0 && running.status == 0 && idle.args == running.args &&
+           get_arg(running.args, "appuuid", "") == game.uuid, "cached launch and resume must construct the same app request");
+    auto first = launch(9);
+    first->appid = std::stoi(get_arg(idle.args, "appid", "0"));
+    auto second = launch(10);
+    second->appid = std::stoi(get_arg(running.args, "appid", "0"));
+    registry_t registry;
+    expect(registry.session_raise(first) && registry.session_raise(second) &&
+           registry.launch_route_candidates("local").encrypted == std::vector {first},
+           "same cached tile must leave one encrypted route across launch and resume");
+
+    proc::proc.apps.push_back({77, game.uuid, "Duplicate", false});
+    response_t ambiguous;
+    route(ambiguous, &request, game.id);
+    expect(ambiguous.status == 404, "ambiguous cached target is rejected");
+    proc::proc.apps.clear();
+    response_t deleted;
+    route(deleted, &request, game.id);
+    expect(deleted.status == 404, "deleted cached target is rejected");
+  }
+}
+
 int main(int argc, char **argv) {
   if (argc != 2) return EXIT_FAILURE;
   const std::string_view test = argv[1];
   if (test == "retry") test_retry();
   else if (test == "reserved") test_reserved();
   else if (test == "independent") test_independent();
+  else if (test == "failed-start") test_retry_after_startup_failure();
+  else if (test == "cached-tile") cached_tile::test_idle_then_running();
+  else if (test == "commands" || test == "video" || test == "key-id") test_changed_preferences(test);
   else return EXIT_FAILURE;
 }
