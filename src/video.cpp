@@ -1624,6 +1624,7 @@ namespace video {
     img_event_t images;
     config_t config;
     safe::mail_raw_t::event_t<input::touch_port_t> touch_port_events;
+    std::shared_ptr<std::atomic_bool> refresh_requested;
   };
 
   void raise_touch_port_if_geometry_changed(
@@ -3398,18 +3399,14 @@ namespace video {
           observe_recovery_capture_frame(display_names[display_p], disp->recovery_capture_instance);
         }
 #endif
+        bool refresh_needed = false;
         if (event_driven_capture) {
-          bool new_context_needs_frame = false;
           while (auto pending_context = capture_ctx_queue->pop(0ms)) {
             auto new_context = std::move(*pending_context);
             if (!frame_captured && new_context.images->running()) {
-              new_context_needs_frame = true;
+              refresh_needed = true;
             }
             capture_ctxs.emplace_back(std::move(new_context));
-          }
-
-          if (new_context_needs_frame) {
-            disp->request_refresh();
           }
         }
 
@@ -3420,12 +3417,21 @@ namespace video {
             continue;
           }
 
+          // A frame arriving now or already queued can satisfy the retry.
+          if (event_driven_capture && capture_ctx->refresh_requested->exchange(false, std::memory_order_relaxed) &&
+              !frame_captured && !capture_ctx->images->peek()) {
+            refresh_needed = true;
+          }
           if (frame_captured) {
             capture_ctx->images->raise(img);
           }
 
           ++capture_ctx;
         })
+
+        if (refresh_needed) {
+          disp->request_refresh();
+        }
 
         if (!capture_ctx_queue->running()) {
           return false;
@@ -5110,7 +5116,8 @@ namespace video {
     initialization_cancel_t initialization_cancelled,
     std::optional<hdr_info_raw_t> &last_hdr_info,
     rtx_hdr_metadata_refresh_state_t &rtx_hdr_metadata_refresh,
-    int &consecutive_vaapi_failures
+    int &consecutive_vaapi_failures,
+    std::atomic_bool &refresh_requested
   ) {
     const encoder_t *session_encoder = &encoder;
     const bool vaapi_session = encoder.platform_formats->dev_type == platf::mem_type_e::vaapi;
@@ -5447,6 +5454,12 @@ namespace video {
           std::this_thread::sleep_for(300ms);
         }
       }
+    }
+
+    // An idle event-driven source may have already delivered the frame that
+    // failed. Ask the capture owner for one fresh image once the retry is ready.
+    if (vaapi_session && consecutive_vaapi_failures > 0 && disp->is_event_driven_capture()) {
+      refresh_requested.store(true, std::memory_order_relaxed);
     }
 
     std::optional<std::chrono::steady_clock::time_point> encode_frame_timestamp;
@@ -6623,6 +6636,7 @@ namespace video {
     auto touch_port_event = mail->event<input::touch_port_t>(mail::touch_port);
 
     auto images = std::make_shared<img_event_t::element_type>();
+    auto refresh_requested = std::make_shared<std::atomic_bool>(false);
     // DXGI allows only one duplication per process/output. Normal mirror
     // clients must share that producer, including WGC's secure-desktop fallback.
     // Exact Remote Monitor outputs and synthetic Input stay session-local.
@@ -6641,7 +6655,7 @@ namespace video {
       shutdown_event->raise(true);
     });
 
-    if (!source_ctx.capture_ctx_queue->try_raise(capture_ctx_t {images, config, touch_port_event})) {
+    if (!source_ctx.capture_ctx_queue->try_raise(capture_ctx_t {images, config, touch_port_event, refresh_requested})) {
       BOOST_LOG(error) << "Shared capture session queue is full or stopped; rejecting the session."sv;
       return;
     }
@@ -6845,7 +6859,8 @@ namespace video {
         initialization_cancelled,
         last_hdr_info,
         rtx_hdr_metadata_refresh,
-        consecutive_vaapi_failures
+        consecutive_vaapi_failures,
+        *refresh_requested
       );
       if (encode_result == encode_run_result_e::native_nvenc_identity_failed) {
         // No replacement encoder may resume this client decoder after identity
@@ -6857,6 +6872,7 @@ namespace video {
       if (session_encoder.platform_formats->dev_type == platf::mem_type_e::vaapi &&
           (encode_result == encode_run_result_e::vaapi_runtime_failed ||
            encode_result == encode_run_result_e::initialization_failed)) {
+        const auto reinit_generation = source_ctx.reinit_event.generation();
         if (initialization_cancelled()) {
           continue;
         }
@@ -6866,7 +6882,17 @@ namespace video {
         }
         const auto retry_delay = consecutive_vaapi_failures == 1 ? 100ms : 200ms;
         BOOST_LOG(warning) << "VAAPI: retrying encoder in " << retry_delay.count() << "ms"sv;
-        shutdown_event->view(retry_delay);
+        // encode_run has torn down the encoder. Drop our display lease before
+        // waiting so the shared capture worker can finish a concurrent reinit.
+        display.reset();
+        const auto deadline = std::chrono::steady_clock::now() + retry_delay;
+        while (!initialization_cancelled() && source_ctx.reinit_event.generation() == reinit_generation) {
+          const auto remaining = deadline - std::chrono::steady_clock::now();
+          if (remaining <= std::chrono::steady_clock::duration::zero()) {
+            break;
+          }
+          shutdown_event->view(std::min<std::chrono::steady_clock::duration>(remaining, 10ms));
+        }
         continue;
       }
 #ifdef _WIN32

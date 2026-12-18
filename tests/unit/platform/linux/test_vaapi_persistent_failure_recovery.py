@@ -13,7 +13,9 @@ def between(source, start, end):
 
 
 HARNESS = r"""
+#include "src/platform/linux/kmsgrab_pacing.h"
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -21,6 +23,7 @@ HARNESS = r"""
 #include <memory>
 #include <optional>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace std::literals;
@@ -33,7 +36,9 @@ constexpr int64_t AV_NOPTS_VALUE = INT64_MIN;
 
 namespace platf {
   enum class mem_type_e { vaapi, other };
+  struct img_t {};
 }
+#define KITTY_WHILE_LOOP(init, condition, body) for (init; condition;) body
 namespace logging {
   template<class T> struct min_max_avg_periodic_logger {
     min_max_avg_periodic_logger(auto...) {}
@@ -105,9 +110,64 @@ namespace cbs {
 @ENCODE@
 @RESULT@
 
+struct KmsSource {
+  struct ImageEvent {
+    bool ready = false;
+    bool running() const { return true; }
+    bool peek() const { return ready; }
+    void raise(const std::shared_ptr<platf::img_t> &) { ready = true; }
+  } images;
+  std::atomic_bool retry_refresh {false};
+  bool presentation_pending = false;
+  std::optional<std::chrono::steady_clock::time_point> presentation_timestamp;
+  platf::kms::pacing::presentation_latch_t presentation_latch;
+  bool capture_starved = false;
+  int refreshes = 0, idle_callbacks = 0;
+  struct {
+    bool enabled = false;
+    bool event_capture_enabled() const { return enabled; }
+  } presentation_mode;
+  bool is_event_driven_capture() const { return presentation_mode.enabled; }
+
+  @KMS_REFRESH@
+
+  void tick(std::shared_ptr<platf::img_t> img, bool frame_captured) {
+    const bool event_driven_capture = true;
+    struct Context { ImageEvent *images; std::atomic_bool *refresh_requested; };
+    std::vector<Context> capture_ctxs {{&images, &retry_refresh}};
+    struct { std::optional<Context> pop(std::chrono::milliseconds) { return {}; } } contexts;
+    auto *capture_ctx_queue = &contexts;
+    auto *disp = this;
+    auto callback = [&] {
+      @CAPTURE_CALLBACK@
+    };
+    const auto generation = presentation_latch.capture_generation();
+    callback();
+    refreshes += presentation_latch.capture_generation() != generation;
+  }
+
+  bool next_image(bool moving) {
+    if (moving) {
+      tick(std::make_shared<platf::img_t>(), true);
+    }
+    for (int i = 0; i < 100 && !images.peek(); ++i) {
+      if (presentation_pending) {
+        presentation_latch.mark_delivered(presentation_latch.capture_generation());
+        presentation_pending = presentation_latch.capture_ready();
+        tick(std::make_shared<platf::img_t>(), true);
+      } else {
+        ++idle_callbacks;
+        tick({}, false);
+      }
+    }
+    return std::exchange(images.ready, false);
+  }
+};
+
 encode_run_result_e attempt(
     const std::vector<Step> &steps, Queue *packets, int &frame_nr,
-    [[maybe_unused]] int &consecutive_vaapi_failures, [[maybe_unused]] bool vaapi_session) {
+    [[maybe_unused]] int &consecutive_vaapi_failures, [[maybe_unused]] bool vaapi_session,
+    KmsSource &kms) {
   avcodec_encode_session_t driver_session;
   auto *session = &driver_session;
   Stamp frame_timestamp, capture_timestamp, host_processing_timestamp;
@@ -115,10 +175,21 @@ encode_run_result_e attempt(
   const bool native_amf_session = false;
   bool native_amf_runtime_failed = false;
   struct { int encoded = 0; } loop_stats;
+  if (steps.front() == "init") return encode_run_result_e::initialization_failed;
+  [[maybe_unused]] auto *disp = &kms;
+  [[maybe_unused]] auto &refresh_requested = kms.retry_refresh;
+  @REQUEST_AFTER_REBUILD@
   @PROGRESS@
   for (auto step : steps) {
-    if (step == "init") return encode_run_result_e::initialization_failed;
     if (step == "rebuild" || step == "display") return encode_run_result_e::completed;
+    const bool moving = step.starts_with("moving-");
+    if (moving || step.starts_with("idle-")) {
+      if (!kms.next_image(moving)) {
+        kms.capture_starved = true;
+        return encode_run_result_e::completed;
+      }
+      step.remove_prefix(moving ? 7 : 5);
+    }
     driver_session.avcodec_ctx->step = step;
     [[maybe_unused]] const bool placeholder_input = step == "buffer-placeholder";
     auto *img = &step;
@@ -128,15 +199,49 @@ encode_run_result_e attempt(
   return native_amf_runtime_failed ? encode_run_result_e::native_amf_failed : encode_run_result_e::completed;
 }
 
+std::chrono::steady_clock::time_point retry_now;
+
 struct Capture {
-  struct {
+  struct SourceContext {
+    struct {
+      unsigned changes = 0;
+      unsigned generation() const { return changes; }
+    } reinit_event;
+  } source_ctx;
+
+  struct Shutdown {
+    Capture &capture;
     bool stopping = false, stop_on_wait = false;
+    int reinit_attempt = 0, leases_at_reinit = 0;
     std::vector<int> delays;
-    void view(std::chrono::milliseconds delay) {
-      delays.push_back(delay.count());
-      stopping = stop_on_wait;
+    std::chrono::steady_clock::time_point wait_start;
+    bool first_wait = true;
+
+    void view(std::chrono::steady_clock::duration delay) {
+      if (first_wait) {
+        first_wait = false;
+        wait_start = retry_now;
+        delays.push_back(0);
+      }
+      if (stop_on_wait) {
+        stopping = true;
+        return;
+      }
+      if (capture.attempts == reinit_attempt && retry_now < wait_start + 10ms &&
+          retry_now + delay >= wait_start + 10ms) {
+        // Model reinit completing before the next poll once the only lease
+        // belongs to the capture worker.
+        leases_at_reinit = capture.producer_display.use_count();
+        ++capture.source_ctx.reinit_event.changes;
+      }
+      retry_now += delay;
+      delays.back() = std::chrono::duration_cast<std::chrono::milliseconds>(retry_now - wait_start).count();
     }
-  } shutdown;
+    explicit Shutdown(Capture &capture): capture {capture} {}
+  } shutdown {*this};
+
+  std::shared_ptr<int> producer_display = std::make_shared<int>(0);
+  KmsSource kms;
   Queue queue;
   int attempts = 0, frame_nr = 1;
 
@@ -145,14 +250,17 @@ struct Capture {
       vaapi ? platf::mem_type_e::vaapi : platf::mem_type_e::other
     };
     [[maybe_unused]] const struct { decltype(&formats) platform_formats; } session_encoder {&formats};
-    [[maybe_unused]] auto *shutdown_event = &shutdown;
+    auto *shutdown_event = &shutdown;
     int consecutive_vaapi_failures = 0;
     for (const auto &steps : script) {
       if (shutdown.stopping) return;
-      const auto encode_result = attempt(steps, &queue, frame_nr, consecutive_vaapi_failures, vaapi);
+      auto display = producer_display;
+      const auto encode_result = attempt(steps, &queue, frame_nr, consecutive_vaapi_failures, vaapi, kms);
       ++attempts;
-      [[maybe_unused]] const auto initialization_cancelled = [&]() {
-        return std::find(steps.begin(), steps.end(), "reinit-during-import") != steps.end();
+      if (kms.capture_starved) return;
+      shutdown.first_wait = true;
+      const auto initialization_cancelled = [&]() {
+        return shutdown_event->stopping || std::find(steps.begin(), steps.end(), "reinit-during-import") != steps.end();
       };
       @RECOVERY@
     }
@@ -163,6 +271,9 @@ int main(int argc, char **argv) {
   Capture capture;
   const Step mode = argv[1];
   capture.shutdown.stop_on_wait = mode == "stop";
+  if (mode == "reinit-first") capture.shutdown.reinit_attempt = 1;
+  if (mode == "reinit-second") capture.shutdown.reinit_attempt = 2;
+  capture.kms.presentation_mode.enabled = mode == "kms";
   std::vector<std::vector<Step>> script;
   for (int i = 2; i < argc; ++i) {
     Step steps = argv[i];
@@ -178,7 +289,8 @@ int main(int argc, char **argv) {
   for (auto delay : capture.shutdown.delays) std::cout << delay << ' ';
   std::cout << '\n';
   for (auto pts : capture.queue.output) std::cout << pts << ' ';
-  std::cout << '\n';
+  std::cout << '\n' << capture.shutdown.leases_at_reinit << ' '
+            << capture.kms.refreshes << ' ' << capture.kms.idle_callbacks << '\n';
 }
 """
 
@@ -192,14 +304,24 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
         outer = between(source, "  void capture_async(", "  void capture(")
         before_submit = "        ++loop_stats.gate_skipped;\n        continue;\n      }\n"
         submit = run.split(before_submit, 1)[1]
+        capture = between(source, "auto push_captured_image_callback = ", "auto status = disp->capture(")
+        callback = capture.split("#endif", 1)[1]
+        input_only_end = "          std::this_thread::sleep_for(300ms);\n        }\n      }\n    }\n"
+        after_input_only = run.split(input_only_end, 1)[1]
+        kms = (root / "src/platform/linux/kmsgrab.cpp").read_text()
         snippets = {
+            "KMS_REFRESH": between(kms, "      void request_refresh() override {", "      [[nodiscard]] bool is_event_driven_capture").replace(" override", ""),
+            "CAPTURE_CALLBACK": callback[:callback.index("        if (!capture_ctx_queue->running())")],
+            "REQUEST_AFTER_REBUILD": after_input_only[:after_input_only.index("    std::optional<std::chrono::steady_clock::time_point> encode_frame_timestamp;")],
             "AVCODEC": between(source, "  int encode_avcodec(", "  int encode_nvenc("),
             "ENCODE": between(source, "  int encode(\n", "#ifdef SUNSHINE_ENABLE_NV_TRUEHDR"),
             "RESULT": between(source, "  enum class encode_run_result_e", "  encode_run_result_e encode_run("),
             "PROGRESS": next((line for line in run.splitlines() if "std::optional<int64_t> first_vaapi_capture_pts;" in line), ""),
             "CONVERT_FAILURE": between(run, "          if (session->convert(*img))", "          // Direct WGC input"),
             "SUBMIT": submit[:submit.index("      // A dropped submission")],
-            "RECOVERY": between(outer, "      if (encode_result == encode_run_result_e::native_nvenc_identity_failed)", "#ifdef _WIN32"),
+            "RECOVERY": between(
+                outer, "      if (encode_result == encode_run_result_e::native_nvenc_identity_failed)", "#ifdef _WIN32",
+            ).replace("std::chrono::steady_clock::now()", "retry_now"),
         }
         program = HARNESS
         for key, value in snippets.items():
@@ -210,14 +332,18 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
         cls.binary = cpp.with_suffix("")
         cpp.write_text(program)
         subprocess.run(
-            [os.environ.get("CXX", "c++"), "-std=c++23", "-Wall", "-Wextra", "-Werror", cpp, "-o", cls.binary],
+            [os.environ.get("CXX", "c++"), "-std=c++23", "-Wall", "-Wextra", "-Werror", "-I", root, cpp, "-o", cls.binary],
             check=True,
         )
 
-    def run_script(self, *steps, mode="vaapi"):
+    def run_with_metrics(self, *steps, mode="vaapi"):
         run = subprocess.run([self.binary, mode, *steps], check=True, capture_output=True, text=True)
-        attempts, delays, packets = run.stdout.splitlines()
-        return int(attempts), list(map(int, delays.split())), list(map(int, packets.split()))
+        attempts, delays, packets, metrics = run.stdout.splitlines()
+        output = int(attempts), list(map(int, delays.split())), list(map(int, packets.split()))
+        return output, tuple(map(int, metrics.split()))
+
+    def run_script(self, *steps, mode="vaapi"):
+        return self.run_with_metrics(*steps, mode=mode)[0]
 
     def test_persistent_import_rejection(self):
         self.assertEqual(self.run_script(*["import"] * 6), (3, [100, 200], []))
@@ -247,7 +373,36 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
         self.assertEqual(self.run_script(*["submit"] * 4, mode="other"), (4, [], []))
 
     def test_shutdown_interrupts_backoff(self):
-        self.assertEqual(self.run_script("import", "frame", mode="stop"), (1, [100], []))
+        self.assertEqual(self.run_script("import", "frame", mode="stop"), (1, [0], []))
+
+    def test_backoff_display_reinit(self):
+        for mode, steps, delays in (
+            ("reinit-first", ("import", "frame"), [10]),
+            ("reinit-second", ("import", "import", "frame"), [100, 10]),
+        ):
+            with self.subTest(mode=mode):
+                output, (leases, _, _) = self.run_with_metrics(*steps, mode=mode)
+                self.assertEqual((output, leases), ((len(steps), delays, [1]), 1))
+
+    def test_idle_kms_retry_recovers_after_transient_failure(self):
+        output, (_, refreshes, idle_callbacks) = self.run_with_metrics(
+            "moving-frame,moving-import", "idle-frame", mode="kms",
+        )
+        self.assertEqual((output, refreshes, idle_callbacks), ((2, [100], [1, 2]), 1, 1))
+
+    def test_idle_kms_retry_is_bounded_when_failures_persist(self):
+        for failure in ("import", "submit"):
+            with self.subTest(failure=failure):
+                output, (_, refreshes, idle_callbacks) = self.run_with_metrics(
+                    f"moving-frame,moving-{failure}", f"idle-{failure}", f"idle-{failure}", "idle-frame", mode="kms",
+                )
+                self.assertEqual((output, refreshes, idle_callbacks), ((3, [100, 200], [1]), 2, 2))
+
+    def test_moving_kms_satisfies_retry_without_forced_refresh(self):
+        output, (_, refreshes, idle_callbacks) = self.run_with_metrics(
+            "moving-frame,moving-import", "moving-frame", mode="kms",
+        )
+        self.assertEqual((output, refreshes, idle_callbacks), ((2, [100], [1, 2]), 0, 0))
 
 
 if __name__ == "__main__":
