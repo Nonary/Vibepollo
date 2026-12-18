@@ -445,7 +445,8 @@ namespace {
     ApplyStatus apply_topology(const display_device::ActiveTopology &topology) override {
       ++topology_calls;
       transition_order.push_back("topology:" + first_id(topology));
-      if (topology_result != ApplyStatus::Ok) return topology_result;
+      const auto result = on_topology_request ? on_topology_request(topology) : topology_result;
+      if (result != ApplyStatus::Ok) return result;
       current.m_topology = topology;
       if (on_topology_applied) {
         on_topology_applied();
@@ -612,6 +613,7 @@ namespace {
     std::function<void()> on_rotation_applied;
     std::function<void()> on_hdr_applied;
     std::function<void()> on_capture_snapshot;
+    std::function<ApplyStatus(const display_device::ActiveTopology &)> on_topology_request;
     std::function<void()> on_topology_applied;
     std::function<void()> on_enumerate;
     std::function<void()> on_current_layout_matches;
@@ -1469,6 +1471,83 @@ TEST(DisplayHelperV2RecoveryEngine, RequiredMonitorReturnRenewsExhaustedCurrentO
       EXPECT_TRUE(codec::equal_snapshots_strict(harness.display.current, previous));
       EXPECT_TRUE(harness.storage.exists(SnapshotTier::Current));
     }
+  }
+}
+
+TEST(DisplayHelperV2RecoveryEngine, UnreadableVirtualDesktopCanRestoreADifferentCompleteTier) {
+  using namespace display_helper::v2;
+  for (const bool checked_mapping : {false, true}) {
+    SCOPED_TRACE(checked_mapping);
+    RecoveryHarness harness;
+    harness.add_device("LG");
+    harness.add_device("OLD");
+    harness.state.always_restore_from_golden.store(true);
+    ASSERT_TRUE(harness.storage.save(SnapshotTier::Golden, make_snapshot({{"TV"}})));
+    ASSERT_TRUE(harness.storage.save(SnapshotTier::Previous, make_snapshot({{"LG"}, {"OLD"}})));
+    harness.display.current = make_snapshot({{"VIRTUAL"}});
+    ASSERT_FALSE(harness.recovery.run(harness.cancellation.token()).success);
+    ASSERT_EQ(harness.display.apply_calls, 1);
+
+    auto current = make_snapshot({{"LG"}, {"NEW"}});
+    current.m_modes.at("LG").m_resolution = {3840, 2160};
+    ASSERT_TRUE(harness.storage.save(SnapshotTier::Current, current));
+    harness.display.devices = {
+      make_device("LG", "", false),
+      make_device("NEW", "", false),
+      make_device("SunshineVirtualDisplay", "DISPLAY_VIRTUAL", true),
+    };
+    harness.display.current = {};
+    harness.display.current.m_topology = {{"SunshineVirtualDisplay"}};
+    harness.display.on_topology_applied = [&] {
+      harness.display.devices = {
+        make_device("LG", "DISPLAY_LG", true),
+        make_device("NEW", "DISPLAY_NEW", true),
+      };
+    };
+    harness.display.checked_enumeration_unavailable = !checked_mapping;
+    EXPECT_FALSE(harness.recovery.run(harness.cancellation.token()).success);
+    EXPECT_EQ(harness.display.apply_calls, checked_mapping ? 2 : 1);
+    EXPECT_EQ(harness.storage.exists(SnapshotTier::Current), !checked_mapping);
+    if (checked_mapping) {
+      EXPECT_TRUE(codec::equal_snapshots_strict(harness.display.current, current));
+    }
+  }
+}
+
+TEST(DisplayHelperV2RecoveryEngine, RefusedGoldenPreservesLocalModeUnlessItChangedTheDesktop) {
+  using namespace display_helper::v2;
+  for (const bool partial_mutation : {false, true}) {
+    SCOPED_TRACE(partial_mutation);
+    RecoveryHarness harness;
+    harness.add_device("LG");
+    harness.state.always_restore_from_golden.store(true);
+    const auto previous = make_snapshot({{"LG"}});
+    const auto golden = make_snapshot({{"TV"}, {"LG"}});
+    ASSERT_TRUE(harness.storage.save(SnapshotTier::Golden, golden));
+    ASSERT_TRUE(harness.storage.save(SnapshotTier::Previous, previous));
+    harness.display.current = make_snapshot({{"VIRTUAL"}});
+    ASSERT_FALSE(harness.recovery.run(harness.cancellation.token()).success);
+    ASSERT_EQ(harness.display.apply_calls, 1);
+
+    harness.display.current.m_modes.at("LG").m_resolution = {3840, 2160};
+    harness.display.devices.push_back(make_device("TV", "", false));
+    harness.display.on_topology_request = [&](const ActiveTopology &requested) {
+      if (codec::canonical_topology(requested) == codec::canonical_topology(golden.m_topology)) {
+        if (partial_mutation) {
+          harness.display.current = make_snapshot({{"TV"}});
+        }
+        return ApplyStatus::VerificationFailed;
+      }
+      return ApplyStatus::Ok;
+    };
+    EXPECT_FALSE(harness.recovery.run(harness.cancellation.token()).success);
+    EXPECT_EQ(harness.display.apply_calls, partial_mutation ? 2 : 1);
+    EXPECT_EQ(harness.display.current.m_modes.at("LG").m_resolution.m_width, partial_mutation ? 1920u : 3840u);
+
+    harness.display.on_topology_request = {};
+    harness.display.devices.back() = make_device("TV", "DISPLAY_TV", true);
+    ASSERT_TRUE(harness.recovery.run(harness.cancellation.token()).success);
+    EXPECT_TRUE(codec::equal_snapshots_strict(harness.display.current, golden));
   }
 }
 

@@ -153,6 +153,14 @@ namespace display_helper::v2 {
       pending_session_fallback_ = std::move(fallback);
     }
 
+    void record_missing_current_devices(const std::set<std::string> &missing) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (pending_session_fallback_ && pending_session_fallback_->tier == SnapshotTier::Previous &&
+          pending_session_fallback_->current_attempt == CurrentAttempt::Retried) {
+        pending_session_fallback_->absent_current_devices.insert(missing.begin(), missing.end());
+      }
+    }
+
     void reset_request_progress() {
       restore_attempted_unconfirmed.store(false, std::memory_order_release);
       set_pending_session_fallback(std::nullopt);
@@ -240,17 +248,18 @@ namespace display_helper::v2 {
     RecoveryOutcome run(const CancellationToken &token);
 
   private:
-    std::optional<codec::ParsedSnapshot> load_filtered(SnapshotTier tier, const char *label);
+    std::optional<codec::ParsedSnapshot> load_filtered(SnapshotTier tier, const char *label, const EnumeratedDeviceList *observation = nullptr);
     std::optional<Snapshot> live_desktop_to_preserve(const Snapshot &baseline);
     enum class FallbackDesktop { Intact, Lost, Unavailable };
     FallbackDesktop observe_fallback_desktop(const Snapshot &live, const ActiveTopology &fallback);
-    bool checked_fallback_loss(const ActiveTopology &live, const ActiveTopology &fallback);
+    std::optional<EnumeratedDeviceList> observe_no_physical_desktop(const ActiveTopology &live);
     std::optional<codec::ParsedSnapshot> load_returned_current(RestoreState::SessionFallback &fallback);
     bool read_stable_snapshot(Snapshot &out, std::chrono::milliseconds deadline, std::chrono::milliseconds interval, const CancellationToken &token);
     bool quiet_period(std::chrono::milliseconds duration, std::chrono::milliseconds interval, const CancellationToken &token);
     bool wait_with_cancel(std::chrono::milliseconds duration, const CancellationToken &token);
     bool confirm_matches(const codec::ParsedSnapshot &loaded, const char *label, const CancellationToken &token);
-    bool apply_and_confirm(const codec::ParsedSnapshot &loaded, const char *label, const CancellationToken &token);
+    bool apply_and_confirm(
+      const codec::ParsedSnapshot &loaded, const char *label, const CancellationToken &token, bool *settings_attempted = nullptr);
     bool should_skip_golden(const Snapshot &golden);
     bool golden_restore_is_pending();
     std::set<std::string> known_present_devices();

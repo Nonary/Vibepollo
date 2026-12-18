@@ -373,7 +373,6 @@ namespace display_helper::v2 {
 
       RestoreDisplayObservation observation;
       std::set<std::string> available_ids;
-      bool active_virtual = false;
       bool active_physical_or_unknown = false;
       for (const auto &device : *devices) {
         const auto id = codec::normalize_device_id(device.m_device_id.empty() ? device.m_display_name : device.m_device_id);
@@ -385,29 +384,32 @@ namespace display_helper::v2 {
           }
         }
         if (codec::is_active_display_device(device)) {
-          active_virtual |= is_virtual && !id.empty();
           active_physical_or_unknown |= !is_virtual || id.empty();
           if (!is_virtual && !id.empty()) {
             observation.active_physical.insert(id);
           }
         }
       }
-      observation.virtual_only = active_virtual && !active_physical_or_unknown;
+      observation.without_physical_desktop = !active_physical_or_unknown;
 
       for (const auto tier : {SnapshotTier::Current, SnapshotTier::Previous, SnapshotTier::Golden}) {
         auto loaded = persistence_.storage().load_with_metadata(tier);
         if (!loaded) {
           continue;
         }
-        if (!observation.missing_saved_display && !loaded->snapshot.m_modes.empty()) {
-          const auto required = codec::topology_device_set(loaded->snapshot.m_topology);
-          observation.missing_saved_display = std::any_of(required.begin(), required.end(), [&](const auto &id) {
+        if (!loaded->snapshot.m_modes.empty()) {
+          for (const auto &id : codec::topology_device_set(loaded->snapshot.m_topology)) {
             const auto normalized = codec::normalize_device_id(id);
-            return !normalized.empty() && !available_ids.contains(normalized) &&
-                   std::none_of(exclusions.begin(), exclusions.end(), [&](const auto &excluded) {
-                     return codec::normalize_device_id(excluded) == normalized;
-                   });
-          });
+            if (!normalized.empty() && !available_ids.contains(normalized) &&
+                std::none_of(exclusions.begin(), exclusions.end(), [&](const auto &excluded) {
+                  return codec::normalize_device_id(excluded) == normalized;
+                })) {
+              observation.missing_saved_display = true;
+              if (tier == SnapshotTier::Current) {
+                observation.missing_current_devices.insert(normalized);
+              }
+            }
+          }
         }
         const auto eligible = codec::filter_loaded_snapshot(std::move(*loaded), *devices, exclusions, "physical return");
         if (eligible && !eligible->snapshot.m_modes.empty() &&
@@ -462,6 +464,7 @@ namespace display_helper::v2 {
     recovery_staged_state_reset_succeeded_.reset();
     deferred_recovery_display_event_.reset();
     if (auto observation = snapshots_.observe_restore_displays(exclusions_vector())) {
+      restore_state_.record_missing_current_devices(observation->missing_current_devices);
       recovery_baseline_present_devices_ = std::move(observation->present);
       recovery_baseline_missing_saved_display_ = observation->missing_saved_display;
     }
@@ -2731,6 +2734,9 @@ namespace display_helper::v2 {
     }
 
     auto observation = snapshots_.observe_restore_displays(exclusions_vector());
+    if (observation) {
+      restore_state_.record_missing_current_devices(observation->missing_current_devices);
+    }
     if (window_active) {
       // Record losses during backoff and retain the return evidence through expiry.
       pending.sampled_during_window = true;
@@ -2746,13 +2752,18 @@ namespace display_helper::v2 {
       return false;
     }
 
+    const bool known_absence = recovery_baseline_present_devices_ && recovery_baseline_missing_saved_display_;
+    const auto schedule_recheck = [&] {
+      if (pending.rechecks == kMaxRecoveryObservationRechecks) {
+        return false;
+      }
+      ++pending.rechecks;
+      pending.recheck_after = now + kRecoveryObservationRecheckDelay;
+      return true;
+    };
     if (!observation) {
       // Windows may still be mapping paths during an arrival or resume.
-      const bool known_absence = recovery_baseline_present_devices_ && recovery_baseline_missing_saved_display_;
-      if ((known_absence || pending.message.power_resume) && pending.rechecks < kMaxRecoveryObservationRechecks) {
-        ++pending.rechecks;
-        pending.recheck_after = now + kRecoveryObservationRecheckDelay;
-      } else {
+      if (!(known_absence || pending.message.power_resume) || !schedule_recheck()) {
         deferred_recovery_display_event_.reset();
       }
       return false;
@@ -2760,7 +2771,6 @@ namespace display_helper::v2 {
 
     const auto event = pending.message;
     const bool possible_feedback = pending.possible_feedback;
-    deferred_recovery_display_event_.reset();
     std::set<std::string> returned;
     if (recovery_baseline_present_devices_) {
       std::set_difference(observation->restorable.begin(), observation->restorable.end(),
@@ -2768,36 +2778,36 @@ namespace display_helper::v2 {
                           std::inserter(returned, returned.end()));
     }
     const bool physical_return = !returned.empty();
+    const bool eligible_repair = observation->without_physical_desktop && !observation->restorable.empty();
+    const bool resume_restore = eligible_repair && event.power_resume && !recovery_resume_retry_used_;
+    // Checked enumeration confirms that the physical fallback is gone and
+    // some saved tier can be activated, including after a coalesced event.
+    const bool repair_lost_fallback = eligible_repair && !event.power_resume && !possible_feedback &&
+                                      !recovery_virtual_retry_used_ && restore_state_.pending_session_fallback();
+    const bool reopen = (physical_return || resume_restore || repair_lost_fallback) && scheduler_.armed();
+    if (!reopen && known_absence && (observation->missing_saved_display || observation->restorable.empty()) &&
+        !possible_feedback && event.event == DisplayEvent::DeviceArrival && schedule_recheck()) {
+      // Keep known absences until the arrival yields an eligible saved tier.
+      std::erase_if(*recovery_baseline_present_devices_, [&](const auto &id) {
+        return !observation->present.contains(id);
+      });
+      return false;
+    }
     recovery_baseline_present_devices_ = std::move(observation->present);
     recovery_baseline_missing_saved_display_ = observation->missing_saved_display;
-
-    const bool eligible_virtual_desktop = observation->virtual_only && !observation->restorable.empty();
-    const bool resume_restore = eligible_virtual_desktop && event.power_resume && !recovery_resume_retry_used_;
-    bool repair_lost_fallback = false;
-    if (eligible_virtual_desktop && !event.power_resume && !possible_feedback && !recovery_virtual_retry_used_) {
-      // Debounce can retain a device event instead of a generic topology
-      // notification. Checked enumeration determines whether the fallback is lost.
-      const auto fallback = restore_state_.pending_session_fallback();
-      if (fallback) {
-        const auto ids = codec::topology_device_set(fallback->topology);
-        repair_lost_fallback = !ids.empty() && std::all_of(ids.begin(), ids.end(), [&](const auto &id) {
-          return observation->restorable.contains(codec::normalize_device_id(id));
-        });
-      }
-    }
+    deferred_recovery_display_event_.reset();
     const bool late_topology_hint = !possible_feedback &&
       (event.event == DisplayEvent::DisplayChange || event.event == DisplayEvent::DeviceArrival);
     // Parking would interrupt a wake restore while there is still no
     // physical desktop for the host's orphan cleanup to preserve.
-    if (!observation->virtual_only && (physical_return || event.power_resume || late_topology_hint)) {
+    if (!observation->without_physical_desktop && (physical_return || event.power_resume || late_topology_hint)) {
       (void) recovery_status_policy_.observe_event();
     }
-    const bool reopen = (physical_return || resume_restore || repair_lost_fallback) && scheduler_.armed();
     if (reopen) {
       const auto ticket = recovery_status_policy_.ticket();
       const auto epoch = recovery_status_policy_.epoch();
-      if (observation->virtual_only && (physical_return || resume_restore) && ticket != 0 && !is_stale_connection(epoch)) {
-        if (resume_restore) {
+      if (observation->without_physical_desktop && ticket != 0 && !is_stale_connection(epoch)) {
+        if (resume_restore || repair_lost_fallback) {
           returned = std::move(observation->restorable);
         }
         if (pending_recovery_return_hint_ && pending_recovery_return_hint_->ticket == ticket &&

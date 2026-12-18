@@ -294,8 +294,9 @@ namespace display_helper::v2 {
       std::set<std::string> present;
       std::set<std::string> active_physical;
       std::set<std::string> restorable;
+      std::set<std::string> missing_current_devices;
       bool missing_saved_display = false;
-      bool virtual_only = false;
+      bool without_physical_desktop = false;
     };
 
     /// Observe physical presence and membership in any usable saved tier.
