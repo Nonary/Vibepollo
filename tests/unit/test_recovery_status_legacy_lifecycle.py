@@ -282,14 +282,16 @@ struct SuccessfulRestoreState {
 };
 void initial_restore_success(SuccessfulRestoreState *self) {
   using RestoreWindow = SuccessfulRestoreState::RestoreWindow;
-  const std::uint64_t last_attempt_ticket = 7, guard_generation = 9, status_epoch = 3;
+  const struct { std::uint64_t ticket, epoch; } attempt {7, 3};
+  const std::uint64_t guard_generation = 9;
   auto run_restore_cleanup = [](const char *) {};
   auto cancelled = [] { return false; };
 ''' + success_sequences[0] + r'''
 }
 void retry_restore_success(SuccessfulRestoreState *self) {
   using RestoreWindow = SuccessfulRestoreState::RestoreWindow;
-  const std::uint64_t last_attempt_ticket = 7, guard_generation = 9, status_epoch = 3;
+  const struct { std::uint64_t ticket, epoch; } attempt {7, 3};
+  const std::uint64_t guard_generation = 9;
   auto run_restore_cleanup = [](const char *) {};
   auto cancelled = [] { return false; };
 ''' + success_sequences[1] + r'''

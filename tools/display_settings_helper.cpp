@@ -2712,6 +2712,7 @@ namespace {
       uint64_t epoch;
       bool exit_cancelled = false;
       bool cleanup_pending = true;
+      std::optional<uint64_t> passive_epoch = std::nullopt;
     };
     std::optional<RestoreExit> pending_restore_exit;  // protected by restore_event_mutex
     std::optional<uint64_t> restore_disconnect_epoch;  // protected by restore_event_mutex
@@ -4440,9 +4441,20 @@ namespace {
       }
     }
 
-    std::uint64_t current_recovery_ticket() {
-      std::lock_guard lock(recovery_status_mutex);
-      return recovery_status.ticket();
+    struct RestoreAttempt {
+      uint64_t ticket;
+      uint64_t epoch;
+    };
+
+    RestoreAttempt current_restore_attempt(uint64_t generation, uint64_t fallback_epoch) {
+      std::lock_guard event_lock(restore_event_mutex);
+      std::lock_guard status_lock(recovery_status_mutex);
+      const auto epoch = recovery_status.epoch();
+      if (recovery_status.generation() == generation &&
+          epoch == restore_origin_epoch.load(std::memory_order_acquire)) {
+        return {recovery_status.ticket(), epoch};
+      }
+      return {0, fallback_epoch};
     }
 
     void clear_restore_origin() {
@@ -4460,12 +4472,11 @@ namespace {
         const auto origin = restore_origin_epoch.load(std::memory_order_acquire);
         const auto exit_epoch = restore_disconnect_epoch == origin ? origin : status_epoch;
         pending_restore_exit = RestoreExit {generation, exit_epoch};
+        const auto connected_epoch = current_connection_epoch();
+        if (connected_epoch != exit_epoch && connected_epoch != origin) {
+          pending_restore_exit->passive_epoch = connected_epoch;
+        }
       }
-    }
-
-    bool completed_restore_for_epoch_locked(uint64_t epoch) const {
-      return pending_restore_exit && pending_restore_exit->epoch == epoch &&
-             pending_restore_exit->generation == restore_cancel_generation.load(std::memory_order_acquire);
     }
 
     bool completed_restore_cleanup_pending_locked() const {
@@ -4474,16 +4485,25 @@ namespace {
     }
 
     bool handle_disconnect_after_restore_locked(uint64_t epoch) {
-      if (completed_restore_for_epoch_locked(epoch)) {
+      if (!pending_restore_exit ||
+          pending_restore_exit->generation != restore_cancel_generation.load(std::memory_order_acquire)) {
+        return false;
+      }
+      if (pending_restore_exit->epoch == epoch) {
         return true;
       }
-      // A newer disconnect during cleanup inherits the completed restore.
-      // An explicit REVERT or a different poller still owns its own request.
-      if (!completed_restore_cleanup_pending_locked() || pending_restore_exit->exit_cancelled) {
+      const bool cleaning_up = pending_restore_exit->cleanup_pending;
+      // After cleanup, only the passive connection present at confirmation
+      // can inherit this restore, and only while its refresh is pending.
+      if (pending_restore_exit->exit_cancelled ||
+          (!cleaning_up && (pending_restore_exit->passive_epoch != epoch || shell_refresh.idle()))) {
         return false;
       }
       pending_restore_exit->epoch = epoch;
-      restore_origin_epoch.store(epoch, std::memory_order_release);
+      pending_restore_exit->passive_epoch.reset();
+      if (cleaning_up) {
+        restore_origin_epoch.store(epoch, std::memory_order_release);
+      }
       return true;
     }
 
@@ -4514,12 +4534,19 @@ namespace {
       }
       const auto &exit = *pending_restore_exit;
       if (exit.generation != restore_cancel_generation.load(std::memory_order_acquire) ||
-          (exit.epoch != 0 && exit.epoch != current_connection_epoch()) ||
           restore_requested.load(std::memory_order_acquire)) {
         pending_restore_exit.reset();
         return;
       }
-      if (shell_refresh.idle() && running_flag->exchange(false, std::memory_order_acq_rel)) {
+      const auto epoch = current_connection_epoch();
+      const bool refresh_drained = shell_refresh.idle();
+      if (exit.epoch != 0 && exit.epoch != epoch) {
+        if (exit.passive_epoch != epoch || refresh_drained) {
+          pending_restore_exit.reset();
+        }
+        return;
+      }
+      if (refresh_drained && running_flag->exchange(false, std::memory_order_acq_rel)) {
         BOOST_LOG(info) << "Restore confirmed and shell refresh completed; exiting helper.";
       }
     }
@@ -4569,8 +4596,8 @@ namespace {
       const auto kLogThrottle = std::chrono::minutes(15);
       auto last_log = std::chrono::steady_clock::now() - kLogThrottle;  // allow immediate log
       const auto guard_generation = self->restore_cancel_generation.load(std::memory_order_acquire);
-      const auto status_epoch = self->restore_origin_epoch.load(std::memory_order_acquire);
-      auto last_attempt_ticket = self->current_recovery_ticket();
+      auto attempt = self->current_restore_attempt(
+        guard_generation, self->restore_origin_epoch.load(std::memory_order_acquire));
       bool restore_attempt_completed = false;
       auto cancelled = [&]() {
         if (st.stop_requested()) {
@@ -4620,9 +4647,9 @@ namespace {
           self->clear_restore_origin();
           self->publish_recovery_status(
             display_helper::recovery_status::status::unknown,
-            self->current_recovery_ticket(),
+            attempt.ticket,
             guard_generation,
-            status_epoch);
+            attempt.epoch);
           return;
         }
       } catch (...) {
@@ -4641,7 +4668,7 @@ namespace {
       try {
         if (!cancelled() && self->await_restore_backoff(st) && !cancelled()) {
           initial_attempted = true;
-          last_attempt_ticket = self->current_recovery_ticket();
+          attempt = self->current_restore_attempt(guard_generation, attempt.epoch);
           self->begin_restore_stage_reconciliation(guard_generation);
           initial_success = self->try_restore_once_if_valid(st, guard_generation);
           restore_attempt_completed = true;
@@ -4662,7 +4689,7 @@ namespace {
         self->retry_revert_on_topology.store(false, std::memory_order_release);
         // Record completion before waking the shell worker or releasing the
         // poller, so the disconnect path cannot replay this restore.
-        self->defer_restore_exit(guard_generation, status_epoch);
+        self->defer_restore_exit(guard_generation, attempt.epoch);
         self->exit_after_revert.store(false, std::memory_order_release);
         run_restore_cleanup("initial attempt");
 
@@ -4676,7 +4703,7 @@ namespace {
         self->restore_active_until_ms.store(0, std::memory_order_release);
         self->restore_active_window.store(RestoreWindow::Event, std::memory_order_release);
         self->last_restore_event_ms.store(0, std::memory_order_release);
-        self->publish_restored_status(last_attempt_ticket, guard_generation, status_epoch);
+        self->publish_restored_status(attempt.ticket, guard_generation, attempt.epoch);
         return;
       }
 
@@ -4767,7 +4794,7 @@ namespace {
         }
 
         const auto window_deadline_ms = self->restore_active_until_ms.load(std::memory_order_acquire);
-        last_attempt_ticket = self->current_recovery_ticket();
+        attempt = self->current_restore_attempt(guard_generation, attempt.epoch);
         self->begin_restore_stage_reconciliation(guard_generation);
         bool success = false;
         try {
@@ -4790,7 +4817,7 @@ namespace {
           }
           self->reset_restore_backoff();
           self->retry_revert_on_topology.store(false, std::memory_order_release);
-          self->defer_restore_exit(guard_generation, status_epoch);
+          self->defer_restore_exit(guard_generation, attempt.epoch);
           self->exit_after_revert.store(false, std::memory_order_release);
           run_restore_cleanup("polling attempt");
 
@@ -4804,7 +4831,7 @@ namespace {
           self->restore_active_until_ms.store(0, std::memory_order_release);
           self->restore_active_window.store(RestoreWindow::Event, std::memory_order_release);
           self->last_restore_event_ms.store(0, std::memory_order_release);
-          self->publish_restored_status(last_attempt_ticket, guard_generation, status_epoch);
+          self->publish_restored_status(attempt.ticket, guard_generation, attempt.epoch);
           return;
         }
 
@@ -4837,9 +4864,9 @@ namespace {
         self->publish_recovery_status(
           restore_attempt_completed ? display_helper::recovery_status::status::failed
                                     : display_helper::recovery_status::status::unknown,
-          last_attempt_ticket,
+          attempt.ticket,
           guard_generation,
-          status_epoch);
+          attempt.epoch);
         return;
       }
 
@@ -4856,9 +4883,9 @@ namespace {
       self->publish_recovery_status(
         restore_attempt_completed ? display_helper::recovery_status::status::failed
                                   : display_helper::recovery_status::status::unknown,
-        last_attempt_ticket,
+        attempt.ticket,
         guard_generation,
-        status_epoch);
+        attempt.epoch);
     }
 
     void on_topology_changed() {
@@ -6079,13 +6106,6 @@ namespace {
   void handle_revert(ServiceState &state, std::atomic<bool> &running, std::span<const uint8_t> payload) {
     state.clear_disconnect_settlement();
     const auto revert_options = parse_revert_payload(payload);
-    {
-      std::lock_guard lock(state.recovery_status_mutex);
-      state.recovery_status.begin(
-        revert_options.restore_ticket,
-        state.restore_cancel_generation.load(std::memory_order_acquire),
-        state.current_connection_epoch());
-    }
     BOOST_LOG(info) << "REVERT command received - initiating display settings restoration"
                     << (revert_options.prefer_golden_if_current_missing ? " (prefer golden if current missing)." : ".");
     state.retry_apply_on_topology.store(false, std::memory_order_release);
@@ -6107,7 +6127,13 @@ namespace {
         state.always_restore_from_golden.store(*revert_options.always_restore_from_golden, std::memory_order_release);
       }
       state.prefer_golden_if_current_missing.store(revert_options.prefer_golden_if_current_missing, std::memory_order_release);
-      state.restore_origin_epoch.store(state.current_connection_epoch(), std::memory_order_release);
+      const auto epoch = state.current_connection_epoch();
+      std::lock_guard status_lock(state.recovery_status_mutex);
+      state.recovery_status.begin(
+        revert_options.restore_ticket,
+        state.restore_cancel_generation.load(std::memory_order_acquire),
+        epoch);
+      state.restore_origin_epoch.store(epoch, std::memory_order_release);
       state.restore_requested.store(true, std::memory_order_release);
     }
 

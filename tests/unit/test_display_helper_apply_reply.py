@@ -282,6 +282,15 @@ def restore_program():
     if not pending_exit:
         exit_methods += "    void poll_restore_exit() {}\n"
     poller = section(LEGACY, "    static void restore_poll_proc(", "    void on_topology_changed(")
+    if "struct RestoreAttempt" in LEGACY:
+        capture_attempt = section(LEGACY, "    struct RestoreAttempt", "    void clear_restore_origin(")
+    else:
+        capture_attempt = "uint64_t current_recovery_ticket() { return recovery_status.ticket(); }"
+
+    backoff = section(LEGACY, "    bool await_restore_backoff(", "    // Move the current session snapshot")
+    sleep = "std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));"
+    assert backoff.count(sleep) == 1
+    backoff = backoff.replace(sleep, "sleep_restore_backoff(std::chrono::milliseconds(sleep_ms));")
     cancel = section(LEGACY, "    void request_restore_cancel(", "    bool begin_restore_stage_reconciliation(")
     stop = section(LEGACY, "    void stop_restore_polling(", "    void clear_disconnect_settlement(")
     disarm = section(LEGACY, "    void disarm_restore_requests(", "    uint64_t begin_connection_epoch(")
@@ -301,6 +310,7 @@ def restore_program():
 #include "src/platform/windows/legacy_restore_event_policy.h"
 #include "src/platform/windows/recovery_status.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -412,6 +422,9 @@ struct ServiceState {
   int desktop_mode = 144;
   std::function<void()> before_publication;
   std::optional<uint64_t> expected_status_epoch;
+  std::function<void()> on_backoff_sleep;
+  std::atomic<long long> restore_next_allowed_ms {0};
+  static inline long long now_ms = 3000;
   std::function<void()> before_restore_success;
   std::function<void()> after_origin_reset;
   std::function<void()> after_cancel_post_apply;
@@ -419,16 +432,18 @@ struct ServiceState {
 
   uint64_t current_connection_epoch() const { return epoch; }
   bool is_connection_epoch_current(uint64_t wanted) const { return epoch == wanted; }
-  static long long steady_now_ms() { return 3000; }
-  uint64_t current_recovery_ticket() { return recovery_status.ticket(); }
+  static long long steady_now_ms() { return now_ms; }
   void notify_recovery_status_locked() { ++observed_events; }
   void publish_recovery_status(status value, uint64_t ticket, uint64_t generation, uint64_t origin) {
     if (before_publication) before_publication();
+    std::lock_guard lock(recovery_status_mutex);
     const bool published = recovery_status.publish(value, ticket, generation, origin);
     if (expected_status_epoch) {
       assert(origin == *expected_status_epoch);
-    } else if (before_publication || after_cancel_post_apply) {
+    } else if (before_publication) {
       assert(!published); // The superseding request invalidated the old ticket.
+    } else if (after_cancel_post_apply) {
+      assert(ticket == 7 && origin == 1);
     } else {
       assert(published);
     }
@@ -446,13 +461,20 @@ struct ServiceState {
       thread.join();
     }
   }
-  void reset_restore_backoff() {}
+  void reset_restore_backoff() { restore_next_allowed_ms = 0; }
   void reset_pending_golden_session_fallbacks() {}
   void cancel_delayed_reapply() {}
   void cancel_post_apply_tasks() {
     if (after_cancel_post_apply) after_cancel_post_apply();
   }
-  bool await_restore_backoff(std::stop_token) { return true; }
+  void sleep_restore_backoff(std::chrono::milliseconds delay) {
+    if (on_backoff_sleep) {
+      auto callback = std::move(on_backoff_sleep);
+      on_backoff_sleep = {};
+      callback();
+    }
+    now_ms += delay.count();
+  }
   void begin_restore_stage_reconciliation(uint64_t) {}
   bool finish_restore_stage_reconciliation(uint64_t, bool) { return false; }
   bool try_restore_once_if_valid(std::stop_token, uint64_t) {
@@ -465,7 +487,9 @@ struct ServiceState {
   bool wait_for_restore_event(std::stop_token, std::chrono::milliseconds) { return !fail; }
   bool reconcile_deferred_physical_return(uint64_t) { return false; }
   bool deferred_physical_return_waiting_for_quiet_period() { return false; }
-  void register_restore_failure() {}
+  void register_restore_failure() {
+    if (on_backoff_sleep) restore_next_allowed_ms = now_ms + 200;
+  }
   void register_unresolved_golden_restore_request(const char *) {}
   void signal_restore_event(const char *, RestoreWindow = RestoreWindow::Event, bool = false) {}
   void apply_snapshot() {
@@ -483,9 +507,12 @@ struct ServiceState {
     if (after_arm_restore) after_arm_restore();
   }
   void reset_golden_restore_request_tracking() {}
-  void supersede_recovery_status() { recovery_status.supersede(); }
+  void supersede_recovery_status() {
+    std::lock_guard lock(recovery_status_mutex);
+    recovery_status.supersede();
+  }
 
-''' + pending_exit + exit_methods + cancel + ensure_polling + stop + clear_settlement + disarm + poller + r'''
+''' + pending_exit + capture_attempt + exit_methods + backoff + cancel + ensure_polling + stop + clear_settlement + disarm + poller + r'''
   void drain_refresh() {
     release_refresh.count_down();
     ''' + idle + r'''
@@ -566,6 +593,48 @@ int main(int argc, char **argv) {
     revert_worker.join();
     state.drain_refresh();
     assert(state.replacement_pollers == 1 && state.restore_poll_active);
+    return 0;
+  }
+
+  if (scenario.starts_with("reissue-")) {
+    if (!state.retry) state.restore_next_allowed_ms = state.now_ms + 200;
+    state.on_backoff_sleep = [&] {
+      attempt_revert_after_disconnect(state, state.running, state.epoch);
+      ++state.epoch;
+      handle_revert(state, state.running, {});
+      assert(state.recovery_status.value() == status::active && state.recovery_status.ticket() == 8);
+    };
+    const bool later_connection = scenario.starts_with("reissue-live");
+    if (later_connection) state.before_restore_success = [&] { ++state.epoch; };
+    ServiceState::restore_poll_proc({}, &state);
+    assert(state.snapshot_applications == 1 && state.replacement_pollers == 0);
+    assert(!state.restore_requested && state.recovery_status.ticket() == 8);
+    assert(state.recovery_status.epoch() == 2 && state.recovery_status.value() == status::restored);
+    state.drain_refresh();
+    state.poll_restore_exit();
+    assert(state.running == later_connection);
+    return 0;
+  }
+
+  if (scenario.starts_with("passive-")) {
+    state.before_restore_success = [&] { ++state.epoch; };
+    ServiceState::restore_poll_proc({}, &state);
+    refresh_started.wait();
+    const bool drained = scenario.starts_with("passive-drained");
+    const bool subsequent = scenario.starts_with("passive-subsequent");
+    if (drained) state.drain_refresh();
+    if (subsequent) ++state.epoch;
+    if (scenario.starts_with("passive-polled")) state.poll_restore_exit();
+    assert(state.running);
+    state.desktop_mode = 75;
+    attempt_revert_after_disconnect(state, state.running, state.epoch);
+    if (!drained) state.drain_refresh();
+    state.poll_restore_exit();
+    const bool recovery_expected = drained || subsequent;
+    assert(state.replacement_pollers == (recovery_expected ? 1 : 0));
+    assert(state.snapshot_applications == (recovery_expected ? 2 : 1));
+    assert(state.desktop_mode == (recovery_expected ? 60 : 75));
+    assert(state.running == recovery_expected);
     return 0;
   }
 
@@ -836,6 +905,19 @@ class ApplyReplyTests(unittest.TestCase):
             for path in ("initial", "retry"):
                 with self.subTest(connection=connection, path=path):
                     self.run_case("restore", f"epoch-{connection}-{path}")
+
+
+    def test_reissued_revert_uses_the_ticket_epoch_at_attempt_admission(self):
+        for connection in ("current", "live"):
+            for path in ("initial", "retry"):
+                with self.subTest(connection=connection, path=path):
+                    self.run_case("restore", f"reissue-{connection}-{path}")
+
+    def test_passive_disconnect_during_refresh_keeps_completed_restore(self):
+        for timing in ("during", "polled", "drained", "subsequent"):
+            for path in ("initial", "retry"):
+                with self.subTest(timing=timing, path=path):
+                    self.run_case("restore", f"passive-{timing}-{path}")
 
 
 if __name__ == "__main__":

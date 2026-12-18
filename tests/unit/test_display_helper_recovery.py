@@ -78,7 +78,6 @@ stop_restore_polling = function(legacy_source, "void stop_restore_polling()")
 disconnect_restore_methods = "\n".join(
     function(legacy_source, signature)
     for signature in (
-        "bool completed_restore_for_epoch_locked(uint64_t epoch) const",
         "bool completed_restore_cleanup_pending_locked() const",
         "bool handle_disconnect_after_restore_locked(uint64_t epoch)",
         "bool handle_disconnect_after_restore(uint64_t epoch)",
@@ -388,7 +387,12 @@ struct ServiceState {
   std::mutex disconnect_settlement_mutex;
   std::mutex restore_event_mutex;
   std::condition_variable restore_event_cv;
-  struct RestoreExit { std::uint64_t generation, epoch; bool exit_cancelled = false, cleanup_pending = true; };
+  struct RestoreExit {
+    std::uint64_t generation, epoch;
+    bool exit_cancelled = false, cleanup_pending = true;
+    std::optional<uint64_t> passive_epoch;
+  };
+  struct ShellRefresh { bool idle() const { return true; } } shell_refresh;
   std::optional<RestoreExit> pending_restore_exit;
   std::optional<uint64_t> restore_disconnect_epoch;
   std::mutex recovery_status_mutex;
