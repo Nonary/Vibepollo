@@ -29,6 +29,7 @@ namespace platf {
   namespace {
     constexpr auto session_exec_path = "/fake/session-exec";
     constexpr auto streaming_sink = "sink-sunshine-stereo";
+    constexpr auto surround_sink = "sink-sunshine-surround51";
     constexpr auto hdmi = "alsa_output.hdmi-stereo";
     constexpr unsigned PA_INVALID_INDEX = UINT32_MAX;
     namespace speaker {
@@ -45,10 +46,14 @@ namespace platf {
       bool change_before_ack = false;
       bool slow_snapshot = false;
       bool streaming_sink_present = false;
+      bool slow_inventory = false;
+      unsigned inventory_failures = 0;
+      unsigned inventory_reads = 0;
       unsigned ownership_failures = 0;
       unsigned ownership_reads = 0;
       std::string effective = hdmi;
       std::string preference = hdmi;
+      std::string existing_virtual;
       std::vector<std::string> default_writes;
       unsigned preference_writes = 0;
       unsigned unloaded = 0;
@@ -58,6 +63,8 @@ namespace platf {
           effective = hdmi;
         } else if (pipewire && preference == streaming_sink && streaming_sink_present) {
           effective = streaming_sink;
+        } else if (pipewire && !existing_virtual.empty() && preference == existing_virtual) {
+          effective = existing_virtual;
         } else {
           effective = "controller";
         }
@@ -89,7 +96,11 @@ namespace platf {
         return {0, desktop.effective + '\n', {}};
       }
       if (verb == "audio-list-sinks") {
-        return {0, "142\tother-speaker\tfake\n42\theadset\tfake\n", {}};
+        std::string inventory = "142\tother-speaker\tfake\n42\theadset\tfake\n";
+        if (!desktop.existing_virtual.empty()) {
+          inventory += "77\t" + desktop.existing_virtual + "\tfake\n";
+        }
+        return {0, std::move(inventory), {}};
       }
       if (verb == "audio-create-null") {
         if (command[1] == "stereo") desktop.streaming_sink_present = true;
@@ -176,6 +187,18 @@ namespace platf {
         if (desktop.slow_snapshot && desktop.default_writes.empty()) {
           clock::current += std::chrono::milliseconds {160};
         }
+        if (args[1] == "audio-list-sinks") {
+          // Only the numeric resolution query is bounded. The three startup
+          // module checks have already used the synchronous inventory path.
+          ++desktop.inventory_reads;
+          if (desktop.inventory_failures) {
+            --desktop.inventory_failures;
+            return {false, {}};
+          }
+          if (desktop.slow_inventory && desktop.inventory_reads == 1) {
+            clock::current += std::chrono::milliseconds {450};
+          }
+        }
         if (clock::now() >= deadline) {
           return {false, {}};
         }
@@ -231,12 +254,27 @@ int main(int argc, char **argv) {
   const bool delayed_hdmi = scenario == "delayed-hdmi" || scenario == "slow-delayed-hdmi";
   const bool numeric = scenario.starts_with("numeric");
   const bool lost_ack = scenario.starts_with("lost-ack");
-  const bool expects_assignment = scenario != "assignment-failed" && scenario != "lost-ack-unapplied" &&
+  const bool deferred_ack = scenario.starts_with("lost-ack-deferred");
+  const bool unapplied = scenario == "lost-ack-unapplied" || scenario == "lost-ack-deferred-unapplied";
+  const bool stale_virtual = scenario.starts_with("stale-virtual");
+  const bool absent_host = scenario == "stale-virtual-no-host";
+  const bool preexisting_virtual = scenario == "preexisting-virtual";
+  const bool newer_preference = scenario == "new-preference" || scenario == "retry-new-preference" ||
+    scenario == "lost-ack-applied-then-new-preference" || scenario == "lost-ack-deferred-new-preference" ||
+    scenario == "stale-virtual-new-preference";
+  const bool expects_assignment = scenario != "assignment-failed" && !unapplied && !deferred_ack &&
     scenario != "lost-ack-new-preference" && scenario != "numeric-missing";
   const std::string target = scenario == "numeric-missing" ? "99" : numeric ? "42" : streaming_sink;
 
   desktop.pipewire = !scenario.starts_with("pulse") && !scenario.ends_with("-pulse");
   desktop.slow_snapshot = scenario == "slow-delayed-hdmi";
+  desktop.slow_inventory = scenario == "numeric-inventory-timeout";
+  desktop.inventory_failures = scenario == "numeric-inventory-transient" ? 1 : 0;
+  if (stale_virtual || preexisting_virtual) {
+    desktop.preference = scenario == "stale-virtual-stereo" ? streaming_sink : surround_sink;
+    if (preexisting_virtual) desktop.existing_virtual = surround_sink;
+    if (absent_host) desktop.effective.clear();
+  }
   if (delayed_hdmi || scenario == "empty-effective") {
     desktop.effective = delayed_hdmi ? "auto_null" : "";
     desktop.hdmi_present = false;
@@ -246,15 +284,18 @@ int main(int argc, char **argv) {
   }
   if (lost_ack || scenario == "assignment-failed") {
     desktop.assignment_status = lost_ack ? VIBEPOLLO_SESSION_COMPLETION_UNKNOWN : 1;
-    desktop.apply_assignment = scenario != "assignment-failed" && scenario != "lost-ack-unapplied";
+    desktop.apply_assignment = scenario != "assignment-failed" && !unapplied;
     desktop.change_before_ack = scenario == "lost-ack-new-preference";
+    if (deferred_ack) {
+      desktop.ownership_failures = scenario == "lost-ack-deferred-unavailable" ? 4 : 2;
+    }
   }
 
   bool app_active = true;
   audio::context_manager_t manager {{
     [] { return std::make_unique<session_audio_control_t>(); },
     [&] { return app_active; },
-    [] { return std::string {}; },
+    [&] { return absent_host ? std::string {"headset"} : std::string {}; },
     [](std::string_view) {}
   }};
   manager.app_started();
@@ -276,8 +317,13 @@ int main(int argc, char **argv) {
   if (scenario.starts_with("retry-")) {
     desktop.ownership_failures = scenario == "retry-unavailable" ? 3 : 1;
   }
-  if (scenario == "new-preference" || scenario == "retry-new-preference" ||
-      scenario == "lost-ack-applied-then-new-preference") {
+  if (deferred_ack) {
+    check(assignment_result == -1 && desktop.ownership_reads == 2,
+          "two unavailable observations must leave assignment unconfirmed");
+    check(desktop.default_writes.size() == 1 && desktop.preference_writes == 0,
+          "an unconfirmed assignment must wait until terminal cleanup to reconcile");
+  }
+  if (newer_preference) {
     // The user selected a different output, but it is unavailable and the
     // effective sink has not changed yet.
     desktop.preference = "unavailable.headset";
@@ -290,21 +336,28 @@ int main(int argc, char **argv) {
 
   app_active = false;
   manager.app_termination_requested();
-  check(desktop.unloaded == 3, "terminal cleanup must unload its three virtual sinks");
+  check(desktop.unloaded == (preexisting_virtual ? 2u : 3u),
+        "terminal cleanup must unload only its own virtual sinks");
   if (delayed_hdmi || scenario == "empty-effective") {
     check(desktop.preference == hdmi, "terminal cleanup lost the original HDMI preference");
     check(desktop.effective == "controller", "the fake policy should use a fallback while HDMI is absent");
     desktop.hdmi_present = true;
     desktop.rescan();
     check(desktop.effective == hdmi, "the fake policy should select HDMI when it returns");
-  } else if (scenario == "new-preference" || scenario == "retry-new-preference" ||
-             scenario == "lost-ack-new-preference" || scenario == "lost-ack-applied-then-new-preference") {
+  } else if (newer_preference || scenario == "lost-ack-new-preference") {
     check(desktop.preference == "unavailable.headset" && desktop.preference_writes == 0,
           "restore overwrote a newer configured preference");
-  } else if (scenario == "automatic") {
-    check(desktop.preference.empty(), "restore replaced the original automatic output policy");
+  } else if (scenario == "automatic" || absent_host) {
+    check(desktop.preference.empty(), "cleanup must leave automatic output policy active");
+  } else if (preexisting_virtual) {
+    check(desktop.preference == surround_sink && desktop.effective == surround_sink,
+          "cleanup must restore a pre-existing virtual preference");
+  } else if (stale_virtual) {
+    check(desktop.preference == hdmi && desktop.effective == hdmi,
+          "cleanup must restore HDMI instead of the temporary virtual sink");
   } else if (scenario == "pulse" || scenario.starts_with("retry-owned") ||
-             scenario.starts_with("numeric-owned") || scenario.starts_with("lost-ack-applied")) {
+             scenario.starts_with("numeric-owned") || scenario.starts_with("numeric-inventory") ||
+             scenario.starts_with("lost-ack-applied") || scenario.starts_with("lost-ack-deferred-applied")) {
     check(desktop.effective == hdmi, "terminal cleanup lost the available HDMI output");
   } else if (scenario == "pulse-new-output") {
     check(desktop.effective == "headset", "restore overwrote a newer PulseAudio output");
@@ -314,7 +367,8 @@ int main(int argc, char **argv) {
   } else if (scenario.starts_with("numeric-new-output")) {
     check(desktop.effective == "other-speaker" && desktop.default_writes.size() == 1 && desktop.preference_writes == 0,
           "restore overwrote a newer output after numeric assignment");
-  } else if (scenario == "retry-unavailable" || scenario == "assignment-failed" || scenario == "lost-ack-unapplied") {
+  } else if (scenario == "retry-unavailable" || scenario == "assignment-failed" || unapplied ||
+             scenario == "lost-ack-deferred-unavailable") {
     check(desktop.default_writes.size() == 1 && desktop.preference_writes == 0,
           "unconfirmed ownership must not cause a restorative write");
   } else {
@@ -324,6 +378,15 @@ int main(int argc, char **argv) {
   check(assignment_result == (expects_assignment ? 0 : -1), "unexpected sink assignment result");
   if (scenario.starts_with("retry-")) {
     check(desktop.ownership_reads == 2, "expected exactly one ownership retry");
+  }
+  if (deferred_ack) {
+    const unsigned expected_reads = scenario == "lost-ack-deferred-unavailable" ? 4 : 3;
+    check(desktop.ownership_reads == expected_reads, "terminal cleanup must re-observe an unconfirmed route");
+  }
+  if (scenario.starts_with("numeric-inventory")) {
+    check(desktop.inventory_reads == 2, "expected one fresh inventory query after failure");
+  } else if (scenario == "numeric-missing") {
+    check(desktop.inventory_reads == 1, "a successful inventory without the index must not be retried");
   }
   if (lost_ack) {
     check(std::count(desktop.default_writes.begin(), desktop.default_writes.end(), streaming_sink) == 1,

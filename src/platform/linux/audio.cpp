@@ -220,7 +220,10 @@ namespace platf {
         return std::nullopt;
       }
 
-      const auto inventory = query_session_audio({"audio-list-sinks"}, session_routing_deadline());
+      auto inventory = query_session_audio({"audio-list-sinks"}, session_routing_deadline());
+      if (!inventory.success) {
+        inventory = query_session_audio({"audio-list-sinks"}, session_routing_deadline());
+      }
       if (inventory.success) {
         const auto prefix = std::to_string(index) + '\t';
         std::istringstream lines {inventory.stdout_text};
@@ -315,22 +318,36 @@ namespace platf {
         // Apply and track the same symbolic name, even if the caller supplied
         // an index. Never replay a write whose acknowledgement was lost.
         const auto result = write_default_sink(*target);
-        if (!result.success &&
-            (!result.completion_unknown || current_session_sink(preference.has_value()) != target)) {
-          return -1;
+        bool confirmed = result.success;
+        if (!confirmed) {
+          if (!result.completion_unknown) {
+            return -1;
+          }
+          const auto current = current_session_sink(preference.has_value());
+          if (current && current != target) {
+            return -1;
+          }
+          // Keep the snapshot for terminal cleanup if the broker is still
+          // unreachable. The assignment itself remains unconfirmed.
+          confirmed = current.has_value();
         }
         configured_before_ = std::move(preference);
-        assigned_sink_ = std::move(*target);
-        return 0;
+        restore_if_current_ = std::move(*target);
+        return confirmed ? 0 : -1;
       }
 
       int restore_sink(const std::string &sink) override {
-        if (assigned_sink_.empty()) {
+        if (restore_if_current_.empty()) {
           return 0;
         }
         // PulseAudio and older brokers only expose the effective default.
-        const auto &original = configured_before_ ? *configured_before_ : sink;
-        if (original == assigned_sink_ || (!configured_before_ && (sink.empty() || sink == "auto_null"))) {
+        auto original = configured_before_.value_or(sink);
+        if (configured_before_ && owns_null_sink(original)) {
+          // A preference for a sink we had to recreate is stale. Restore the
+          // captured host sink, or return to automatic routing if it is unknown.
+          original = host_sink_captured_ && !owns_null_sink(sink) ? sink : std::string {};
+        }
+        if (original == restore_if_current_ || (!configured_before_ && (sink.empty() || sink == "auto_null"))) {
           return 0;
         }
         const auto current = current_session_sink(configured_before_.has_value());
@@ -338,14 +355,14 @@ namespace platf {
           BOOST_LOG(warning) << "Couldn't verify session audio routing before restore";
           return -1;
         }
-        if (*current != assigned_sink_) {
+        if (*current != restore_if_current_) {
           return 0;
         }
 
         if (configured_before_) {
           // Restore the preference even if its node is absent. WirePlumber
           // can select that output when it reappears.
-          const auto result = run_session_command({"audio-default-preference", *configured_before_});
+          const auto result = run_session_command({"audio-default-preference", original});
           if (!result.success) {
             BOOST_LOG(error) << "Couldn't restore the session's configured audio output: " << result.stderr_text;
             return -1;
@@ -438,21 +455,18 @@ namespace platf {
 
         sink_t sink;
         sink.host = trim_session_output(default_sink.stdout_text);
+        host_sink_captured_ = !sink.host.empty() && sink.host != "auto_null";
         const bool stereo = ensure_null_sink(
-          "sink-sunshine-stereo", speaker::map_stereo, sizeof(speaker::map_stereo), index_.stereo
+          stereo_name, speaker::map_stereo, sizeof(speaker::map_stereo), index_.stereo
         );
         const bool surround51 = ensure_null_sink(
-          "sink-sunshine-surround51", speaker::map_surround51, sizeof(speaker::map_surround51), index_.surround51
+          surround51_name, speaker::map_surround51, sizeof(speaker::map_surround51), index_.surround51
         );
         const bool surround71 = ensure_null_sink(
-          "sink-sunshine-surround71", speaker::map_surround71, sizeof(speaker::map_surround71), index_.surround71
+          surround71_name, speaker::map_surround71, sizeof(speaker::map_surround71), index_.surround71
         );
         if (stereo && surround51 && surround71) {
-          sink.null = sink_t::null_t {
-            "sink-sunshine-stereo",
-            "sink-sunshine-surround51",
-            "sink-sunshine-surround71",
-          };
+          sink.null = sink_t::null_t {stereo_name, surround51_name, surround71_name};
         }
         return sink;
       }
@@ -464,8 +478,13 @@ namespace platf {
       }
 
     private:
+      static constexpr auto stereo_name = "sink-sunshine-stereo";
+      static constexpr auto surround51_name = "sink-sunshine-surround51";
+      static constexpr auto surround71_name = "sink-sunshine-surround71";
+
       std::optional<std::string> configured_before_;
-      std::string assigned_sink_;
+      std::string restore_if_current_;
+      bool host_sink_captured_ = false;
 
       session_command_result_t write_default_sink(const std::string &sink) {
         auto result = run_session_command({"audio-set-default", sink});
@@ -482,6 +501,12 @@ namespace platf {
         std::optional<std::uint32_t> surround51;
         std::optional<std::uint32_t> surround71;
       } index_;
+
+      bool owns_null_sink(const std::string &sink) const {
+        return (index_.stereo && sink == stereo_name) ||
+               (index_.surround51 && sink == surround51_name) ||
+               (index_.surround71 && sink == surround71_name);
+      }
 
       bool ensure_null_sink(
         const char *name,

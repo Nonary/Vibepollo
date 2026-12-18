@@ -83,6 +83,10 @@ class SessionAudioRestore(unittest.TestCase):
     def test_missing_numeric_sink_does_not_change_routing(self):
         self.scenario("numeric-missing")
 
+    def test_numeric_resolution_retries_transient_inventory_failure(self):
+        self.scenario("numeric-inventory-transient")
+        self.scenario("numeric-inventory-timeout")
+
     def test_numeric_sink_preserves_newer_output(self):
         self.scenario("numeric-new-output")
         self.scenario("numeric-new-output-pulse")
@@ -95,6 +99,26 @@ class SessionAudioRestore(unittest.TestCase):
         self.scenario("lost-ack-unapplied")
         self.scenario("lost-ack-new-preference")
         self.scenario("lost-ack-applied-then-new-preference")
+
+    def test_lost_ack_reconciles_at_terminal_after_immediate_reads_fail(self):
+        self.scenario("lost-ack-deferred-applied")
+        self.scenario("lost-ack-deferred-applied-pulse")
+
+    def test_deferred_reconciliation_requires_current_ownership(self):
+        self.scenario("lost-ack-deferred-unapplied")
+        self.scenario("lost-ack-deferred-new-preference")
+        self.scenario("lost-ack-deferred-unavailable")
+
+    def test_stale_owned_virtual_preference_restores_captured_hdmi(self):
+        self.scenario("stale-virtual-stereo")
+        self.scenario("stale-virtual-surround")
+
+    def test_stale_owned_virtual_preference_without_host_uses_automatic_policy(self):
+        self.scenario("stale-virtual-no-host")
+
+    def test_virtual_sink_recovery_respects_other_owners(self):
+        self.scenario("preexisting-virtual")
+        self.scenario("stale-virtual-new-preference")
 
 
 if __name__ == "__main__":
