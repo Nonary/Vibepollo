@@ -10,11 +10,13 @@
 #include <atomic>
 #include <boost/asio/read.hpp>
 #include <boost/asio/read_until.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <boost/asio/write.hpp>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <gtest/gtest.h>
+#include <optional>
 #include <src/tls_client_identity_native.h>
 #include <thread>
 
@@ -414,6 +416,49 @@ namespace {
     }
   };
 
+  template<class Socket>
+  SimpleWeb::error_code finish_client_read(
+    boost::asio::io_context &io,
+    Socket &socket,
+    const std::optional<SimpleWeb::error_code> &completion,
+    std::chrono::steady_clock::duration timeout = 3s
+  ) {
+    io.restart();
+    io.run_for(timeout);
+    if (completion) {
+      return *completion;
+    }
+
+    // Closing cancels the receive. Run its handler before destroying the TLS
+    // stream or its buffers, and retain the timeout as the result.
+    SimpleWeb::error_code ignored;
+    socket.close(ignored);
+    io.restart();
+    io.run();
+    return boost::asio::error::timed_out;
+  }
+
+  TEST(SunshineHttpsShutdown, TimedOutClientReadIsDrainedBeforeReturning) {
+    boost::asio::io_context io;
+    struct pending_socket_t {
+      boost::asio::steady_timer receive;
+
+      void close(SimpleWeb::error_code &ec) {
+        ec.clear();
+        receive.cancel();
+      }
+    } socket {boost::asio::steady_timer(io, std::chrono::steady_clock::time_point::max())};
+
+    std::optional<SimpleWeb::error_code> completion;
+    socket.receive.async_wait([&](const auto &ec) {
+      completion = ec;
+    });
+
+    EXPECT_EQ(finish_client_read(io, socket, completion, 0s), boost::asio::error::timed_out);
+    ASSERT_TRUE(completion);
+    EXPECT_EQ(*completion, boost::asio::error::operation_aborted);
+  }
+
   TEST(SunshineHttpsShutdown, SilentPeerDoesNotBlockRequestsOrServerStop) {
     temporary_directory_t scratch;
     const auto &host = unknown_credentials();
@@ -444,9 +489,9 @@ namespace {
     context.load_verify_file(cert_path.string());
     context.set_verify_mode(boost::asio::ssl::verify_peer);
     std::array<char, 1> close_probe {};
-    SimpleWeb::error_code close_error;
+    std::optional<SimpleWeb::error_code> close_result;
     boost::asio::streambuf observer_reply;
-    SimpleWeb::error_code observer_error = boost::asio::error::would_block;
+    std::optional<SimpleWeb::error_code> observer_result;
     // On failure, the clients close before the stop guard joins the worker.
     SimpleWeb::HTTPS silent(io, context), observer(io, context);
     const boost::asio::ip::tcp::endpoint endpoint(boost::asio::ip::make_address("127.0.0.1"), port.get());
@@ -461,20 +506,19 @@ namespace {
     ASSERT_EQ(first_reply.status, 200);
     ASSERT_EQ(first_reply.body, "ready");
     silent.async_read_some(boost::asio::buffer(close_probe), [&](const auto &ec, std::size_t) {
-      close_error = ec;
+      close_result = ec;
     });
-    io.run_for(3s);
-    ASSERT_EQ(close_error, boost::asio::error::eof);
+    const auto close_error = finish_client_read(io, silent.lowest_layer(), close_result);
+    ASSERT_EQ(close_error, boost::asio::error::eof) << close_error.message();
     ASSERT_EQ(SSL_get_shutdown(silent.native_handle()) & SSL_SENT_SHUTDOWN, 0);
 
     // Leave the first peer open with no TLS shutdown reply.
     const std::string request = "GET /identity HTTP/1.1\r\nHost: localhost\r\n\r\n";
     boost::asio::write(observer, boost::asio::buffer(request));
     boost::asio::async_read_until(observer, observer_reply, "\r\n\r\nready", [&](const auto &ec, std::size_t) {
-      observer_error = ec;
+      observer_result = ec;
     });
-    io.restart();
-    io.run_for(3s);
+    const auto observer_error = finish_client_read(io, observer.lowest_layer(), observer_result);
     EXPECT_FALSE(observer_error) << observer_error.message();
 
     server.stop();
