@@ -5806,6 +5806,7 @@ launch_session->exact_target_hold.reset();
       });
 #endif
 
+      bool app_started_here = false;
       if (is_input_only) {
         BOOST_LOG(info) << "Launching input only session..."sv;
 
@@ -5828,6 +5829,7 @@ launch_session->exact_target_hold.reset();
           // alone stopped input-only sessions from launching after the first app exit.
           if (current_appid <= 0) {
             proc::proc.launch_input_only();
+            app_started_here = true;
           }
         }
       } else if (appid > 0 || !appuuid_str.empty()) {
@@ -5884,6 +5886,7 @@ launch_session->exact_target_hold.reset();
 
             return;
           }
+          app_started_here = true;
         }
       } else {
         tree.put("root.<xmlattr>.status_code", 403);
@@ -5918,7 +5921,7 @@ launch_session->exact_target_hold.reset();
         launch_session->virtual_display_guid_bytes
       );
       if (!paired_client_uuid_enabled(launch_session->client_uuid, verified_client->perm)) {
-        if (appid > 0) proc::proc.terminate(false, true, false, true, true);
+        if (app_started_here) proc::proc.terminate(false, true, false, true, true);
         tree.put("root.resume", 0);
         tree.put("root.gamesession", 0);
         tree.put("root.<xmlattr>.status_code", 403);
@@ -5926,7 +5929,7 @@ launch_session->exact_target_hold.reset();
         return;
       }
       if (!rtsp_stream::launch_session_raise(launch_session)) {
-        if (appid > 0) proc::proc.terminate(false, true, false, true, true);
+        if (app_started_here) proc::proc.terminate(false, true, false, true, true);
         tree.put("root.<xmlattr>.status_code", 409);
         tree.put("root.<xmlattr>.status_message", "RTSP pending session admission was rejected");
         tree.put("root.gamesession", 0);

@@ -965,13 +965,22 @@ namespace rtsp_stream {
             // reservation while keeping the prepared display and runtime holds.
             if (!retry->accepted) {
               pending.fps = launch_session->fps;
+              pending.client_display_mode_override = launch_session->client_display_mode_override;
+              pending.client_display_refresh_millihz = launch_session->client_display_refresh_millihz;
+              pending.gcpersist = launch_session->gcpersist;
+              pending.guide_button = launch_session->guide_button;
+              pending.surround_params = std::move(launch_session->surround_params);
+              pending.continuous_audio = launch_session->continuous_audio;
               pending.enable_hdr = launch_session->enable_hdr;
               pending.prefer_sdr_10bit = launch_session->prefer_sdr_10bit;
               pending.force_sdr = launch_session->force_sdr;
               pending.client_vrr_requested = launch_session->client_vrr_requested;
               pending.iv = std::move(launch_session->iv);
             }
-            if (!retry->startup_claimed) {
+            if (retry->startup_claimed) {
+              // Keep the original startup deadline while the worker owns the claim.
+              retry->retry_expires_at = now + config::stream.ping_timeout;
+            } else {
               pending.client_do_cmds = std::move(launch_session->client_do_cmds);
               pending.client_undo_cmds = std::move(launch_session->client_undo_cmds);
               retry->expires_at = now + config::stream.ping_timeout;
@@ -1229,12 +1238,17 @@ namespace rtsp_stream {
       return false;
     }
 
-    void release_launch_startup_claim(uint32_t id, std::string_view unique_id) {
+    void release_launch_startup_claim(uint32_t id, std::string_view unique_id, bool failed_before_control_registration = false) {
       std::lock_guard<std::mutex> lock(_launch_sessions_mutex);
       for (auto &entry : _launch_sessions) {
         if (entry.session &&
             entry.session->id == id &&
-            entry.session->unique_id == unique_id) {
+            entry.session->unique_id == unique_id &&
+            entry.startup_claimed) {
+          if (failed_before_control_registration && entry.retry_expires_at) {
+            entry.expires_at = *entry.retry_expires_at;
+          }
+          entry.retry_expires_at.reset();
           entry.startup_claimed = false;
           return;
         }
@@ -1661,6 +1675,7 @@ namespace rtsp_stream {
       std::chrono::steady_clock::time_point expires_at;
       bool accepted = false;
       bool startup_claimed = false;
+      std::optional<std::chrono::steady_clock::time_point> retry_expires_at;
       std::string remote_address;
     };
 
@@ -2851,9 +2866,8 @@ namespace rtsp_stream {
         }
         if (failed_before_control_registration) {
           if (launch_session->role == remote_session::role_e::game) {
-            // A retry may renew this negotiation once the failed worker has
-            // released its claim. Keep the prepared route and its cipher state.
-            server->release_launch_startup_claim(launch_session->id, launch_session->unique_id);
+            // Give a retry received during startup its own wait window.
+            server->release_launch_startup_claim(launch_session->id, launch_session->unique_id, true);
           } else {
             server->retire_failed_monitor_start_locked(launch_session);
           }

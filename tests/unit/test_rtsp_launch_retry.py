@@ -61,10 +61,20 @@ class RtspLaunchRetry(unittest.TestCase):
             extract(catalogue, "std::string synthetic_uuid(", "  "),
             cached, "}",
         ))
+        selection = nvhttp.index("      auto requested_app = proc::proc.resolve_app(appid_str, appuuid_str);")
+        selection_end = nvhttp.index("      auto current_app_uuid", selection)
+        app_start = nvhttp.index('        BOOST_LOG(info) << "Launching input only session..."sv;')
+        app_start = nvhttp.rindex("#endif", 0, app_start) + len("#endif")
+        app_end = nvhttp.index('      tree.put("root.<xmlattr>.status_code", 200);', app_start)
+        admission = nvhttp.index("      if (!paired_client_uuid_enabled(", app_end)
+        admission_end = nvhttp.index("#if", admission)
         cpp.write_text(template.replace("@ENTRIES@", entries).replace("@METHODS@", methods)
                        .replace("@STARTUP_RESULT@", source[start:end]).replace("@CACHED_TARGET@", cached_target)
                        .replace("@RESUME_HANDOFF@", handoff).replace("@RESUME_ARGS@", args)
-                       .replace("@CACHED_LOOKUP@", lookup))
+                       .replace("@CACHED_LOOKUP@", lookup)
+                       .replace("@APP_SELECTION@", nvhttp[selection:selection_end].rstrip())
+                       .replace("@APP_START@", nvhttp[app_start:app_end].strip("\n"))
+                       .replace("@APP_ADMISSION@", nvhttp[admission:admission_end].rstrip()))
         subprocess.run([
             os.environ.get("CXX", "c++"), "-std=c++23", "-pthread", "-I", str(root),
             str(cpp), "-o", str(cls.binary),
@@ -93,3 +103,27 @@ class RtspLaunchRetry(unittest.TestCase):
 
     def test_cached_tile_idle_then_running(self):
         subprocess.run([str(self.binary), "cached-tile"], check=True, timeout=10)
+
+    def test_alias_reserved_conflict(self):
+        subprocess.run([str(self.binary), "alias-conflict"], check=True, timeout=10)
+
+    def test_new_game_admission_failure(self):
+        subprocess.run([str(self.binary), "new-game-conflict"], check=True, timeout=10)
+
+    def test_retry_before_failed_start(self):
+        subprocess.run([str(self.binary), "retry-before-failure"], check=True, timeout=10)
+
+    def test_exclusive_successful_startup(self):
+        subprocess.run([str(self.binary), "startup-success"], check=True, timeout=10)
+
+    def test_failure_without_retry_does_not_renew(self):
+        subprocess.run([str(self.binary), "failure-without-retry"], check=True, timeout=10)
+
+    def test_updated_controller(self):
+        subprocess.run([str(self.binary), "controller"], check=True, timeout=10)
+
+    def test_updated_audio(self):
+        subprocess.run([str(self.binary), "audio"], check=True, timeout=10)
+
+    def test_changed_limiter_override(self):
+        subprocess.run([str(self.binary), "limiter"], check=True, timeout=10)

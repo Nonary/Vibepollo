@@ -1,4 +1,6 @@
+#include "src/framegen_policy.h"
 #include "src/host_stream_control.h"
+#include "src/input_session_config.h"
 #include "src/rtsp_pending_policy.h"
 
 #include <algorithm>
@@ -50,6 +52,12 @@ struct launch_session_t {
   int perm {};
   bool input_only {}, monitor_stream_published {};
   int fps {60000};
+  bool gcpersist {};
+  input::guide_button_config_t guide_button;
+  std::string surround_params;
+  bool continuous_audio {};
+  bool client_display_mode_override {};
+  std::uint32_t client_display_refresh_millihz {};
   bool enable_hdr {true}, prefer_sdr_10bit {}, force_sdr {}, client_vrr_requested {};
   std::list<std::string> client_do_cmds, client_undo_cmds;
   std::optional<int> rtsp_cipher {0};
@@ -124,17 +132,36 @@ int complete_startup(registry_t *server, const std::shared_ptr<launch_session_t>
   return startup_failed ? startup_status : 200;
 }
 
+int limiter_rate(const launch_session_t &session) {
+  const auto policy = framegen::make_stream_start_policy({
+    .fps = session.fps / 1000,
+    .fps_scaled = session.fps,
+    .display_refresh_millihz = session.client_display_refresh_millihz,
+  });
+  return policy.frame_limit_millihz ? static_cast<int>(policy.frame_limit_millihz) : policy.fps_scaled;
+}
+
 void test_retry() {
   registry_t registry;
   auto original = launch(9);
   original->display_power_guard = std::make_shared<int>(1);
   original->client_do_cmds = {"enabled-do"};
   original->client_undo_cmds = {"enabled-undo"};
+  original->fps = 120000;
+  original->client_display_mode_override = true;
+  original->client_display_refresh_millihz = 59940;
+  original->surround_params = "642012345";
+  original->continuous_audio = true;
   expect(registry.session_raise(original), "original launch must be admitted");
   registry.launch_time += 9s;
   auto retry = launch(10);
   retry->client_do_cmds = original->client_do_cmds;
   retry->client_undo_cmds = original->client_undo_cmds;
+  retry->fps = original->fps;
+  retry->client_display_mode_override = original->client_display_mode_override;
+  retry->client_display_refresh_millihz = original->client_display_refresh_millihz;
+  retry->surround_params = original->surround_params;
+  retry->continuous_audio = original->continuous_audio;
   expect(registry.session_raise(retry), "retry must be admitted");
   expect(registry.launch_route_candidates("local").encrypted == std::vector {original},
          "the retry must expose exactly one encrypted route, with the prepared launch");
@@ -143,7 +170,11 @@ void test_retry() {
          "the prepared route must still be reservable past its original deadline");
   expect(original->client_do_cmds == std::list {"enabled-do"s} &&
          original->client_undo_cmds == std::list {"enabled-undo"s} &&
-         original->fps == 60000 && original->enable_hdr, "identical retry retains enabled commands and video settings");
+         original->fps == 120000 && original->enable_hdr, "identical retry retains enabled commands and video settings");
+  expect(original->client_display_mode_override && limiter_rate(*original) == 59940,
+         "59.94 Hz limiter override remains independent of a 120 Hz stream");
+  expect(original->surround_params == "642012345" && original->continuous_audio,
+         "identical retry preserves negotiated audio preferences");
 }
 
 void test_reserved() {
@@ -152,6 +183,12 @@ void test_reserved() {
   expect(registry.session_raise(original), "original launch must be admitted");
   expect(registry.reserve_encrypted_launch_session(original) == original, "original route must be reserved");
   original->rtsp_iv_counter = 3;
+  original->gcpersist = true;
+  original->guide_button = {124, 1};
+  original->surround_params = "642012345";
+  original->continuous_audio = true;
+  original->client_display_mode_override = true;
+  original->client_display_refresh_millihz = 59940;
   original->client_do_cmds = {"claimed-do"};
   expect(registry.claim_launch_startup(original->id, original->unique_id), "startup must be claimed");
 
@@ -162,6 +199,10 @@ void test_reserved() {
   expect(original->rtsp_iv_counter == 3 && !registry.claim_launch_startup(original->id, original->unique_id),
          "retry must preserve the encryption counter and exclusive startup claim");
   expect(original->client_do_cmds == std::list {"claimed-do"s}, "retry must preserve claimed commands");
+  expect(original->gcpersist && original->guide_button.key == 124 && original->guide_button.controller == 1 &&
+         original->surround_params == "642012345" && original->continuous_audio &&
+         original->client_display_mode_override && limiter_rate(*original) == 59940,
+         "reserved retry preserves controller, audio and limiter settings");
   registry.launch_time += 1s;
   expect(registry.launch_route_candidates("local").encrypted.empty(),
          "retry after startup claim must preserve the existing deadline");
@@ -223,6 +264,35 @@ void test_retry_after_startup_failure() {
   }
 }
 
+void test_retry_during_startup(bool retry, int result) {
+  registry_t registry;
+  auto original = launch(9);
+  expect(registry.session_raise(original), "admit the game");
+  registry.launch_time += 8s;
+  expect(registry.reserve_encrypted_launch_session(original) == original &&
+         registry.claim_launch_startup(original->id, original->unique_id), "claim startup at eight seconds");
+  registry.launch_time += 1s;
+  if (retry) expect(registry.session_raise(launch(10)), "accept retry while startup is queued");
+  expect(!registry.claim_launch_startup(original->id, original->unique_id), "keep startup exclusive");
+  registry.launch_time += 500ms;
+  expect(complete_startup(&registry, original, result) == (result ? 400 : 200), "complete queued startup");
+  if (!result) {
+    expect(registry.published == 1 && !registry.claim_launch_startup(original->id, original->unique_id),
+           "successful startup keeps the claim");
+  }
+  registry.launch_time += 1500ms;
+  const auto routes = registry.launch_route_candidates("local").encrypted;
+  if (retry && result) {
+    expect(routes == std::vector {original} && registry.claim_launch_startup(original->id, original->unique_id),
+           "retry before failure remains claimable after the original deadline");
+    expect(complete_startup(&registry, original, result) == 400, "the next worker can fail independently");
+    registry.launch_time += 8s;
+    expect(registry.launch_route_candidates("local").encrypted.empty(), "retry deadline is consumed once");
+  } else {
+    expect(routes.empty(), "without a failed startup and retry, the original deadline applies");
+  }
+}
+
 void test_changed_preferences(std::string_view setting) {
   registry_t registry;
   auto original = launch(9);
@@ -230,14 +300,24 @@ void test_changed_preferences(std::string_view setting) {
   original->client_undo_cmds = {"old-undo"};
   auto power = std::make_shared<int>(1);
   original->display_power_guard = power;
-  expect(registry.session_raise(original), "original prepared game must be admitted");
   auto retry = launch(10);
-  if (setting == "video") {
+  if (setting == "controller") {
+    original->gcpersist = true;
+    original->guide_button = {124, 1};
+  } else if (setting == "audio") {
+    original->surround_params = "642012345";
+    original->continuous_audio = true;
+  } else if (setting == "limiter") {
+    original->client_display_mode_override = true;
+    original->client_display_refresh_millihz = 60000;
+    retry->fps = 120000;
+  } else if (setting == "video") {
     retry->fps = 120000;
     retry->enable_hdr = false;
   } else if (setting == "key-id") {
     ++retry->iv.front();
   }
+  expect(registry.session_raise(original), "original prepared game must be admitted");
   const auto expected_iv = retry->iv;
   registry.launch_time += 9s;
   expect(registry.session_raise(retry), "updated unreserved game retry must be admitted");
@@ -252,6 +332,14 @@ void test_changed_preferences(std::string_view setting) {
     expect(reserved->fps == 120000 && !reserved->enable_hdr, "retry must use the new cadence and SDR intent");
     expect(!registry.session_raise(launch(11)) && reserved->fps == 120000 && !reserved->enable_hdr,
            "reserved route rejects changed video settings");
+  } else if (setting == "controller") {
+    expect(!reserved->gcpersist && reserved->guide_button.key == 0 && reserved->guide_button.controller == 0,
+           "retry must clear controller persistence and Guide mapping");
+  } else if (setting == "audio") {
+    expect(reserved->surround_params.empty() && !reserved->continuous_audio, "retry must use default audio settings");
+  } else if (setting == "limiter") {
+    expect(!reserved->client_display_mode_override && reserved->client_display_refresh_millihz == 0 &&
+           limiter_rate(*reserved) == 120000, "clearing display override makes limiter use the new 120 Hz cadence");
   } else {
     expect(reserved->iv == expected_iv, "the sole route must use the new key ID");
     expect(!registry.session_raise(launch(11)) && reserved->iv == expected_iv,
@@ -341,6 +429,75 @@ namespace cached_tile {
   }
 }
 
+namespace launch_rollback {
+  namespace util = cached_tile::util;
+  namespace dispatch {
+    bool include_request_identity_log_fields(unsigned) { return false; }
+  }
+  namespace video {
+    void probe_encoders() {}
+  }
+  namespace proc {
+    constexpr int input_only_app_id = 43;
+    struct app_t {
+      std::string id {"42"}, uuid {"game"};
+      bool allow_client_commands = true;
+    };
+    struct {
+      int starts {}, terminations {};
+      bool allow_client_commands = true, virtual_display = false;
+      std::optional<app_t> resolve_app(const std::string &id, const std::string &) {
+        return id == "142" || id == "42" ? std::optional {app_t {}} : std::nullopt;
+      }
+      void launch_input_only() { ++starts; }
+      int execute(const app_t &, const std::shared_ptr<launch_session_t> &, bool) { ++starts; return 0; }
+      void terminate(bool, bool, bool, bool, bool) { ++terminations; }
+      std::string get_last_run_app_name() { return "Game"; }
+    } proc;
+  }
+  registry_t registry;
+  namespace rtsp_stream {
+    bool launch_session_raise(const std::shared_ptr<launch_session_t> &session) { return registry.session_raise(session); }
+  }
+  struct response_t {
+    int status {200};
+    void put(const char *key, int value) {
+      if (key == "root.<xmlattr>.status_code"sv) status = value;
+    }
+    void put(const char *, const char *) {}
+  };
+  bool paired_client_uuid_enabled(const std::string &, int) { return true; }
+
+  void run_launch(response_t &tree, const std::string &appid_str, int current_appid, const std::shared_ptr<launch_session_t> &launch_session) {
+    const std::string appuuid_str;
+    const auto current_app_uuid = current_appid > 0 ? "game"s : ""s;
+    const bool is_input_only = false, no_active_sessions = current_appid <= 0;
+    const struct { bool allow_client_commands = true; int perm = 0; } client;
+    const auto *verified_client = &client;
+    constexpr unsigned trace_id = 1;
+@APP_SELECTION@
+    launch_session->appid = appid;
+@APP_START@
+@APP_ADMISSION@
+  }
+
+  void test_conflict(bool existing_game) {
+    auto original = launch(9);
+    expect(registry.session_raise(original) && registry.reserve_encrypted_launch_session(original) == original,
+           "reserve the original game");
+    original->rtsp_iv_counter = 3;
+    auto attempt = launch(existing_game ? 10 : 9);
+    ++attempt->iv.front();
+    response_t tree;
+    run_launch(tree, existing_game ? "142" : "42", existing_game ? 42 : 0, attempt);
+    expect(tree.status == 409, "admission failure returns a conflict");
+    expect(proc::proc.starts == !existing_game && proc::proc.terminations == !existing_game,
+           "admission rollback terminates only the application started by the request");
+    expect(registry.launch_route_candidates("local").encrypted == std::vector {original} &&
+           original->rtsp_iv_counter == 3 && original->iv.front() == 2, "conflict preserves the reserved route");
+  }
+}
+
 int main(int argc, char **argv) {
   if (argc != 2) return EXIT_FAILURE;
   const std::string_view test = argv[1];
@@ -349,6 +506,12 @@ int main(int argc, char **argv) {
   else if (test == "independent") test_independent();
   else if (test == "failed-start") test_retry_after_startup_failure();
   else if (test == "cached-tile") cached_tile::test_idle_then_running();
-  else if (test == "commands" || test == "video" || test == "key-id") test_changed_preferences(test);
+  else if (test == "retry-before-failure") test_retry_during_startup(true, stream::session::START_PACING_REJECTED);
+  else if (test == "startup-success") test_retry_during_startup(true, 0);
+  else if (test == "failure-without-retry") test_retry_during_startup(false, stream::session::START_PACING_REJECTED);
+  else if (test == "alias-conflict") launch_rollback::test_conflict(true);
+  else if (test == "new-game-conflict") launch_rollback::test_conflict(false);
+  else if (test == "commands" || test == "video" || test == "key-id" ||
+           test == "controller" || test == "audio" || test == "limiter") test_changed_preferences(test);
   else return EXIT_FAILURE;
 }
