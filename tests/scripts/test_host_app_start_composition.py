@@ -61,7 +61,7 @@ void service_unavailable(resp_https_t r,const char*){r->status=503;}
 void send_response(resp_https_t r,const nlohmann::json&){if(response_endpoint)response_endpoint();r->ok=true;r->status=200;}
 namespace crypto {enum class PERM{_all};struct named_cert_t{std::string name,uuid;PERM perm;};}
 namespace http {const std::string unique_id="host";}
-namespace rtsp_stream {struct launch_session_t{};void terminate_sessions(bool){}}
+namespace rtsp_stream {struct launch_session_t{};void terminate_sessions(bool){} void retire_pending_game_launches(int){}}
 namespace webrtc_stream {void shutdown_all_sessions(){}}
 namespace remote_session {void notify_monitor_shutdown(){}}
 namespace stream::session {struct cleanup_reservation_t{~cleanup_reservation_t(){}};bool finalize_shared_runtime_if_idle(const char*){return true;}bool has_shared_runtime_owner(){return false;}}
@@ -75,6 +75,7 @@ namespace proc {
   const auto &get_apps(){return apps;}
   std::optional<ctx_t> resolve_app(int) const {return apps.empty()?std::nullopt:std::make_optional(apps.front());}
   int running(){return app_id.load();}
+  int current_app_id() const {return app_id.load();}
   void terminate(){host_stream_control::activity_guard_t guard;if(guard)app_id=-1;}
   int execute(const ctx_t &app,std::shared_ptr<rtsp_stream::launch_session_t> launch_session,bool config_read_gate_held=false);
   int execute(int app_id,std::shared_ptr<rtsp_stream::launch_session_t> launch_session,bool config_read_gate_held=false);

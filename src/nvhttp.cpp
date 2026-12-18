@@ -3130,7 +3130,6 @@ namespace nvhttp {
             launch_session->gcm_key,
             false
           };
-          launch_session->rtsp_iv_counter = 0;
         }
         launch_session->rtsp_url_scheme = launch_session->rtsp_cipher ? "rtspenc://"s : "rtsp://"s;
 
@@ -3471,7 +3470,6 @@ namespace nvhttp {
           launch_session->gcm_key,
           false
         };
-        launch_session->rtsp_iv_counter = 0;
       }
       launch_session->rtsp_url_scheme = launch_session->rtsp_cipher ? "rtspenc://"s : "rtsp://"s;
       if (request) {
@@ -4776,7 +4774,7 @@ namespace nvhttp {
       }
     }
 
-    void resume(bool &host_audio, resp_https_t response, req_https_t request, int current_appid, bool normal_app_transition = true, bool launched_from_applist = false, std::uint64_t trace_id = 0);
+    void resume(bool &host_audio, resp_https_t response, req_https_t request, int current_appid, bool normal_app_transition = true, bool launched_from_applist = false, std::uint64_t trace_id = 0, std::optional<args_t> launch_args = std::nullopt);
     void cancel(resp_https_t response, req_https_t request);
 
     void launch(bool &host_audio, resp_https_t response, req_https_t request, int current_appid, std::uint64_t trace_id = 0) {
@@ -4847,10 +4845,9 @@ namespace nvhttp {
         return;
       }
       const bool cached_running_game = cached_game.app && current_appid > 0 && cached_game.app->id == current_appid;
-      if (cached_game.app && !cached_running_game) {
-        // The temporary row may outlive the stream it represented. Route the
-        // request through normal app admission, including replacement checks and
-        // the app's settings in make_launch_session().
+      if (cached_game.app) {
+        // Use the validated target for session construction, including when
+        // the same cached tile starts the app first and then resumes it.
         appid_str = std::to_string(cached_game.app->id);
         appuuid_str = cached_game.app->uuid;
         args.erase("appid");
@@ -4924,8 +4921,14 @@ namespace nvhttp {
         }
         remote_session::clear_app_replacement_confirmation(request_client_identity.uuid);
         if (decision.resume && decision.resume_role == remote_session::role_e::game && current_appid > 0) {
+          // The control selects the running game. Carry its app identity into
+          // session construction after dispatch has authorized the resume.
+          args.erase("appid");
+          args.emplace("appid", active_app ? active_app->id : std::to_string(current_appid));
+          args.erase("appuuid");
+          if (active_app && !active_app->uuid.empty()) args.emplace("appuuid", active_app->uuid);
           g.disable();
-          resume(host_audio, std::move(response), std::move(request), current_appid, true, true, trace_id);
+          resume(host_audio, std::move(response), std::move(request), current_appid, true, true, trace_id, std::move(args));
           return;
         }
         if (decision.terminate) {
@@ -5436,7 +5439,7 @@ launch_session->exact_target_hold.reset();
       }
 
       request_input_only = is_input_only;
-      host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
+      const bool requested_host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
 
       bool no_active_sessions =
         !has_stream_session_activity() && proc::proc.current_app_id() <= 0;
@@ -5565,7 +5568,7 @@ launch_session->exact_target_hold.reset();
       request_audio_hold.before(disarm_startup_restore);
 #endif
       const bool allow_display_changes = true;
-      auto launch_session = make_launch_session_from_snapshot(host_audio, is_input_only, args, verified_client, &request_client_identity, request, true, dispatch::include_request_identity_log_fields(trace_id));
+      auto launch_session = make_launch_session_from_snapshot(requested_host_audio, is_input_only, args, verified_client, &request_client_identity, request, true, dispatch::include_request_identity_log_fields(trace_id));
   #ifndef _WIN32
     if (launch_session->requested_resolution_only) {
       tree.put("root.<xmlattr>.status_code", 503);
@@ -5807,6 +5810,7 @@ launch_session->exact_target_hold.reset();
       });
 #endif
 
+      bool app_started_here = false;
       if (is_input_only) {
         BOOST_LOG(info) << "Launching input only session..."sv;
 
@@ -5829,6 +5833,7 @@ launch_session->exact_target_hold.reset();
           // alone stopped input-only sessions from launching after the first app exit.
           if (current_appid <= 0) {
             proc::proc.launch_input_only();
+            app_started_here = true;
           }
         }
       } else if (appid > 0 || !appuuid_str.empty()) {
@@ -5885,6 +5890,7 @@ launch_session->exact_target_hold.reset();
 
             return;
           }
+          app_started_here = true;
         }
       } else {
         tree.put("root.<xmlattr>.status_code", 403);
@@ -5919,19 +5925,24 @@ launch_session->exact_target_hold.reset();
         launch_session->virtual_display_guid_bytes
       );
       if (!paired_client_uuid_enabled(launch_session->client_uuid, verified_client->perm)) {
-        if (appid > 0) proc::proc.terminate(false, true, false, true, true);
+        if (app_started_here) proc::proc.terminate(false, true, false, true, true);
         tree.put("root.resume", 0);
         tree.put("root.gamesession", 0);
         tree.put("root.<xmlattr>.status_code", 403);
         tree.put("root.<xmlattr>.status_message", "Paired client authorization was revoked before stream admission");
         return;
       }
-      if (!rtsp_stream::launch_session_raise(launch_session)) {
-        if (appid > 0) proc::proc.terminate(false, true, false, true, true);
+      launch_session->secondary_game_client = !app_started_here && !is_input_only &&
+        remote_session::is_secondary_game_client(proc::proc.active_session_guard().client_uuid, launch_session->client_uuid);
+      if (!rtsp_stream::launch_session_raise(launch_session, app_started_here && !is_input_only)) {
+        if (app_started_here) proc::proc.terminate(false, true, false, true, true);
         tree.put("root.<xmlattr>.status_code", 409);
         tree.put("root.<xmlattr>.status_message", "RTSP pending session admission was rejected");
         tree.put("root.gamesession", 0);
         return;
+      }
+      if (!launch_session->secondary_game_client) {
+        host_audio = requested_host_audio;
       }
 #if defined(_WIN32) || defined(__linux__)
       virtual_display_teardown_guard.disable();
@@ -5945,7 +5956,7 @@ launch_session->exact_target_hold.reset();
       add_client_display_warning(tree, *launch_session, !no_active_sessions || is_input_only);
     }
 
-  void resume(bool &host_audio, resp_https_t response, req_https_t request, int current_appid, const bool normal_app_transition, const bool launched_from_applist, const std::uint64_t trace_id) {
+  void resume(bool &host_audio, resp_https_t response, req_https_t request, int current_appid, const bool normal_app_transition, const bool launched_from_applist, const std::uint64_t trace_id, std::optional<args_t> launch_args) {
     // Trace-enabled launch/resume routes correlate with a private trace ID;
     // do not emit raw request headers or query values into verbose logs.
     if (dispatch::include_request_identity_log_fields(trace_id)) {
@@ -6018,7 +6029,7 @@ launch_session->exact_target_hold.reset();
       return;
     }
 
-    auto args = request->parse_query_string();
+    auto args = launch_args ? std::move(*launch_args) : request->parse_query_string();
     if (
       args.find("rikey"s) == std::end(args) ||
       args.find("rikeyid"s) == std::end(args)
@@ -6182,7 +6193,8 @@ launch_session->exact_target_hold.reset();
     if (no_active_sessions && allow_session_display_changes && !exclusive_retained_catalog_owner) {
       config::set_runtime_output_name_override(std::nullopt);
     }
-    if (no_active_sessions && args.find("localAudioPlayMode"s) != std::end(args)) {
+    const bool use_requested_host_audio = no_active_sessions && args.find("localAudioPlayMode"s) != std::end(args);
+    if (use_requested_host_audio) {
       host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     }
 #ifdef _WIN32
@@ -6197,6 +6209,7 @@ launch_session->exact_target_hold.reset();
     }
 
     auto launch_session = make_launch_session_from_snapshot(host_audio, is_input_only, args, verified_client, &request_client_identity, request, true, dispatch::include_request_identity_log_fields(trace_id));
+    launch_session->host_audio_inherited = !use_requested_host_audio;
 #ifndef _WIN32
     if (launch_session->requested_resolution_only) {
       tree.put("root.<xmlattr>.status_code", 503);
@@ -6645,7 +6658,7 @@ launch_session->exact_target_hold.reset();
         static_cast<int>(net::map_port(rtsp_stream::RTSP_SETUP_PORT))
       )
     );
-    tree.put(std::string {"root."} + std::string {remote_session::stream_start_response_key(launched_from_applist)}, 1);
+    const auto response_key = std::string {"root."} + std::string {remote_session::stream_start_response_key(launched_from_applist)};
 #ifdef _WIN32
     tree.put("root.VirtualDisplayDriverReady", proc::vDisplayDriverStatus.load(std::memory_order_acquire) == VDISPLAY::DRIVER_STATUS::OK);
 #elif defined(__linux__)
@@ -6673,11 +6686,12 @@ launch_session->exact_target_hold.reset();
     const bool session_admitted = rtsp_stream::launch_session_raise(launch_session);
 #endif
     if (!session_admitted) {
-      tree.put("root.resume", 0);
+      tree.put(response_key, 0);
       tree.put("root.<xmlattr>.status_code", 409);
       tree.put("root.<xmlattr>.status_message", "RTSP pending session admission was rejected");
       return;
     }
+    tree.put(response_key, 1);
 #ifdef _WIN32
     if (retained_recovery_pending) {
       // The handler owns stream_lifecycle_mutex() from before the old capture

@@ -6086,6 +6086,7 @@ namespace confighttp {
           if (err) {
             bad_request(response, request, err == 503 ? "Failed to initialize video capture/encoding. Is a display connected and turned on?" : "Failed to start the specified application");
           } else {
+            rtsp_stream::retire_pending_game_launches(proc::proc.current_app_id());
             output_tree["status"] = true;
             send_response(response, output_tree);
           }

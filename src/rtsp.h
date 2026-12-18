@@ -40,6 +40,17 @@ namespace stream {
 namespace rtsp_stream {
   constexpr auto RTSP_SETUP_PORT = 21;
 
+  struct game_execution_t {
+    int app_id {};
+    std::string app_uuid;
+    std::chrono::steady_clock::time_point started_at {};
+
+    bool same_app(const game_execution_t &other) const {
+      if (!app_uuid.empty() || !other.app_uuid.empty()) return app_uuid == other.app_uuid;
+      return app_id > 0 && app_id == other.app_id;
+    }
+  };
+
   struct launch_session_t {
     // Pending Linux launches must keep the display awake before capture and
     // until the active capture has acquired its own reference. Deliberately
@@ -83,9 +94,11 @@ namespace rtsp_stream {
     std::optional<std::string> hdr_profile;
     crypto::PERM perm;
     int appid;
+    game_execution_t game_execution;
 
     bool input_only;
     bool host_audio;
+    bool host_audio_inherited = false;
     int width;
     int height;
     int fps;
@@ -183,10 +196,14 @@ namespace rtsp_stream {
     std::string frame_generation_provider;
     std::optional<double> lossless_scaling_target_fps;
     std::optional<int> lossless_scaling_rtss_limit;
+    bool lossless_scaling_fps_prepared = false;
+    bool lossless_scaling_rtss_limit_derived = false;
 
     std::optional<crypto::cipher::gcm_t> rtsp_cipher;
     std::string rtsp_url_scheme;
-    uint32_t rtsp_iv_counter;
+    // Same-key replacement routes share the server's nonce sequence. Only
+    // the RTSP I/O thread advances it, including late replies on old sockets.
+    std::shared_ptr<std::uint32_t> rtsp_iv_counter = std::make_shared<std::uint32_t>(0);
 
     std::list<crypto::command_entry_t> client_do_cmds;
     std::list<crypto::command_entry_t> client_undo_cmds;
@@ -339,7 +356,11 @@ namespace rtsp_stream {
   // Returns false when the per-launch admission registry rejects the request.
   // Encrypted launches are independent; plaintext remains one pending launch
   // per source address because it has no cryptographic routing identity.
-  bool launch_session_raise(std::shared_ptr<launch_session_t> launch_session);
+  // A fresh game execution retires pending encrypted routes for that app.
+  bool launch_session_raise(std::shared_ptr<launch_session_t> launch_session, bool new_game_execution = false);
+
+  // Caller holds the lifecycle gate after successfully replacing this app.
+  void retire_pending_game_launches(int appid);
 
   // Surface the actual plaintext admission warning in the topology UI without
   // giving that UI a second, divergent notion of RTSP routing state.
