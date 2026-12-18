@@ -34,6 +34,7 @@ namespace config {
   struct { std::chrono::seconds ping_timeout {10}; } stream;
 }
 namespace nvhttp {
+  void notify_remote_input_transport_lost(const std::string &, std::uint64_t) {}
   std::mutex &stream_lifecycle_mutex() {
     static std::mutex mutex;
     return mutex;
@@ -41,6 +42,19 @@ namespace nvhttp {
 }
 namespace stream::session {
   struct cleanup_reservation_t {};
+  struct shared_runtime_finalize_context_t {
+    std::optional<std::array<std::uint8_t, 16>> virtual_display_guid_bytes;
+  };
+  std::vector<shared_runtime_finalize_context_t> finalizations;
+  bool protected_owner {};
+  std::weak_ptr<void> retiring_hold;
+  bool holds_released {}, restored {};
+  bool finalize_shared_runtime_if_idle(std::string_view, const shared_runtime_finalize_context_t &context) {
+    finalizations.push_back(context);
+    holds_released = retiring_hold.expired();
+    restored = !protected_owner;
+    return restored;
+  }
 }
 // The fixture drives time and reservation directly instead of scheduling I/O.
 namespace asio {
@@ -62,7 +76,7 @@ struct launch_session_t {
   bool gcpersist {};
   input::guide_button_config_t guide_button;
   std::string surround_params;
-  bool continuous_audio {}, host_audio {};
+  bool continuous_audio {}, host_audio {}, host_audio_inherited {};
   bool client_display_mode_override {};
   std::uint32_t client_display_refresh_millihz {};
   bool enable_hdr {true}, prefer_sdr_10bit {}, force_sdr {}, client_vrr_requested {};
@@ -111,13 +125,13 @@ struct registry_t {
 @ENTRIES@
   std::vector<launch_session_entry_t> _launch_sessions;
 
-  void finalize_expired_launch_sessions(const auto &, bool, const auto &, const auto &) {}
   void arm_launch_timer() {}
   struct timer_t {
     std::chrono::steady_clock::time_point deadline;
-    void cancel() {}
+    bool armed {};
+    void cancel() { armed = false; }
     void expires_at(std::chrono::steady_clock::time_point time) { deadline = time; }
-    void async_wait(auto) {}
+    void async_wait(auto) { armed = true; }
   } raised_timer;
   void set_pending_vulkan_hdr_layer_stream(bool) {}
   int monitor_retirements {};
@@ -125,6 +139,7 @@ struct registry_t {
     pending->display_power_guard.reset();
   }
   void reconcile_abandoned_monitor_locked(const auto &) { ++monitor_retirements; }
+  void reconcile_abandoned_monitor(const auto &) {}
   int published {};
   void insert(const auto &, const auto &, bool) { ++published; }
 @METHODS@
@@ -413,6 +428,36 @@ void test_allocation_failure(std::string_view scenario) {
     expect(routes == std::vector {original} && registry.claim_launch_startup(original->id, original->unique_id) &&
            original->client_do_cmds.empty() && original->client_undo_cmds.empty(),
            "the accepted retry remains claimable with filtered commands");
+  }
+}
+
+void test_recovered_name(std::string_view scenario) {
+  registry_t registry;
+  auto original = launch(9);
+  original->device_name = "Before";
+  expect(registry.session_raise(original), "admit named device");
+  registry.launch_time += 8s;
+  expect(registry.reserve_encrypted_launch_session(original) == original &&
+         registry.claim_launch_startup(original->id, original->unique_id), "claim the original snapshot");
+  registry.launch_time += 1s;
+  auto retry = launch(10);
+  retry->device_name = "After";
+  expect(registry.session_raise(retry) && original->device_name == "Before",
+         "retry leaves the claimed device name intact");
+  const bool success = scenario == "rename-success";
+  const bool timeout = scenario == "rename-timeout";
+  stream::session::alloc_throws = scenario == "rename-alloc";
+  if (timeout) registry.launch_time += 2s;
+  const int result = scenario == "rename-pacing" ? stream::session::START_PACING_REJECTED : 0;
+  int status = complete_startup(&registry, original, result);
+  expect(status == (timeout ? 503 : success ? 200 : result ? 400 : 500), "exercise the selected completion path");
+  if (success) {
+    expect(original->device_name == "Before" && !registry.claim_launch_startup(original->id, original->unique_id),
+           "a successful start keeps its name and claim");
+  } else {
+    registry.launch_time = std::chrono::steady_clock::time_point {111s};
+    expect(registry.claim_launch_startup(original->id, original->unique_id) && original->device_name == "After",
+           "recovered retry starts with the staged name");
   }
 }
 
@@ -980,6 +1025,11 @@ namespace launch_rollback {
     using cached_tile::get_arg;
 @RESUME_AUDIO@
     launch_session->host_audio = host_audio;
+@RESUME_INHERITED@
+    const bool secondary_game_client = remote_session::is_secondary_game_client(
+      proc::proc.owner, launch_session->client_uuid
+    );
+@RESUME_SECONDARY@
 @RESUME_RESPONSE@
 @RESUME_ADMISSION@
   }
@@ -1020,6 +1070,69 @@ namespace launch_rollback {
            !owner->host_audio, "both viewers remain admitted with the owner's playback off");
   }
 
+  std::shared_ptr<launch_session_t> join_alias(bool secondary, bool playback) {
+    auto joined = launch(10);
+    if (secondary) joined->client_uuid = "viewer";
+    response_t tree;
+    run_launch(tree, "142", 42, joined, playback);
+    expect(tree.status == 200, "alias joins the running game");
+    return joined;
+  }
+
+  void test_viewer_resume(std::string_view scenario) {
+    const bool reserved = scenario != "viewer-unreserved";
+    const bool playback = scenario != "viewer-same";
+    auto viewer = join_alias(true, playback);
+    if (reserved) expect(registry.reserve_encrypted_launch_session(viewer) == viewer, "reserve viewer's route");
+    registry.launch_time += 9s;
+    if (scenario == "viewer-expired") {
+      expect(registry.claim_launch_startup(viewer->id, viewer->unique_id), "queue original startup");
+      auto retry = std::make_shared<launch_session_t>(*viewer);
+      retry->id = 12;
+      expect(registry.session_raise(retry), "stage an equivalent retry");
+      auto monitor = launch(13);
+      monitor->role = remote_session::role_e::monitor;
+      ++monitor->gcm_key.front();
+      expect(registry.session_raise(monitor), "keep shared resume active across expiry");
+      registry.launch_time += 2s;
+    }
+    auto retry = launch(11);
+    retry->client_uuid = viewer->client_uuid;
+    const bool expired = scenario == "viewer-expired";
+    if (expired) ++retry->iv.front();
+    response_t response;
+    run_resume(response, retry, false);
+    if (!expired) registry.launch_time += 2s;
+    auto expected = expired ? retry : viewer;
+    expect(response.status == 200 && registry.reserve_encrypted_launch_session(expected) == expected &&
+           expected->host_audio == playback && !host_audio, "retry retains the viewer's own playback");
+    auto explicit_retry = launch(14);
+    explicit_retry->client_uuid = viewer->client_uuid;
+    explicit_retry->iv = expected->iv;
+    response_t changed;
+    run_launch(changed, "142", 42, explicit_retry, !playback);
+    expect(changed.status == 409, "reserved route rejects an explicitly changed playback mode");
+  }
+
+  void test_limiter_ownership(bool viewer) {
+    auto original = join_alias(viewer, false);
+    registry.launch_time += 9s;
+    auto retry = launch(11);
+    retry->client_uuid = original->client_uuid;
+    response_t response;
+    run_resume(response, retry, false);
+    registry.launch_time += 2s;
+    auto pending = registry.reserve_encrypted_launch_session(original);
+    expect(response.status == 200 && pending, "retry retains the alias route");
+    const struct {
+      bool secondary_game_client;
+      struct { struct { bool input_only; } monitor; } config;
+    } session {pending->secondary_game_client, {{pending->input_only}}};
+    unsigned frame_limiter_sessions {};
+@LIMITER_CHECK@
+    expect(first_frame_limiter_session == !viewer, "only the owner can acquire the shared limiter");
+  }
+
   bool run_web_launch() {
     proc::app_t app;
     auto launch_session = launch(100);
@@ -1031,6 +1144,38 @@ namespace launch_rollback {
     std::lock_guard lifecycle_lock(nvhttp::stream_lifecycle_mutex());
 @WEB_EXECUTE@
     return output_tree.contains("status") && output_tree.at("status");
+  }
+
+  void test_web_finalization(std::string_view scenario) {
+    auto original = launch(9);
+    original->display_power_guard = std::make_shared<int>(1);
+    stream::session::retiring_hold = original->display_power_guard;
+    original->virtual_display_guid_bytes.front() = 7;
+    expect(registry.session_raise(original), "admit original display route");
+    registry.launch_time += 8s;
+    const bool peer = scenario == "web-peer";
+    if (peer) {
+      auto monitor = launch(12);
+      monitor->role = remote_session::role_e::monitor;
+      expect(registry.session_raise(monitor), "admit unrelated monitor");
+    }
+    stream::session::protected_owner = scenario == "web-protected";
+    if (scenario != "no-web") {
+      expect(run_web_launch() && registry.raised_timer.armed == peer, "Web replacement keeps only a surviving peer scheduled");
+    }
+    registry.launch_time += 3s;
+    const auto routes = registry.launch_route_candidates("local").encrypted;
+    if (peer) {
+      expect(routes.size() == 1 && routes.front()->role == remote_session::role_e::monitor &&
+             registry.raised_timer.armed && stream::session::finalizations.empty(),
+             "unrelated monitor stays scheduled");
+    } else {
+      const auto &finalizations = stream::session::finalizations;
+      expect(routes.empty() && !registry.raised_timer.armed && finalizations.size() == 1 &&
+             finalizations.front().virtual_display_guid_bytes == original->virtual_display_guid_bytes &&
+             stream::session::holds_released && stream::session::restored == !stream::session::protected_owner,
+             "final route removal checks runtime ownership with the retired GUID after releasing holds");
+    }
   }
 
   void test_web_relaunch(bool same_iv) {
@@ -1096,6 +1241,10 @@ int main(int argc, char **argv) {
   else if (test == "mixed-audio" || test == "same-audio") launch_rollback::test_viewer_playback(test == "mixed-audio");
   else if (test == "web-relaunch" || test == "web-same-iv") launch_rollback::test_web_relaunch(test == "web-same-iv");
   else if (test == "options-name") test_options_name();
+  else if (test == "web-final" || test == "web-peer" || test == "web-protected" || test == "no-web") launch_rollback::test_web_finalization(test);
+  else if (test == "viewer-limiter" || test == "owner-limiter") launch_rollback::test_limiter_ownership(test == "viewer-limiter");
+  else if (test.starts_with("viewer-")) launch_rollback::test_viewer_resume(test);
+  else if (test.starts_with("rename-")) test_recovered_name(test);
   else if (test == "cached-tile") cached_tile::test_idle_then_running();
   else if (test == "retry-before-failure") test_retry_during_startup(true, stream::session::START_PACING_REJECTED);
   else if (test == "startup-success") test_retry_during_startup(true, 0);

@@ -957,6 +957,8 @@ namespace rtsp_stream {
                  pending->input_only == launch_session->input_only &&
                  pending->gcm_key == launch_session->gcm_key;
         });
+        const bool effective_host_audio = retry != _launch_sessions.end() && launch_session->host_audio_inherited ?
+                                            retry->session->host_audio : launch_session->host_audio;
         if (duplicate_id) {
           BOOST_LOG(error) << "RTSP pending-launch ID collision for " << launch_session_id;
         } else if (retry != _launch_sessions.end() && retry->session->perm != launch_session->perm) {
@@ -975,6 +977,7 @@ namespace rtsp_stream {
           launch_session->normal_vdd_identity_token = pending.normal_vdd_identity_token;
           launch_session->normal_vdd_owner_uuid = pending.normal_vdd_owner_uuid;
           launch_session->secondary_game_client = pending.secondary_game_client;
+          launch_session->host_audio = effective_host_audio;
           if (pending.lossless_scaling_fps_prepared) {
             launch_session->lossless_scaling_target_fps = pending.lossless_scaling_target_fps;
             launch_session->lossless_scaling_rtss_limit = pending.lossless_scaling_rtss_limit;
@@ -1001,7 +1004,7 @@ namespace rtsp_stream {
             pending.gcpersist != launch_session->gcpersist ||
             pending.guide_button.key != launch_session->guide_button.key ||
             pending.guide_button.controller != launch_session->guide_button.controller ||
-            pending.host_audio != launch_session->host_audio ||
+            pending.host_audio != effective_host_audio ||
             pending.surround_params != launch_session->surround_params ||
             pending.continuous_audio != launch_session->continuous_audio ||
             pending.client_display_mode_override != launch_session->client_display_mode_override ||
@@ -1017,7 +1020,7 @@ namespace rtsp_stream {
               pending.client_display_refresh_millihz = launch_session->client_display_refresh_millihz;
               pending.gcpersist = launch_session->gcpersist;
               pending.guide_button = launch_session->guide_button;
-              pending.host_audio = launch_session->host_audio;
+              pending.host_audio = effective_host_audio;
               pending.surround_params = std::move(launch_session->surround_params);
               pending.continuous_audio = launch_session->continuous_audio;
               pending.enable_hdr = launch_session->enable_hdr;
@@ -1030,6 +1033,7 @@ namespace rtsp_stream {
               // Keep the original startup deadline while the worker owns the claim.
               retry->retry = launch_session_entry_t::retry_t {
                 .expires_at = now + config::stream.ping_timeout,
+                .device_name = std::move(launch_session->device_name),
                 .client_do_cmds = std::move(launch_session->client_do_cmds),
                 .client_undo_cmds = std::move(launch_session->client_undo_cmds),
               };
@@ -1084,10 +1088,21 @@ namespace rtsp_stream {
         pending_launches_remain = !_launch_sessions.empty();
         arm_launch_timer_locked();
       }
+      std::optional<std::array<std::uint8_t, 16>> virtual_display_guid_bytes;
       for (const auto &launch : retired) {
         release_pending_runtime_holds(launch);
+        const auto &guid = launch->virtual_display_guid_bytes;
+        if (std::any_of(guid.begin(), guid.end(), [](std::uint8_t byte) { return byte != 0; })) {
+          virtual_display_guid_bytes = guid;
+        }
       }
-      if (!pending_launches_remain) set_pending_vulkan_hdr_layer_stream(false);
+      if (!pending_launches_remain) {
+        set_pending_vulkan_hdr_layer_stream(false);
+        (void) stream::session::finalize_shared_runtime_if_idle(
+          "rtsp_game_relaunched",
+          {.virtual_display_guid_bytes = virtual_display_guid_bytes}
+        );
+      }
     }
 
     std::string plaintext_warning() {
@@ -1747,6 +1762,7 @@ namespace rtsp_stream {
     struct launch_session_entry_t {
       struct retry_t {
         std::chrono::steady_clock::time_point expires_at;
+        std::string device_name;
         decltype(launch_session_t::client_do_cmds) client_do_cmds;
         decltype(launch_session_t::client_undo_cmds) client_undo_cmds;
       };
@@ -1769,6 +1785,7 @@ namespace rtsp_stream {
       void release_claim(std::chrono::steady_clock::time_point now, bool recover_retry) {
         if (recover_retry && retry && retry->expires_at > now) {
           expires_at = std::max(expires_at, retry->expires_at);
+          session->device_name = std::move(retry->device_name);
           session->client_do_cmds = std::move(retry->client_do_cmds);
           session->client_undo_cmds = std::move(retry->client_undo_cmds);
         }

@@ -86,6 +86,7 @@ namespace rtsp_stream {
 
     bool input_only;
     bool host_audio;
+    bool host_audio_inherited = false;
     int width;
     int height;
     int fps;

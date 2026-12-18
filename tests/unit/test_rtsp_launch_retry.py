@@ -30,6 +30,7 @@ class RtspLaunchRetry(unittest.TestCase):
             "void arm_launch_timer_locked(",
             "void release_launch_startup_claim(",
             "void retire_failed_monitor_start_locked(",
+            "void finalize_expired_launch_sessions(",
             "std::vector<std::array<std::uint8_t, 16>> expire_launch_sessions_locked(",
         ))
         for signature in ("void collect_superseded_game_launches_locked(", "void retire_pending_game_launches("):
@@ -84,7 +85,19 @@ class RtspLaunchRetry(unittest.TestCase):
         playback_line = nvhttp[nvhttp.rindex("\n", 0, playback) + 1:nvhttp.index("\n", playback)]
         make_launch = "auto launch_session = make_launch_session_from_snapshot("
         playback_arg = nvhttp.index(make_launch, playback) + len(make_launch)
-        resume_audio = extract(nvhttp[resume:], 'if (no_active_sessions && args.find("localAudioPlayMode"s)')
+        resume_pick = "    const bool use_requested_host_audio ="
+        resume_body = nvhttp[resume:]
+        if resume_pick in resume_body:
+            start_audio = resume_body.index(resume_pick)
+            resume_audio = resume_body[start_audio:resume_body.index("#ifdef _WIN32", start_audio)].rstrip()
+        else:
+            resume_audio = extract(resume_body, 'if (no_active_sessions && args.find("localAudioPlayMode"s)')
+        inherited = next((line for line in resume_body.splitlines() if "launch_session->host_audio_inherited =" in line), "")
+        stream_source = (root / "src/stream.cpp").read_text()
+        limiter = stream_source.index("      const bool first_frame_limiter_session =")
+        limiter_check = stream_source[limiter:stream_source.index(";", limiter) + 1]
+        secondary = nvhttp.index("    launch_session->secondary_game_client = secondary_game_client;", resume)
+        resume_secondary = nvhttp[secondary:nvhttp.index("\n", secondary)]
         submit = source.index("}, intake_ticket", end)
         catches = source.index("    } catch (const std::exception &e)", submit)
         catches_end = source.index("\n\n    return true;", catches)
@@ -118,11 +131,14 @@ class RtspLaunchRetry(unittest.TestCase):
                        .replace("@HOST_AUDIO@", playback_line)
                        .replace("@PLAYBACK_ARG@", nvhttp[playback_arg:nvhttp.index(",", playback_arg)])
                        .replace("@RESUME_AUDIO@", resume_audio)
+                       .replace("@RESUME_INHERITED@", inherited)
+                       .replace("@RESUME_SECONDARY@", resume_secondary)
+                       .replace("@LIMITER_CHECK@", limiter_check)
                        .replace("@ANNOUNCE_CATCHES@", source[catches:catches_end])
                        .replace("@LOSSLESS_PREP@", process[lossless_start:lossless_end].rstrip()))
         subprocess.run([
             os.environ.get("CXX", "c++"), "-std=c++23", "-pthread", "-I", str(root),
-            str(cpp), str(root / "src/audio_policy.cpp"), "-o", str(cls.binary),
+            str(cpp), str(root / "src/audio_policy.cpp"), str(root / "src/rtsp_pending_policy.cpp"), "-o", str(cls.binary),
         ], check=True)
 
     def test_retry_reuses_prepared_launch_past_original_deadline(self):
@@ -279,3 +295,23 @@ class RtspLaunchRetry(unittest.TestCase):
 
     def test_options_only_can_refresh_device_name(self):
         subprocess.run([str(self.binary), "options-name"], check=True, timeout=10)
+
+    def test_web_retirement_finalizes_idle_runtime(self):
+        for scenario in ("web-final", "web-peer", "web-protected", "no-web"):
+            with self.subTest(scenario=scenario):
+                subprocess.run([str(self.binary), scenario], check=True, timeout=10)
+
+    def test_viewer_resume_preserves_own_playback(self):
+        for scenario in ("viewer-reserved", "viewer-unreserved", "viewer-same", "viewer-expired"):
+            with self.subTest(scenario=scenario):
+                subprocess.run([str(self.binary), scenario], check=True, timeout=10)
+
+    def test_alias_joins_have_correct_limiter_ownership(self):
+        for scenario in ("viewer-limiter", "owner-limiter"):
+            with self.subTest(scenario=scenario):
+                subprocess.run([str(self.binary), scenario], check=True, timeout=10)
+
+    def test_recovered_retry_uses_new_name(self):
+        for scenario in ("rename-alloc", "rename-pacing", "rename-timeout", "rename-success"):
+            with self.subTest(scenario=scenario):
+                subprocess.run([str(self.binary), scenario], check=True, timeout=10)

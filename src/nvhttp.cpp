@@ -5932,6 +5932,8 @@ launch_session->exact_target_hold.reset();
         tree.put("root.<xmlattr>.status_message", "Paired client authorization was revoked before stream admission");
         return;
       }
+      launch_session->secondary_game_client = !app_started_here && !is_input_only &&
+        remote_session::is_secondary_game_client(proc::proc.active_session_guard().client_uuid, launch_session->client_uuid);
       if (!rtsp_stream::launch_session_raise(launch_session, app_started_here && !is_input_only)) {
         if (app_started_here) proc::proc.terminate(false, true, false, true, true);
         tree.put("root.<xmlattr>.status_code", 409);
@@ -5939,9 +5941,7 @@ launch_session->exact_target_hold.reset();
         tree.put("root.gamesession", 0);
         return;
       }
-      if (app_started_here || is_input_only || !remote_session::is_secondary_game_client(
-            proc::proc.active_session_guard().client_uuid, launch_session->client_uuid
-          )) {
+      if (!launch_session->secondary_game_client) {
         host_audio = requested_host_audio;
       }
 #if defined(_WIN32) || defined(__linux__)
@@ -6193,7 +6193,8 @@ launch_session->exact_target_hold.reset();
     if (no_active_sessions && allow_session_display_changes && !exclusive_retained_catalog_owner) {
       config::set_runtime_output_name_override(std::nullopt);
     }
-    if (no_active_sessions && args.find("localAudioPlayMode"s) != std::end(args)) {
+    const bool use_requested_host_audio = no_active_sessions && args.find("localAudioPlayMode"s) != std::end(args);
+    if (use_requested_host_audio) {
       host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     }
 #ifdef _WIN32
@@ -6208,6 +6209,7 @@ launch_session->exact_target_hold.reset();
     }
 
     auto launch_session = make_launch_session_from_snapshot(host_audio, is_input_only, args, verified_client, &request_client_identity, request, true, dispatch::include_request_identity_log_fields(trace_id));
+    launch_session->host_audio_inherited = !use_requested_host_audio;
 #ifndef _WIN32
     if (launch_session->requested_resolution_only) {
       tree.put("root.<xmlattr>.status_code", 503);
