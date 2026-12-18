@@ -1546,7 +1546,7 @@ TEST(DisplayHelperV2RecoveryEngine, UnreadableVirtualDesktopCanRestoreADifferent
 
 TEST(DisplayHelperV2RecoveryEngine, RefusedGoldenPreservesLocalModeUnlessItChangedTheDesktop) {
   using namespace display_helper::v2;
-  for (const auto scenario : {0, 1, 2, 3, 4}) {
+  for (const auto scenario : {0, 1, 2, 3, 4, 5, 6}) {
     SCOPED_TRACE(scenario);
     const bool partial_mutation = scenario == 1;
     RecoveryHarness harness;
@@ -1566,18 +1566,21 @@ TEST(DisplayHelperV2RecoveryEngine, RefusedGoldenPreservesLocalModeUnlessItChang
       // The Golden eligibility check captures once before the before-image.
       harness.display.captures_until_unavailable_modes = 2;
     }
+    harness.display.current.m_origins["LG"] = {0, 0};
     const auto local = harness.display.current;
     int captures = 0;
     if (scenario >= 3) {
       harness.display.on_capture_snapshot = [&] {
         ++captures;
-        if (captures == 2) {
-          if (scenario == 3) {
-            harness.display.current.m_primary_device.clear();
-          } else {
-            harness.display.current.m_hdr_states.clear();
-          }
-        } else if (captures == 3) {
+        if (captures == 2 && scenario == 3) {
+          harness.display.current.m_primary_device.clear();
+        } else if (captures == 2 && scenario == 4) {
+          harness.display.current.m_hdr_states.clear();
+        } else if (captures == 2 && scenario == 5) {
+          harness.clock.advance(std::chrono::milliseconds(500));
+        } else if (captures == 3 && scenario == 6) {
+          harness.display.current.m_origins.clear();
+        } else if (captures == 3 || captures == 4) {
           harness.display.current = local;
         }
       };

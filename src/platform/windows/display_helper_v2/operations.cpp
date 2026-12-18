@@ -755,7 +755,8 @@ namespace display_helper::v2 {
     Snapshot &out,
     std::chrono::milliseconds deadline,
     std::chrono::milliseconds interval,
-    const CancellationToken &token) {
+    const CancellationToken &token,
+    bool protect_fallback) {
     const auto t0 = clock_.now();
     bool have_last = false;
     Snapshot last;
@@ -764,9 +765,13 @@ namespace display_helper::v2 {
         return false;
       }
       auto cur = display_.capture_snapshot();
-      // Heuristic: treat completely empty topology+modes as transient
-      const bool emptyish = cur.m_topology.empty() && cur.m_modes.empty();
-      if (have_last && !emptyish && topology::equal_snapshot(cur, last)) {
+      // Fallback protection needs both topology and modes to compare before
+      // and after activation. Other callers retain the legacy stability test.
+      const bool readable = protect_fallback ?
+                              !cur.m_topology.empty() && !cur.m_modes.empty() :
+                              !cur.m_topology.empty() || !cur.m_modes.empty();
+      if (have_last && readable && topology::equal_snapshot(cur, last) &&
+          (!protect_fallback || topology::equal_origins(cur.m_origins, last.m_origins))) {
         out = std::move(cur);
         return true;
       }
@@ -1326,7 +1331,7 @@ namespace display_helper::v2 {
       auto fallback = state_.pending_session_fallback();
       Snapshot before;
       const bool have_before = fallback &&
-        read_stable_snapshot(before, std::chrono::milliseconds(600), std::chrono::milliseconds(150), token);
+        read_stable_snapshot(before, std::chrono::milliseconds(2000), std::chrono::milliseconds(150), token, true);
       if (token.is_cancelled()) {
         return false;
       }
@@ -1360,7 +1365,7 @@ namespace display_helper::v2 {
         Snapshot after;
         if (have_before && !settings_attempted &&
             observe_fallback_desktop(before, fallback->topology) == FallbackDesktop::Intact &&
-            read_stable_snapshot(after, std::chrono::milliseconds(2000), std::chrono::milliseconds(150), token) &&
+            read_stable_snapshot(after, std::chrono::milliseconds(2000), std::chrono::milliseconds(150), token, true) &&
             codec::equal_snapshots_strict(before, after) &&
             topology::equal_origins(before.m_origins, after.m_origins) && !token.is_cancelled()) {
           state_.set_pending_session_fallback(std::move(fallback));

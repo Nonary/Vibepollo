@@ -268,7 +268,9 @@ namespace display_helper::v2 {
     FallbackDesktop observe_fallback_desktop(const Snapshot &live, const ActiveTopology &fallback);
     std::optional<EnumeratedDeviceList> observe_no_physical_desktop(const ActiveTopology &live);
     std::optional<codec::ParsedSnapshot> load_returned_current(RestoreState::SessionFallback &fallback);
-    bool read_stable_snapshot(Snapshot &out, std::chrono::milliseconds deadline, std::chrono::milliseconds interval, const CancellationToken &token);
+    bool read_stable_snapshot(
+      Snapshot &out, std::chrono::milliseconds deadline, std::chrono::milliseconds interval,
+      const CancellationToken &token, bool protect_fallback = false);
     bool quiet_period(std::chrono::milliseconds duration, std::chrono::milliseconds interval, const CancellationToken &token);
     bool wait_with_cancel(std::chrono::milliseconds duration, const CancellationToken &token);
     bool confirm_matches(const codec::ParsedSnapshot &loaded, const char *label, const CancellationToken &token);
