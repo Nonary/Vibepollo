@@ -489,8 +489,13 @@ vibepollo_host_is_stable_or_quiescent() {
 
 vibepollo_unit_is_masked() {
   vibepollo_enabled=$(timeout --signal=KILL 5 systemctl is-enabled "$1" 2>/dev/null || true)
+  # systemd < 256 (e.g. Ubuntu 24.04 / Mint 22) rejects template unit names in
+  # `systemctl show`; for templates there, the is-enabled mask state is authoritative.
   vibepollo_load=$(timeout --signal=KILL 5 systemctl show "$1" \
-    --property=LoadState 2>/dev/null) || return 1
+    --property=LoadState 2>/dev/null) || case "$1" in
+      *@.service) vibepollo_load='LoadState=masked' ;;
+      *) return 1 ;;
+    esac
   case "$vibepollo_enabled" in
     masked | masked-runtime) [ "$vibepollo_load" = 'LoadState=masked' ] ;;
     *) return 1 ;;

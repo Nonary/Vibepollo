@@ -92,6 +92,8 @@ elseif(UNIX)  # Linux
             "Enable KWin ScreenCast grab if available" ON)
     option(SUNSHINE_ENABLE_PORTAL
             "Enable XDG portal grab if available" ON)
+    option(VIBEPOLLO_DEB_PLAIN_EXECUTABLE
+            "Install the main executable as a regular file instead of a versioned symlink (Debian packages)" OFF)
     option(SUNSHINE_ENABLE_GAMESCOPE "Enable Gamescope PipeWire capture" ${SUNSHINE_ENABLE_WAYLAND})
     if(SUNSHINE_BUILD_STEAMOS AND NOT SUNSHINE_ENABLE_GAMESCOPE)
         message(FATAL_ERROR "The SteamOS bundle requires Gamescope capture")
