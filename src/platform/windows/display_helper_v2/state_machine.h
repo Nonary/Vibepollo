@@ -548,14 +548,16 @@ namespace display_helper::v2 {
       DisplayEventMessage message;
       bool possible_feedback = false;
       bool sampled_during_window = false;
+      bool topology_sampled = false;
       bool fallback_lost = false;
       std::set<std::string> provisional_arrival_outputs;
-      std::set<std::string> verified_resume_outputs;
+      std::set<std::string> verified_active_outputs;
       unsigned rechecks = 0;
       std::chrono::steady_clock::time_point recheck_after {};
     };
     std::optional<DeferredRecoveryDisplayEvent> deferred_recovery_display_event_;
     std::optional<std::set<std::string>> recovery_baseline_present_devices_;
+    std::set<std::string> recovery_baseline_active_devices_;
     bool recovery_baseline_missing_saved_display_ = false;
     bool recovery_virtual_retry_used_ = false;
     bool recovery_resume_retry_used_ = false;

@@ -467,6 +467,7 @@ namespace display_helper::v2 {
       restore_state_.record_physical_observation(
         observation->present, observation->without_physical_desktop, observation->missing_current_devices);
       recovery_baseline_present_devices_ = std::move(observation->present);
+      recovery_baseline_active_devices_ = std::move(observation->active_physical);
       recovery_baseline_missing_saved_display_ = observation->missing_saved_display;
     }
     transition(State::Recovery, trigger);
@@ -2292,6 +2293,12 @@ namespace display_helper::v2 {
     }
 
     active_mutation_worker_.reset();
+    // A fallback activated by this worker is not an independent wake.
+    if (const auto fallback = restore_state_.pending_session_fallback()) {
+      for (const auto &id : codec::topology_device_set(fallback->topology)) {
+        recovery_baseline_active_devices_.insert(codec::normalize_device_id(id));
+      }
+    }
     BOOST_LOG(warning) << "Display helper: recovery failed or no valid snapshot found, entering event loop";
     (void) recovery_status_policy_.publish(
       completed.display_may_have_changed ? recovery_status::status::failed : recovery_status::status::unknown,
@@ -2614,11 +2621,15 @@ namespace display_helper::v2 {
     pending.message.device_arrival |= event.event == DisplayEvent::DeviceArrival;
     const bool new_arrival = pending.message.device_arrival && !(same_owner && previous->message.device_arrival);
     pending.message.topology_change |= event.event == DisplayEvent::DisplayChange;
-    if (same_owner && previous->rechecks != 0 && !previous->possible_feedback && !pending.possible_feedback) {
+    const bool merge_evidence = same_owner && !previous->possible_feedback && !pending.possible_feedback;
+    if (merge_evidence) {
+      pending.verified_active_outputs = std::move(previous->verified_active_outputs);
+    }
+    if (merge_evidence && previous->rechecks != 0) {
       pending.message.device_arrival |= previous->message.device_arrival;
       pending.message.topology_change |= previous->message.topology_change;
+      pending.topology_sampled = previous->topology_sampled;
       pending.fallback_lost = previous->fallback_lost;
-      pending.verified_resume_outputs = std::move(previous->verified_resume_outputs);
       if (event.event != DisplayEvent::DeviceRemoval) {
         pending.provisional_arrival_outputs = std::move(previous->provisional_arrival_outputs);
       }
@@ -2753,8 +2764,21 @@ namespace display_helper::v2 {
       return false;
     }
 
+    const bool known_absence = recovery_baseline_present_devices_ && recovery_baseline_missing_saved_display_;
     auto observation = snapshots_.observe_restore_displays(exclusions_vector());
     if (observation) {
+      // If publication must wait, retain only eligible outputs that were
+      // previously inactive. Reconfirm those same IDs after settlement.
+      if (!pending.possible_feedback && pending.message.topology_change && recovery_baseline_present_devices_ &&
+          (window_active || (known_absence && observation->missing_saved_display))) {
+        for (const auto &id : observation->active_physical) {
+          if (recovery_baseline_present_devices_->contains(id) && !recovery_baseline_active_devices_.contains(id) &&
+              observation->restorable.contains(id)) {
+            pending.verified_active_outputs.insert(id);
+          }
+        }
+      }
+      recovery_baseline_active_devices_ = observation->active_physical;
       pending.fallback_lost |= restore_state_.record_physical_observation(
         observation->present, observation->without_physical_desktop, observation->missing_current_devices);
     }
@@ -2773,7 +2797,6 @@ namespace display_helper::v2 {
       return false;
     }
 
-    const bool known_absence = recovery_baseline_present_devices_ && recovery_baseline_missing_saved_display_;
     const auto schedule_recheck = [&] {
       if (pending.rechecks == kMaxRecoveryObservationRechecks) {
         return false;
@@ -2783,13 +2806,19 @@ namespace display_helper::v2 {
       return true;
     };
     const auto remember_active_outputs = [&] {
-      pending.verified_resume_outputs.merge(pending.provisional_arrival_outputs);
-      return remember_recovery_return(std::move(pending.verified_resume_outputs), true);
+      pending.verified_active_outputs.merge(pending.provisional_arrival_outputs);
+      return remember_recovery_return(std::move(pending.verified_active_outputs), true);
     };
     const bool topology_retry_available = !pending.possible_feedback && !recovery_virtual_retry_used_;
+    const bool first_topology_check = pending.message.topology_change && !pending.topology_sampled;
+    pending.topology_sampled |= pending.message.topology_change;
     if (!observation) {
-      // Windows may still be mapping paths when a notification arrives.
+      // Share the scheduled read with an earlier arrival. Only an unavailable
+      // first topology read earns fresh rechecks, never a repeated notification.
       const bool topology_signal = pending.message.topology_change && topology_retry_available;
+      if (topology_retry_available && first_topology_check) {
+        pending.rechecks = 0;
+      }
       if (!(known_absence || pending.message.power_resume || topology_signal) || !schedule_recheck()) {
         remember_active_outputs();
         deferred_recovery_display_event_.reset();
@@ -2810,7 +2839,8 @@ namespace display_helper::v2 {
     const bool resume_restore = eligible_repair && !physical_return && event.power_resume && !recovery_resume_retry_used_;
     // An independent topology change can make activation possible even if
     // neither the display IDs nor the last confirmed desktop changed.
-    const bool topology_evidence = event.topology_change || (!event.power_resume && pending.fallback_lost);
+    const bool device_event = event.device_arrival || event.event == DisplayEvent::DeviceRemoval;
+    const bool topology_evidence = event.topology_change || (device_event && pending.fallback_lost);
     const bool topology_retry = eligible_repair && !physical_return && !resume_restore &&
                                 topology_retry_available && topology_evidence;
     const bool reopen = (physical_return || resume_restore || topology_retry) && scheduler_.armed();
@@ -2825,7 +2855,7 @@ namespace display_helper::v2 {
       // A later removal withdraws arrival-only evidence. A checked active
       // output observed on resume remains eligible for reconfirmation.
       if (event.power_resume) {
-        pending.verified_resume_outputs.merge(active_outputs(observation->restorable));
+        pending.verified_active_outputs.merge(active_outputs(observation->restorable));
       } else if (event.event == DisplayEvent::DeviceArrival) {
         pending.provisional_arrival_outputs.merge(active_outputs(observation->restorable));
       }

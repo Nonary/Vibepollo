@@ -1311,6 +1311,35 @@ namespace display_helper::v2 {
     bool fallback_untouched = false;
     std::optional<EnumeratedDeviceList> repair_observation;
 
+    // Golden or a newly usable Current can be refused without changing a
+    // confirmed fallback. Keep it only if no settings were attempted and
+    // stable readback agrees across the activation attempt.
+    auto apply_with_fallback_guard = [&](const codec::ParsedSnapshot &loaded, const char *label,
+                                         std::optional<RestoreState::SessionFallback> &fallback) {
+      Snapshot before;
+      const bool have_before = fallback &&
+        read_stable_snapshot(before, std::chrono::milliseconds(2000), std::chrono::milliseconds(150), token, true);
+      if (token.is_cancelled()) {
+        return false;
+      }
+      state_.set_pending_session_fallback(std::nullopt);
+      bool settings_attempted = false;
+      if (apply_and_confirm(loaded, label, token, &settings_attempted)) {
+        return true;
+      }
+      Snapshot after;
+      if (have_before && !settings_attempted && !token.is_cancelled() &&
+          observe_fallback_desktop(before, fallback->topology) != FallbackDesktop::Lost &&
+          read_stable_snapshot(after, std::chrono::milliseconds(2000), std::chrono::milliseconds(150), token, true) &&
+          codec::equal_snapshots_strict(before, after) &&
+          topology::equal_origins(before.m_origins, after.m_origins) && !token.is_cancelled()) {
+        state_.set_pending_session_fallback(fallback);
+      } else {
+        fallback.reset();
+      }
+      return false;
+    };
+
     auto try_golden = [&]() -> bool {
       if (token.is_cancelled()) {
         return false;
@@ -1331,15 +1360,7 @@ namespace display_helper::v2 {
         return false;
       }
       auto fallback = state_.pending_session_fallback();
-      Snapshot before;
-      const bool have_before = fallback &&
-        read_stable_snapshot(before, std::chrono::milliseconds(2000), std::chrono::milliseconds(150), token, true);
-      if (token.is_cancelled()) {
-        return false;
-      }
-      state_.set_pending_session_fallback(std::nullopt);
-      bool settings_attempted = false;
-      if (apply_and_confirm(*golden, "golden", token, &settings_attempted)) {
+      if (apply_with_fallback_guard(*golden, "golden", fallback)) {
         if (token.is_cancelled()) {
           return false;
         }
@@ -1361,18 +1382,6 @@ namespace display_helper::v2 {
       }
       if (!token.is_cancelled()) {
         golden_health_.note_issue("restore_not_confirmed");
-        // Activation can be refused without changing the desktop. Keep the
-        // fallback's protection only if no settings were attempted and stable
-        // readback agrees with the desktop that existed before Golden. An
-        // unavailable extension check can be retried by the fallback path.
-        Snapshot after;
-        if (have_before && !settings_attempted &&
-            observe_fallback_desktop(before, fallback->topology) != FallbackDesktop::Lost &&
-            read_stable_snapshot(after, std::chrono::milliseconds(2000), std::chrono::milliseconds(150), token, true) &&
-            codec::equal_snapshots_strict(before, after) &&
-            topology::equal_origins(before.m_origins, after.m_origins) && !token.is_cancelled()) {
-          state_.set_pending_session_fallback(std::move(fallback));
-        }
       }
       return false;
     };
@@ -1405,10 +1414,11 @@ namespace display_helper::v2 {
           current_attempt = CurrentAttempt::Retried;
         }
       }
-      // A repair can activate the fallback topology before its mode writes
-      // fail. Only a newly confirmed restore may protect that topology again.
-      preserved_fallback.reset();
-      state_.set_pending_session_fallback(std::nullopt);
+      // Only an edited Previous desktop needs protection from replay.
+      // Untouched fallbacks keep the existing bounded Current retry policy.
+      if (fallback_untouched) {
+        preserved_fallback.reset();
+      }
       bool preserve_live = false;
       if (auto live = live_desktop_to_preserve(loaded->snapshot)) {
         loaded->snapshot = std::move(*live);
@@ -1418,7 +1428,8 @@ namespace display_helper::v2 {
       }
       // Confirm the live desktop through the normal stable-read/quiet-period
       // gate. If it drifts, retry without applying a captured live topology.
-      if (preserve_live ? confirm_matches(*loaded, label, token) : apply_and_confirm(*loaded, label, token)) {
+      if (preserve_live ? confirm_matches(*loaded, label, token) :
+                          apply_with_fallback_guard(*loaded, label, preserved_fallback)) {
         if (token.is_cancelled()) {
           return false;
         }
@@ -1503,9 +1514,25 @@ namespace display_helper::v2 {
       if (fallback && golden_restore_is_pending()) {
         auto live = display_.capture_snapshot();
         auto observation = observe_fallback_desktop(live, fallback->topology);
-        if (observation == FallbackDesktop::Unavailable && wait_with_cancel(std::chrono::milliseconds(150), token)) {
-          live = display_.capture_snapshot();
-          observation = observe_fallback_desktop(live, fallback->topology);
+        const auto recheck = [&] {
+          if (wait_with_cancel(std::chrono::milliseconds(150), token)) {
+            live = display_.capture_snapshot();
+            observation = observe_fallback_desktop(live, fallback->topology);
+          }
+        };
+        if (observation == FallbackDesktop::Unavailable) {
+          recheck();
+        }
+        if (observation == FallbackDesktop::Lost) {
+          // Windows can omit an unidentified path from both topology and
+          // modes. Recheck a strict subset once, even after an unreadable
+          // sample. A replacement or virtual extension still needs repair.
+          const auto visible = codec::topology_device_set(live.m_topology);
+          const auto required = codec::topology_device_set(fallback->topology);
+          if (!visible.empty() && visible.size() < required.size() &&
+              std::includes(required.begin(), required.end(), visible.begin(), visible.end())) {
+            recheck();
+          }
         }
         if (token.is_cancelled()) {
           return outcome;
