@@ -139,6 +139,19 @@ namespace display_helper_integration {
     bool reconnect_for_stream_start = false
   );
 
+  // A client that auto-reconnects within a few seconds of a disconnect can race
+  // the teardown REVERT. DISARMing that REVERT mid-flight leaves the retained
+  // virtual display active, so admission recreates it (depart + immediate
+  // arrive of the same connector, the Windows enumeration wedge from #397).
+  // After a recently dispatched REVERT has had time to leave its grace period,
+  // wait briefly for the helper to confirm the restore for inactive in-place reuse.
+  // Returns true only if the helper confirmed the restore finished.
+  bool wait_for_recent_restore_to_settle(
+    const std::function<bool()> &cancellation_predicate = {},
+    std::chrono::steady_clock::time_point operation_deadline =
+      std::chrono::steady_clock::time_point::max()
+  );
+
   // Reports the host's outstanding restore guard. Successful DISARM dispatch
   // retires that guard without acknowledging helper worker completion. Shutdown
   // fences mutation; interrupted liveness probes retain a known restore.

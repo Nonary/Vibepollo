@@ -330,6 +330,7 @@ namespace display_helper::v2 {
     void arm_primary(std::chrono::steady_clock::time_point now, std::chrono::milliseconds grace = std::chrono::milliseconds(0)) {
       armed_ = true;
       window_until_ = now + kRestoreWindowPrimary;
+      ++window_id_;
       next_allowed_ = now + grace;
       backoff_index_ = 0;
       window_exhausted_reported_ = false;
@@ -344,6 +345,7 @@ namespace display_helper::v2 {
       const auto desired = now + kRestoreWindowEvent;
       if (desired > window_until_) {
         window_until_ = desired;
+        ++window_id_;
       }
       window_exhausted_reported_ = false;
     }
@@ -369,6 +371,24 @@ namespace display_helper::v2 {
       return armed_ && now <= window_until_;
     }
 
+    // Retries share an ID. A replacement REVERT can open a distinct window
+    // at the same clock tick as the previous one.
+    std::optional<std::uint64_t> window_id() const {
+      if (armed_) {
+        return window_id_;
+      }
+      return std::nullopt;
+    }
+
+    // A one-shot disconnect recovery shares an ID across snapshot fallbacks
+    // without opening a retry window.
+    std::uint64_t window_or_one_shot_id() {
+      if (!armed_) {
+        ++window_id_;
+      }
+      return window_id_;
+    }
+
     /// True exactly once when the active window has just expired (pauses attempts
     /// until the next display event re-opens an event window).
     bool window_just_expired(std::chrono::steady_clock::time_point now) {
@@ -392,6 +412,7 @@ namespace display_helper::v2 {
     std::chrono::steady_clock::time_point window_until_ {};
     std::chrono::steady_clock::time_point next_allowed_ {};
     std::size_t backoff_index_ = 0;
+    std::uint64_t window_id_ = 0;
   };
 
   class HeartbeatMonitor {
