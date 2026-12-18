@@ -29,6 +29,7 @@ PRELUDE = r'''
 #include "src/capture_recovery.h"
 #include "src/input_geometry_policy.h"
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <deque>
@@ -84,6 +85,9 @@ namespace safe {
   template<class T> struct queue_t {
     bool active = true; std::deque<T> items;
     bool running() const { return active; }
+    bool peek() const { return active && !items.empty(); }
+    std::uint64_t generation() const { return 0; }
+    void discard() { if (probe::on_pop) probe::on_pop(); items.clear(); }
     void stop() { active = false; }
     auto &unsafe() { return items; }
     std::optional<T> pop() { if (probe::on_pop) probe::on_pop(); if (items.empty()) return {}; auto t=std::move(items.front()); items.pop_front(); return t; }
@@ -237,6 +241,7 @@ namespace video {
     config_t config;
     std::shared_ptr<safe::queue_t<std::shared_ptr<platf::img_t>>> images;
     safe::mail_raw_t::event_t<input::touch_port_t> touch_port_events;
+    std::shared_ptr<std::atomic_uint64_t> refresh_requested = std::make_shared<std::atomic_uint64_t>(0);
   };
   struct capture_pacing_context_t {};
   bool display_cursor=false;

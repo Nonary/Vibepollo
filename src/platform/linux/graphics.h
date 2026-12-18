@@ -354,7 +354,8 @@ namespace egl {
     static std::optional<sws_t> make(int in_width, int in_height, int out_width, int out_height, AVPixelFormat format);
 
     // Convert the loaded image into the first two framebuffers
-    int convert(gl::frame_buf_t &fb);
+    // Pass the visible dimensions for targets that store partial chroma samples.
+    int convert(gl::frame_buf_t &fb, int chroma_target_width = 0, int chroma_target_height = 0);
 
     // Make an area of the image black
     int blank(gl::frame_buf_t &fb, int offsetX, int offsetY, int width, int height);
@@ -377,6 +378,7 @@ namespace egl {
     // Y - shader, UV - shader, Cursor - shader
     gl::program_t program[3];
     gl::buffer_t color_matrix;
+    GLint chroma_scale_location;
 
     int out_width;
     int out_height;
