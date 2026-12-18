@@ -40,6 +40,7 @@ struct SunshineHTTPS {};
 template<class T> void print_req(req_https_t) {}
 int result, status, authorized_teardowns, owner_reads;
 bool running, paired, permitted, remote_active;
+bool tracked_exit, exit_during_poll;
 std::string requesting_uuid, owner_uuid;
 namespace pt {
 struct ptree {
@@ -62,7 +63,11 @@ identity_t resolve_client_identity(req_https_t, int cert) { return {cert ? reque
 namespace proc {
 struct guard_t { std::string client_uuid; };
 struct proc_t {
-  int running() { return ::running ? 1 : 0; }
+  int running() {
+    tracked_exit |= exit_during_poll;
+    return ::running ? 1 : 0;
+  }
+  bool tracked_app_exiting() const { return tracked_exit; }
   guard_t active_session_guard() { ++owner_reads; return {owner_uuid}; }
 } proc;
 }
@@ -86,7 +91,20 @@ void check(bool app, bool authenticated, bool permission, bool other, bool remot
   if (status == 200) assert(result == 1);
   if (!app) assert(owner_reads == 0);
 }
-int main() {
+int main(int argc, char **argv) {
+  if (argc == 2) {
+    tracked_exit = std::string_view(argv[1]) == "already_exiting";
+    exit_during_poll = !tracked_exit;
+    // The app retains its ID and the requesting client remains its owner.
+    // The acknowledgement must avoid shared teardown with a Monitor present.
+    check(true, true, true, false, true, 200, false);
+    assert(owner_reads == 0);
+    assert(tracked_exit);
+    tracked_exit = exit_during_poll = false;
+    check(true, true, true, false, true, 200, true);
+    return 0;
+  }
+
   // Hold the real terminal action after terminate() closes admission. A cancel
   // arriving during that window must fail closed before reading app ownership.
   std::mutex terminal_mutex;
@@ -147,5 +165,13 @@ with tempfile.TemporaryDirectory(prefix="cancel-after-exit-") as directory:
     src.write_text(program)
     subprocess.run(["g++", "-std=c++20", "-Wall", "-Wextra", "-Werror", "-pthread",
                     "-I", str(root), "-iquote", str(root / "src"), str(src), "-o", str(binary)], check=True)
-    subprocess.run([str(binary)], check=True)
+    failures = []
+    for args in ([], ["already_exiting"], ["exit_during_poll"]):
+        name = args[0] if args else "existing_cancel_admission"
+        result = subprocess.run([str(binary), *args], check=False)
+        print(f"{'FAIL' if result.returncode else 'PASS'} {name}")
+        if result.returncode:
+            failures.append(name)
+    if failures:
+        raise SystemExit(f"Failed cancel cases: {', '.join(failures)}")
 print("Production cancel admission: exited-app, repeated cancel, authentication, ownership and teardown checks passed")

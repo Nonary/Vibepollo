@@ -326,6 +326,7 @@ TEST(SteamProcessTracker, LaunchPollEndsTheAppWhenTheTrackedGameExits) {
   associated.outcome = lifecycle::association_outcome::associated;
   lifecycle::association_result gone;
   gone.outcome = lifecycle::association_outcome::baseline_only;
+  gone.snapshot_complete = true;
   lifecycle::association_result snapshot_failed;
   snapshot_failed.reason = "post-launch process snapshot is unavailable";
 

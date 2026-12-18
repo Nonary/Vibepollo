@@ -44,6 +44,9 @@ namespace rtsp_stream {
       bool startup_running = false;
       std::string remote_address;
       bool departed = false;
+      // Control has taken ownership. The entry only reserves its ID and
+      // holds resources until an IO worker can acquire the lifecycle gate.
+      bool control_attached = false;
     };
 
     enum class add_result_e {
@@ -54,7 +57,7 @@ namespace rtsp_stream {
     };
 
     static bool is_live(const entry_t &entry, const time_point now) {
-      return !entry.departed && !pending_policy::launch_entry_expired(entry.startup_running, entry.expires_at, now);
+      return !entry.control_attached && !entry.departed && !pending_policy::launch_entry_expired(entry.startup_running, entry.expires_at, now);
     }
 
     /**
@@ -63,12 +66,12 @@ namespace rtsp_stream {
      */
     std::vector<session_ptr> expire(const time_point now) {
       return remove_entries_if([now](const entry_t &entry) {
-        return !is_live(entry, now);
+        return !entry.control_attached && !is_live(entry, now);
       });
     }
 
     add_result_e add(session_ptr session, const time_point now, const std::chrono::milliseconds ttl, const std::size_t capacity) {
-      if (entries_.size() >= capacity) {
+      if (pending_count() >= capacity || entries_.size() >= capacity * 2) {
         return add_result_e::full;
       }
       const bool duplicate_id = std::any_of(entries_.begin(), entries_.end(), [&session](const entry_t &entry) {
@@ -100,7 +103,7 @@ namespace rtsp_stream {
     // departs. Retire it through ordinary expiry, including timer retries.
     bool mark_departed(std::uint32_t id, time_point now) {
       for (auto &entry : entries_) {
-        if (entry.session && entry.session->id == id) {
+        if (!entry.control_attached && entry.session && entry.session->id == id) {
           entry.departed = true;
           entry.startup_running = false;
           entry.expires_at = now;
@@ -163,7 +166,7 @@ namespace rtsp_stream {
     std::optional<time_point> next_expiry() const {
       std::optional<time_point> next;
       for (const auto &entry : entries_) {
-        if (!entry.startup_running && (!next || entry.expires_at < *next)) {
+        if (!entry.control_attached && !entry.startup_running && (!next || entry.expires_at < *next)) {
           next = entry.expires_at;
         }
       }
@@ -171,13 +174,14 @@ namespace rtsp_stream {
     }
 
     /**
-     * @brief Remove launches whose session matches @p pred, whatever their state.
+     * @brief Remove launches whose session matches @p pred.
+     * @param include_attached Set false for a pending-only client disconnect.
      * @return The removed sessions.
      */
     template<class Predicate>
-    std::vector<session_ptr> remove_if(Predicate pred) {
-      return remove_entries_if([&pred](const entry_t &entry) {
-        return entry.session && pred(*entry.session);
+    std::vector<session_ptr> remove_if(Predicate pred, bool include_attached = true) {
+      return remove_entries_if([&pred, include_attached](const entry_t &entry) {
+        return (include_attached || !entry.control_attached) && entry.session && pred(*entry.session);
       });
     }
 
@@ -198,7 +202,13 @@ namespace rtsp_stream {
     template<class Excluded>
     bool contains_other_than(Excluded excluded) const {
       return std::any_of(entries_.begin(), entries_.end(), [&excluded](const entry_t &entry) {
-        return !entry.departed && (!entry.session || !excluded(entry.session->id));
+        return !entry.control_attached && !entry.departed && (!entry.session || !excluded(entry.session->id));
+      });
+    }
+
+    std::size_t pending_count() const {
+      return std::count_if(entries_.begin(), entries_.end(), [](const entry_t &entry) {
+        return !entry.control_attached;
       });
     }
 

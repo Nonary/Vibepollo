@@ -53,8 +53,9 @@ helpers = between(config, "  void string_f(", "  void string_restricted_f(")
 parse = between(config, '    generic_f(vars, "control_peer_timeout",', '    int_between_f(vars, "lan_encryption_mode",')
 iterate = between(stream, "  void control_server_t::iterate(", "  namespace fec {")
 stop_reason = between(stream, "  enum class stop_reason_e {", "  struct session_t {")
-stop = between(stream, "    static void request_stop(session_t &session,", "    void join(session_t &session,")
-reap = between(stream, "          if (now > session->pingTimeout) {", "          const bool game_session_requires_shutdown =")
+stop = between(stream, "    static void request_stop(session_t &session,", "    void graceful_stop(session_t &session)")
+stop += function(stream, "    void graceful_stop(session_t &session)")
+reap = between(stream, "          if (now > session->pingTimeout", "          // Remember if we have a session")
 
 program = r'''
 #include <cassert>

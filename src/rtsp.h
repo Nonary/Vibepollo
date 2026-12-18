@@ -361,7 +361,7 @@ namespace rtsp_stream {
   bool disconnect_remote_role_session(std::string_view client_uuid, remote_session::role_e role, std::uint64_t generation, bool lifecycle_lock_held = false);
 
   /**
-   * @brief Clear state for the specified launch session.
+   * @brief Mark the launch attached and defer release of its runtime holds.
    * @param launch_session_id The ID of the session to clear.
    */
   void launch_session_clear(uint32_t launch_session_id);
