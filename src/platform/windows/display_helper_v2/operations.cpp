@@ -770,8 +770,10 @@ namespace display_helper::v2 {
       const bool readable = protect_fallback ?
                               !cur.m_topology.empty() && !cur.m_modes.empty() :
                               !cur.m_topology.empty() || !cur.m_modes.empty();
-      if (have_last && readable && topology::equal_snapshot(cur, last) &&
-          (!protect_fallback || topology::equal_origins(cur.m_origins, last.m_origins))) {
+      if (have_last && readable &&
+          (protect_fallback ?
+             codec::equal_snapshots_strict(cur, last) && topology::equal_origins(cur.m_origins, last.m_origins) :
+             topology::equal_snapshot(cur, last))) {
         out = std::move(cur);
         return true;
       }
@@ -1361,10 +1363,11 @@ namespace display_helper::v2 {
         golden_health_.note_issue("restore_not_confirmed");
         // Activation can be refused without changing the desktop. Keep the
         // fallback's protection only if no settings were attempted and stable
-        // readback agrees with the desktop that existed before Golden.
+        // readback agrees with the desktop that existed before Golden. An
+        // unavailable extension check can be retried by the fallback path.
         Snapshot after;
         if (have_before && !settings_attempted &&
-            observe_fallback_desktop(before, fallback->topology) == FallbackDesktop::Intact &&
+            observe_fallback_desktop(before, fallback->topology) != FallbackDesktop::Lost &&
             read_stable_snapshot(after, std::chrono::milliseconds(2000), std::chrono::milliseconds(150), token, true) &&
             codec::equal_snapshots_strict(before, after) &&
             topology::equal_origins(before.m_origins, after.m_origins) && !token.is_cancelled()) {

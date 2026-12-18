@@ -466,6 +466,10 @@ namespace {
       if (checked_enumeration_unavailable) {
         return std::nullopt;
       }
+      if (unavailable_checked_reads > 0) {
+        --unavailable_checked_reads;
+        return std::nullopt;
+      }
       return enumerate(detail);
     }
 
@@ -598,6 +602,7 @@ namespace {
     int enumerate_calls = 0;
     int captures_until_unavailable_modes = 0;
     bool checked_enumeration_unavailable = false;
+    int unavailable_checked_reads = 0;
     int reset_staged_apply_state_calls = 0;
     int current_layout_matches_calls = 0;
     bool reset_staged_apply_state_result = true;
@@ -1603,6 +1608,60 @@ TEST(DisplayHelperV2RecoveryEngine, RefusedGoldenPreservesLocalModeUnlessItChang
     harness.display.devices.back() = make_device("TV", "DISPLAY_TV", true);
     ASSERT_TRUE(harness.recovery.run(harness.cancellation.token()).success);
     EXPECT_TRUE(codec::equal_snapshots_strict(harness.display.current, golden));
+  }
+}
+
+TEST(DisplayHelperV2RecoveryEngine, RefusedGoldenPreservesReorderedAndExtendedFallbacks) {
+  using namespace display_helper::v2;
+  for (const auto scenario : {0, 1, 2, 3}) {
+    SCOPED_TRACE(scenario);
+    const bool paths_reordered = scenario == 1;
+    const bool extension_mapping_unavailable = scenario >= 2;
+    const bool extension_mutated = scenario == 3;
+    RecoveryHarness harness;
+    harness.add_device("LG");
+    if (paths_reordered) {
+      harness.add_device("Yamaha");
+    }
+    harness.state.always_restore_from_golden.store(true);
+    const auto previous = paths_reordered ? make_snapshot({{"LG"}, {"Yamaha"}}) : make_snapshot({{"LG"}});
+    ASSERT_TRUE(harness.storage.save(SnapshotTier::Previous, previous));
+    ASSERT_TRUE(harness.storage.save(SnapshotTier::Golden, make_snapshot({{"TV"}})));
+    harness.display.current = make_snapshot({{"VIRTUAL"}});
+    ASSERT_FALSE(harness.recovery.run(harness.cancellation.token()).success);
+    ASSERT_EQ(harness.display.apply_calls, 1);
+
+    if (!paths_reordered) {
+      harness.add_device("Yamaha");
+    }
+    harness.display.devices.push_back(make_device("TV", "", false));
+    auto local = make_snapshot({{"LG"}, {"Yamaha"}});
+    local.m_modes.at("LG").m_resolution = {3840, 2160};
+    local.m_origins = {{"LG", {0, 0}}, {"Yamaha", {3840, 0}}};
+    harness.display.current = local;
+    if (paths_reordered) {
+      harness.display.on_capture_snapshot = [&] {
+        if (harness.display.apply_calls == 1) {
+          std::reverse(harness.display.current.m_topology.begin(), harness.display.current.m_topology.end());
+        }
+      };
+    }
+    harness.display.unavailable_checked_reads = extension_mapping_unavailable ? 1 : 0;
+    harness.display.on_topology_request = [&](const ActiveTopology &requested) {
+      if (requested != ActiveTopology {{"TV"}}) {
+        return ApplyStatus::Ok;
+      }
+      if (extension_mutated) {
+        harness.display.current = make_snapshot({{"Yamaha"}});
+      }
+      return ApplyStatus::VerificationFailed;
+    };
+
+    EXPECT_FALSE(harness.recovery.run(harness.cancellation.token()).success);
+    EXPECT_EQ(harness.display.apply_calls, extension_mutated ? 2 : 1);
+    const auto &expected = extension_mutated ? previous : local;
+    EXPECT_TRUE(codec::equal_snapshots_strict(harness.display.current, expected));
+    EXPECT_TRUE(topology::equal_origins(harness.display.current.m_origins, expected.m_origins));
   }
 }
 

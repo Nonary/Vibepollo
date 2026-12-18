@@ -2612,17 +2612,19 @@ namespace display_helper::v2 {
                             !(same_owner && previous->message.power_resume);
     pending.message.power_resume |= same_owner && previous->message.power_resume;
     pending.message.device_arrival |= event.event == DisplayEvent::DeviceArrival;
+    const bool new_arrival = pending.message.device_arrival && !(same_owner && previous->message.device_arrival);
     pending.message.topology_change |= event.event == DisplayEvent::DisplayChange;
     if (same_owner && previous->rechecks != 0 && !previous->possible_feedback && !pending.possible_feedback) {
       pending.message.device_arrival |= previous->message.device_arrival;
       pending.message.topology_change |= previous->message.topology_change;
       pending.fallback_lost = previous->fallback_lost;
+      pending.verified_resume_outputs = std::move(previous->verified_resume_outputs);
       if (event.event != DisplayEvent::DeviceRemoval) {
         pending.provisional_arrival_outputs = std::move(previous->provisional_arrival_outputs);
       }
-      // Repeated notifications share the remaining budget. A new wake can
-      // require fresh mapping even if an earlier arrival is almost settled.
-      if (!new_resume) {
+      // Each first arrival or unused wake can require fresh mapping.
+      // Repeated notifications share the remaining budget.
+      if (!new_resume && !new_arrival) {
         pending.rechecks = previous->rechecks;
         pending.recheck_after = previous->recheck_after;
       }
@@ -2780,12 +2782,16 @@ namespace display_helper::v2 {
       pending.recheck_after = now + kRecoveryObservationRecheckDelay;
       return true;
     };
+    const auto remember_active_outputs = [&] {
+      pending.verified_resume_outputs.merge(pending.provisional_arrival_outputs);
+      return remember_recovery_return(std::move(pending.verified_resume_outputs), true);
+    };
     const bool topology_retry_available = !pending.possible_feedback && !recovery_virtual_retry_used_;
     if (!observation) {
       // Windows may still be mapping paths when a notification arrives.
       const bool topology_signal = pending.message.topology_change && topology_retry_available;
       if (!(known_absence || pending.message.power_resume || topology_signal) || !schedule_recheck()) {
-        remember_recovery_return(std::move(pending.provisional_arrival_outputs), true);
+        remember_active_outputs();
         deferred_recovery_display_event_.reset();
       }
       return false;
@@ -2814,12 +2820,13 @@ namespace display_helper::v2 {
                             eligible.begin(), eligible.end(), std::inserter(active, active.end()));
       return active;
     };
-    const bool waiting_for_physical = observation->without_physical_desktop && (event.power_resume || event.topology_change);
     if (!reopen && known_absence && (observation->missing_saved_display || observation->restorable.empty()) &&
-        !possible_feedback && (event.device_arrival || waiting_for_physical) && schedule_recheck()) {
-      // A removal-ending burst can justify another read, but only a delivered
-      // arrival is an independent wake hint for an already-present output.
-      if (event.event == DisplayEvent::DeviceArrival) {
+        !possible_feedback && (event.device_arrival || event.power_resume || event.topology_change) && schedule_recheck()) {
+      // A later removal withdraws arrival-only evidence. A checked active
+      // output observed on resume remains eligible for reconfirmation.
+      if (event.power_resume) {
+        pending.verified_resume_outputs.merge(active_outputs(observation->restorable));
+      } else if (event.event == DisplayEvent::DeviceArrival) {
         pending.provisional_arrival_outputs.merge(active_outputs(observation->restorable));
       }
       // Keep known absences until a recheck yields an eligible saved tier.
@@ -2830,7 +2837,7 @@ namespace display_helper::v2 {
     }
     recovery_baseline_present_devices_ = std::move(observation->present);
     recovery_baseline_missing_saved_display_ = observation->missing_saved_display;
-    const bool retained_active_hint = remember_recovery_return(std::move(pending.provisional_arrival_outputs), true);
+    const bool retained_active_hint = remember_active_outputs();
     deferred_recovery_display_event_.reset();
     const bool late_topology_hint = !possible_feedback &&
       (event.event == DisplayEvent::DisplayChange || event.event == DisplayEvent::DeviceArrival);

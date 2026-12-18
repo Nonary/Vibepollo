@@ -550,6 +550,7 @@ namespace display_helper::v2 {
       bool sampled_during_window = false;
       bool fallback_lost = false;
       std::set<std::string> provisional_arrival_outputs;
+      std::set<std::string> verified_resume_outputs;
       unsigned rechecks = 0;
       std::chrono::steady_clock::time_point recheck_after {};
     };
