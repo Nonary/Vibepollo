@@ -1624,7 +1624,8 @@ namespace video {
     img_event_t images;
     config_t config;
     safe::mail_raw_t::event_t<input::touch_port_t> touch_port_events;
-    std::shared_ptr<std::atomic_bool> refresh_requested;
+    // Zero means no request. Other values carry the observed image generation plus one.
+    std::shared_ptr<std::atomic_uint64_t> refresh_requested;
   };
 
   void raise_touch_port_if_geometry_changed(
@@ -3417,9 +3418,11 @@ namespace video {
             continue;
           }
 
-          // A frame arriving now or already queued can satisfy the retry.
-          if (event_driven_capture && capture_ctx->refresh_requested->exchange(false, std::memory_order_relaxed) &&
-              !frame_captured && !capture_ctx->images->peek()) {
+          // A newly published frame satisfies the request even if the encoder
+          // has already consumed it by the time this callback runs.
+          const auto requested = capture_ctx->refresh_requested->exchange(0, std::memory_order_relaxed);
+          if (event_driven_capture && requested && !frame_captured &&
+              requested == capture_ctx->images->generation() + 1 && !capture_ctx->images->peek()) {
             refresh_needed = true;
           }
           if (frame_captured) {
@@ -3515,6 +3518,18 @@ namespace video {
 #endif
             release_image_pool();
 
+            // Discard old images on the capture owner before publishing any
+            // replacement, even when no encoder still holds the old display.
+            KITTY_WHILE_LOOP(auto capture_ctx = std::begin(capture_ctxs), capture_ctx != std::end(capture_ctxs), {
+              if (!capture_ctx->images->running()) {
+                capture_ctx = capture_ctxs.erase(capture_ctx);
+                continue;
+              }
+
+              capture_ctx->images->discard();
+              ++capture_ctx;
+            });
+
             // display_wp is modified in this thread only
             // Wait for the other shared_ptr's of display to be destroyed.
             // New displays will only be created in this thread.
@@ -3531,21 +3546,6 @@ namespace video {
 #endif
                 return;
               }
-
-              // Free images that weren't consumed by the encoders. These can reference the display and prevent
-              // the ref count from reaching 1. We do this here rather than on the encoder thread to avoid race
-              // conditions where the encoding loop might free a good frame after reinitializing if we capture
-              // a new frame here before the encoder has finished reinitializing.
-              KITTY_WHILE_LOOP(auto capture_ctx = std::begin(capture_ctxs), capture_ctx != std::end(capture_ctxs), {
-                if (!capture_ctx->images->running()) {
-                  capture_ctx = capture_ctxs.erase(capture_ctx);
-                  continue;
-                }
-
-                while (capture_ctx->images->pop(0ms)) {}
-
-                ++capture_ctx;
-              });
 
               std::this_thread::sleep_for(20ms);
             }
@@ -5117,7 +5117,7 @@ namespace video {
     std::optional<hdr_info_raw_t> &last_hdr_info,
     rtx_hdr_metadata_refresh_state_t &rtx_hdr_metadata_refresh,
     int &consecutive_vaapi_failures,
-    std::atomic_bool &refresh_requested
+    std::atomic_uint64_t &refresh_requested
   ) {
     const encoder_t *session_encoder = &encoder;
     const bool vaapi_session = encoder.platform_formats->dev_type == platf::mem_type_e::vaapi;
@@ -5456,10 +5456,13 @@ namespace video {
       }
     }
 
-    // An idle event-driven source may have already delivered the frame that
-    // failed. Ask the capture owner for one fresh image once the retry is ready.
-    if (vaapi_session && consecutive_vaapi_failures > 0 && disp->is_event_driven_capture()) {
-      refresh_requested.store(true, std::memory_order_relaxed);
+    // An idle source may have already delivered the frame that failed.
+    // The capture owner decides whether it needs to refresh.
+    if (vaapi_session && consecutive_vaapi_failures > 0) {
+      const auto generation = images->generation();
+      if (!images->peek()) {
+        refresh_requested.store(generation + 1, std::memory_order_relaxed);
+      }
     }
 
     std::optional<std::chrono::steady_clock::time_point> encode_frame_timestamp;
@@ -6636,7 +6639,7 @@ namespace video {
     auto touch_port_event = mail->event<input::touch_port_t>(mail::touch_port);
 
     auto images = std::make_shared<img_event_t::element_type>();
-    auto refresh_requested = std::make_shared<std::atomic_bool>(false);
+    auto refresh_requested = std::make_shared<std::atomic_uint64_t>(0);
     // DXGI allows only one duplication per process/output. Normal mirror
     // clients must share that producer, including WGC's secure-desktop fallback.
     // Exact Remote Monitor outputs and synthetic Input stay session-local.

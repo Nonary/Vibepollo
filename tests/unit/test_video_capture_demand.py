@@ -128,7 +128,7 @@ using image_event_t = safe::event_t<std::shared_ptr<platf::img_t>>;
 struct capture_ctx_t {
   std::shared_ptr<image_event_t> images;
   config_t config;
-  std::shared_ptr<std::atomic_bool> refresh_requested = std::make_shared<std::atomic_bool>(false);
+  std::shared_ptr<std::atomic_uint64_t> refresh_requested = std::make_shared<std::atomic_uint64_t>(0);
 };
 using video::capture_config_for_consumers;
 using video::same_capture_pacing;

@@ -16,6 +16,7 @@ HARNESS = r"""
 #include "src/platform/linux/kmsgrab_pacing.h"
 #include <algorithm>
 #include <atomic>
+#include <barrier>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -23,6 +24,7 @@ HARNESS = r"""
 #include <memory>
 #include <optional>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -36,7 +38,7 @@ constexpr int64_t AV_NOPTS_VALUE = INT64_MIN;
 
 namespace platf {
   enum class mem_type_e { vaapi, other };
-  struct img_t {};
+  struct img_t { std::uint64_t sequence = 0; int sd = 0; };
 }
 #define KITTY_WHILE_LOOP(init, condition, body) for (init; condition;) body
 namespace logging {
@@ -110,32 +112,84 @@ namespace cbs {
 @ENCODE@
 @RESULT@
 
+namespace egl {
+  int create_blank(platf::img_t &) { return 0; }
+}
+
+struct VaapiTexture {
+  std::uint64_t sequence = 0;
+  int rgb = 0;
+  struct { int get() const { return 0; } } display, gbm;
+  struct {
+    std::optional<int> prepare(int, int, int texture) { return texture; }
+  } rgb_import;
+  int convert(platf::img_t &img) {
+    auto &descriptor = img;
+    @VAAPI_IMPORT@
+    return rgb;
+  }
+};
+
+using capture_e = enum class CaptureStatus { ok, error };
+using push_captured_image_cb_t = int;
+using pull_free_image_cb_t = int;
+namespace linux_capture_status { struct managed_capture_scope { ~managed_capture_scope() {} }; }
+
 struct KmsSource {
   struct ImageEvent {
-    bool ready = false;
+    std::shared_ptr<platf::img_t> pending;
+    std::uint64_t publications = 0;
     bool running() const { return true; }
-    bool peek() const { return ready; }
-    void raise(const std::shared_ptr<platf::img_t> &) { ready = true; }
+    bool peek() const { return bool(pending); }
+    std::uint64_t generation() const { return publications; }
+    void raise(const std::shared_ptr<platf::img_t> &img) { pending = img; ++publications; }
+    void discard() { pending.reset(); }
+    auto pop(std::chrono::milliseconds) { return std::exchange(pending, {}); }
   } images;
-  std::atomic_bool retry_refresh {false};
+  std::atomic_uint64_t retry_refresh {0};
   bool presentation_pending = false;
   std::optional<std::chrono::steady_clock::time_point> presentation_timestamp;
   platf::kms::pacing::presentation_latch_t presentation_latch;
   bool capture_starved = false;
   int refreshes = 0, idle_callbacks = 0;
-  struct {
-    bool enabled = false;
-    bool event_capture_enabled() const { return enabled; }
-  } presentation_mode;
-  bool is_event_driven_capture() const { return presentation_mode.enabled; }
+  platf::kms::pacing::presentation_mode_t presentation_mode {true};
+  mutable int encoder_mode_reads = 0;
+  int fixed_rate_calls = 0;
+  std::barrier<> *deactivation = nullptr;
+  bool is_event_driven_capture() const {
+    ++encoder_mode_reads;
+    return presentation_mode.event_capture_enabled();
+  }
 
+  std::optional<capture_e> capture_presentation_events(int, int, bool *) {
+    deactivation->arrive_and_wait();
+    return std::nullopt;
+  }
+  capture_e capture_fixed_rate(int, int, bool *) {
+    ++fixed_rate_calls;
+    return capture_e::ok;
+  }
+
+  @KMS_CAPTURE@
   @KMS_REFRESH@
 
-  void tick(std::shared_ptr<platf::img_t> img, bool frame_captured) {
-    const bool event_driven_capture = true;
-    struct Context { ImageEvent *images; std::atomic_bool *refresh_requested; };
+  struct Context { ImageEvent *images; std::atomic_uint64_t *refresh_requested; };
+  struct ContextQueue {
+    std::optional<Context> pop(std::chrono::milliseconds) { return {}; }
+    bool running() const { return true; }
+  };
+
+  void discard_replaced_images(std::weak_ptr<int> *display_wp) {
     std::vector<Context> capture_ctxs {{&images, &retry_refresh}};
-    struct { std::optional<Context> pop(std::chrono::milliseconds) { return {}; } } contexts;
+    ContextQueue contexts;
+    auto *capture_ctx_queue = &contexts;
+    @DRAIN_OLD_IMAGES@
+  }
+
+  void tick(std::shared_ptr<platf::img_t> img, bool frame_captured) {
+    const bool event_driven_capture = presentation_mode.event_capture_enabled();
+    std::vector<Context> capture_ctxs {{&images, &retry_refresh}};
+    ContextQueue contexts;
     auto *capture_ctx_queue = &contexts;
     auto *disp = this;
     auto callback = [&] {
@@ -160,9 +214,39 @@ struct KmsSource {
         tick({}, false);
       }
     }
-    return std::exchange(images.ready, false);
+    return bool(images.pop(0ms));
+  }
+
+  void publish_frame(int sequence) {
+    tick(std::make_shared<platf::img_t>(platf::img_t{static_cast<unsigned>(sequence), sequence}), true);
   }
 };
+
+void request_retry_image(KmsSource &kms, bool vaapi_session, int consecutive_vaapi_failures) {
+  [[maybe_unused]] auto *disp = &kms;
+  [[maybe_unused]] auto *images = &kms.images;
+  auto &refresh_requested = kms.retry_refresh;
+  @REQUEST_AFTER_REBUILD@
+}
+
+int retry_during_kms_deactivation() {
+  KmsSource kms;
+  kms.presentation_mode.activate();
+  std::barrier start(2);
+  kms.deactivation = &start;
+  std::jthread retry([&] {
+    start.arrive_and_wait();
+    request_retry_image(kms, true, 1);
+  });
+  const auto status = kms.capture(0, 0, nullptr);
+  retry.join();
+  kms.tick({}, false);
+  // Report ownership as an ordinary assertion too so the test catches this
+  // even on platforms without a usable ThreadSanitizer runtime.
+  std::cout << (status == capture_e::error) << ' ' << kms.encoder_mode_reads << ' '
+            << kms.fixed_rate_calls << ' ' << kms.refreshes << ' ' << kms.retry_refresh.load() << '\n';
+  return 0;
+}
 
 encode_run_result_e attempt(
     const std::vector<Step> &steps, Queue *packets, int &frame_nr,
@@ -176,19 +260,24 @@ encode_run_result_e attempt(
   bool native_amf_runtime_failed = false;
   struct { int encoded = 0; } loop_stats;
   if (steps.front() == "init") return encode_run_result_e::initialization_failed;
-  [[maybe_unused]] auto *disp = &kms;
-  [[maybe_unused]] auto &refresh_requested = kms.retry_refresh;
-  @REQUEST_AFTER_REBUILD@
+  if (steps.front().starts_with("queued-")) {
+    kms.publish_frame(1);
+  }
+  request_retry_image(kms, vaapi_session, consecutive_vaapi_failures);
   @PROGRESS@
   for (auto step : steps) {
     if (step == "rebuild" || step == "display") return encode_run_result_e::completed;
     const bool moving = step.starts_with("moving-");
-    if (moving || step.starts_with("idle-")) {
+    const bool queued = step.starts_with("queued-");
+    if (moving || queued || step.starts_with("idle-")) {
       if (!kms.next_image(moving)) {
         kms.capture_starved = true;
         return encode_run_result_e::completed;
       }
-      step.remove_prefix(moving ? 7 : 5);
+      step.remove_prefix(moving || queued ? 7 : 5);
+      if (queued) {
+        kms.tick({}, false);
+      }
     }
     driver_session.avcodec_ctx->step = step;
     [[maybe_unused]] const bool placeholder_input = step == "buffer-placeholder";
@@ -233,6 +322,15 @@ struct Capture {
         // belongs to the capture worker.
         leases_at_reinit = capture.producer_display.use_count();
         ++capture.source_ctx.reinit_event.changes;
+        if (capture.inspect_replacement) {
+          capture.kms.publish_frame(1000);
+          std::weak_ptr<int> old_display {capture.producer_display};
+          capture.kms.discard_replaced_images(&old_display);
+          if (capture.immediate_replacement) {
+            capture.kms.publish_frame(1);
+          }
+          capture.replacement_ready = true;
+        }
       }
       retry_now += delay;
       delays.back() = std::chrono::duration_cast<std::chrono::milliseconds>(retry_now - wait_start).count();
@@ -244,6 +342,20 @@ struct Capture {
   KmsSource kms;
   Queue queue;
   int attempts = 0, frame_nr = 1;
+  bool inspect_replacement = false, immediate_replacement = false, replacement_ready = false;
+  std::vector<int> textures;
+
+  void display_replaced() {
+    VaapiTexture vaapi;
+    if (auto first = kms.images.pop(0ms)) {
+      textures.push_back(vaapi.convert(*first));
+    }
+    for (int sequence = immediate_replacement ? 2 : 1; sequence <= 10; ++sequence) {
+      kms.publish_frame(sequence);
+      textures.push_back(vaapi.convert(*kms.images.pop(0ms)));
+    }
+    replacement_ready = false;
+  }
 
   void run(const std::vector<std::vector<Step>> &script, bool vaapi) {
     const struct { platf::mem_type_e dev_type; } formats {
@@ -254,6 +366,7 @@ struct Capture {
     int consecutive_vaapi_failures = 0;
     for (const auto &steps : script) {
       if (shutdown.stopping) return;
+      if (replacement_ready) display_replaced();
       auto display = producer_display;
       const auto encode_result = attempt(steps, &queue, frame_nr, consecutive_vaapi_failures, vaapi, kms);
       ++attempts;
@@ -271,9 +384,12 @@ int main(int argc, char **argv) {
   Capture capture;
   const Step mode = argv[1];
   capture.shutdown.stop_on_wait = mode == "stop";
-  if (mode == "reinit-first") capture.shutdown.reinit_attempt = 1;
-  if (mode == "reinit-second") capture.shutdown.reinit_attempt = 2;
-  capture.kms.presentation_mode.enabled = mode == "kms";
+  if (mode == "deactivate") return retry_during_kms_deactivation();
+  if (mode.starts_with("reinit-first")) capture.shutdown.reinit_attempt = 1;
+  if (mode.starts_with("reinit-second")) capture.shutdown.reinit_attempt = 2;
+  capture.inspect_replacement = mode.ends_with("-late") || mode.ends_with("-ready");
+  capture.immediate_replacement = mode.ends_with("-ready");
+  if (mode == "kms") capture.kms.presentation_mode.activate();
   std::vector<std::vector<Step>> script;
   for (int i = 2; i < argc; ++i) {
     Step steps = argv[i];
@@ -291,6 +407,8 @@ int main(int argc, char **argv) {
   for (auto pts : capture.queue.output) std::cout << pts << ' ';
   std::cout << '\n' << capture.shutdown.leases_at_reinit << ' '
             << capture.kms.refreshes << ' ' << capture.kms.idle_callbacks << '\n';
+  for (auto texture : capture.textures) std::cout << texture << ' ';
+  std::cout << '\n';
 }
 """
 
@@ -309,7 +427,12 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
         input_only_end = "          std::this_thread::sleep_for(300ms);\n        }\n      }\n    }\n"
         after_input_only = run.split(input_only_end, 1)[1]
         kms = (root / "src/platform/linux/kmsgrab.cpp").read_text()
+        vaapi = (root / "src/platform/linux/vaapi.cpp").read_text().split("class va_vram_t:", 1)[1]
+        reinit = source[source.index("auto status = disp->capture("):].split("case platf::capture_e::reinit:", 1)[1]
         snippets = {
+            "VAAPI_IMPORT": between(vaapi, "      if (descriptor.sequence == 0)", "      sws.load_vram("),
+            "DRAIN_OLD_IMAGES": reinit.split("            release_image_pool();", 1)[1].split("#ifdef _WIN32\n            // Every encoder", 1)[0],
+            "KMS_CAPTURE": between(kms, "      capture_e capture(", "      bool commit_pending_capture_metadata").replace(" override", ""),
             "KMS_REFRESH": between(kms, "      void request_refresh() override {", "      [[nodiscard]] bool is_event_driven_capture").replace(" override", ""),
             "CAPTURE_CALLBACK": callback[:callback.index("        if (!capture_ctx_queue->running())")],
             "REQUEST_AFTER_REBUILD": after_input_only[:after_input_only.index("    std::optional<std::chrono::steady_clock::time_point> encode_frame_timestamp;")],
@@ -331,16 +454,20 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
         cpp = Path(temp.name) / "fixture.cpp"
         cls.binary = cpp.with_suffix("")
         cpp.write_text(program)
-        subprocess.run(
-            [os.environ.get("CXX", "c++"), "-std=c++23", "-Wall", "-Wextra", "-Werror", "-I", root, cpp, "-o", cls.binary],
-            check=True,
-        )
+        flags = ["-std=c++23", "-Wall", "-Wextra", "-Werror", "-pthread"]
+        if os.environ.get("VAAPI_TEST_TSAN") == "1":
+            flags += ["-fsanitize=thread", "-g", "-O1", "-fno-omit-frame-pointer"]
+        subprocess.run([os.environ.get("CXX", "c++"), *flags, "-I", root, cpp, "-o", cls.binary], check=True)
 
     def run_with_metrics(self, *steps, mode="vaapi"):
-        run = subprocess.run([self.binary, mode, *steps], check=True, capture_output=True, text=True)
-        attempts, delays, packets, metrics = run.stdout.splitlines()
+        attempts, delays, packets, metrics, _ = self.run_fixture(mode, *steps)
         output = int(attempts), list(map(int, delays.split())), list(map(int, packets.split()))
         return output, tuple(map(int, metrics.split()))
+
+    def run_fixture(self, *args):
+        run = subprocess.run([self.binary, *args], capture_output=True, text=True, timeout=10)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return run.stdout.splitlines()
 
     def run_script(self, *steps, mode="vaapi"):
         return self.run_with_metrics(*steps, mode=mode)[0]
@@ -403,6 +530,28 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
             "moving-frame,moving-import", "moving-frame", mode="kms",
         )
         self.assertEqual((output, refreshes, idle_callbacks), ((2, [100], [1, 2]), 0, 0))
+
+
+    def test_queued_frame_across_reinit(self):
+        for delay, steps, delays in (
+            ("first", ("import", "frame"), [10]),
+            ("second", ("import", "import", "frame"), [100, 10]),
+        ):
+            for timing in ("late", "ready"):
+                with self.subTest(delay=delay, replacement=timing):
+                    _, waits, _, metrics, textures = self.run_fixture(f"reinit-{delay}-{timing}", *steps)
+                    self.assertEqual(list(map(int, waits.split())), delays)
+                    self.assertEqual(int(metrics.split()[0]), 1)
+                    self.assertEqual(list(map(int, textures.split())), list(range(1, 11)))
+
+    def test_retry_during_kms_deactivation(self):
+        self.assertEqual(list(map(int, self.run_fixture("deactivate")[0].split())), [1, 0, 0, 0, 0])
+
+    def test_queued_frame_consumed_before_idle_callback(self):
+        output, (_, refreshes, _) = self.run_with_metrics(
+            "moving-frame,moving-import", "queued-frame", mode="kms",
+        )
+        self.assertEqual((output, refreshes), ((2, [100], [1, 2]), 0))
 
 
 if __name__ == "__main__":
