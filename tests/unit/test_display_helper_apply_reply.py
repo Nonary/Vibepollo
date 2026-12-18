@@ -483,6 +483,12 @@ struct ServiceState {
   bool try_restore_once_if_valid(std::stop_token st, uint64_t generation) {
     return try_restore_once_if_valid(st, generation, always_restore_from_golden, prefer_golden_if_current_missing);
   }
+  enum class RestoredSnapshot { Golden, Session, CurrentSession };
+  void commit_restored_snapshot(RestoredSnapshot) {}
+  bool try_restore_once_if_valid(std::stop_token st, uint64_t generation, bool golden_first, bool prefer_golden,
+                                 RestoredSnapshot &) {
+    return try_restore_once_if_valid(st, generation, golden_first, prefer_golden);
+  }
   bool try_restore_once_if_valid(std::stop_token, uint64_t, bool golden_first, bool prefer_golden) {
     ++restore_attempts;
     if (fail || (retry && restore_attempts == 1)) return false;
@@ -685,6 +691,32 @@ int main(int argc, char **argv) {
     assert(state.snapshot_applications == (recovery_expected ? 2 : 1));
     assert(state.desktop_mode == (recovery_expected ? 60 : 75));
     assert(state.running == (live || recovery_expected));
+    return 0;
+  }
+
+  if (scenario.starts_with("repeat-passive-")) {
+    ServiceState::restore_poll_proc({}, &state);
+    refresh_started.wait();
+    state.desktop_mode = 75;
+    const bool poll = scenario.starts_with("repeat-passive-polled");
+    const bool live = scenario.starts_with("repeat-passive-live");
+    const bool applied = scenario.starts_with("repeat-passive-applied");
+    for (uint64_t epoch = 2; epoch <= 4; ++epoch) {
+      assert(state.begin_connection_epoch() == epoch);
+      if (poll) state.poll_restore_exit();
+      assert(state.running);
+      if (epoch == 4 && live) break;
+      if (epoch == 4 && applied) state.stop_restore_polling();
+      attempt_revert_after_disconnect(state, state.running, epoch);
+      if (epoch != 4 || !applied) {
+        assert(state.desktop_mode == 75 && state.replacement_pollers == 0);
+      }
+    }
+    state.drain_refresh();
+    state.poll_restore_exit();
+    assert(state.snapshot_applications == (applied ? 2 : 1));
+    assert(state.replacement_pollers == (applied ? 1 : 0));
+    assert(state.running == (live || applied));
     return 0;
   }
 
@@ -1006,6 +1038,13 @@ class ApplyReplyTests(unittest.TestCase):
             for path in ("initial", "retry"):
                 with self.subTest(outcome=outcome, path=path):
                     self.run_case("restore", f"late-passive-{outcome}-{path}")
+
+
+    def test_repeated_passive_reconnects_during_terminal_refresh(self):
+        for outcome in ("drop", "polled", "live", "applied"):
+            for path in ("initial", "retry"):
+                with self.subTest(outcome=outcome, path=path):
+                    self.run_case("restore", f"repeat-passive-{outcome}-{path}")
 
 
 if __name__ == "__main__":

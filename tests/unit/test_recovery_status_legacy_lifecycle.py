@@ -69,7 +69,7 @@ for attempt in ("initial attempt", "polling attempt"):
     success_sequences.append(legacy[after_confirmation:end])
 exit_fields = block_after(legacy, "struct RestoreExit") + ";"
 capture_attempt = legacy[legacy.index("    struct RestoreAttempt {"):legacy.index("    void clear_restore_origin(")]
-confirm_attempt = function(legacy, "bool confirm_restore_attempt(uint64_t generation, RestoreAttempt &attempt)")
+confirm_attempt = function(legacy, "bool confirm_restore_attempt(")
 cancel_restore = function(legacy, "void finish_cancelled_restore()")
 poll_exit = function(legacy, "void poll_restore_exit()")
 publish_restored = function(legacy, "void publish_restored_status(uint64_t ticket, uint64_t generation, uint64_t epoch)")
@@ -265,6 +265,8 @@ struct SuccessfulRestoreState {
   std::mutex recovery_status_mutex;
   display_helper::recovery_status::policy recovery_status;
   void reset_restore_backoff() {}
+  enum class RestoredSnapshot { Golden, Session, CurrentSession };
+  void commit_restored_snapshot(RestoredSnapshot) {}
   std::uint64_t epoch = 3;
   unsigned notices = 0;
   std::uint64_t current_connection_epoch() const { return epoch; }
@@ -293,7 +295,7 @@ void initial_restore_success(SuccessfulRestoreState *self) {
   auto run_restore_cleanup = [](const char *) {};
   auto cancelled = [] { return false; };
   self->recovery_status.begin(attempt.ticket, guard_generation, attempt.epoch);
-  assert(self->confirm_restore_attempt(guard_generation, attempt));
+  assert(self->confirm_restore_attempt(guard_generation, attempt, SuccessfulRestoreState::RestoredSnapshot::Session));
 ''' + success_sequences[0] + r'''
 }
 void retry_restore_success(SuccessfulRestoreState *self) {
@@ -303,7 +305,7 @@ void retry_restore_success(SuccessfulRestoreState *self) {
   auto run_restore_cleanup = [](const char *) {};
   auto cancelled = [] { return false; };
   self->recovery_status.begin(attempt.ticket, guard_generation, attempt.epoch);
-  assert(self->confirm_restore_attempt(guard_generation, attempt));
+  assert(self->confirm_restore_attempt(guard_generation, attempt, SuccessfulRestoreState::RestoredSnapshot::Session));
 ''' + success_sequences[1] + r'''
 }
 

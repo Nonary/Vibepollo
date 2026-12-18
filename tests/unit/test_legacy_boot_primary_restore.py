@@ -78,6 +78,34 @@ service_methods = "\n".join(extract(signature) for signature in (
     "bool apply_session_snapshot_from_path(", "bool try_restore_once_if_valid(",
 ))
 service_methods += "\ntemplate<typename CancelPredicate>\n" + extract("static bool wait_with_cancel(")
+for signature in ("std::set<std::string> known_present_devices(", "bool should_skip_golden(",
+                  "bool apply_golden_and_confirm("):
+    service_methods += "\n" + extract(signature)
+deferred_bookkeeping = "enum class RestoredSnapshot" in legacy
+snapshot_declaration = ""
+if deferred_bookkeeping:
+    snapshot_declaration = re.search(r"enum class RestoredSnapshot[^;]+;", legacy).group()
+    service_methods = snapshot_declaration + "\n" + service_methods + "\n" + extract("void commit_restored_snapshot(")
+
+restore_types = restore_methods = initial_attempt = retry_attempt = completion = ""
+has_restore_completion = "bool confirm_restore_attempt(" in legacy
+if has_restore_completion:
+    poller = function(legacy, "static void restore_poll_proc(")
+    statements = re.findall(
+        r"(?m)^[ \t]*(?:attempt = self->current_restore_attempt\([^;]+;|"
+        r"self->begin_restore_stage_reconciliation\([^;]+;|"
+        r"(?:initial_success|success) = self->try_restore_once_if_valid\([^;]+;)", poller)
+    assert len(statements) == 6
+    initial_attempt = "\n".join(statements[:3]).replace("initial_success =", "success =")
+    retry_attempt = "\n".join(statements[3:])
+    completion = re.search(r"self->confirm_restore_attempt\([^()\n]+\)", poller).group()
+    restore_methods = "\n".join(extract(signature) for signature in (
+        "bool begin_restore_stage_reconciliation(", "RestoreAttempt restore_attempt_locked(",
+        "RestoreAttempt current_restore_attempt(", "bool confirm_restore_attempt(",
+    ))
+    for name in ("RestoreAttempt", "RestoreExit"):
+        start = legacy.index(f"struct {name} {{")
+        restore_types += legacy[start:legacy.index("};", start) + 2] + "\n"
 boot = legacy[legacy.index('Display helper started in restore mode (--restore flag)'):]
 assignment = re.search(r"state\.preserve_active_physical_primary\.store\([^;]+;", boot)
 boot_assignment = assignment.group() if assignment else "(void) state;"
@@ -90,8 +118,19 @@ manifest["flag_declaration"] = flag_declaration
 restore_arguments = "{}, 7"
 if "bool golden_first, bool prefer_golden_if_missing" in service_methods:
     restore_arguments += ", state.always_restore_from_golden, state.prefer_golden_if_current_missing"
+try_restore = f"return state.try_restore_once_if_valid({restore_arguments});"
+if deferred_bookkeeping:
+    try_restore = f"""
+    ServiceState::RestoredSnapshot restored_snapshot {{}};
+    if (!state.try_restore_once_if_valid({restore_arguments}, restored_snapshot)) return false;
+    state.commit_restored_snapshot(restored_snapshot);
+    return true;
+    """
 
-program = r'''
+program = ("#define TEST_RESTORE_OPTION_CHANGES\n" if has_restore_completion else "") + r'''
+#include "src/platform/windows/legacy_restore_event_policy.h"
+#include "src/platform/windows/recovery_status.h"
+#include <mutex>
 #include <algorithm>
 #include <atomic>
 #include <cassert>
@@ -166,6 +205,7 @@ struct DisplayController {
   mutable int enumerations = 0;
   std::function<void(int)> on_capture;
   std::function<void(int)> on_enumerate;
+  std::function<void()> on_apply, on_restore_enumeration;
   bool enumeration_known = true;
   Snapshot snapshot() const {
     ++captures;
@@ -187,6 +227,18 @@ struct DisplayController {
     if (on_enumerate) on_enumerate(enumerations);
     if (!enumeration_known || devices.empty()) return std::nullopt;
     return devices;
+  }
+  std::vector<std::string> enum_all_device_ids() const {
+    std::vector<std::string> ids;
+    for (const auto &device : devices) ids.push_back(device.m_device_id);
+    return ids;
+  }
+  std::optional<std::set<std::string>> required_physical_restore_device_ids(std::initializer_list<fs::path>) {
+    return std::set<std::string> {};
+  }
+  std::optional<std::set<std::string>> present_physical_restore_device_ids() {
+    if (on_restore_enumeration) on_restore_enumeration();
+    return std::set<std::string> {"A", "B", "C"};
   }
   auto snapshot_exclusions_copy() const { return exclusions; }
   auto missing_devices_for_topology(const display_device::ActiveTopology &topology) const {
@@ -214,6 +266,7 @@ struct DisplayController {
   bool apply_snapshot(const Snapshot &s, const layout_rotation_map_t *rotations = nullptr) {
     applied.push_back(s); live = s;
     if (rotations) live_rotations = *rotations;
+    if (on_apply) on_apply();
     return true;
   }
 ''' + controller_methods + r'''
@@ -227,20 +280,45 @@ struct ServiceState {
   std::atomic<uint64_t> restore_cancel_generation {7};
   std::atomic<long long> last_session_restore_success_ms {0};
 ''' + flag_declaration + r'''
-  int golden_attempts = 0, golden_fallbacks = 0;
+#ifdef TEST_RESTORE_OPTION_CHANGES
+''' + restore_types + r'''
+  std::mutex restore_event_mutex, recovery_status_mutex;
+  display_helper::recovery_status::policy recovery_status;
+  display_helper::legacy_restore_event_policy::deferred_physical_return_t deferred_physical_return;
+  std::optional<RestoreExit> pending_restore_exit;
+  std::optional<uint64_t> restore_disconnect_epoch;
+  std::atomic<uint64_t> restore_origin_epoch {1};
+  std::atomic<bool> restore_stage_running {false};
+  std::atomic<long long> deferred_physical_return_ready_ms {0};
+  uint64_t current_connection_epoch() const { return restore_origin_epoch; }
+  static long long steady_now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(FixtureClock::now().time_since_epoch()).count();
+  }
+#endif
+  int golden_fallbacks = 0;
+  void clear_golden_restore_status(const char *) {}
   void reset_pending_golden_session_fallbacks() { golden_fallbacks = 0; }
   int note_pending_golden_session_fallback() { return ++golden_fallbacks; }
   void register_unresolved_golden_restore_request(const char *) {}
   void note_golden_restore_issue(const char *) {}
-  bool apply_golden_and_confirm(std::stop_token, uint64_t) {
-    ++golden_attempts;
-    const auto loaded = controller.load_display_settings_snapshot_with_metadata(golden_path);
-    if (!loaded) return false;
-    controller.apply_snapshot(loaded->snapshot);
-    clear_session_restore_snapshots_after_golden();
-    return true;
-  }
 ''' + service_methods + r'''
+#ifdef TEST_RESTORE_OPTION_CHANGES
+''' + restore_methods + r'''
+  bool run_attempt(bool retry) {
+    auto *self = this;
+    const uint64_t guard_generation = restore_cancel_generation;
+    std::stop_token st;
+    auto attempt = current_restore_attempt(guard_generation, restore_origin_epoch);
+    ''' + ("RestoredSnapshot restored_snapshot {};" if deferred_bookkeeping else "") + r'''
+    bool success;
+    if (retry) {
+      ''' + retry_attempt + r'''
+    } else {
+      ''' + initial_attempt + r'''
+    }
+    return success && ''' + completion + r''';
+  }
+#endif
 };
 void configure_boot(ServiceState &state) {
 ''' + boot_assignment + r'''
@@ -267,7 +345,7 @@ struct Fixture {
     state.controller.files[path] = {s, 2, true, {{"B", 90}}};
     std::ofstream(path) << marker;
   }
-  bool run() { return state.try_restore_once_if_valid(''' + restore_arguments + r'''); }
+  bool run() { ''' + try_restore + r''' }
 };
 void preserves_boot_history(const fs::path &root, bool previous) {
   Fixture f(root, previous ? "previous" : "current");
@@ -398,6 +476,60 @@ void exact_restore_control(const fs::path &root, const std::string &kind) {
   else assert(contents(f.state.session_previous_path) == "current-marker");
   assert(f.state.always_restore_from_golden.load() == (kind == "golden" || kind == "golden_missing"));
 }
+#ifdef TEST_RESTORE_OPTION_CHANGES
+void restore_option_change(const fs::path &root, const std::string &name) {
+  Fixture f(root, name);
+  FixtureClock::value += 100s;
+  const auto current = snapshot({"B", "C"});
+  const auto previous = snapshot({"C"});
+  const auto golden = snapshot({"A"});
+  f.save(f.state.session_current_path, current, "current-marker");
+  f.save(f.state.session_previous_path, previous, "previous-marker");
+  f.save(f.state.golden_path, golden, "golden-marker");
+  const bool equivalent = name.starts_with("options_equivalent_");
+  const bool to_golden = name.starts_with("options_to_golden_");
+  const bool during_apply = equivalent || name.find("_apply_") != std::string::npos;
+  const bool retry = name.ends_with("_retry");
+  f.state.always_restore_from_golden = !equivalent && !to_golden;
+  f.state.recovery_status.begin(7, 7, 1);
+  bool reissued = false;
+  const auto reissue = [&] {
+    if (reissued) return;
+    reissued = true;
+    std::lock_guard lock(f.state.restore_event_mutex);
+    f.state.always_restore_from_golden = to_golden;
+    f.state.restore_origin_epoch = 2;
+    f.state.recovery_status.begin(8, 7, 2);
+  };
+  if (during_apply) f.state.controller.on_apply = reissue;
+  else f.state.controller.on_restore_enumeration = reissue;
+
+  const bool confirmed = f.state.run_attempt(retry);
+  assert(reissued);
+  if (during_apply && !equivalent) {
+    assert(!confirmed && !f.state.pending_restore_exit);
+    assert(f.state.last_session_restore_success_ms == 0);
+    assert(contents(f.state.session_current_path) == "current-marker");
+    assert(contents(f.state.session_previous_path) == "previous-marker");
+    assert(f.state.run_attempt(true));
+  } else {
+    assert(confirmed);
+  }
+  assert(f.state.pending_restore_exit && f.state.pending_restore_exit->epoch == 2);
+  const auto &applied = f.state.controller.applied;
+  assert(applied.size() == (during_apply && !equivalent ? 2 : 1));
+  assert(applied.back() == (to_golden ? golden : current));
+  assert(!fs::exists(f.state.session_current_path));
+  if (to_golden) {
+    assert(!fs::exists(f.state.session_previous_path));
+    assert(f.state.last_session_restore_success_ms == 0);
+  } else {
+    assert(contents(f.state.session_previous_path) == "current-marker");
+    assert(f.state.last_session_restore_success_ms != 0);
+  }
+}
+#endif
+
 int main(int argc, char **argv) {
   assert(argc == 3);
   const fs::path root(argv[1]);
@@ -408,6 +540,9 @@ int main(int argc, char **argv) {
   else if (name == "cancel") drift_or_cancel(root, true);
   else if (name == "invalid_saved") invalid_saved_topology(root);
   else if (name.starts_with("late_") || name.ends_with("_during_revalidation")) late_preservation_transition(root, name);
+#ifdef TEST_RESTORE_OPTION_CHANGES
+  else if (name.starts_with("options_")) restore_option_change(root, name);
+#endif
   else exact_restore_control(root, name);
   std::cout << name << ": pass\n";
 }
@@ -419,6 +554,10 @@ cases = ["boot_current", "boot_previous", "drift", "cancel", "invalid_saved", "o
          "missing_primary_mode", "inactive_primary", "invalid_live", "late_virtual",
          "late_virtual_previous", "late_physical", "late_cancel", "late_stop", "late_golden",
          "late_exclusion", "virtual_during_revalidation", "cancel_during_revalidation"]
+if has_restore_completion:
+    cases += [f"options_to_{target}_{timing}_{attempt}" for target in ("session", "golden")
+              for timing in ("enumeration", "apply") for attempt in ("initial", "retry")]
+    cases += [f"options_equivalent_{attempt}" for attempt in ("initial", "retry")]
 if args.cases:
     selected = args.cases.split(",")
     if any(name not in cases for name in selected):
@@ -435,7 +574,7 @@ else:
         source.write_text(program)
         binary = directory / "fixture"
         subprocess.run([args.compiler, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-pthread",
-                        str(source), "-o", str(binary)], check=True)
+                        "-I", str(args.repo), str(source), "-o", str(binary)], check=True)
         results = []
         for case in cases:
             result = subprocess.run([str(binary), str(directory), case], capture_output=True, text=True)
