@@ -420,6 +420,7 @@ namespace display_helper::v2 {
     StreamOwnerState stream_owner_state() const;
     bool owns_physical_return() const;
     bool observe_physical_return();
+    bool defer_replacement_until_owned();
 
     void handle_apply_command(const ApplyCommand &command);
     void handle_revert_command(const RevertCommand &command);
@@ -519,7 +520,7 @@ namespace display_helper::v2 {
     bool baseline_topology_repair_in_flight_ = false;
     bool physical_resample_available_ = false;
     std::optional<VirtualDisplayRepairIntent> uncommitted_replacement_;
-    bool replacement_arrival_pending_ = false;
+    std::optional<std::chrono::steady_clock::time_point> coalesced_arrival_due_;
     // Same-id physical returns may be inactive after monitor power loss.
     // Evidence is scoped to the current explicit APPLY, never a later session.
     std::set<std::string> observed_absent_baseline_devices_;
@@ -565,10 +566,12 @@ namespace display_helper::v2 {
       std::uint64_t idle_generation;
       std::chrono::steady_clock::time_point expires;
     };
+    bool observation_expired(const PendingDisplayObservation &pending, const StreamOwnerState &owner) const;
     std::optional<PendingDisplayObservation> pending_replacement_;
     struct PendingPhysicalReturn : PendingDisplayObservation {
       bool remaining_only = false;
       bool needs_observation = true;
+      std::optional<std::chrono::steady_clock::time_point> retry_at {};
     };
     std::optional<PendingPhysicalReturn> pending_physical_return_;
     std::uint64_t physical_return_idle_generation_ = 0;
