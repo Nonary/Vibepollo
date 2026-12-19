@@ -324,6 +324,7 @@ namespace egl {
 
     void reset() {
       reset_surface(sd);
+      borrowed_dmabuf = false;
     }
 
     surface_descriptor_t sd;
@@ -342,6 +343,9 @@ namespace egl {
     bool y_invert {false};
 
     // PipeWire metadata
+    // PipeWire or its snapshot pool can immediately reuse this storage after
+    // the last reader drops the frame. Finish GPU reads before returning it.
+    bool borrowed_dmabuf = false;
     std::optional<uint64_t> pts;
     std::optional<uint64_t> seq;
     std::optional<bool> pw_damage;
@@ -354,8 +358,7 @@ namespace egl {
     static std::optional<sws_t> make(int in_width, int in_height, int out_width, int out_height, AVPixelFormat format);
 
     // Convert the loaded image into the first two framebuffers
-    // Pass the visible dimensions for targets that store partial chroma samples.
-    int convert(gl::frame_buf_t &fb, int chroma_target_width = 0, int chroma_target_height = 0);
+    int convert(gl::frame_buf_t &fb);
 
     // Make an area of the image black
     int blank(gl::frame_buf_t &fb, int offsetX, int offsetY, int width, int height);
@@ -380,6 +383,9 @@ namespace egl {
     gl::buffer_t color_matrix;
     GLint chroma_scale_location;
 
+    // Visible dimensions for targets that store partial chroma samples.
+    int chroma_target_width = 0;
+    int chroma_target_height = 0;
     int out_width;
     int out_height;
     int in_width;

@@ -48,6 +48,7 @@ namespace egl {
   struct sws_t {
     int out_width, out_height, offsetX, offsetY;
     int loaded_texture = 1, chroma_scale_location = 1;
+    @CHROMA_TARGET_FIELDS@
     struct { int handle() { return 0; } } program[2];
 
     @CONVERT_DECLARATION@
@@ -81,6 +82,9 @@ struct Vaapi {
   struct { int width, height; } *frame;
   struct { gl::frame_buf_t buf; } *nv12;
 
+  void set_target() {
+    @VAAPI_TARGET@
+  }
   @VAAPI_CONVERT@
 };
 
@@ -95,6 +99,7 @@ int main(int argc, char **argv) {
   std::remove_pointer_t<decltype(Vaapi::nv12)> nv12 {};
   if (argc == 7) {
     Vaapi vaapi {sws, &frame, &nv12};
+    vaapi.set_target();
     platf::img_t image;
     return vaapi.convert(image);
   }
@@ -112,6 +117,8 @@ class VaapiChromaGeometry(unittest.TestCase):
         header = (platform / "graphics.h").read_text()
         vaapi = (platform / "vaapi.cpp").read_text()
         replacements = {
+            "CHROMA_TARGET_FIELDS": between(header, "int chroma_target_width", "int out_width;"),
+            "VAAPI_TARGET": between(vaapi, "sws.chroma_target_width", "this->nv12 ="),
             "CONVERT_DECLARATION": between(header, "int convert(gl::frame_buf_t", ";") + ";",
             "CONVERT": between(graphics, "int sws_t::convert(", "\n}  // namespace egl"),
             "DESCRIPTORS": between(vaapi, "egl::surface_descriptor_t sds[2]", "auto nv12_opt"),

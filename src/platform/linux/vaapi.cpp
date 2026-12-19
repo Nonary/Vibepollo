@@ -249,6 +249,11 @@ namespace va {
         av_dict_set_int(options, "low_power", 1, 0);
       } else {
         BOOST_LOG(info) << "Using normal encoding mode"sv;
+        // The common encoder options request low_power=1. Drivers that only expose
+        // VAEntrypointEncSlice (e.g. radeonsi) have no LP entrypoint, so FFmpeg fails the
+        // first open with "No usable encoding entrypoint found". Request the entrypoint
+        // we actually selected so the first attempt succeeds instead of the fallback retry.
+        av_dict_set_int(options, "low_power", 0, 0);
       }
 
       VAConfigAttrib rc_attr = {VAConfigAttribRateControl};
@@ -375,6 +380,9 @@ namespace va {
       }
 
       this->sws = std::move(*sws_opt);
+      // The exported surface can include padding beyond the visible frame.
+      sws.chroma_target_width = frame->width;
+      sws.chroma_target_height = frame->height;
       this->nv12 = std::move(*nv12_opt);
 
       return 0;
@@ -407,7 +415,7 @@ namespace va {
     int convert(platf::img_t &img) override {
       sws.load_ram(img);
 
-      sws.convert(nv12->buf, frame->width, frame->height);
+      sws.convert(nv12->buf);
       return 0;
     }
   };
@@ -416,6 +424,9 @@ namespace va {
   public:
     int convert(platf::img_t &img) override {
       auto &descriptor = (egl::img_descriptor_t &) img;
+      auto finish_source_read = util::fail_guard([&] {
+        if (descriptor.borrowed_dmabuf) gl::ctx.Finish();
+      });
 
       if (descriptor.sequence == 0) {
         // For dummy images, use a blank RGB texture instead of importing a DMA-BUF
@@ -432,8 +443,9 @@ namespace va {
       }
 
       sws.load_vram(descriptor, offset_x, offset_y, rgb->tex[0]);
+      sws.apply_output_lut(descriptor.crtc_gamma_lut, descriptor.crtc_gamma_lut_serial);
 
-      sws.convert(nv12->buf, frame->width, frame->height);
+      sws.convert(nv12->buf);
       return 0;
     }
 
@@ -606,11 +618,12 @@ namespace va {
       return false;
     }
 
-    if (video::active_hevc_mode > 1 && !query(display.get(), VAProfileHEVCMain)) {
+    const int hevc_mode = video::hevc_mode_for_capture();
+    if (hevc_mode > 1 && !query(display.get(), VAProfileHEVCMain)) {
       return false;
     }
 
-    if (video::active_hevc_mode > 2 && !query(display.get(), VAProfileHEVCMain10)) {
+    if (hevc_mode > 2 && !query(display.get(), VAProfileHEVCMain10)) {
       return false;
     }
 

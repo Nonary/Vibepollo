@@ -24,6 +24,7 @@
 #include <WinSock2.h>
 #include <Audioclient.h>
 #include <avrt.h>
+#include <endpointvolume.h>
 #include <mmdeviceapi.h>
 #include <newdev.h>
 #include <roapi.h>
@@ -32,6 +33,8 @@
 // local includes
 #include "audio_continuous_buffer.h"
 #include "audio_visibility_recovery.h"
+#include "misc.h"
+#include "src/audio_endpoint_preference.h"
 #include "src/audio_role_control.h"
 #include "src/config.h"
 #include "src/globals.h"
@@ -619,9 +622,58 @@ namespace platf::audio {
     std::atomic_bool default_render_device_changed_flag;
   };
 
+  // COM owns a reference while registered. Notifications only publish state;
+  // the capture thread owns all PCM changes.
+  // final: Release() deletes through this exact type, so no derived destructor can be skipped.
+  class endpoint_mute_callback_t final: public IAudioEndpointVolumeCallback {
+  public:
+    std::atomic<std::uint64_t> state {1};  // fail closed until GetMute succeeds
+
+    void publish(bool muted) {
+      auto old = state.load();
+      while (bool(old & 1) != muted &&
+             !state.compare_exchange_weak(old, ((old + 2) & ~std::uint64_t(1)) | muted)) {}
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override {
+      if (!out) {
+        return E_POINTER;
+      }
+      *out = nullptr;
+      if (iid != __uuidof(IUnknown) && iid != __uuidof(IAudioEndpointVolumeCallback)) {
+        return E_NOINTERFACE;
+      }
+      *out = static_cast<IAudioEndpointVolumeCallback *>(this);
+      AddRef();
+      return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++references; }
+    ULONG STDMETHODCALLTYPE Release() override {
+      auto remaining = --references;
+      if (!remaining) {
+        delete this;
+      }
+      return remaining;
+    }
+    HRESULT STDMETHODCALLTYPE OnNotify(PAUDIO_VOLUME_NOTIFICATION_DATA data) override {
+      if (!data) {
+        return E_POINTER;
+      }
+      publish(data->bMuted != FALSE);
+      return S_OK;
+    }
+
+  private:
+    std::atomic<ULONG> references {1};
+  };
+
   class mic_wasapi_t: public mic_t {
   public:
     capture_e sample(std::vector<float> &sample_out) override {
+      auto mute_status = refresh_mute();
+      if (mute_status != capture_e::ok) {
+        return mute_status;
+      }
       if (continuous_buffer) {
         while (true) {
           auto now = qpc_time();
@@ -641,7 +693,7 @@ namespace platf::audio {
           }
           continuous_buffer->advance(now);
           if (continuous_buffer->take(now, sample_out)) {
-            return capture_e::ok;
+            return finish_sample(sample_out);
           }
           auto wait = std::min<DWORD>(default_latency_ms, continuous_buffer->wait_ms(now));
           result = _fill_buffer(wait);
@@ -668,7 +720,7 @@ namespace platf::audio {
       std::move(&sample_buf[sample_size], sample_buf_pos, std::begin(sample_buf));
       sample_buf_pos -= sample_size;
 
-      return capture_e::ok;
+      return finish_sample(sample_out);
     }
 
     int init(std::uint32_t sample_rate, std::uint32_t frame_size, std::uint32_t channels_out, bool continuous, const std::wstring &capture_device_id) {
@@ -715,6 +767,39 @@ namespace platf::audio {
       }
       if (!device) {
         return -1;
+      }
+
+      // Match the adapter identity, including renamed Steam endpoints. Local
+      // physical speakers may intentionally be muted during remote listening.
+      prop_t properties;
+      status = device->OpenPropertyStore(STGM_READ, &properties);
+      if (FAILED(status)) {
+        return -1;
+      }
+      PROPVARIANT adapter;
+      PropVariantInit(&adapter);
+      status = properties->GetValue(PKEY_DeviceInterface_FriendlyName, &adapter);
+      bool steam = SUCCEEDED(status) && adapter.vt == VT_LPWSTR && adapter.pwszVal &&
+                   std::wcscmp(adapter.pwszVal, L"Steam Streaming Speakers") == 0;
+      PropVariantClear(&adapter);
+      if (FAILED(status)) {
+        return -1;
+      }
+      if (steam) {
+        status = device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, (void **) &endpoint_volume);
+        if (FAILED(status)) {
+          return -1;
+        }
+        mute_callback.reset(new endpoint_mute_callback_t());
+        status = endpoint_volume->RegisterControlChangeNotify(mute_callback.get());
+        if (FAILED(status)) {
+          return -1;
+        }
+        mute_registered = true;
+        if (refresh_mute() != capture_e::ok) {
+          return -1;
+        }
+        BOOST_LOG(info) << "Honoring captured Steam endpoint mute";
       }
 
       for (const auto &format : formats) {
@@ -801,6 +886,9 @@ namespace platf::audio {
     }
 
     ~mic_wasapi_t() override {
+      if (mute_registered) {
+        endpoint_volume->UnregisterControlChangeNotify(mute_callback.get());
+      }
       if (device_enum) {
         device_enum->UnregisterEndpointNotificationCallback(&endpt_notification);
       }
@@ -815,6 +903,50 @@ namespace platf::audio {
     }
 
   private:
+    capture_e refresh_mute() {
+      if (!endpoint_volume) {
+        return capture_e::ok;
+      }
+      // CAS keeps a notification arriving during GetMute from being overwritten
+      // by an older query result. Polling also detects endpoint invalidation.
+      auto before = mute_callback->state.load();
+      BOOL muted;
+      auto status = endpoint_volume->GetMute(&muted);
+      if (FAILED(status)) {
+        BOOST_LOG(warning) << "Couldn't read captured endpoint mute [0x" << util::hex(status).to_string_view() << ']';
+        return status == AUDCLNT_E_DEVICE_INVALIDATED ? capture_e::reinit : capture_e::error;
+      }
+      auto next = bool(before & 1) == (muted != FALSE) ? before :
+                  ((before + 2) & ~std::uint64_t(1)) | (muted != FALSE);
+      mute_callback->state.compare_exchange_strong(before, next);
+      auto state = mute_callback->state.load();
+      endpoint_muted = state & 1;
+      if (state != mute_state) {
+        // Preserve frame positions and pacing, but erase audio on both edges,
+        // including mute/unmute pairs occurring between capture calls.
+        if (continuous_buffer) {
+          continuous_buffer->silence();
+        }
+        if (sample_buf_pos) {
+          std::fill(std::begin(sample_buf), sample_buf_pos, 0.0f);
+        }
+        mute_state = state;
+      }
+      return capture_e::ok;
+    }
+
+    capture_e finish_sample(std::vector<float> &output) {
+      auto previous = mute_state;
+      auto status = refresh_mute();
+      if (status != capture_e::ok) {
+        return status;
+      }
+      if (endpoint_muted || previous != mute_state) {
+        std::fill(output.begin(), output.end(), 0.0f);
+      }
+      return capture_e::ok;
+    }
+
     static std::int64_t qpc_time() {
       LARGE_INTEGER counter, frequency;
       if (!QueryPerformanceCounter(&counter) || !QueryPerformanceFrequency(&frequency) || frequency.QuadPart <= 0) {
@@ -889,6 +1021,12 @@ namespace platf::audio {
             return capture_e::error;
         }
 
+        auto mute_status = refresh_mute();
+        if (mute_status != capture_e::ok) {
+          audio_capture->ReleaseBuffer(block_aligned.audio_sample_size);
+          return mute_status;
+        }
+        bool silent = endpoint_muted || (buffer_flags & AUDCLNT_BUFFERFLAGS_SILENT);
         captured = true;
         if (buffer_flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) {
           BOOST_LOG(debug) << "Audio capture signaled buffer discontinuity";
@@ -898,7 +1036,7 @@ namespace platf::audio {
           auto valid = !(buffer_flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) &&
                        packet_qpc <= static_cast<UINT64>(INT64_MAX) &&
                        continuous_buffer->put(static_cast<std::int64_t>(packet_qpc), device_position, block_aligned.audio_sample_size,
-                                              sample_aligned.samples, buffer_flags & AUDCLNT_BUFFERFLAGS_SILENT,
+                                              sample_aligned.samples, silent,
                                               buffer_flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY);
           audio_capture->ReleaseBuffer(block_aligned.audio_sample_size);
           if (!valid && !timestamp_warning_logged) {
@@ -918,7 +1056,7 @@ namespace platf::audio {
           BOOST_LOG(warning) << "Audio capture buffer overflow";
         }
 
-        if (buffer_flags & AUDCLNT_BUFFERFLAGS_SILENT) {
+        if (silent) {
           std::fill_n(sample_buf_pos, n, 0);
         } else {
           std::copy_n(sample_aligned.samples, n, sample_buf_pos);
@@ -954,7 +1092,12 @@ namespace platf::audio {
     DWORD default_latency_ms = 10;
 
     util::buffer_t<float> sample_buf;
-    float *sample_buf_pos;
+    float *sample_buf_pos = nullptr;
+    util::safe_ptr<IAudioEndpointVolume, Release<IAudioEndpointVolume>> endpoint_volume;
+    util::safe_ptr<endpoint_mute_callback_t, Release<endpoint_mute_callback_t>> mute_callback;
+    bool mute_registered = false;
+    bool endpoint_muted = false;
+    std::uint64_t mute_state = 0;
     int channels;
     std::optional<audio_detail::continuous_buffer_t> continuous_buffer;
     bool timestamp_warning_logged = false;
@@ -970,7 +1113,9 @@ namespace platf::audio {
       [this](ERole role, const std::wstring &id) { return static_cast<long>(policy->SetDefaultEndpoint(id.c_str(), role)); },
       [this](const std::wstring &id) -> std::optional<std::wstring> {
         const auto matches = preferred_device_match_list(id);
-        if (!matches) return std::nullopt;
+        if (!matches) {
+          return std::nullopt;
+        }
         const auto endpoint = find_device_id(*matches);
         return endpoint ? std::make_optional(endpoint->second) : std::nullopt;
       },
@@ -1007,14 +1152,20 @@ namespace platf::audio {
       }
 
       sink.host = utf_utils::to_utf8(host_id.c_str());
+      auto preferred_device_ids = unavailable_preferred_device_ids(
+        default_device_ids,
+        matched_steam ? matched_steam->second : std::wstring {}
+      );
       // Pre-populate the restore-cache so we have property snapshots even if
       // the device disappears before reset_default_device runs.
-      for (const auto &device_id : default_device_ids) {
-        if (!device_id.empty()) {
-          (void) preferred_device_match_list(device_id);
+      for (std::size_t x = 0; x < default_device_ids.size(); ++x) {
+        for (const auto *device_id : {&default_device_ids[x], &preferred_device_ids[x]}) {
+          if (!device_id->empty()) {
+            (void) preferred_device_match_list(*device_id);
+          }
         }
       }
-      roles_.capture(std::move(default_device_ids));
+      roles_.capture(std::move(default_device_ids), std::move(preferred_device_ids));
 
       // Prepare to search for the device_id of the virtual audio sink device,
       // this device can be either user-configured or
@@ -1178,7 +1329,9 @@ namespace platf::audio {
 
     int set_sink(const std::string &sink) override {
       auto device_id = set_format(sink);
-      if (!device_id) return -1;
+      if (!device_id) {
+        return -1;
+      }
       const auto failure = roles_.assign(*device_id);
       if (roles_.assignment_active() && !failure) {
         std::scoped_lock lock(pending_restore_mutex_ref());
@@ -1273,6 +1426,96 @@ namespace platf::audio {
         }
       }
       return device_ids;
+    }
+
+    /**
+     * @brief Windows' preference rank of a render endpoint for a role.
+     *
+     * Windows stores it as the `Level:<role>` value of the endpoint's MMDevices
+     * key; the endpoint id ends with that key's name. See
+     * audio_endpoint_preference.h for how the ranks are used.
+     */
+    static std::optional<std::uint64_t> endpoint_preference_rank(const std::wstring &endpoint_id, ERole role) {
+      const auto separator = endpoint_id.rfind(L'.');
+      if (separator == std::wstring::npos || separator + 1 >= endpoint_id.size()) {
+        return std::nullopt;
+      }
+      const auto key = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\Render\\" + endpoint_id.substr(separator + 1);
+      const auto value = L"Level:" + std::to_wstring(static_cast<int>(role));
+      // Windows 11 writes a REG_QWORD; accept a REG_DWORD too.
+      std::uint64_t rank = 0;
+      DWORD size = sizeof(rank);
+      if (RegGetValueW(HKEY_LOCAL_MACHINE, key.c_str(), value.c_str(), RRF_RT_REG_QWORD | RRF_RT_REG_DWORD, nullptr, &rank, &size) != ERROR_SUCCESS) {
+        return std::nullopt;
+      }
+      return rank;
+    }
+
+    std::wstring endpoint_friendly_name(const std::wstring &endpoint_id) {
+      audio::device_t device;
+      audio::prop_t prop;
+      prop_var_t name;
+      if (SUCCEEDED(device_enum->GetDevice(endpoint_id.c_str(), &device)) && device &&
+          SUCCEEDED(device->OpenPropertyStore(STGM_READ, &prop)) && prop &&
+          SUCCEEDED(prop->GetValue(PKEY_Device_FriendlyName, &name.prop)) && name.prop.vt == VT_LPWSTR && name.prop.pwszVal) {
+        return name.prop.pwszVal;
+      }
+      return endpoint_id;
+    }
+
+    /**
+     * @brief Per role, the unavailable endpoint the current default only stands in for.
+     *
+     * A monitor in standby removes its HDMI/DP audio endpoint, and Windows plays
+     * through the next endpoint in its preference order until the monitor wakes.
+     * If a stream starts then, the captured default is that fallback. The
+     * endpoint returned here is re-ranked after the fallback is restored, so
+     * Windows switches back to it as it would have without the stream.
+     */
+    role_device_ids_t unavailable_preferred_device_ids(const role_device_ids_t &defaults, const std::wstring &ignored_id) {
+      role_device_ids_t preferred;
+
+      collection_t collection;
+      if (FAILED(device_enum->EnumAudioEndpoints(eRender, DEVICE_STATEMASK_ALL, &collection)) || !collection) {
+        return preferred;
+      }
+      UINT count = 0;
+      collection->GetCount(&count);
+
+      std::vector<std::pair<std::wstring, DWORD>> endpoints;
+      for (UINT x = 0; x < count; ++x) {
+        audio::device_t device;
+        if (FAILED(collection->Item(x, &device)) || !device) {
+          continue;
+        }
+        audio::wstring_t id;
+        DWORD state = 0;
+        if (FAILED(device->GetId(&id)) || !id || FAILED(device->GetState(&state))) {
+          continue;
+        }
+        if (ignored_id != id.get()) {
+          endpoints.emplace_back(id.get(), state);
+        }
+      }
+
+      for (int x = 0; x < static_cast<int>(ERole_enum_count); ++x) {
+        const auto role = static_cast<ERole>(x);
+        const auto &current = defaults[role_index(role)];
+        if (current.empty()) {
+          continue;
+        }
+        std::vector<::audio::endpoint_preference::endpoint_t> ranked;
+        ranked.reserve(endpoints.size());
+        for (const auto &[id, state] : endpoints) {
+          ranked.push_back({id, state == DEVICE_STATE_ACTIVE, state == DEVICE_STATE_DISABLED, endpoint_preference_rank(id, role)});
+        }
+        if (auto id = ::audio::endpoint_preference::unavailable_preferred_endpoint(ranked, current)) {
+          BOOST_LOG(info) << "Default audio endpoint for role [" << x << "] is a fallback for unavailable "
+                          << utf_utils::to_utf8(endpoint_friendly_name(*id)) << "; it will be preferred again after the stream"sv;
+          preferred[role_index(role)] = std::move(*id);
+        }
+      }
+      return preferred;
     }
 
     static pending_role_restores_t normalize_pending_role_restores(
@@ -3100,6 +3343,9 @@ namespace platf {
     if (dxgi::init()) {
       return nullptr;
     }
+
+    // Mouse Keys changes outlive the process for the Windows session.
+    recover_mouse_keys();
 
     // Initialize COM
     auto co_init = std::make_unique<platf::audio::co_init_t>();

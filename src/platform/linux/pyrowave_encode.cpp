@@ -26,6 +26,7 @@ namespace pyrowave::host {
       c.yuv444 = p.yuv444;
       c.ten_bit = p.colorspace.bit_depth > 8;
       c.hdr = video::colorspace_is_hdr(p.colorspace);
+      c.high_queue_priority = p.high_queue_priority;
 #ifdef SUNSHINE_ENABLE_NV_TRUEHDR
       if (p.rtx_hdr) {
         c.truehdr_runtime = SUNSHINE_TRUEHDR_RUNTIME_DIR;
@@ -126,7 +127,9 @@ namespace pyrowave::host {
             BOOST_LOG(error) << "PyroWave: " << detail;
             return -1;
           }
-          BOOST_LOG(info) << "PyroWave encoder ready (Linux Vulkan)";
+          BOOST_LOG(info) << "PyroWave encoder ready (Linux Vulkan). Encode queue priority requested "
+                         << (config.high_queue_priority ? "HIGH" : "MEDIUM") << ", using "
+                         << (core->using_high_queue_priority() ? "HIGH" : "MEDIUM");
         }
         bool records = params.framing == policy::framing_e::records;
         auto boundary = records ? std::size_t(UINT32_MAX) : protocol::LENGTH_PREFIXED_PACKET_BOUNDARY;
@@ -139,7 +142,8 @@ namespace pyrowave::host {
             return -1;
           }
           auto &p = packets.front();
-          auto stats = policy::write_record_frame(std::span<const std::uint8_t>(scratch.data() + p.offset, p.size), policy::shard_payload_bytes(params.packetsize), out, budget.bytes_per_frame());
+          auto stats = policy::write_record_frame(std::span<const std::uint8_t>(scratch.data() + p.offset, p.size),
+            policy::shard_payload_bytes(params.packetsize, params.frame_header_bytes), out, budget.bytes_per_frame(), params.frame_header_bytes);
           if (!stats) {
             return -1;
           }
@@ -151,7 +155,7 @@ namespace pyrowave::host {
           }
           policy::write_length_prefixed_frame(layout, scratch.data(), out);
         }
-        if (out.size() > policy::max_frame_bytes(params.packetsize, params.critical_fec)) {
+        if (out.size() > policy::max_frame_bytes(params.packetsize, params.critical_fec, params.frame_header_bytes)) {
           out.clear();
           critical_bytes = 0;
           return 1;

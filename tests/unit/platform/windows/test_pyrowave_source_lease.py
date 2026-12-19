@@ -65,6 +65,7 @@ PREFIX = r'''
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -255,7 +256,7 @@ struct impl_t {
 };
 
 struct d3d12_conversion_t {
-  enum class capture_e { ready, busy, failed };
+  enum class capture_e { ready, failed };
   std::unique_ptr<impl_t> impl;
   capture_e prepare_capture(const source_t &, capture_mutex_guard_t &);
   IDXGIKeyedMutex *capture_mutex() const noexcept;
@@ -282,7 +283,7 @@ struct fixture_t {
   std::shared_ptr<owner_t> owner = std::make_shared<owner_t>();
   std::weak_ptr<owner_t> weak_owner = owner;
   source_t source;
-  fixture_t() {
+  explicit fixture_t(bool expect_conversion = true) {
     original.identity = &original_identity; original_mutex.identity = &original_identity;
     opened.identity = &opened_identity; opened_mutex.identity = &opened_identity;
     view.resource = &opened;
@@ -294,7 +295,8 @@ struct fixture_t {
     converter->impl->output.value = &output;
     converter->impl->retirement.value = &retirement;
     converter->impl->queue.value = &queue;
-    require(converter->impl->register_sink() && converter->impl->admit_conversion(), "sink/backend admission failed");
+    require(converter->impl->register_sink(), "sink registration failed");
+    require(converter->impl->admit_conversion() == expect_conversion, "unexpected backend admission");
     source.srv = &view; source.mutex = &opened_mutex;
     source.lease = source_lease_e::async_capture_pool;
     source.capture_owner = owner; source.capture_texture = &original; source.capture_mutex = &original_mutex;
@@ -322,6 +324,40 @@ struct fixture_t {
 };
 
 static bool registry_contains(impl_t *wanted);
+static void competing_fallback_waits_for_source_release(bool poison) {
+  using namespace std::chrono_literals;
+  fixture_t active;
+  fixture_t fallback(false);
+  require(active.stage_and_acquire(), "first session did not hold the source and gate");
+
+  std::promise<void> started;
+  auto competing = std::async(std::launch::async, [&] {
+    capture_mutex_guard_t pin(fallback.source.mutex);
+    started.set_value();
+    auto result = fallback.converter->prepare_capture(fallback.source, pin);
+    if (poison) {
+      require(result == d3d12_conversion_t::capture_e::failed &&
+              pin.pinned() == fallback.source.mutex && !fallback.converter->capture_mutex(),
+              "waiter staged a source on a poisoned adapter");
+      return;
+    }
+    require(result == d3d12_conversion_t::capture_e::ready && pin.empty() &&
+            fallback.converter->capture_mutex() == &fallback.opened_mutex,
+            "waiter lost its frame or exact source lease");
+    require(fallback.converter->capture_mutex()->AcquireSync(0, 17) == S_OK,
+            "waiter did not reach keyed-mutex acquisition");
+    fallback.converter->arm_capture();
+    require(fallback.converter->release_fallback(), "waiter could not release its source");
+  });
+  started.get_future().wait();
+  require(competing.wait_for(100ms) == std::future_status::timeout,
+          "competing session returned while the frame gate was held");
+  release_state.result = poison ? E_FAIL : S_OK;
+  require(active.converter->release_fallback() == !poison, "first session release status changed");
+  competing.get();
+  require(release_state.calls == (poison ? 1 : 2), "unexpected number of source releases");
+}
+
 static void failed_release_retains_and_poisons() {
   fixture_t f;
   require(f.stage_and_acquire(), "valid source was not staged");
@@ -683,6 +719,8 @@ int main(int argc, char **argv) {
   else if (!std::strcmp(argv[1], "missing-keyed-mutex")) missing_keyed_mutex_fails_closed();
   else if (!std::strcmp(argv[1], "missing-original-mutex")) missing_original_mutex_fails_closed();
   else if (!std::strcmp(argv[1], "full-luid")) full_luid_comparison_uses_high_part();
+  else if (!std::strcmp(argv[1], "contended-frame")) competing_fallback_waits_for_source_release(false);
+  else if (!std::strcmp(argv[1], "contended-poison")) competing_fallback_waits_for_source_release(true);
   else if (!std::strcmp(argv[1], "collector-retention")) collector_retains_until_both_tails_finish();
   else if (!std::strcmp(argv[1], "collector-release-failure")) collector_release_failure_is_sticky();
   else if (!std::strcmp(argv[1], "abandoned-acquire")) abandoned_acquire_is_quarantined();
@@ -736,7 +774,7 @@ def main():
     cases = ['failed-release', 'successful-release', 'cancel-before-acquire', 'missing-owner',
              'unproven-lease', 'wrong-opened-mutex', 'wrong-capture-mutex',
              'missing-keyed-mutex', 'missing-original-mutex', 'full-luid', 'collector-retention',
-             'collector-release-failure', 'abandoned-acquire']
+             'collector-release-failure', 'abandoned-acquire', 'contended-frame', 'contended-poison']
     selected_cases = [args.only_case] if args.only_case else cases
     evidence = {
         'source': str(converter.resolve()),

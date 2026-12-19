@@ -124,12 +124,9 @@ std::shared_ptr<display_t> display(int, const std::string &, const config_t &con
 void reset_display(std::shared_ptr<platf::display_t> &disp, int type, const std::string &name, const config_t &config) {
   disp = platf::display(type, name, config);
 }
-using image_event_t = safe::event_t<std::shared_ptr<platf::img_t>>;
-struct capture_ctx_t {
-  std::shared_ptr<image_event_t> images;
-  config_t config;
-  std::shared_ptr<std::atomic_uint64_t> refresh_requested = std::make_shared<std::atomic_uint64_t>(0);
-};
+using img_event_t = std::shared_ptr<safe::event_t<std::shared_ptr<platf::img_t>>>;
+''' + block(video, '  struct capture_images_t:') + r''';
+struct capture_ctx_t { std::shared_ptr<capture_images_t> images; config_t config; };
 using video::capture_config_for_consumers;
 using video::same_capture_pacing;
 using video::same_capture_demand;
@@ -150,7 +147,7 @@ struct run_t {
   bool event_driven_capture;
   bool artificial_reinit = false;
   auto add(int fps, int x100 = 0) {
-    auto images = std::make_shared<image_event_t>();
+    auto images = std::make_shared<capture_images_t>();
     config_t config {fps, x100, fps * 1000};
     if (capture_ctxs.empty() && !disp) capture_ctxs.push_back({images, config});
     else check(capture_ctx_queue->try_raise(capture_ctx_t {images, config}), "admit consumer");
@@ -174,6 +171,11 @@ struct run_t {
     auto switch_display_event = std::make_shared<safe::event_t<int>>();
     std::uint64_t switch_display_generation = 0;
     std::optional<std::string> pending_switch_output;
+    struct {
+      std::optional<std::string> select_switch(int, video::policy::capture_selection_e selection, int requested, const std::vector<std::string> &names) {
+        return video::policy::select_manual_display_output(selection, requested, names);
+      }
+    } private_capture;
     const auto manual_switch_selection = video::policy::capture_selection_e::process_preferred;
 ''' + callback + r'''
     auto img = std::make_shared<platf::img_t>(platf::img_t {platf::generations});

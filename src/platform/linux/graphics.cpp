@@ -1324,7 +1324,7 @@ namespace egl {
     }
   }
 
-  int sws_t::convert(gl::frame_buf_t &fb, int chroma_target_width, int chroma_target_height) {
+  int sws_t::convert(gl::frame_buf_t &fb) {
     gl::ctx.ActiveTexture(GL_TEXTURE0);
     gl::ctx.BindTexture(GL_TEXTURE_2D, loaded_texture);
 

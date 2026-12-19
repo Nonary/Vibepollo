@@ -166,7 +166,7 @@ namespace VDISPLAY_SUNSHINE {
   std::shared_ptr<sunshine_driver::WindowsControlTransport> control_transport_snapshot();
   bool has_retained_ensure_display();
   void cleanup_retained_ensure_display();
-  ensure_display_result ensure_display(const std::optional<LUID> &required_adapter_luid);
+  ensure_display_result ensure_display(const std::optional<LUID> &required_adapter_luid, bool startup_probe);
   void cleanup_ensure_display(const ensure_display_result &result);
 
   enum class RestartCooldownBehavior {
@@ -6826,6 +6826,24 @@ namespace VDISPLAY_SUNSHINE {
       if (requested_refresh_millihz == 0) {
         return false;
       }
+      // Windows' refresh list for the target says nothing about resolution.
+      // The driver only exposes modes derived from the descriptor it was
+      // created with, so reusing it for a different client resolution makes
+      // the session APPLY fail with ERROR_GEN_FAILURE (black stream). Treat a
+      // descriptor with a different size as unsupported so it is recreated.
+      const auto state = client.query_display_state();
+      if (state.ok()) {
+        for (std::uint32_t index = 0;
+             index < state.value.entry_count && index < sunshine_driver::kMaxDisplayStateEntries;
+             ++index) {
+          const auto &entry = state.value.entries[index];
+          if (entry.kind == sunshine_driver::kDisplayStateKindTemporary &&
+              entry.display_id == display_id &&
+              (entry.width != width || entry.height != height)) {
+            return false;
+          }
+        }
+      }
       const auto devices = platf::display_helper::Coordinator::instance().enumerate_devices(
         display_device::DeviceEnumerationDetail::Full
       );
@@ -6863,7 +6881,6 @@ namespace VDISPLAY_SUNSHINE {
       // its rates. After secure reclaim, the driver's live descriptor is an
       // independent positive source for its exact preferred mode. Do not infer
       // multiplier modes or override a nonempty Windows list that rejected it.
-      const auto state = client.query_display_state();
       if (!state.ok()) {
         log_control_failure("Sunshine virtual display mode descriptor query", state.status, state.native_error);
         return false;
@@ -7173,10 +7190,12 @@ namespace VDISPLAY_SUNSHINE {
                 allow_driver_recovery = false;
                 return std::nullopt;
               }
-              if (requested_resolution_only) {
-                allow_driver_recovery = false;
-                retry_owned_replacement = true;
-              }
+              // The removal succeeded, so the next attempt must create the
+              // replacement. Without this a full-session recreate (e.g. a new
+              // client resolution) stopped here and streamed the physical
+              // display instead of the virtual one.
+              allow_driver_recovery = false;
+              retry_owned_replacement = true;
               // Removal may reopen the transport. Return to the outer bounded
               // retry so adapter selection is applied again immediately before
               // the replacement create on the final transport.
@@ -7860,12 +7879,14 @@ namespace VDISPLAY_SUNSHINE {
     constexpr int kMaxInitializationAttempts = 3;
     const auto requested_uuid = guid_to_uuid(guid);
 
+    bool retry_owned_replacement = false;
     for (int attempt = 1; attempt <= kMaxInitializationAttempts; ++attempt) {
       if (stop_token.stop_requested()) {
         return std::nullopt;
       }
+      const bool transport_only = requested_resolution_only || (preserve_peer_displays && retry_owned_replacement);
       if (!ensure_control_transport_responsive("Sunshine virtual display creation", stop_token,
-            requested_resolution_only ? OpenRecoveryBehavior::transport_only : OpenRecoveryBehavior::recover_driver)) {
+            transport_only ? OpenRecoveryBehavior::transport_only : OpenRecoveryBehavior::recover_driver)) {
         BOOST_LOG(warning) << "Unable to open Sunshine virtual display driver transport for virtual display creation.";
         return std::nullopt;
       }
@@ -7885,7 +7906,7 @@ namespace VDISPLAY_SUNSHINE {
       // displays and violate their independent ownership.
       bool allow_driver_recovery =
         VDISPLAY::policy::may_restart_adapter_after_create_failure(preserve_peer_displays);
-      bool retry_owned_replacement = false;
+      retry_owned_replacement = false;
       auto result = create_virtual_display_once(
         s_hdr_profile,
         s_client_uid,
@@ -7913,7 +7934,11 @@ namespace VDISPLAY_SUNSHINE {
         BOOST_LOG(warning) << "Virtual display creation attempt " << attempt << '/' << kMaxInitializationAttempts
                            << " failed.";
 
-        if (retry_owned_replacement && attempt < kMaxInitializationAttempts) continue;
+        if (retry_owned_replacement && attempt < kMaxInitializationAttempts) {
+          // The next create attempt honors the cooldown recorded at removal.
+          // Leave the remaining stream-start budget for the session APPLY.
+          continue;
+        }
         if (!allow_driver_recovery) {
           BOOST_LOG(warning) << "Virtual display creation failed closed without restarting the adapter.";
           return std::nullopt;
@@ -8937,13 +8962,14 @@ namespace {
 }  // namespace
 
 VDISPLAY_SUNSHINE::ensure_display_result VDISPLAY_SUNSHINE::ensure_display(
-  const std::optional<LUID> &required_adapter_luid
+  const std::optional<LUID> &required_adapter_luid,
+  const bool startup_probe
 ) {
   std::lock_guard<std::mutex> acquire_lock(g_ensure_display_acquire_mutex);
   ensure_display_result result;
 
   const auto physical = active_physical_displays();
-  if (!physical.enumeration_available || !physical.display_names.empty()) {
+  if (!physical.display_names.empty() || (!physical.enumeration_available && !startup_probe)) {
     if (!physical.enumeration_available || !required_adapter_luid ||
         platf::adapter_drives_any_output(*required_adapter_luid, physical.display_names) != platf::adapter_output_match_e::no_match) {
       result.readiness = ensure_display_readiness_e::existing_display;
@@ -8953,7 +8979,7 @@ VDISPLAY_SUNSHINE::ensure_display_result VDISPLAY_SUNSHINE::ensure_display(
     }
     return result;
   }
-  if (!VDISPLAY::policy::should_create_host_probe_display()) {
+  if (!VDISPLAY::policy::should_create_host_probe_display(startup_probe)) {
     BOOST_LOG(info) << "Encoder probe deferred until a requesting client owns a usable display.";
     return result;
   }
@@ -8973,7 +8999,7 @@ VDISPLAY_SUNSHINE::ensure_display_result VDISPLAY_SUNSHINE::ensure_display(
       BOOST_LOG(warning) << "Virtual display driver not available for owned encoder probing.";
       return result;
     }
-  } else if (!should_auto_enable_virtual_display()) {
+  } else if (physical.enumeration_available && !should_auto_enable_virtual_display()) {
     BOOST_LOG(debug) << "No active physical displays and virtual display auto-enable is disabled.";
     return result;
   }
