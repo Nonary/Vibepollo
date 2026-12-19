@@ -298,7 +298,8 @@ namespace display_helper::v2 {
       std::set<std::string> &observed_absent_devices,
       std::set<std::string> &observed_disabled_devices,
       std::set<std::string> *admitted_devices = nullptr,
-      bool *observation_available = nullptr);
+      bool *observation_available = nullptr,
+      bool remaining_only = false);
 
     /// Read-only presence of physical members in the first retained restore
     /// baseline. Connected inactive members count: restore owns their saved
@@ -394,6 +395,8 @@ namespace display_helper::v2 {
     struct VirtualDisplayRepairIntent {
       std::string resolved_device_id;
       std::uint64_t connection_epoch = 0;
+      std::uint64_t generation = 0;
+      std::function<bool()> retry_owner {};
     };
 
     using DeferredMutationCommand = std::variant<ApplyCommand, VirtualDisplayRepairIntent, RevertCommand, DisarmCommand, ResetCommand>;
@@ -412,7 +415,7 @@ namespace display_helper::v2 {
     bool retarget_virtual_display_device_id(const std::string &resolved_device_id);
     ApplyRequest verification_request() const;
     ApplyRequest physical_return_request() const;
-    std::function<bool()> physical_return_owner() const;
+    std::function<bool()> stream_owner_guard(std::uint64_t idle_generation) const;
     StreamOwnerState stream_owner_state() const;
     bool owns_physical_return() const;
     bool observe_physical_return();
@@ -430,6 +433,7 @@ namespace display_helper::v2 {
     void handle_recovery_status_command(const RecoveryStatusCommand &command);
     void handle_apply_completed(const ApplyCompleted &completed);
     void finish_apply_completed(const ApplyCompleted &completed);
+    void remember_return_peers(const std::set<std::string> &ids);
     void remember_return_topology(const ActiveTopology &live);
     void finish_physical_return();
     void handle_verification_completed(const VerificationCompleted &completed);
@@ -513,7 +517,7 @@ namespace display_helper::v2 {
     bool baseline_topology_repair_available_ = false;
     bool baseline_topology_repair_in_flight_ = false;
     bool physical_resample_available_ = false;
-    std::optional<std::uint64_t> uncommitted_replacement_generation_;
+    std::optional<VirtualDisplayRepairIntent> uncommitted_replacement_;
     // Same-id physical returns may be inactive after monitor power loss.
     // Evidence is scoped to the current explicit APPLY, never a later session.
     std::set<std::string> observed_absent_baseline_devices_;
@@ -558,6 +562,8 @@ namespace display_helper::v2 {
       std::uint64_t epoch;
       std::uint64_t idle_generation;
       std::chrono::steady_clock::time_point expires;
+      bool remaining_only = false;
+      bool needs_observation = true;
     };
     std::optional<PendingPhysicalReturn> pending_physical_return_;
     std::uint64_t physical_return_idle_generation_ = 0;

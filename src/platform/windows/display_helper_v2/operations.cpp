@@ -22,8 +22,9 @@ namespace display_helper::v2 {
              boost::iequals(topology.front().front(), device_id);
     }
 
-    bool physical_return_cancelled(const ApplyRequest &request) {
-      return request.physical_return_owner && !request.physical_return_owner();
+    bool owner_retired(const ApplyRequest &request) {
+      return (request.physical_return_owner && !request.physical_return_owner()) ||
+             (request.replacement_owner && !request.replacement_owner());
     }
 
     std::optional<bool> read_primary_with_retry(
@@ -497,6 +498,9 @@ namespace display_helper::v2 {
       return outcome;
     }
 
+    const std::function<bool()> cancelled = [&] {
+      return token.is_cancelled() || clock_.now() >= request.deadline || owner_retired(request);
+    };
     if (request.settings_only_repair) {
       // Match v1's best_effort_apply_last_cfg(): the full transaction already
       // established topology, recovery ownership, and target scope. A repair
@@ -510,6 +514,10 @@ namespace display_helper::v2 {
           .duplicate_device_ids = {request.configuration->m_device_id},
         };
       }
+      if (cancelled()) {
+        outcome.status = ApplyStatus::Fatal;
+        return outcome;
+      }
       outcome.display_may_have_changed = true;
       outcome.durable_recovery_attempted = true;
       outcome.staged_state_prepared = true;
@@ -518,7 +526,7 @@ namespace display_helper::v2 {
         return outcome;
       }
       outcome.status = display_.apply(*request.configuration);
-      if ((token.is_cancelled() || clock_.now() >= request.deadline)) {
+      if (cancelled()) {
         outcome.status = ApplyStatus::Fatal;
       }
       if (exclusive && outcome.status != ApplyStatus::Ok && !restore_exclusive_topology(display_, *request.exclusive_pre_apply_topology)) {
@@ -530,10 +538,6 @@ namespace display_helper::v2 {
 
     const bool physical_return = request.physical_return_owner || !request.physical_return_devices.empty();
     const bool replay_return = !exclusive && !physical_return && request.incidental_replay_peers.has_value();
-    const std::function<bool()> cancelled = [&] {
-      return token.is_cancelled() || clock_.now() >= request.deadline || physical_return_cancelled(request) ||
-             (request.replacement_retry_owner && !request.replacement_retry_owner());
-    };
     auto staged_topology = request.topology;
     auto remaining_returns = request.physical_return_devices;
     std::set<std::string> restored_returns;
@@ -1043,7 +1047,7 @@ namespace display_helper::v2 {
     std::set<std::string> *healthy_returns,
     bool *virtual_settings_mismatch) {
     const auto cancelled = [&] {
-      return token.is_cancelled() || clock_.now() >= request.deadline || physical_return_cancelled(request);
+      return token.is_cancelled() || clock_.now() >= request.deadline || owner_retired(request);
     };
     if (cancelled()) {
       return false;

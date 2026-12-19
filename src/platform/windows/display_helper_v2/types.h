@@ -171,7 +171,9 @@ namespace display_helper::v2 {
     std::function<bool()> physical_return_owner;
     // Replacement replays must reconcile these peers against the live topology.
     std::optional<std::set<std::string>> incidental_replay_peers;
-    std::function<bool()> replacement_retry_owner;
+    // Bound when accepting a replacement after a physical return. Its
+    // verification and settings fallback belong to that same owner.
+    std::function<bool()> replacement_owner;
   };
 
   struct SnapshotCommandPayload {
