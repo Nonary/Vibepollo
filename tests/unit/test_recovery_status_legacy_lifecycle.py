@@ -53,6 +53,14 @@ event_callback = "{ ++event_callback_count; " + event_callback[1:]
 notify = function(legacy, "void notify_recovery_status_locked()")
 monitor_guid = re.search(r"static const GUID kMonitorInterfaceGuid = .*?;", legacy).group()
 event_pump = block_after(legacy, "class DisplayEventPump") + ";"
+refresh = function(legacy, "inline void refresh_shell_after_display_change()")
+worker = block_after(legacy, "class ShellRefreshWorker") + ";"
+event_fields = legacy[legacy.index("    std::mutex restore_event_mutex;"):legacy.index("    std::atomic<bool> retry_apply_on_topology")]
+event_fields += legacy[legacy.index("    static constexpr auto kRestoreWindowPrimary"):legacy.index("    static constexpr auto kReconnectExitGrace")]
+event_fields += legacy[legacy.index("    std::atomic<size_t> restore_backoff_index"):legacy.index("    // IPC command queue")]
+event_methods = function(legacy, "void register_restore_failure()") + function(legacy, "void reset_restore_backoff()")
+event_methods += function(legacy, "void signal_restore_event(").replace(
+    "std::chrono::steady_clock::now()", "std::chrono::steady_clock::time_point(std::chrono::milliseconds(now_ms))")
 terminal_blocks = [block_after(legacy, "if (!restore_attempt_completed)", index) for index in range(legacy.count("if (!restore_attempt_completed)"))]
 assert len(terminal_blocks) == 2
 lifecycle_start = legacy.index("    // Ensure the worker thread is stopped and the server handle is")
@@ -60,14 +68,23 @@ lifecycle_end = legacy.index("    async_pipe.stop();", lifecycle_start) + len(" 
 lifecycle = legacy[lifecycle_start:lifecycle_end]
 
 success_sequences = []
-search_from = legacy.index("static void restore_poll_proc")
-for _ in range(2):
-    begin = legacy.index("const bool exit_helper = self->should_exit_after_restore();", search_from)
-    end = legacy.index("return;", begin) + len("return;")
-    success_sequences.append(legacy[begin:end])
-    search_from = end
+for attempt in ("initial attempt", "polling attempt"):
+    cleanup = legacy.index(f'run_restore_cleanup("{attempt}");')
+    begin = legacy.rindex("self->confirm_restore_attempt(", 0, cleanup)
+    publish = legacy.index("self->publish_restore_exit(", cleanup)
+    end = legacy.index("return;", publish) + len("return;")
+    after_confirmation = legacy.index("\n", begin)
+    success_sequences.append(legacy[after_confirmation:end])
+exit_fields = block_after(legacy, "struct RestoreExit") + ";"
+capture_attempt = legacy[legacy.index("    struct RestoreAttempt {"):legacy.index("    void clear_restore_origin(")]
+confirm_attempt = function(legacy, "bool confirm_restore_attempt(")
+cancel_restore = function(legacy, "void finish_cancelled_restore()")
+poll_exit = function(legacy, "void poll_restore_exit()")
+publish_restored = function(legacy, "void publish_restore_exit(")
+
 
 program = r'''
+#include <array>
 #include <atomic>
 #include <algorithm>
 #include <cassert>
@@ -78,11 +95,14 @@ program = r'''
 #include <deque>
 #include <functional>
 #include <iterator>
+#include <latch>
 #include <mutex>
+#include <optional>
 #include <stop_token>
 #include <string>
 #include <thread>
 #include <vector>
+#include "src/platform/windows/legacy_restore_event_policy.h"
 #include "src/platform/windows/recovery_status.h"
 
 using DWORD = std::uint32_t;
@@ -120,6 +140,10 @@ namespace win_stub {
   inline std::mutex mutex;
   inline std::deque<MSG> messages;
   inline WNDPROC wnd_proc = nullptr;
+  inline std::function<void()> on_message_wait;
+  inline std::latch settings_started {1}, window_ready {1};
+  inline int settings = 0, external_displays = 0;
+  inline HWND external = reinterpret_cast<HWND>(0x2);
   inline void *user_data = nullptr;
   inline HWND hwnd = reinterpret_cast<HWND>(0x1);
   inline HWND parent = reinterpret_cast<HWND>(0x1);
@@ -142,6 +166,7 @@ inline LONG_PTR SetWindowLongPtrW(HWND, int, LONG_PTR value) { win_stub::user_da
 inline LONG_PTR GetWindowLongPtrW(HWND, int) { return reinterpret_cast<LONG_PTR>(win_stub::user_data); }
 inline LRESULT DefWindowProcW(HWND, UINT, WPARAM, LPARAM) { return 0; }
 inline BOOL GetMessageW(MSG *message, HWND, UINT, UINT) {
+  if (win_stub::on_message_wait) win_stub::on_message_wait();
   std::lock_guard lock(win_stub::mutex);
   if (win_stub::messages.empty()) return 0;
   *message = win_stub::messages.front(); win_stub::messages.pop_front(); return 1;
@@ -160,8 +185,45 @@ inline BOOL DestroyWindow(HWND) { return 1; }
 inline BOOL UnregisterClassW(const wchar_t *, HINSTANCE) { return 1; }
 ''' + monitor_guid + r'''
 
+using DWORD_PTR = std::uintptr_t;
+using HDC = void *;
+const HWND HWND_BROADCAST = reinterpret_cast<HWND>(0xffff);
+constexpr UINT WM_SETTINGCHANGE = 26, SMTO_ABORTIFHUNG = 2, SMTO_NORMAL = 0;
+constexpr int SHCNE_ASSOCCHANGED = 1, SHCNF_IDLIST = 2, SHCNF_FLUSHNOWAIT = 4, SPI_SETICONS = 5,
+              SPIF_SENDCHANGE = 6, PLANES = 7, BITSPIXEL = 8, SM_CXSCREEN = 9, SM_CYSCREEN = 10;
+inline void SHChangeNotify(int, int, void *, void *) {}
+inline void SystemParametersInfoW(int, int, void *, int) {}
+inline HDC GetDC(HWND) { return nullptr; }
+inline int GetDeviceCaps(HDC, int) { return 0; }
+inline void ReleaseDC(HWND, HDC) {}
+inline int GetSystemMetrics(int metric) { return metric == SM_CXSCREEN ? 1920 : 1080; }
+inline LPARAM MAKELPARAM(int x, int y) { return x | (y << 16); }
+inline DWORD GetCurrentProcessId() { return 10; }
+inline DWORD GetWindowThreadProcessId(HWND window, DWORD *process) {
+  *process = window == win_stub::hwnd ? GetCurrentProcessId() : 20;
+  return 1;
+}
+inline BOOL EnumWindows(BOOL (CALLBACK *callback)(HWND, LPARAM), LPARAM data) {
+  return callback(win_stub::hwnd, data) && callback(win_stub::external, data);
+}
+inline void SendMessageTimeoutW(HWND window, UINT msg, WPARAM depth, LPARAM data, UINT, UINT, DWORD_PTR *) {
+  using namespace win_stub;
+  if (msg == WM_SETTINGCHANGE) {
+    assert(window == HWND_BROADCAST);
+    if (++settings == 1) {
+      settings_started.count_down();
+      window_ready.wait();
+    }
+  } else if (msg == WM_DISPLAYCHANGE) {
+    assert(depth == 32 && data == MAKELPARAM(1920, 1080));
+    if (window == HWND_BROADCAST || window == hwnd) wnd_proc(hwnd, msg, depth, data);
+    if (window == HWND_BROADCAST || window == external) ++external_displays;
+  }
+}
+struct SuccessLog { template<class T> SuccessLog &operator<<(const T &) { return *this; } };
+#define BOOST_LOG(level) SuccessLog {}
 namespace legacy {
-''' + event_pump + r'''
+''' + "\n".join((refresh, worker, event_pump)) + r'''
   enum class RestoreWindow { Event, Primary };
   class ObserverState {
   public:
@@ -172,13 +234,13 @@ namespace legacy {
     std::mutex recovery_status_mutex;
     display_helper::recovery_status::policy recovery_status;
     std::function<void(std::uint64_t, display_helper::recovery_status::status, std::uint64_t)> recovery_notification;
-    unsigned polling_starts = 0, signaled_events = 0;
+    unsigned polling_starts = 0;
     std::atomic<unsigned> event_callback_count {0};
     std::int64_t steady_now_ms() const { return now_ms; }
     std::uint64_t current_connection_epoch() const { return 3; }
     void ensure_restore_polling(RestoreWindow, const char *, bool) { ++polling_starts; }
-    void signal_restore_event(const char *, RestoreWindow) { ++signaled_events; }
-''' + notify + r'''
+    std::atomic<std::uint64_t> restore_cancel_generation {9};
+''' + event_fields + event_methods + notify + r'''
     void start_observer() {
       event_pump.start([this](const char *event_reason) ''' + event_callback + r''');
     }
@@ -245,27 +307,59 @@ struct SuccessfulRestoreState {
   enum class RestoreWindow { Event };
   std::atomic<RestoreWindow> restore_active_window {RestoreWindow::Event};
   struct Pump { void stop() {} } event_pump;
-  bool should_exit = true;
+  struct ShellRefresh { bool drained = false; bool idle() const { return drained; } } shell_refresh;
+  std::mutex restore_event_mutex;
+  std::condition_variable restore_event_cv;
+  std::atomic<std::uint64_t> restore_cancel_generation {9}, restore_origin_epoch {3};
+  std::atomic<bool> exit_after_revert {true}, always_restore_from_golden {false},
+                    prefer_golden_if_current_missing {true}, retry_revert_on_topology {true};
+  std::mutex recovery_status_mutex;
+  display_helper::recovery_status::policy recovery_status;
+  void reset_restore_backoff() {}
+  enum class RestoredSnapshot { Golden, Session, CurrentSession };
+  struct GoldenRetry { std::optional<int> verified; };
+  std::mutex golden_snapshot_mutex;
+  bool golden_ready_to_commit(int) { return true; }
+  void commit_restored_snapshot(RestoredSnapshot) {}
+  std::uint64_t epoch = 3;
   unsigned notices = 0;
-  bool should_exit_after_restore() const { return should_exit; }
+  std::uint64_t current_connection_epoch() const { return epoch; }
+''' + exit_fields + r'''
+  std::optional<RestoreExit> pending_restore_exit;
+  std::optional<uint64_t> restore_exit_origin_epoch;
+  unsigned restore_publications_pending = 0;
+''' + capture_attempt + confirm_attempt + poll_exit + cancel_restore + publish_restored + r'''
   void clear_restore_origin() {}
   void publish_recovery_status(display_helper::recovery_status::status value,
                                std::uint64_t ticket, std::uint64_t generation, std::uint64_t epoch) {
-    assert(running.load() && !restore_poll_active.load() && !event_pump_running.load());
+    assert(running.load() && !restore_requested.load() && !event_pump_running.load() && !restore_poll_active.load());
     assert(value == display_helper::recovery_status::status::restored && ticket == 7 && generation == 9 && epoch == 3);
+    assert(pending_restore_exit && pending_restore_exit->generation == generation && pending_restore_exit->epoch == epoch);
+    shell_refresh.drained = true;
+    poll_restore_exit();
+    assert(running.load());  // A drained shell worker cannot retire the pipe mid-publication.
+    shell_refresh.drained = false;
     ++notices;
   }
 };
-struct SuccessLog { template<class T> SuccessLog &operator<<(const T &) { return *this; } };
-#define BOOST_LOG(level) SuccessLog {}
 void initial_restore_success(SuccessfulRestoreState *self) {
   using RestoreWindow = SuccessfulRestoreState::RestoreWindow;
-  const std::uint64_t last_attempt_ticket = 7, guard_generation = 9, status_epoch = 3;
+  SuccessfulRestoreState::RestoreAttempt attempt {7, 3, false, true};
+  const std::uint64_t guard_generation = 9;
+  auto run_restore_cleanup = [](const char *) {};
+  auto cancelled = [] { return false; };
+  self->recovery_status.begin(attempt.ticket, guard_generation, attempt.epoch);
+  assert(self->confirm_restore_attempt(guard_generation, attempt, {}, SuccessfulRestoreState::RestoredSnapshot::Session));
 ''' + success_sequences[0] + r'''
 }
 void retry_restore_success(SuccessfulRestoreState *self) {
   using RestoreWindow = SuccessfulRestoreState::RestoreWindow;
-  const std::uint64_t last_attempt_ticket = 7, guard_generation = 9, status_epoch = 3;
+  SuccessfulRestoreState::RestoreAttempt attempt {7, 3, false, true};
+  const std::uint64_t guard_generation = 9;
+  auto run_restore_cleanup = [](const char *) {};
+  auto cancelled = [] { return false; };
+  self->recovery_status.begin(attempt.ticket, guard_generation, attempt.epoch);
+  assert(self->confirm_restore_attempt(guard_generation, attempt, {}, SuccessfulRestoreState::RestoredSnapshot::Session));
 ''' + success_sequences[1] + r'''
 }
 
@@ -273,10 +367,27 @@ int main() {
   using namespace std::chrono_literals;
   for (const auto success : {initial_restore_success, retry_restore_success}) {
     SuccessfulRestoreState state;
-    success(&state); assert(state.notices == 1 && !state.running.load());
+    success(&state);
+    assert(state.notices == 1 && !state.restore_poll_active.load());
+    state.poll_restore_exit();
+    assert(state.running.load());
+    state.shell_refresh.drained = true;
+    state.poll_restore_exit();
+    assert(!state.running.load());
+
     SuccessfulRestoreState newer_connection;
-    newer_connection.should_exit = false;
-    success(&newer_connection); assert(newer_connection.notices == 1 && newer_connection.running.load());
+    success(&newer_connection);
+    newer_connection.epoch = 4;
+    newer_connection.shell_refresh.drained = true;
+    newer_connection.poll_restore_exit();
+    assert(newer_connection.notices == 1 && newer_connection.running.load());
+
+    SuccessfulRestoreState newer_generation;
+    success(&newer_generation);
+    newer_generation.restore_cancel_generation = 10;
+    newer_generation.shell_refresh.drained = true;
+    newer_generation.poll_restore_exit();
+    assert(newer_generation.notices == 1 && newer_generation.running.load());
   }
   {
     TerminalState state;
@@ -297,6 +408,38 @@ int main() {
     TeardownPipe pipe {&state};
     teardown(state, pipe);
     assert(pipe.stopped);
+  }
+  {
+    win_stub::reset();
+    legacy::ObserverState observer;
+    std::latch drained {1};
+    win_stub::on_message_wait = [&] {
+      // A physical change during APPLY's blocked refresh still wakes REVERT.
+      win_stub::wnd_proc(win_stub::hwnd, WM_DISPLAYCHANGE, 32, MAKELPARAM(1920, 1080));
+      assert(observer.restore_backoff_index == 0 && observer.restore_event_flag);
+      observer.restore_event_flag = false;
+      observer.now_ms += 1000;
+      observer.register_restore_failure();
+      win_stub::window_ready.count_down();
+      drained.wait();
+    };
+    {
+      legacy::ShellRefreshWorker worker;
+      worker.request();
+      win_stub::settings_started.wait();
+      observer.restore_requested = true;
+      observer.restore_poll_active = true;
+      observer.register_restore_failure();
+      observer.start_observer();
+    }
+    // The older cosmetic message reaches the other window, leaving the new
+    // failure's backoff and event queue alone.
+    assert(win_stub::settings == 2 && win_stub::external_displays == 1);
+    assert(observer.restore_backoff_index == 1 && !observer.restore_event_flag);
+    assert(observer.restore_next_allowed_ms == observer.now_ms + 1000);
+    drained.count_down();
+    observer.event_pump.stop();
+    win_stub::on_message_wait = {};
   }
   {
     legacy::ObserverState observer;
@@ -353,4 +496,5 @@ with tempfile.TemporaryDirectory(prefix="recovery-status-legacy-lifecycle-") as 
     source.write_text(program)
     subprocess.run([compiler, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-pthread",
                     "-I", str(root), str(source), "-o", str(binary)], check=True)
-    subprocess.run([str(binary)], check=True)
+    subprocess.run([str(binary)], check=True, timeout=10)
+    print("Legacy restore publication, deferred exit, observer and pipe teardown checks passed")
