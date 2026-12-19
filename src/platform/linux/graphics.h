@@ -276,21 +276,20 @@ namespace egl {
   };
 #endif
 
-  inline std::uint64_t next_wayland_layout_consumer_id() {
-    static std::atomic_uint64_t next_id {1};
-    return next_id.fetch_add(1, std::memory_order_relaxed);
-  }
+  // Each encoder owns its identity. Queued images and the capture producer
+  // can observe its retirement without extending the encoder's lifetime.
+  struct wayland_layout_consumer_t {};
 
   // Keep the fallback state on the encoder/capture GL owner thread.
   class rgb_import_t {
   public:
     std::optional<rgb_t> prepare(display_t::pointer display, gbm::device *device, const surface_descriptor_t &surface);
     bool can_retry_layout() const { return context_restored; }
-    std::uint64_t layout_consumer_id() const { return consumer_id; }
+    const auto &layout_consumer_id() const { return consumer_id; }
 
   private:
     bool context_restored = true;
-    std::uint64_t consumer_id = next_wayland_layout_consumer_id();
+    std::shared_ptr<wayland_layout_consumer_t> consumer_id = std::make_shared<wayland_layout_consumer_t>();
 #if defined(__linux__)
     gpu_snapshot_t snapshot;
     bool snapshot_logged = false;
@@ -329,23 +328,37 @@ namespace egl {
   };
 
   struct wayland_layout_retry_t {
-    std::atomic_uint64_t failed_consumer {0};
+    struct failure_t {
+      std::weak_ptr<wayland_layout_consumer_t> consumer;
+      bool worked_for_consumer;
+      bool worked_for_any;
+    };
+    std::atomic<std::shared_ptr<const failure_t>> failed_consumer;
 
-    bool worked_for(std::uint64_t consumer) {
+    bool request(const std::shared_ptr<wayland_layout_consumer_t> &consumer, bool allowed) {
       std::lock_guard lock(mutex);
-      return successful_consumers.contains(consumer);
+      if (failed_consumer.load()) {
+        return true;
+      }
+      const bool proven = successful_consumers.contains(consumer);
+      if (!allowed && !proven) {
+        return false;
+      }
+      // Keep the failure visible to all queued frames even after retirement.
+      failed_consumer.store(std::make_shared<failure_t>(consumer, proven, !successful_consumers.empty()));
+      return true;
     }
 
-    void mark_working(std::uint64_t consumer) {
+    void mark_working(const std::shared_ptr<wayland_layout_consumer_t> &consumer) {
       std::lock_guard lock(mutex);
-      if (!failed_consumer.load()) {
-        successful_consumers.insert(consumer);
+      if (!failed_consumer.load() && successful_consumers.insert(consumer).second) {
+        std::erase_if(successful_consumers, [](const auto &id) { return id.expired(); });
       }
     }
 
   private:
     std::mutex mutex;
-    std::set<std::uint64_t> successful_consumers;
+    std::set<std::weak_ptr<wayland_layout_consumer_t>, std::owner_less<>> successful_consumers;
   };
 
   // Allow cursor and the underlying image to be kept together
@@ -371,24 +384,14 @@ namespace egl {
     std::shared_ptr<std::atomic_bool> wayland_recovery;
 
     bool wayland_layout_retry_pending() const {
-      return wayland_layout_retry && wayland_layout_retry->failed_consumer.load() != 0;
+      return wayland_layout_retry && wayland_layout_retry->failed_consumer.load();
     }
 
-    bool request_wayland_layout_retry(std::uint64_t consumer) const {
-      if (!wayland_layout_retry) {
-        return false;
-      }
-      // With no alternative, only a layout proven by this encoder can retry.
-      if (!wayland_layout_retry_allowed && !wayland_layout_retry->worked_for(consumer)) {
-        // Another frame may have requested recovery while this one was importing.
-        return wayland_layout_retry_pending();
-      }
-      std::uint64_t no_failure = 0;
-      wayland_layout_retry->failed_consumer.compare_exchange_strong(no_failure, consumer);
-      return true;
+    bool request_wayland_layout_retry(const std::shared_ptr<wayland_layout_consumer_t> &consumer) const {
+      return wayland_layout_retry && wayland_layout_retry->request(consumer, wayland_layout_retry_allowed);
     }
 
-    void mark_wayland_layout_working(std::uint64_t consumer) const {
+    void mark_wayland_layout_working(const std::shared_ptr<wayland_layout_consumer_t> &consumer) const {
       if (wayland_layout_retry) {
         wayland_layout_retry->mark_working(consumer);
       }

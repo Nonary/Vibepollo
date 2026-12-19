@@ -52,6 +52,7 @@ namespace wl {
       WAITING,  ///< Waiting for a frame
       READY,  ///< Frame is ready
       RETRY,  ///< Start another frame with a different GBM layout
+      DRAIN,  ///< Release encoder and image references, keeping the negotiated layouts
       REINIT,  ///< Reinitialize the frame
       ERROR,  ///< Capture recovery is exhausted
     };
@@ -112,11 +113,15 @@ namespace wl {
       std::shared_ptr<egl::wayland_layout_retry_t> signal = std::make_shared<egl::wayland_layout_retry_t>();
       bool rejected = false;
       bool had_fallback = false;
+      bool retained_default = false;
+      bool capacity_fallback = false;
     };
     struct consumer_format_t {
       std::map<std::uint64_t, consumer_layout_t> layouts;
       std::shared_ptr<std::atomic_bool> recovery;
       bool retry_allocation = false;
+      enum class capacity_e { normal, draining, prefer_explicit };
+      capacity_e capacity = capacity_e::normal;
       void update_recovery();
     };
     std::map<std::uint32_t, consumer_format_t> consumer_formats;

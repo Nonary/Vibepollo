@@ -131,6 +131,12 @@ namespace wl {
       return 0;
     }
 
+    bool commit_pending_capture_metadata() override {
+      // The capture worker has released its pool and waited for the encoders.
+      // Retain this display only for the pending DMA-BUF layout switch.
+      return dmabuf.status == dmabuf_t::DRAIN;
+    }
+
     bool tracks_capture_codec_mix() const override {
       return mem_type != platf::mem_type_e::system;
     }
@@ -163,7 +169,7 @@ namespace wl {
       auto current_frame = dmabuf.current_frame;
 
       if (
-        dmabuf.status == dmabuf_t::REINIT ||
+        dmabuf.status == dmabuf_t::REINIT || dmabuf.status == dmabuf_t::DRAIN ||
         current_frame->sd.width != width ||
         current_frame->sd.height != height
       ) {

@@ -177,7 +177,7 @@ namespace pyrowave::host {
       std::string snapshot_render_device;
       egl::snapshot_device_t snapshot_device;
       egl::gpu_snapshot_t snapshot;
-      const std::uint64_t layout_consumer_id = egl::next_wayland_layout_consumer_id();
+      const std::shared_ptr<egl::wayland_layout_consumer_t> layout_consumer_id = std::make_shared<egl::wayland_layout_consumer_t>();
       std::unique_ptr<linux_gpu::core_t> core;
 #ifdef SUNSHINE_ENABLE_NV_TRUEHDR
       std::unique_ptr<platf::rtx_hdr::foreground_t> foreground;

@@ -85,6 +85,7 @@ namespace safe {
     bool active = true; std::deque<T> items;
     bool running() const { return active; }
     void stop() { active = false; }
+    void reset() { items.clear(); }
     auto &unsafe() { return items; }
     std::optional<T> pop() { if (probe::on_pop) probe::on_pop(); if (items.empty()) return {}; auto t=std::move(items.front()); items.pop_front(); return t; }
     template<class D> std::optional<T> pop(D) { return pop(); }

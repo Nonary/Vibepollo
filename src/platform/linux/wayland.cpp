@@ -528,21 +528,39 @@ namespace wl {
       // with the next allocation while the replacement is still queued.
       recovery.reset();
       retry_allocation = false;
+      if (capacity == capacity_e::draining) {
+        capacity = capacity_e::prefer_explicit;
+      }
     }
 
+    bool has_rejection = false;
     for (auto &[modifier, layout] : layouts) {
-      const auto consumer = layout.signal->failed_consumer.load();
-      if (!consumer || layout.rejected) {
+      const auto failure = layout.signal->failed_consumer.load();
+      if (!failure) {
         continue;
       }
 
-      if (modifier != DRM_FORMAT_MOD_INVALID && layout.signal->worked_for(consumer)) {
+      // A deliberate drain retires every encoder. Keep exclusions through
+      // that switch, otherwise reconsider a departed encoder's layout now.
+      if (failure->consumer.expired() && capacity != capacity_e::draining) {
+        layout = {};
+        continue;
+      }
+      if (layout.rejected) {
+        has_rejection = true;
+        continue;
+      }
+
+      if (modifier != DRM_FORMAT_MOD_INVALID && failure->worked_for_consumer) {
         // Only the failing encoder's own success earns a fresh attempt. Queued
         // frames retain the failed signal even if we select this modifier again.
         layout = {};
       } else {
         layout.rejected = true;
-        retry_allocation = layout.had_fallback;
+        has_rejection = true;
+        // A peer's successful use of the default justifies one allocation
+        // retry, but cannot rearm the failing encoder's import retry.
+        retry_allocation = layout.had_fallback || (layout.retained_default && failure->worked_for_any);
       }
 
       // Only a rejection starts recovery. A new failure during recovery still
@@ -550,6 +568,10 @@ namespace wl {
       if (layout.rejected || recovery) {
         recovery = std::make_shared<std::atomic_bool>(false);
       }
+    }
+    if (!has_rejection) {
+      recovery.reset();
+      retry_allocation = false;
     }
   }
 
@@ -604,6 +626,7 @@ namespace wl {
         // During recovery give the remaining layouts the slot before falling
         // back to an implicit buffer for a final GPU snapshot.
         if (current_bo && (fd < 0 || modifier_rejected(default_modifier) ||
+                           format.capacity == consumer_format_t::capacity_e::prefer_explicit ||
                            (format.recovery && default_modifier == DRM_FORMAT_MOD_INVALID))) {
           release_default();
         }
@@ -618,7 +641,7 @@ namespace wl {
             candidate.reset(allocate());
           } else if (errno == ENOMEM || errno == 0) {
             // Preserve the default's snapshot route. If capture or import
-            // fails, its rejection frees the slot on the next attempt.
+            // fails, retry without holding another plain allocation.
             retry_without_default = true;
           }
         }
@@ -670,6 +693,16 @@ namespace wl {
         status = RETRY;
         return;
       }
+      // A failed snapshot can leave the old export pinned in both the
+      // image pool and the encoder. Drain those owners once per FourCC.
+      if (format.recovery && format.capacity == consumer_format_t::capacity_e::normal &&
+          std::ranges::any_of(format.layouts, [](const auto &entry) {
+            return entry.second.rejected && entry.second.capacity_fallback;
+          })) {
+        format.capacity = consumer_format_t::capacity_e::draining;
+        status = DRAIN;
+        return;
+      }
       BOOST_LOG(error) << "Failed to allocate or export GBM buffer"sv;
       status = format.recovery ? ERROR : REINIT;
       return;
@@ -677,7 +710,7 @@ namespace wl {
 
     const auto stride = gbm_bo_get_stride(current_bo);
     const auto modifier = gbm_bo_get_modifier(current_bo);
-    const auto offset = modifier != DRM_FORMAT_MOD_INVALID && gbm_bo_get_plane_count(current_bo) == 1 ? gbm_bo_get_offset(current_bo, 0) : 0;
+    const auto offset = gbm_bo_get_plane_count(current_bo) == 1 ? gbm_bo_get_offset(current_bo, 0) : 0;
 
     // Store in surface descriptor for later use
     auto next_frame = get_next_frame();
@@ -689,7 +722,9 @@ namespace wl {
     next_frame->layout_retry_allowed = false;
     if (using_explicit_bo) {
       auto &layout = format.layouts[modifier];
-      if (has_default && default_modifier != modifier && !modifier_rejected(default_modifier)) {
+      if (has_default && default_modifier == modifier) {
+        layout.retained_default = true;
+      } else if (has_default && !modifier_rejected(default_modifier)) {
         layout.had_fallback = true;
       }
       next_frame->layout_retry = layout.signal;
@@ -701,7 +736,9 @@ namespace wl {
     } else if ((retry_without_default || format.layouts.contains(modifier)) && !modifier_rejected(modifier)) {
       // Queued plain buffers must see an earlier failed snapshot even if
       // only the first frame was eligible to retry without the default.
-      next_frame->layout_retry = format.layouts[modifier].signal;
+      auto &layout = format.layouts[modifier];
+      layout.capacity_fallback |= retry_without_default;
+      next_frame->layout_retry = layout.signal;
       next_frame->layout_retry_allowed = retry_without_default;
     }
 

@@ -83,6 +83,7 @@ bool lose_context = false, lose_api = false;
 int eglGetCurrentContext() { return current_context; }
 int eglQueryAPI() { return current_api; }
 #define BOOST_LOG(level) std::clog
+struct wayland_layout_consumer_t {};
 namespace egl {
   struct display_t { using pointer = int*; };
   using rgb_t = int;
@@ -99,7 +100,8 @@ namespace egl {
     bool direct_logged = false;
     bool context_restored = true;
     bool can_retry_layout() const { return context_restored; }
-    std::uint64_t layout_consumer_id() const { return 1; }
+    std::shared_ptr<wayland_layout_consumer_t> id = std::make_shared<wayland_layout_consumer_t>();
+    const auto &layout_consumer_id() const { return id; }
     std::optional<int> prepare(int*, int*, const Surface&);
   };
   std::optional<int> import_source(int*, const Surface &s) {

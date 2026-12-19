@@ -46,7 +46,8 @@ constexpr std::uint64_t tiled = 0x120000000000002a;
 constexpr std::uint64_t tiled_alt = tiled + 1;
 bool alt_advertised = false, alt_import_fails = false, alt_allocation_fails = false;
 int alt_attempts = 0;
-namespace egl { @RETRY_STATE@; }
+namespace egl { struct wayland_layout_consumer_t {}; @RETRY_STATE@; }
+using egl::wayland_layout_consumer_t;
 using retry_state_t = egl::wayland_layout_retry_t;
 constexpr dev_t capture_node = 128;
 std::optional<std::uint64_t> importable_modifier = DRM_FORMAT_MOD_LINEAR;
@@ -146,7 +147,7 @@ bool eglQueryDmaBufModifiersEXT(void *, EGLint format, EGLint max, EGLuint64KHR 
   }
   return true;
 }
-namespace platf { enum class mem_type_e { vaapi }; }
+namespace platf { enum class mem_type_e { vaapi, system }; }
 struct gbm_bo { std::uint64_t modifier; int planes, fd; };
 gbm_bo legacy {implicit, 1, 11};
 gbm_bo linear {DRM_FORMAT_MOD_LINEAR, 1, 12};
@@ -156,13 +157,14 @@ uint32_t legacy_offset = 64;
 int tiled_attempts = 0, tiled_destroys = 0;
 bool fail_allocation = false, fail_default = false, one_buffer = false;
 int capacity_errno = ENOMEM;
+std::weak_ptr<void> pooled_export, snapshot_export;
 bool default_exported = false, aux_on_reacquire = false;
 int legacy_destroys = 0;
 int linear_attempts = 0, legacy_attempts = 0, linear_destroys = 0, legacy_closes = 0;
 
 gbm_bo *gbm_bo_create(gbm_device *, uint32_t w, uint32_t h, uint32_t format, uint32_t use) {
   assert(w == 64 && h == 32 && format == ab24 && use == GBM_BO_USE_RENDERING);
-  // Only the new default and its export compete for this capture slot.
+  if (!pooled_export.expired() || !snapshot_export.expired()) return nullptr;
   default_exported = false;
   ++legacy_attempts;
   if (aux_on_reacquire && legacy_attempts == 2) legacy = {tiled, 2, 11};
@@ -173,7 +175,8 @@ gbm_bo *gbm_bo_create_with_modifiers2(gbm_device *, uint32_t w, uint32_t h, uint
   assert(w == 64 && h == 32 && format == ab24 && use == GBM_BO_USE_RENDERING);
   assert(count == 1);
   auto allocate = [](gbm_bo *bo) -> gbm_bo * {
-    if (one_buffer && (legacy_destroys < legacy_attempts || default_exported)) {
+    if (one_buffer && (legacy_destroys < legacy_attempts || default_exported ||
+                       !pooled_export.expired() || !snapshot_export.expired())) {
       if (capacity_errno) errno = capacity_errno;
       return nullptr;
     }
@@ -295,7 +298,7 @@ void wl_buffer_destroy(wl_buffer *buffer) { ++buffer->destroys; }
 struct wl_output { zwlr_screencopy_frame_v1 *frame; };
 
 struct dmabuf_t {
-  enum { WAITING, READY, REINIT, RETRY, ERROR } status = WAITING;
+  enum { WAITING, READY, REINIT, RETRY, DRAIN, ERROR } status = WAITING;
   struct gbm_device device;
   struct gbm_device *gbm_device = &device;
   gbm_bo *current_bo {};
@@ -375,6 +378,9 @@ struct wlr_t {
     std::function<bool()> next_event;
     bool dispatch(std::chrono::milliseconds) { return next_event(); }
   } display;
+  platf::mem_type_e mem_type = platf::mem_type_e::vaapi;
+  @TRACK_MIX@
+  @COMMIT_LAYOUT@
   platf::capture_e snapshot(const pull_free_image_cb_t &, std::shared_ptr<platf::img_t> &, std::chrono::milliseconds, bool);
 };
 
@@ -466,7 +472,7 @@ struct retry_signal_t {
 };
 
 struct encode_fixture_t {
-  const std::uint64_t layout_consumer_id = 1;
+  const std::shared_ptr<wayland_layout_consumer_t> layout_consumer_id = std::make_shared<wayland_layout_consumer_t>();
   retry_signal_t image;
   struct {
     int bytes_per_frame() const { return 100; }
@@ -745,8 +751,8 @@ struct egl_converter_t {
     int attempts = 0, external_copies = 0;
     bool fail_tiled = false;
     bool can_retry_layout() const { return true; }
-    std::uint64_t id = 2;
-    std::uint64_t layout_consumer_id() const { return id; }
+    std::shared_ptr<wayland_layout_consumer_t> id = std::make_shared<wayland_layout_consumer_t>();
+    const auto &layout_consumer_id() const { return id; }
     std::optional<int> prepare(int *, int *, const egl::surface_descriptor_t &sd) {
       ++attempts;
       if (sd.modifier == tiled && egl_tiled_external) {
@@ -941,6 +947,127 @@ platf::capture_e allocation_failure(dmabuf_t &capture, bool export_failure = fal
   };
   std::shared_ptr<platf::img_t> image;
   return grab.snapshot(0, image, 1s, false);
+}
+
+void test_peer_lifetime(dmabuf_t &capture, std::string_view scenario) {
+  capture.egl_consumer = platf::mem_type_e::vaapi;
+  legacy.modifier = tiled;
+  importable_modifier = tiled;
+  encode_fixture_t pyro;
+  egl_converter_t survivor;
+  std::optional<egl_converter_t> peer {std::in_place};
+  const auto first = capture_one(capture);
+  assert(first.sd.fds[0] == legacy.fd && pyro.encode(first) == 0 && survivor.convert(first) == 0);
+  const bool proven = scenario.starts_with("peer-proven");
+  if (proven) assert(peer->convert(first) == 0);
+  peer->rgb_import.fail_tiled = true;
+  auto failed = capture_one(capture);
+  const bool compositor = scenario == "peer-compositor";
+  if (compositor) {
+    // Both compositor attempts fail before the queued consumer reports back.
+    zwlr_screencopy_frame_v1 frame {&capture};
+    start(capture, frame);
+    deliver_failed(params[2]);
+    deliver_failed(params[3]);
+    assert(submitted.modifier == DRM_FORMAT_MOD_LINEAR);
+    deliver_created(params[4]);
+    capture.ready(&frame, 0, 0, 0);
+  }
+  assert(peer->convert(failed) == 0 && peer->converted_frame.repeats_previous);
+  if (proven) {
+    failed = capture_one(capture);
+    assert(failed.sd.modifier == tiled && pyro.encode(failed) == 0);
+    assert(peer->convert(failed) == 0 && peer->converted_frame.repeats_previous);
+  }
+  if (scenario.starts_with("peer-miss")) {
+    assert(allocation_failure(capture, scenario.ends_with("export")) == platf::capture_e::timeout);
+    if (scenario.ends_with("twice")) {
+      assert(allocation_failure(capture) == platf::capture_e::error);
+      return;
+    }
+    legacy.fd = 11;
+    fail_default = fail_allocation = false;
+  }
+  const bool stays = scenario.ends_with("stays") || scenario.starts_with("peer-miss");
+  if (scenario == "peer-retired") peer.reset();
+  if (peer) {
+    const auto replacement = capture_one(capture);
+    assert(replacement.sd.modifier == DRM_FORMAT_MOD_LINEAR);
+    if (scenario == "peer-after-switch") {
+      assert(peer->convert(replacement) == 0 && !peer->converted_frame.repeats_previous);
+      assert(pyro.encode(replacement) == 0);
+    }
+    if (!stays) peer.reset();
+  }
+  const int before = cpu_uploads;
+  for (int i = 0; i < 16; ++i) {
+    const auto frame = capture_one(capture);
+    assert(pyro.encode(failed) == 1 && pyro.encode(frame) == 0);
+    assert(survivor.convert(frame) == 0 && !survivor.converted_frame.repeats_previous);
+    if (peer) assert(peer->convert(frame) == 0 && !peer->converted_frame.repeats_previous);
+    assert(frame.sd.modifier == ((stays || compositor) ? DRM_FORMAT_MOD_LINEAR : tiled));
+  }
+  assert(cpu_uploads - before == ((stays || compositor) ? 16 : 0));
+  assert(allocation_failure(capture) == platf::capture_e::reinit);
+}
+
+void test_pinned_export(dmabuf_t &capture, std::string_view scenario) {
+  one_buffer = true;
+  if (scenario.starts_with("pinned-tile")) legacy.modifier = tiled;
+  if (scenario != "pinned-tile") capacity_errno = 0;
+  std::optional<encode_fixture_t> pyro {std::in_place};
+  auto image = std::make_shared<dmabuf_t::frame_data_t>(capture_one(capture));
+  assert(image->sd.fds[0] == legacy.fd && pyro->encode(*image) == 1 && pyro->encoder.snapshots == 1);
+  // The pool and last_img share one export. The snapshot cache can pin a
+  // separate duplicate. Neither is owned by the capture allocation anymore.
+  capture.current_frame->sd.fds[0] = -1;
+  auto last_img = image;
+  auto queued = image;
+  struct { decltype(queued) *images; } capture_ctxs[] {{&queued}};
+  auto snapshot = std::make_shared<int>(legacy.fd);
+  pooled_export = image;
+  snapshot_export = snapshot;
+  zwlr_screencopy_frame_v1 missed {&capture};
+  wl_output output {&missed};
+  wlr_t grab {capture, capture.capture, &output};
+  grab.display.next_event = [&] { start(capture, missed); return true; };
+  std::shared_ptr<platf::img_t> out;
+  assert(grab.snapshot(0, out, 1s, false) == platf::capture_e::reinit);
+  assert(missed.destroyed && submissions == 1 && legacy_closes == 0);
+  image.reset();
+  assert(!pooled_export.expired());
+  last_img.reset();
+  snapshot.reset();
+  pyro.reset();
+  assert(!pooled_export.expired() && snapshot_export.expired());
+  auto *disp = &grab;
+  wlr_t *display_wp = nullptr;
+  struct { bool pending = true; void reset() { pending = false; } } reinit_event;
+  do {
+    @RESUME@
+  } while (false);
+  assert(display_wp == disp && !reinit_event.pending && pooled_export.expired());
+  if (scenario == "pinned-persistent") {
+    assert(allocation_failure(capture) == platf::capture_e::error && submissions == 1);
+    assert(!grab.commit_pending_capture_metadata());
+    return;
+  }
+  pyro.emplace();
+  for (int i = 0; i < 3; ++i) {
+    const auto frame = capture_one(capture);
+    assert(frame.sd.modifier == DRM_FORMAT_MOD_LINEAR && pyro->encode(frame) == 0);
+    assert(!grab.commit_pending_capture_metadata());
+  }
+  assert(pyro->encoder.snapshots == 0 && cpu_uploads == 0 && submissions == 4);
+}
+
+void test_implicit_offset(dmabuf_t &capture, std::string_view scenario) {
+  legacy_offset = scenario == "offset-zero" ? 0 : 4096;
+  one_buffer = scenario == "offset-reacquired";
+  fail_allocation = true;
+  const auto frame = capture_one(capture);
+  assert(legacy_attempts == 1 + one_buffer && frame.sd.modifier == implicit && submitted.modifier == implicit);
+  assert(frame.sd.offsets[0] == legacy_offset && submitted.offset == legacy_offset);
 }
 
 void test_switch_miss(dmabuf_t &capture, std::string_view scenario) {
@@ -1219,7 +1346,6 @@ void test_subscriber_departure(dmabuf_t &capture, bool retire) {
   importable_modifier = tiled;
   encode_fixture_t pyro;
   egl_converter_t peer;
-  peer.rgb_import.id = 3;
   std::optional<egl_converter_t> original {std::in_place};
   const auto first = capture_one(capture);
   assert(original->convert(first) == 0 && peer.convert(first) == 0 && pyro.encode(first) == 0);
@@ -1528,7 +1654,7 @@ void test_shared_modifier(dmabuf_t &capture, zwlr_screencopy_frame_v1 &frame, st
   } else {
     assert(linear_attempts == 0 && tiled_destroys == 1 && legacy_closes == 0);
     assert(sd.modifier == implicit && submitted.modifier == implicit);
-    assert(sd.fds[0] == 11 && sd.offsets[0] == 0 && submitted.offset == 0);
+    assert(sd.fds[0] == 11 && sd.offsets[0] == legacy_offset && submitted.offset == legacy_offset);
   }
 }
 
@@ -1557,6 +1683,18 @@ int main(int argc, const char **argv) {
   alt_advertised = scenario == "prefer-persistent" || scenario == "prefer-both-tiles-fail" || scenario == "prefer-linear-default" ||
                    scenario == "consumer-default-persistent" || scenario.starts_with("no-default-alt") || scenario == "after-alt" || scenario == "rearm-peer" || scenario == "old-success";
   if (alt_advertised) announce_modifier(capture.capture, ab24, tiled_alt);
+  if (scenario.starts_with("peer-")) {
+    test_peer_lifetime(capture, scenario);
+    return 0;
+  }
+  if (scenario.starts_with("pinned-")) {
+    test_pinned_export(capture, scenario);
+    return 0;
+  }
+  if (scenario.starts_with("offset-")) {
+    test_implicit_offset(capture, scenario);
+    return 0;
+  }
   if (scenario.starts_with("one-buffer-")) {
     test_one_buffer(capture, scenario == "one-buffer-unavailable");
     return 0;
@@ -1769,7 +1907,7 @@ int main(int argc, const char **argv) {
     assert(linear_destroys == (scenario == "unadvertised" || scenario == "allocation" ? 0 : 1));
   }
   if (scenario != "linear" && scenario != "linear-only") {
-    assert(sd.modifier == implicit && sd.fds[0] == 11 && sd.offsets[0] == 0 && sd.pitches[0] == 256);
+    assert(sd.modifier == implicit && sd.fds[0] == 11 && sd.offsets[0] == legacy_offset && sd.pitches[0] == 256);
   }
   assert(submitted.fd == sd.fds[0] && submitted.pitch == sd.pitches[0]);
   assert(submitted.modifier == sd.modifier && submitted.offset == sd.offsets[0]);
@@ -1810,6 +1948,7 @@ class WlgrabDmabufTest(unittest.TestCase):
         methods.append(f"const auto dmabuf_modifier_event = {modifier_event};")
         grabber = (source_root / "src/platform/linux/wlgrab.cpp").read_text()
         snapshot = method(grabber, "platf::capture_e snapshot(")
+        worker = method((source_root / "src/video.cpp").read_text(), "void captureThread(")
         transfer_start = grabber.index("img->wayland_layout_retry =")
         transfer = grabber[transfer_start:grabber.index("img->frame_timestamp =", transfer_start)]
         methods.append(snapshot.replace("snapshot(", "wlr_t::snapshot(", 1).replace("std::chrono::steady_clock::now()", "test_clock::now()"))
@@ -1851,6 +1990,9 @@ class WlgrabDmabufTest(unittest.TestCase):
         cls.binary = Path(tmp.name) / "fixture"
         fixture.write_text(PROGRAM.replace("@METHODS@", method_code).replace("@CREATE@", create)
                            .replace("@MODIFIER_API@", modifier_api).replace("@EGL_CACHE@", egl_cache)
+                           .replace("@TRACK_MIX@", method(grabber, "bool tracks_capture_codec_mix(").replace(" override", ""))
+                           .replace("@RESUME@", method(worker, "if (disp->commit_pending_capture_metadata())"))
+                           .replace("@COMMIT_LAYOUT@", method(grabber, "bool commit_pending_capture_metadata(").replace(" override", ""))
                            .replace("@ENCODE_SUCCESS@", encode_success)
                            .replace("@TRANSFER@", transfer.replace("->layout_retry)", "->linear_retry)"))
                            .replace("@RETRY_STATE@", method(descriptor, "struct wayland_layout_retry_t {"))
@@ -2069,6 +2211,54 @@ class WlgrabDmabufTest(unittest.TestCase):
 
     def test_no_default_alt_unallocatable(self):
         self.exercise("no-default-alt-unallocatable")
+
+    def test_peer_miss_stay(self):
+        self.exercise("peer-miss-stay")
+
+    def test_peer_miss_export(self):
+        self.exercise("peer-miss-export")
+
+    def test_peer_miss_twice(self):
+        self.exercise("peer-miss-twice")
+
+    def test_peer_retired(self):
+        self.exercise("peer-retired")
+
+    def test_peer_proven(self):
+        self.exercise("peer-proven")
+
+    def test_peer_after_switch(self):
+        self.exercise("peer-after-switch")
+
+    def test_peer_stays(self):
+        self.exercise("peer-stays")
+
+    def test_peer_proven_stays(self):
+        self.exercise("peer-proven-stays")
+
+    def test_pinned_implicit(self):
+        self.exercise("pinned-implicit")
+
+    def test_pinned_tile(self):
+        self.exercise("pinned-tile")
+
+    def test_pinned_tile_zero(self):
+        self.exercise("pinned-tile-zero")
+
+    def test_pinned_persistent(self):
+        self.exercise("pinned-persistent")
+
+    def test_offset_implicit(self):
+        self.exercise("offset-implicit")
+
+    def test_offset_reacquired(self):
+        self.exercise("offset-reacquired")
+
+    def test_offset_zero(self):
+        self.exercise("offset-zero")
+
+    def test_peer_compositor(self):
+        self.exercise("peer-compositor")
 
     def test_after_retry(self):
         self.exercise("after-retry")
