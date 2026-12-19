@@ -243,8 +243,13 @@ namespace display_helper_integration {
   // Returns a very large value if no apply has ever been performed.
   int64_t ms_since_last_apply();
 
-  // Start a lightweight watchdog during active streams that pings the helper periodically
-  // and restarts/re-handshakes if it crashes. No-ops if already running.
+  // Relinquish live repair authority on an existing helper connection.
+  void notify_stream_owner_idle();
+
+  // Request a fresh ownership ping from an existing watchdog.
+  void refresh_watchdog_owner();
+
+  // Start the watchdog for active streams or wake it on resume.
   void start_watchdog();
 
   // Stop the helper watchdog when no streams are active. Forced stops are

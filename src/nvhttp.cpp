@@ -6679,6 +6679,10 @@ launch_session->exact_target_hold.reset();
       return;
     }
 #ifdef _WIN32
+    if (no_active_sessions && retained_game_output_ready && !is_input_only) {
+      // The pending RTSP owner is visible now, even when Resume skipped APPLY.
+      display_helper_integration::refresh_watchdog_owner();
+    }
     if (retained_recovery_pending) {
       // The handler owns stream_lifecycle_mutex() from before the old capture
       // finishes through pending RTSP publication and this recovery handoff.

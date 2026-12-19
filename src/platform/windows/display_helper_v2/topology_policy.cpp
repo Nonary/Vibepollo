@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <boost/algorithm/string/predicate.hpp>
 #include <display_device/mode_verification.h>
 
 namespace display_helper::v2::topology {
@@ -85,6 +86,71 @@ namespace display_helper::v2::topology {
       return initial_topology;
     }
   }  // namespace
+
+  bool contains_device(const ActiveTopology &topology, const std::string &device_id) {
+    return std::ranges::any_of(topology, [&](const auto &group) {
+      return std::ranges::any_of(group, [&](const auto &id) { return boost::iequals(id, device_id); });
+    });
+  }
+
+  bool is_active_device(const EnumeratedDeviceList &devices, const std::string &id) {
+    return !id.empty() && std::ranges::any_of(devices, [&](const auto &device) {
+      return device.m_info && boost::iequals(device.m_device_id, id);
+    });
+  }
+
+  bool topology_devices_are_active(const ActiveTopology &topology, const EnumeratedDeviceList &devices) {
+    return std::ranges::all_of(topology, [&](const auto &group) {
+      return std::ranges::all_of(group, [&](const auto &id) { return is_active_device(devices, id); });
+    });
+  }
+
+  bool matches_active_devices(const ActiveTopology &topology, const EnumeratedDeviceList &devices) {
+    return !topology.empty() && topology_devices_are_active(topology, devices) &&
+           std::ranges::none_of(devices, [&](const auto &device) {
+             return device.m_info && !contains_device(topology, device.m_device_id);
+           });
+  }
+
+  void prune_inactive_peers(ActiveTopology &saved, const ActiveTopology &live, const std::set<std::string> &incidental) {
+    for (auto &group : saved) {
+      std::erase_if(group, [&](const auto &id) {
+        return incidental.contains(id) && !contains_device(live, id);
+      });
+    }
+    std::erase_if(saved, [](const auto &group) { return group.empty(); });
+  }
+
+  ActiveTopology retain_present_devices(ActiveTopology topology, const ActiveTopology &live) {
+    for (auto &group : topology) {
+      std::erase_if(group, [&](const auto &id) { return !contains_device(live, id); });
+    }
+    std::erase_if(topology, [](const auto &group) { return group.empty(); });
+    return topology;
+  }
+
+  void add_returned_devices(ActiveTopology &live, const ActiveTopology &candidate, const std::set<std::string> &admitted) {
+    for (const auto &group : candidate) {
+      std::vector<std::string> missing;
+      std::ranges::copy_if(group, std::back_inserter(missing), [&](const auto &id) {
+        return !contains_device(live, id) &&
+               std::ranges::any_of(admitted, [&](const auto &other) { return boost::iequals(id, other); });
+      });
+      if (missing.empty()) {
+        continue;
+      }
+      const auto peer = std::ranges::find_if(live, [&](const auto &live_group) {
+        return std::ranges::any_of(live_group, [&](const auto &id) {
+          return std::ranges::any_of(group, [&](const auto &other) { return boost::iequals(id, other); });
+        });
+      });
+      if (peer == live.end()) {
+        live.push_back(std::move(missing));
+      } else {
+        peer->insert(peer->end(), missing.begin(), missing.end());
+      }
+    }
+  }
 
   bool equal_display_modes(const display_device::DeviceDisplayModeMap &lhs,
                            const display_device::DeviceDisplayModeMap &rhs) {

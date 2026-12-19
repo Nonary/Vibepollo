@@ -57,10 +57,31 @@ namespace display_helper::v2 {
       return apply_snapshot(snapshot);
     }
 
+    /// Apply temporary streaming modes, resolving supported rates without
+    /// staging a topology or changing the persisted display modes.
+    virtual bool apply_temporary_streaming_modes(
+      const display_device::DeviceDisplayModeMap &,
+      const std::function<bool()> &
+    ) {
+      return false;
+    }
+
     /// Restore and verify known saved HDR states after all layout mode-sets.
     /// Simple backends may already restore HDR in apply_snapshot_settings.
     virtual bool apply_snapshot_hdr_states(const Snapshot &) {
       return true;
+    }
+
+    virtual std::optional<bool> is_primary(const std::string &id) {
+      const auto primary = capture_snapshot().m_primary_device;
+      if (primary.empty()) {
+        return std::nullopt;
+      }
+      return primary == id;
+    }
+
+    virtual bool set_primary(const std::string &, const std::function<bool()> &) {
+      return false;
     }
 
     virtual bool snapshot_matches_current(const Snapshot &snapshot) = 0;

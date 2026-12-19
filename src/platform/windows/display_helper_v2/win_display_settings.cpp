@@ -750,6 +750,27 @@ namespace display_helper::v2 {
     }
   }
 
+  bool WinDisplaySettings::apply_temporary_streaming_modes(
+    const display_device::DeviceDisplayModeMap &modes, const std::function<bool()> &cancelled
+  ) {
+    auto borrow_mutation = display_helper::borrow::native_mutation_scope_t::enter(
+      display_helper::borrow::helper_process().load(std::memory_order_acquire));
+    if (!borrow_mutation || !ensure_initialized() || cancelled()) {
+      return false;
+    }
+    display_device::DisplayRecoveryBehaviorGuard recovery_guard(display_device::DisplayRecoveryBehavior::Skip);
+    try {
+      const auto live = display_device_->getCurrentTopology();
+      const bool same_group = std::ranges::any_of(live, [&](const auto &group) {
+        return group.size() == modes.size() &&
+               std::ranges::all_of(group, [&](const auto &id) { return modes.contains(id); });
+      });
+      return same_group && !cancelled() && display_device_->setDisplayModesTemporary(modes);
+    } catch (...) {
+      return false;
+    }
+  }
+
   bool WinDisplaySettings::apply_snapshot_hdr_states(const Snapshot &snapshot) {
     auto borrow_mutation = display_helper::borrow::native_mutation_scope_t::enter(
       display_helper::borrow::helper_process().load(std::memory_order_acquire));
@@ -808,6 +829,34 @@ namespace display_helper::v2 {
       return false;
     } catch (...) {
       BOOST_LOG(error) << "apply_snapshot: unknown exception";
+      return false;
+    }
+  }
+
+  std::optional<bool> WinDisplaySettings::is_primary(const std::string &id) {
+    const auto devices = try_enumerate(display_device::DeviceEnumerationDetail::Minimal);
+    if (!devices) {
+      return std::nullopt;
+    }
+    const auto target = std::ranges::find_if(*devices, [&](const auto &device) {
+      return device.m_info && boost::iequals(device.m_device_id, id);
+    });
+    if (target == devices->end()) {
+      return std::nullopt;
+    }
+    return target->m_info->m_primary;
+  }
+
+  bool WinDisplaySettings::set_primary(const std::string &id, const std::function<bool()> &cancelled) {
+    auto borrow_mutation = display_helper::borrow::native_mutation_scope_t::enter(
+      display_helper::borrow::helper_process().load(std::memory_order_acquire));
+    if (!borrow_mutation || !ensure_initialized() || cancelled()) {
+      return false;
+    }
+    display_device::DisplayRecoveryBehaviorGuard recovery_guard(display_device::DisplayRecoveryBehavior::Skip);
+    try {
+      return display_device_->setAsPrimary(id);
+    } catch (...) {
       return false;
     }
   }

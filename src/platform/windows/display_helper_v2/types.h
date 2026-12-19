@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <set>
 #include <string>
@@ -164,6 +165,15 @@ namespace display_helper::v2 {
     /// Internal serialized operation that restores exclusive_pre_apply_topology
     /// after the bounded verification retry fails.
     bool exclusive_topology_rollback_only = false;
+    // Internal physical-return work. Only these admitted devices may be added
+    // to the topology observed by the worker.
+    std::set<std::string> physical_return_devices;
+    std::function<bool()> physical_return_owner;
+    // Replacement replays must reconcile these peers against the live topology.
+    std::optional<std::set<std::string>> incidental_replay_peers;
+    // Bound when accepting a replacement after a physical return. Its
+    // verification and settings fallback belong to that same owner.
+    std::function<bool()> replacement_owner;
   };
 
   struct SnapshotCommandPayload {
@@ -270,6 +280,9 @@ namespace display_helper::v2 {
     bool staged_state_prepared = false;
     std::optional<ActiveTopology> exclusive_pre_apply_topology;
     bool exclusive_rollback_only = false;
+    std::optional<ActiveTopology> physical_return_topology;
+    bool physical_return_already_active = false;
+    std::optional<std::set<std::string>> topology_resample;
     std::uint64_t generation = 0;
   };
 
@@ -288,6 +301,9 @@ namespace display_helper::v2 {
     bool success = false;
     VerificationPurpose purpose = VerificationPurpose::Initial;
     std::uint64_t generation = 0;
+    std::optional<ActiveTopology> verified_topology;
+    std::set<std::string> healthy_returns;
+    bool virtual_settings_mismatch = false;
   };
 
   struct ResetCompleted {

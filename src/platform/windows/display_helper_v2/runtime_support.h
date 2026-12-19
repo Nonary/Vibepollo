@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <thread>
 #include <utility>
 
@@ -392,6 +393,77 @@ namespace display_helper::v2 {
     std::chrono::steady_clock::time_point window_until_ {};
     std::chrono::steady_clock::time_point next_allowed_ {};
     std::size_t backoff_index_ = 0;
+  };
+
+  enum class StreamOwnership { Unknown, Inactive, Active };
+
+  struct StreamOwnerState {
+    StreamOwnership ownership = StreamOwnership::Unknown;
+    std::uint64_t idle_generation = 0;
+  };
+
+  class StreamOwner {
+  public:
+    void observe_ping(std::uint64_t epoch, std::span<const std::uint8_t> payload) {
+      std::lock_guard lock(mutex_);
+      if ((payload.size() != 1 && payload.size() != 9 && payload.size() != 17) || payload.front() > 1 || epoch < last_epoch_) {
+        return;
+      }
+      if (epoch != last_epoch_) {
+        last_epoch_ = epoch;
+        last_sample_ = 0;
+        last_idle_sample_ = 0;
+        state_ = {};
+      }
+      auto ownership = payload.front() == 0 ? StreamOwnership::Inactive : StreamOwnership::Active;
+      bool missed_idle = false;
+      if (payload.size() >= 9) {
+        const auto read_sample = [&](std::size_t offset) {
+          std::uint64_t value = 0;
+          for (unsigned i = 0; i < 8; ++i) {
+            value |= std::uint64_t {payload[offset + i]} << (8 * i);
+          }
+          return value;
+        };
+        const auto sample = read_sample(1);
+        auto idle = ownership == StreamOwnership::Inactive ? sample : 0;
+        if (payload.size() == 17) {
+          idle = read_sample(9);
+          if (ownership != StreamOwnership::Active || idle >= sample) {
+            return;
+          }
+        }
+        // A late idle retires old work once, but must not undo a newer
+        // resume. The first ping on a new pipe has no active work to retire.
+        if (idle > last_idle_sample_) {
+          last_idle_sample_ = idle;
+          missed_idle = state_.ownership == StreamOwnership::Active;
+        }
+        if (sample <= last_sample_) {
+          ownership = state_.ownership;
+        } else {
+          last_sample_ = sample;
+        }
+      } else if (last_sample_ != 0) {
+        return;
+      }
+      if (missed_idle || (ownership == StreamOwnership::Inactive && state_.ownership != StreamOwnership::Inactive)) {
+        ++state_.idle_generation;
+      }
+      state_.ownership = ownership;
+    }
+
+    StreamOwnerState state(std::uint64_t epoch) const {
+      std::lock_guard lock(mutex_);
+      return epoch != 0 && epoch == last_epoch_ ? state_ : StreamOwnerState {};
+    }
+
+  private:
+    mutable std::mutex mutex_;
+    StreamOwnerState state_;
+    std::uint64_t last_epoch_ = 0;
+    std::uint64_t last_sample_ = 0;
+    std::uint64_t last_idle_sample_ = 0;
   };
 
   class HeartbeatMonitor {

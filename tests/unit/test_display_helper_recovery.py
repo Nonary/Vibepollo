@@ -1,7 +1,7 @@
 """Compile production display-helper recovery control flow with fake collaborators.
 
 Usage: python3 tests/unit/test_display_helper_recovery.py [repo]
-       python3 tests/unit/test_display_helper_recovery.py [repo] [integration-source] [legacy-source] [ipc-source]
+       python3 tests/unit/test_display_helper_recovery.py [repo] [integration-source] [legacy-source] [ipc-source] [rtsp-source]
        append --compiler <c++ compiler> to use an explicit compiler
        append --retain-source <path> to keep the generated C++ translation unit
 
@@ -30,6 +30,7 @@ root = pathlib.Path(args[0]).resolve() if args else pathlib.Path(__file__).resol
 integration_path = pathlib.Path(args[1]) if len(args) > 1 else root / "src/platform/windows/display_helper_integration.cpp"
 legacy_path = pathlib.Path(args[2]) if len(args) > 2 else root / "tools/display_settings_helper.cpp"
 ipc_path = pathlib.Path(args[3]) if len(args) > 3 else root / "src/platform/windows/ipc/display_settings_client.cpp"
+rtsp_path = pathlib.Path(args[4]) if len(args) > 4 else root / "src/rtsp.cpp"
 
 
 def function(source, signature):
@@ -49,6 +50,18 @@ def function(source, signature):
 
 
 integration_source = integration_path.read_text()
+watchdog = function(integration_source, "static void watchdog_proc(std::stop_token st)")
+watchdog_wait = function(watchdog, "auto sleep_interruptible = [&st]").replace("std::this_thread::sleep_for", "record_sleep")
+watchdog_ping = function(watchdog, "auto ping_with_stream_owner = []()")
+notify_idle = function(integration_source, "void notify_stream_owner_idle()") if "void notify_stream_owner_idle()" in integration_source else ""
+display_owner = function(integration_source, "static bool stream_owns_display()") if "static bool stream_owns_display()" in integration_source else ""
+rtsp_source = rtsp_path.read_text()
+rtsp_owner = function(rtsp_source, "bool has_display_owner()") if "bool has_display_owner()" in rtsp_source else ""
+input_display = function((root / "src/remote_session.cpp").read_text(), "bool input_uses_display_or_audio(const role_e role)")
+running_video = function((root / "src/stream.cpp").read_text(), "bool has_running_video(const session_t &session)")
+start_watchdog = function(integration_source, "void start_watchdog()")
+reuse_watchdog = function(start_watchdog, "if (g_watchdog_state == watchdog_state_e::running)")
+refresh_watchdog = function(integration_source, "void refresh_watchdog_owner()") if "void refresh_watchdog_owner()" in integration_source else ''
 integration = function(integration_source, "bool revert(const bool prefer_golden_if_current_missing, const bool override_managed_ownership")
 legacy = function(legacy_path.read_text(), "void attempt_revert_after_disconnect(ServiceState &state, std::atomic<bool> &running, uint64_t connection_epoch)")
 legacy_source = legacy_path.read_text()
@@ -75,7 +88,10 @@ has_preserve = preserve_signature in legacy_source
 preserve_settlement = function(legacy_source, preserve_signature) if has_preserve else ""
 clear_settlement = function(legacy_source, "void clear_disconnect_settlement()") if "void clear_disconnect_settlement()" in legacy_source else ""
 stop_restore_polling = function(legacy_source, "void stop_restore_polling()")
-ping_send = function(ipc_path.read_text(), "bool send_ping(std::optional<bool> stream_owner_active)")
+ipc_source = ipc_path.read_text()
+ping_send = function(ipc_source, "bool send_ping(std::optional<bool> stream_owner_active)")
+owner_ping_send = function(ipc_source, "bool send_stream_owner_ping(") if "bool send_stream_owner_ping(" in ipc_source else ""
+append_u64 = function(ipc_source, "void append_u64_le(") if owner_ping_send else ''
 config_source = (root / "src/config.cpp").read_text()
 # The caller sits inside native apply_config_now; retain its wiring guard while the
 # disabled-recovery behavior is checked through the production integration function.
@@ -122,6 +138,8 @@ program = r'''
 #include <chrono>
 #include <cstdint>
 #include <iostream>
+#include <algorithm>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -620,14 +638,42 @@ namespace ping_wire_fake {
   std::vector<std::uint8_t> last_payload;
   Session *connected_session() { static Session session; return &session; }
   bool send_serialized(Session *, MsgType, const std::vector<std::uint8_t> &payload) { last_payload = payload; return true; }
+  bool cached_send = false;
+  bool writer_busy = false;
+  Session *cached_connected_session_within(std::chrono::steady_clock::time_point) { return connected_session(); }
+  bool send_serialized_within(Session *, MsgType, const std::vector<std::uint8_t> &payload, std::chrono::steady_clock::time_point) {
+    cached_send = true;
+    if (writer_busy) return false;
+    last_payload = payload;
+    return true;
+  }
 }
 namespace platf::display_helper_client {
   using ping_wire_fake::MsgType;
   using ping_wire_fake::Session;
   using ping_wire_fake::connected_session;
   using ping_wire_fake::send_serialized;
-''' + ping_send + r'''
+  using ping_wire_fake::cached_connected_session_within;
+  using ping_wire_fake::send_serialized_within;
+''' + append_u64 + "\n" + ping_send + "\n" + owner_ping_send + r'''
+#if HAS_ORDERED_OWNER_PING
+bool send_stream_owner_ping(bool, std::uint64_t, std::optional<int> = std::nullopt);
+#endif
 }
+
+#if HAS_ORDERED_OWNER_PING
+static void test_owner_ping_preserves_order_on_both_send_paths() {
+  using namespace ping_wire_fake;
+  using platf::display_helper_client::send_stream_owner_ping;
+  assert(send_stream_owner_ping(false, 0x0102030405060709, 100));
+  assert(cached_send);
+  assert((last_payload == std::vector<std::uint8_t> {0, 9, 7, 6, 5, 4, 3, 2, 1}));
+  cached_send = false;
+  assert(send_stream_owner_ping(true, 0x0102030405060708, std::nullopt));
+  assert(!cached_send);
+  assert((last_payload == std::vector<std::uint8_t> {1, 8, 7, 6, 5, 4, 3, 2, 1}));
+}
+#endif
 
 static void test_ping_wire_format_keeps_plain_probes_unowned() {
   using namespace ping_wire_fake;
@@ -637,6 +683,133 @@ static void test_ping_wire_format_keeps_plain_probes_unowned() {
   assert(last_payload.size() == 1 && last_payload[0] == 0);
   assert(platf::display_helper_client::send_ping(true));
   assert(last_payload.size() == 1 && last_payload[0] == 1);
+}
+
+#if HAS_ORDERED_OWNER_PING
+namespace watchdog_owner {
+  using namespace std::chrono_literals;
+  namespace remote_session {
+    enum class role_e { game, input };
+''' + input_display + r'''
+  }
+  namespace hardware_metrics {
+    bool running_video(bool running, bool input_only) { return running && !input_only; }
+  }
+  namespace stream {
+    enum class state_e { RUNNING };
+    struct session_t { std::atomic<state_e> state {state_e::RUNNING}; bool input_only = false; };
+    namespace session {
+''' + running_video + r'''
+    }
+  }
+  struct Pending {
+    struct Launch { bool input_only; remote_session::role_e role; };
+    std::shared_ptr<Launch> session;
+    std::chrono::steady_clock::time_point expires_at;
+  };
+  struct Server {
+    std::mutex _launch_sessions_mutex;
+    std::vector<Pending> _launch_sessions;
+    struct {
+      std::mutex mutex;
+      std::vector<std::shared_ptr<stream::session_t>> sessions;
+      auto lock() { return std::unique_lock {mutex}; }
+      auto operator->() { return this; }
+    } _session_state;
+''' + rtsp_owner + r'''
+  } server;
+  namespace rtsp_stream {
+    [[maybe_unused]] bool has_pending_launch_or_startup() { return !server._launch_sessions.empty(); }
+''' + ("bool has_display_owner() { return server.has_display_owner(); }" if rtsp_owner else "") + r'''
+  }
+  namespace webrtc_stream { [[maybe_unused]] bool has_active_or_pending_sessions() { return false; } }
+  std::atomic<std::uint64_t> stream_owner_sample {0};
+  bool use_legacy_helper_engine() { return false; }
+  [[maybe_unused]] bool stream_is_active_or_pending() { return !server._session_state.sessions.empty(); }
+  std::atomic_bool watchdog_owner_refresh_requested {false};
+''' + display_owner + "\n" + refresh_watchdog + "\n" + notify_idle + r'''
+  void test_idle_during_contention() {
+    using namespace ping_wire_fake;
+''' + watchdog_ping + r''';
+    auto session = std::make_shared<stream::session_t>();
+    server._session_state.sessions.push_back(session);
+    assert(ping_with_stream_owner());
+    server._session_state.sessions.clear();
+    writer_busy = true;
+    notify_stream_owner_idle();
+    notify_stream_owner_idle();
+    writer_busy = false;
+    assert(watchdog_owner_refresh_requested.exchange(false));
+    assert(ping_with_stream_owner());
+    assert(last_payload.front() == 0);
+    // The next pause also races a resume before the watchdog can retry.
+    server._session_state.sessions.push_back(session);
+    assert(ping_with_stream_owner());
+    server._session_state.sessions.clear();
+    writer_busy = true;
+    notify_stream_owner_idle();
+    writer_busy = false;
+    server._session_state.sessions.push_back(session);
+    assert(watchdog_owner_refresh_requested.exchange(false));
+    assert(ping_with_stream_owner());
+    assert((last_payload == std::vector<std::uint8_t> {1, 7, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0}));
+    server._session_state.sessions.clear();
+  }
+  void test_display_owner_ping() {
+''' + watchdog_ping + r''';
+    using remote_session::role_e;
+    auto sent_owner = [&] {
+      assert(ping_with_stream_owner());
+      assert(!ping_wire_fake::last_payload.empty());
+      assert(ping_wire_fake::last_payload.size() == (ping_wire_fake::last_payload.front() ? 17 : 9));
+      return ping_wire_fake::last_payload.front();
+    };
+    assert(sent_owner() == 0);
+    auto session = std::make_shared<stream::session_t>();
+    server._session_state.sessions.push_back(session);
+    session->input_only = true;
+    const bool active_input_claimed_display = sent_owner() != 0;
+    session->input_only = false;
+    assert(sent_owner() == 1);
+    server._session_state.sessions.clear();
+    auto launch = std::make_shared<Pending::Launch>(Pending::Launch {false, role_e::input});
+    server._launch_sessions.push_back({launch, std::chrono::steady_clock::now() + 1h});
+    const bool pending_input_claimed_display = sent_owner() != 0;
+    launch->role = role_e::game;
+    assert(sent_owner() == 1);
+    launch->input_only = true;
+    const bool pending_input_flag_claimed_display = sent_owner() != 0;
+    if (active_input_claimed_display) std::cerr << "Active Remote Input claimed display ownership\n";
+    if (pending_input_claimed_display) std::cerr << "Pending Remote Input role claimed display ownership\n";
+    if (pending_input_flag_claimed_display) std::cerr << "Pending input-only launch claimed display ownership\n";
+    assert(!active_input_claimed_display && !pending_input_claimed_display && !pending_input_flag_claimed_display);
+  }
+}
+#endif
+
+namespace watchdog_resume {
+  using namespace std::chrono_literals;
+  enum class watchdog_state_e { running };
+  watchdog_state_e g_watchdog_state = watchdog_state_e::running;
+  std::optional<std::uint64_t> g_watchdog_session_generation = 1;
+  bool g_watchdog_teardown_completed = true;
+  std::atomic_bool watchdog_owner_refresh_requested {false};
+  int sleep_slices = 0;
+  std::optional<std::uint64_t> active_session_generation() { return 2; }
+  void record_sleep(std::chrono::milliseconds) { ++sleep_slices; }
+''' + refresh_watchdog + r'''
+  void resume() {
+''' + reuse_watchdog + r'''
+  }
+  void test_resume_interrupts_paused_wait() {
+    std::stop_token st;
+''' + watchdog_wait + r''';
+    resume();
+    sleep_interruptible(20s);
+    assert(sleep_slices == 0);
+    sleep_interruptible(100ms);
+    assert(sleep_slices == 1);
+  }
 }
 
 static void test_ping_does_not_clear_an_explicit_restore_request() {
@@ -674,6 +847,12 @@ int main() {
   test_repeated_disconnect_preserves_original_settlement_deadline();
   test_ping_does_not_clear_an_explicit_restore_request();
   test_ping_wire_format_keeps_plain_probes_unowned();
+  watchdog_resume::test_resume_interrupts_paused_wait();
+#if HAS_ORDERED_OWNER_PING
+  watchdog_owner::test_idle_during_contention();
+  watchdog_owner::test_display_owner_ping();
+  test_owner_ping_preserves_order_on_both_send_paths();
+#endif
   std::cout << "display-helper recovery cases passed\n";
 }
 '''
@@ -686,5 +865,5 @@ with tempfile.TemporaryDirectory(prefix="display-helper-recovery-") as temporary
         retained_source.parent.mkdir(parents=True, exist_ok=True)
         retained_source.write_text(program)
     binary = directory / "test"
-    subprocess.run([compiler, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", f"-DHAS_SETTLEMENT={int(has_settlement)}", f"-DHAS_OWNERSHIP_POLICY={int(has_ownership_policy_parameter)}", f"-DHAS_FINAL_RESTORE_POLICY={int(has_final_restore_policy_parameter)}", f"-DHAS_DISABLED_RECOVERY={int(has_disabled_recovery_parameter)}", f"-DHAS_RECOVERY_TICKET={int(has_recovery_ticket_parameter)}", f"-DHAS_PRESERVE={int(has_preserve)}", "-I", str(root), str(source), "-o", str(binary)], check=True)
+    subprocess.run([compiler, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", f"-DHAS_SETTLEMENT={int(has_settlement)}", f"-DHAS_OWNERSHIP_POLICY={int(has_ownership_policy_parameter)}", f"-DHAS_FINAL_RESTORE_POLICY={int(has_final_restore_policy_parameter)}", f"-DHAS_DISABLED_RECOVERY={int(has_disabled_recovery_parameter)}", f"-DHAS_RECOVERY_TICKET={int(has_recovery_ticket_parameter)}", f"-DHAS_PRESERVE={int(has_preserve)}", f"-DHAS_ORDERED_OWNER_PING={int(bool(owner_ping_send))}", "-I", str(root), str(source), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
