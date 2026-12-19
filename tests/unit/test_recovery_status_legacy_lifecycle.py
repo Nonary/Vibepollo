@@ -317,6 +317,9 @@ struct SuccessfulRestoreState {
   display_helper::recovery_status::policy recovery_status;
   void reset_restore_backoff() {}
   enum class RestoredSnapshot { Golden, Session, CurrentSession };
+  struct GoldenRetry { std::optional<int> verified; };
+  std::mutex golden_snapshot_mutex;
+  bool golden_target_matches(int, bool) { return true; }
   void commit_restored_snapshot(RestoredSnapshot) {}
   std::uint64_t epoch = 3;
   unsigned notices = 0;
@@ -346,7 +349,7 @@ void initial_restore_success(SuccessfulRestoreState *self) {
   auto run_restore_cleanup = [](const char *) {};
   auto cancelled = [] { return false; };
   self->recovery_status.begin(attempt.ticket, guard_generation, attempt.epoch);
-  assert(self->confirm_restore_attempt(guard_generation, attempt, SuccessfulRestoreState::RestoredSnapshot::Session));
+  assert(self->confirm_restore_attempt(guard_generation, attempt, {}, SuccessfulRestoreState::RestoredSnapshot::Session));
 ''' + success_sequences[0] + r'''
 }
 void retry_restore_success(SuccessfulRestoreState *self) {
@@ -356,7 +359,7 @@ void retry_restore_success(SuccessfulRestoreState *self) {
   auto run_restore_cleanup = [](const char *) {};
   auto cancelled = [] { return false; };
   self->recovery_status.begin(attempt.ticket, guard_generation, attempt.epoch);
-  assert(self->confirm_restore_attempt(guard_generation, attempt, SuccessfulRestoreState::RestoredSnapshot::Session));
+  assert(self->confirm_restore_attempt(guard_generation, attempt, {}, SuccessfulRestoreState::RestoredSnapshot::Session));
 ''' + success_sequences[1] + r'''
 }
 

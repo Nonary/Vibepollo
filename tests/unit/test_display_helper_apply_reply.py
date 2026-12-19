@@ -305,7 +305,7 @@ def restore_program():
     clear_settlement = section(LEGACY, "    void clear_disconnect_settlement(", "    bool begin_disconnect_settlement(")
     revert = section(LEGACY, "  void handle_revert(", "  void handle_misc(")
     disconnect = section(LEGACY, "  void attempt_revert_after_disconnect(", "  void process_incoming_frame(")
-    reset = section(LEGACY, "    } else if (type == MsgType::Reset) {", "    } else if (type == MsgType::Disarm) {")
+    reset = section(LEGACY, "if (type == MsgType::Reset) {", "    } else if (type == MsgType::Disarm) {")
     reset = reset.split("\n", 1)[1]
     policy_source = (ROOT / "src/platform/windows/display_helper_request_policy.cpp").read_text(encoding="utf-8")
     admission = section(policy_source, "  bool virtual_display_mutation_allowed(",
@@ -425,7 +425,9 @@ struct ServiceState {
   int observed_events = 0;
   int snapshot_applications = 0;
   int desktop_mode = 144;
-  std::function<void()> before_publication, after_status_invalidation;
+  std::function<void()> before_publication, after_status_invalidation, on_timeout, after_wait;
+  std::atomic<bool> command_worker_stop {false};
+  bool restore_event_flag = false;
   struct Controller { bool reset_persistence() { return true; } } controller;
   std::optional<uint64_t> expected_status_epoch;
   std::function<void()> on_backoff_sleep;
@@ -487,10 +489,18 @@ struct ServiceState {
     return try_restore_once_if_valid(st, generation, always_restore_from_golden, prefer_golden_if_current_missing);
   }
   enum class RestoredSnapshot { Golden, Session, CurrentSession };
-  struct GoldenRetry {};
+  struct GoldenRetry {
+    std::optional<int> verified;
+    struct Fallback { uint64_t generation, epoch; };
+    std::optional<Fallback> fallback;
+  };
+  std::mutex golden_snapshot_mutex;
+  bool golden_target_matches(int, bool) { return true; }
   void commit_restored_snapshot(RestoredSnapshot) {}
   bool try_restore_once_if_valid(std::stop_token st, uint64_t generation, bool golden_first, bool prefer_golden,
-                                 RestoredSnapshot &, GoldenRetry = {}) {
+                                 RestoredSnapshot &snapshot, GoldenRetry &retry) {
+    snapshot = golden_first ? RestoredSnapshot::Golden : RestoredSnapshot::Session;
+    if (golden_first) retry.verified = 1;
     return try_restore_once_if_valid(st, generation, golden_first, prefer_golden);
   }
   bool try_restore_once_if_valid(std::stop_token, uint64_t, bool golden_first, bool prefer_golden) {
@@ -505,13 +515,21 @@ struct ServiceState {
     desktop_mode = golden_first ? 120 : (prefer_golden ? 60 : 90);
     return true;
   }
-  bool wait_for_restore_event(std::stop_token, std::chrono::milliseconds) { return !fail; }
+  bool wait_for_restore_event(std::stop_token, std::chrono::milliseconds) {
+    const bool triggered = !fail;
+    if (after_wait) {
+      auto callback = std::move(after_wait);
+      after_wait = {};
+      callback();
+    }
+    return triggered;
+  }
   bool reconcile_deferred_physical_return(uint64_t) { return false; }
   bool deferred_physical_return_waiting_for_quiet_period() { return false; }
   void register_restore_failure() {
     if (on_backoff_sleep) restore_next_allowed_ms = now_ms + 200;
   }
-  void register_unresolved_golden_restore_request(const char *) {}
+  void register_unresolved_golden_restore_request(const char *) { if (on_timeout) on_timeout(); }
   void signal_restore_event(const char *, RestoreWindow = RestoreWindow::Event, bool = false) {}
   void apply_snapshot() {
     ++snapshot_applications;
@@ -565,10 +583,11 @@ void reset_persistence(ServiceState &state) {
 int main(int argc, char **argv) {
   assert(argc == 2);
   const std::string_view scenario = argv[1];
-  block_refresh = !scenario.starts_with("event") && scenario != "failed";
+  const bool timeout = scenario.starts_with("timeout-");
+  block_refresh = !scenario.starts_with("event") && scenario != "failed" && !timeout;
   ServiceState state;
   state.retry = scenario.ends_with("retry") || scenario == "event-new-epoch";
-  state.fail = scenario == "failed";
+  state.fail = scenario == "failed" || timeout;
   if (state.fail) state.restore_active_until_ms = -1;
   if (scenario == "event-new-epoch") state.epoch = 2;
   if (scenario == "boot") {
@@ -583,6 +602,34 @@ int main(int argc, char **argv) {
   if (scenario == "cancel-teardown") {
     state.disarm_restore_requests();
     assert(state.replacement_pollers == 0 && !state.restore_requested);
+    return 0;
+  }
+
+  if (timeout) {
+    const bool before = scenario == "timeout-before";
+    const auto reissue = [&] {
+      state.fail = false;
+      handle_revert(state, state.running, {});
+      assert(state.recovery_status.ticket() == 8 && state.recovery_status.value() == status::active);
+    };
+    if (before) state.after_wait = reissue;
+    if (scenario == "timeout-during") {
+      state.before_publication = [] {};  // Old failure must not replace ticket 8.
+      state.on_timeout = reissue;
+    }
+    ServiceState::restore_poll_proc({}, &state);
+    if (!before) {
+      if (scenario == "timeout-after") {
+        assert(state.recovery_status.value() == status::failed);
+        reissue();
+      }
+      assert(state.restore_requested && state.restore_origin_epoch == 1);
+      assert(state.restore_poll_active && state.replacement_pollers == 1);
+      state.before_publication = {};
+      ServiceState::restore_poll_proc({}, &state);  // Run the recorded replacement.
+    }
+    assert(!state.restore_requested && !state.restore_poll_active);
+    assert(state.recovery_status.ticket() == 8 && state.recovery_status.value() == status::restored);
     return 0;
   }
 
@@ -1064,6 +1111,11 @@ class ApplyReplyTests(unittest.TestCase):
             with self.subTest(scenario=scenario):
                 self.run_case("restore", scenario)
 
+
+    def test_revert_survives_expired_restore_cleanup(self):
+        for timing in ("before", "during", "after"):
+            with self.subTest(timing=timing):
+                self.run_case("restore", f"timeout-{timing}")
 
     def test_new_restore_starts_during_old_success_publication(self):
         for request in ("revert", "disconnect"):
