@@ -32,7 +32,7 @@ using UINT = unsigned int;
 using LONG = std::int32_t;
 using HANDLE = void *;
 constexpr LONG ERROR_SUCCESS = 0, ERROR_ACCESS_DENIED = 5;
-constexpr LONG ERROR_NOT_SUPPORTED = 50, ERROR_INVALID_PARAMETER = 87, ERROR_INSUFFICIENT_BUFFER = 122;
+constexpr LONG ERROR_GEN_FAILURE = 31, ERROR_NOT_SUPPORTED = 50, ERROR_INVALID_PARAMETER = 87, ERROR_INSUFFICIENT_BUFFER = 122;
 constexpr UINT QDC_ALL_PATHS = 1, QDC_ONLY_ACTIVE_PATHS = 2;
 constexpr UINT QDC_VIRTUAL_MODE_AWARE = 16, DISPLAYCONFIG_PATH_ACTIVE = 1;
 constexpr UINT DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME = 2;
@@ -70,10 +70,12 @@ struct Target {
   bool has_source_mode = true;
   bool has_source_name = true;
   bool target_name_fails = false;
+  bool target_name_needs_user = false;
   LUID source_adapter = adapter;
   UINT source_id = id;
 };
-std::vector<Target> before, intermediate, after, activation, impersonated_activation, follow_up;
+std::vector<Target> before, intermediate, activation, follow_up, after;
+std::vector<Target> impersonated_initial, impersonated_activation;
 using namespace std::chrono_literals;
 std::chrono::milliseconds elapsed {};
 auto clock_now() { return std::chrono::steady_clock::time_point {elapsed}; }
@@ -114,6 +116,9 @@ bool ccd_allowed() {
   return query_allowed() && (!temporarily_deny_ccd || elapsed != 100ms || impersonating);
 }
 const auto &ccd_targets() {
+  if (impersonating && elapsed == 0ms && !impersonated_initial.empty()) {
+    return impersonated_initial;
+  }
   return elapsed == 100ms && impersonating && !impersonated_activation.empty() ?
     impersonated_activation : targets();
 }
@@ -168,6 +173,9 @@ LONG DisplayConfigGetDeviceInfo(DISPLAYCONFIG_DEVICE_INFO_HEADER *header) {
       continue;
     }
     if (target.target_name_fails) {
+      return ERROR_GEN_FAILURE;
+    }
+    if (target.target_name_needs_user && !impersonating) {
       return ERROR_ACCESS_DENIED;
     }
     auto *name = reinterpret_cast<DISPLAYCONFIG_TARGET_DEVICE_NAME *>(header);
@@ -214,7 +222,8 @@ namespace platf {
           return devices; // libdisplaydevice returns an empty list when CCD fails.
         }
         for (const auto &target : targets()) {
-          if (!target.has_source_name || target.path.empty() || target.target_name_fails) {
+          if (!target.has_source_name || target.path.empty() || target.target_name_fails ||
+              (target.target_name_needs_user && !impersonating)) {
             continue;
           }
           display_device::EnumeratedDevice device {};
@@ -250,7 +259,7 @@ int main(int argc, char **argv) {
   std::string expected;
   std::wstring expected_path = L"MONITOR-INSTANCE-1";
   unsigned expected_size_races = 0;
-  std::optional<std::chrono::milliseconds> expected_resolution_time;
+  std::optional<std::chrono::milliseconds> expected_result_time;
   if (test == "remapped" || test == "service" || test == "service_vanished" ||
       test == "service_user_lost" || test == "empty_snapshot") {
     service_session = test.starts_with("service");
@@ -310,7 +319,7 @@ int main(int argc, char **argv) {
       after.push_back({render, remapped_target + 1, L"replacement-interface", "replacement", true});
     }
     if (!expected.empty()) {
-      expected_resolution_time = 150ms;
+      expected_result_time = 150ms;
     }
   } else if (test == "delayed_name" || test == "metadata_failure" || test == "service_name_late" ||
              test == "new_source" || test == "changed_adapter" || test == "late_removed" ||
@@ -340,7 +349,86 @@ int main(int argc, char **argv) {
       }
     }
     if (!expected.empty()) {
-      expected_resolution_time = 150ms;
+      expected_result_time = 150ms;
+    }
+  } else if (test == "first_unnamed_removal" || test == "first_unnamed_removal_service" ||
+             test == "first_unnamed_continuous" || test == "first_unnamed_new_source" ||
+             test == "first_absent") {
+    service_session = test == "first_unnamed_removal_service";
+    before.front().path.clear();
+    if (test.starts_with("first_unnamed_removal")) {
+      intermediate = peer;
+      activation = {{idd, added.TargetId, L"replacement-interface", "replacement", true}};
+      activation.front().has_source_name = false;
+      after = {{render, remapped_target, L"replacement-interface", "replacement", true}};
+      expected_result_time = 50ms;
+    } else {
+      if (test == "first_absent") {
+        before = peer;
+      } else {
+        intermediate = before;
+        intermediate.front().active = true;
+      }
+      activation = after = {{idd, added.TargetId, L"active-interface", "active-exact", true}};
+      if (test == "first_unnamed_new_source") {
+        ++activation.front().source_id;
+        after = activation;
+        expected_result_time = 100ms;
+      } else {
+        expected = "active-exact";
+        expected_path = L"active-interface";
+        expected_result_time = 100ms;
+      }
+    }
+  } else if (test == "denied_with_panel" || test == "denied_at_activation" ||
+             test == "denied_source_changed" || test == "denied_missing_user") {
+    before.push_back(peer.front());
+    if (test == "denied_at_activation") {
+      activation = {{idd, added.TargetId, L"active-interface", "active-exact", true}, peer.front()};
+      activation.front().target_name_needs_user = true;
+      follow_up = activation;
+      after = {{idd, added.TargetId, L"active-interface", "active-exact", true}, peer.front()};
+      expected = "active-exact";
+      expected_path = L"active-interface";
+      expected_result_time = 200ms;
+    } else {
+      before.front().target_name_needs_user = true;
+      if (test == "denied_source_changed") {
+        impersonated_initial = {{idd, added.TargetId, L"replacement-interface", "replacement", false}};
+        ++impersonated_initial.front().source_id;
+        intermediate = impersonated_initial;
+        after = {{render, remapped_target, L"replacement-interface", "replacement", true}};
+        expected_result_time = 0ms;
+      } else if (test == "denied_missing_user") {
+        user_available = false;
+      } else {
+        expected = "active-remap";
+        expected_result_time = 100ms;
+      }
+    }
+  } else if (test == "inactive_meta_blank" || test == "inactive_meta_failed" ||
+             test == "filtered_inactive_reproof" || test == "inactive_meta_removed" ||
+             test == "inactive_meta_other_interface" || test == "inactive_meta_no_reproof") {
+    user_available = false;
+    intermediate = before;
+    if (test == "inactive_meta_failed") {
+      intermediate.front().target_name_fails = true;
+    } else {
+      intermediate.front().path.clear();
+    }
+    activation = before;
+    after = {{idd, added.TargetId, L"active-interface", "active-exact", true}};
+    if (test == "inactive_meta_removed") {
+      activation = peer;
+    } else if (test == "inactive_meta_other_interface") {
+      activation.front().path = L"other-inactive-interface";
+    } else if (test == "inactive_meta_no_reproof") {
+      activation = after;
+    } else {
+      activation.front().has_source_name = test != "filtered_inactive_reproof";
+      expected = "active-exact";
+      expected_path = L"active-interface";
+      expected_result_time = 150ms;
     }
   } else if (test == "active_path_removed" || test == "no_mode_service" ||
              test == "late_edid_service" || test == "mode_settles") {
@@ -379,7 +467,7 @@ int main(int argc, char **argv) {
   if (actual != expected || size_races_observed != expected_size_races ||
       (result && (result->display_name != L"Display" || result->monitor_device_path != expected_path)) ||
       ((test == "ambiguous" || test == "mode_settles") && elapsed != 100ms) ||
-      (expected_resolution_time && elapsed != *expected_resolution_time)) {
+      (expected_result_time && elapsed != *expected_result_time)) {
     std::cerr << "Expected '" << expected << "', got '" << actual << "'. "
               << "Buffer races observed: " << size_races_observed << ", expected " << expected_size_races
               << ". Elapsed " << elapsed.count() << " ms.\n" << logs.str();
@@ -414,9 +502,9 @@ class SudoVdaDisplayIdentity(unittest.TestCase):
             "is_virtual_display_device",
         )]
         functions.append(block(source, "added_monitor_path_t"))
-        # The pinned comparison revision has no separate topology-read result.
-        if "struct added_monitor_query_t" in source:
-            functions.append(block(source, "added_monitor_query_t"))
+        functions.append(block(source, "added_monitor_query_t"))
+        if "bool same_added_monitor_source(" in source:
+            functions.append(block(source, "same_added_monitor_source"))
         functions.append("template<class Read>\n" + block(source, "read_display_state_as_user"))
         functions.extend(block(source, name) for name in (
             "query_added_monitor_path_inner",
@@ -534,6 +622,51 @@ class SudoVdaDisplayIdentity(unittest.TestCase):
 
     def test_pending_before_remap(self):
         self.check_case("pending_before_remap")
+
+    def test_first_unnamed_removal(self):
+        self.check_case("first_unnamed_removal")
+
+    def test_first_unnamed_removal_service(self):
+        self.check_case("first_unnamed_removal_service")
+
+    def test_first_unnamed_continuous(self):
+        self.check_case("first_unnamed_continuous")
+
+    def test_first_unnamed_new_source(self):
+        self.check_case("first_unnamed_new_source")
+
+    def test_first_absent(self):
+        self.check_case("first_absent")
+
+    def test_denied_with_panel(self):
+        self.check_case("denied_with_panel")
+
+    def test_denied_at_activation(self):
+        self.check_case("denied_at_activation")
+
+    def test_denied_source_changed(self):
+        self.check_case("denied_source_changed")
+
+    def test_denied_missing_user(self):
+        self.check_case("denied_missing_user")
+
+    def test_inactive_meta_blank(self):
+        self.check_case("inactive_meta_blank")
+
+    def test_inactive_meta_failed(self):
+        self.check_case("inactive_meta_failed")
+
+    def test_filtered_inactive_reproof(self):
+        self.check_case("filtered_inactive_reproof")
+
+    def test_inactive_meta_removed(self):
+        self.check_case("inactive_meta_removed")
+
+    def test_inactive_meta_other_interface(self):
+        self.check_case("inactive_meta_other_interface")
+
+    def test_inactive_meta_no_reproof(self):
+        self.check_case("inactive_meta_no_reproof")
 
     def test_service_without_a_user_fails_closed(self):
         self.check_case("missing_user")

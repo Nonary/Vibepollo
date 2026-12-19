@@ -2048,11 +2048,17 @@ namespace VDISPLAY_SUDOVDA {
       bool active;
       LUID source_adapter;
       UINT source_id;
+      bool name_access_denied;
     };
+
+    bool same_added_monitor_source(const added_monitor_path_t &lhs, const added_monitor_path_t &rhs) {
+      return luid_equal(lhs.source_adapter, rhs.source_adapter) && lhs.source_id == rhs.source_id;
+    }
 
     struct added_monitor_query_t {
       bool topology_read = false;
       std::optional<added_monitor_path_t> target;
+      bool continuity_lost = false;
     };
 
     added_monitor_query_t query_added_monitor_path_inner(const VIRTUAL_DISPLAY_ADD_OUT &output) {
@@ -2101,14 +2107,15 @@ namespace VDISPLAY_SUDOVDA {
         target_name.header.size = sizeof(target_name);
         target_name.header.adapterId = target.adapterId;
         target_name.header.id = target.id;
+        const LONG name_result = DisplayConfigGetDeviceInfo(&target_name.header);
         std::string monitor_path;
-        if (DisplayConfigGetDeviceInfo(&target_name.header) == ERROR_SUCCESS && target_name.monitorDevicePath[0] != L'\0') {
+        if (name_result == ERROR_SUCCESS && target_name.monitorDevicePath[0] != L'\0') {
           monitor_path = platf::to_utf8(target_name.monitorDevicePath);
         }
         // Active paths precede alternate inactive sources in the CCD result.
         return {true, added_monitor_path_t {
           std::move(monitor_path), (path.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0,
-          path.sourceInfo.adapterId, path.sourceInfo.id,
+          path.sourceInfo.adapterId, path.sourceInfo.id, name_result == ERROR_ACCESS_DENIED,
         }};
       }
 
@@ -2140,10 +2147,22 @@ namespace VDISPLAY_SUDOVDA {
       const auto read = [&]() {
         return query_added_monitor_path_inner(output);
       };
-      if (auto result = read(); result.topology_read) {
-        return result;
+      auto result = read();
+      if (!result.topology_read) {
+        return read_display_state_as_user(read);
       }
-      return read_display_state_as_user(read);
+      if (result.target && result.target->name_access_denied) {
+        // A user-session read can supply the name only for the same source.
+        auto user_result = read_display_state_as_user(read);
+        if (user_result.topology_read) {
+          if (!user_result.target || !same_added_monitor_source(*result.target, *user_result.target) ||
+              (result.target->active && !user_result.target->active)) {
+            return {true, std::nullopt, true};
+          }
+          return user_result;
+        }
+      }
+      return result;
     }
 
     std::optional<display_device::EnumeratedDeviceList> enumerate_creation_devices() {
@@ -3952,21 +3971,34 @@ namespace VDISPLAY_SUDOVDA {
       const auto deadline = std::chrono::steady_clock::now() + kIdentityTimeout;
 
       std::optional<added_monitor_path_t> monitor;
-      std::optional<added_monitor_path_t> pending_activation;
+      std::optional<added_monitor_path_t> unnamed_target;
+      std::optional<added_monitor_path_t> pending_refresh;
       bool may_refresh_path = false;
       while (!stop_token.stop_requested() && std::chrono::steady_clock::now() < deadline) {
         if (!monitor) {
           auto query = query_added_monitor_path(output);
-          if (query.target && !query.target->path.empty()) {
-            monitor = std::move(query.target);
-            may_refresh_path = !monitor->active;
+          auto &current = query.target;
+          const bool target_disappeared = query.topology_read && !current && unnamed_target;
+          const bool active_source_changed = current && unnamed_target && unnamed_target->active &&
+            (!current->active || !same_added_monitor_source(*current, *unnamed_target));
+          if (query.continuity_lost || target_disappeared || active_source_changed) {
+            BOOST_LOG(error) << "Lost SudoVDA target continuity before resolving the monitor interface path.";
+            return std::nullopt;
+          }
+          if (current) {
+            if (current->path.empty()) {
+              unnamed_target = std::move(current);
+            } else {
+              monitor = std::move(current);
+              may_refresh_path = !monitor->active;
+            }
           }
         }
 
         if (monitor) {
           const auto devices = enumerate_creation_devices();
-          // An active target with delayed metadata gets one follow-up poll.
-          const auto pending = std::exchange(pending_activation, std::nullopt);
+          // An exact target with missing metadata gets one follow-up poll.
+          const auto pending = std::exchange(pending_refresh, std::nullopt);
           if (devices) {
             if (may_refresh_path || pending) {
               bool path_seen = false;
@@ -3990,16 +4022,20 @@ namespace VDISPLAY_SUDOVDA {
                 auto query = query_added_monitor_path(output);
                 may_refresh_path = false;
                 if (auto &current = query.target; current) {
-                  if (current->active) {
-                    const bool same_source = !pending ||
-                      (luid_equal(current->source_adapter, pending->source_adapter) &&
-                       current->source_id == pending->source_id);
-                    if (same_source && !current->path.empty()) {
-                      monitor = std::move(current);
-                    } else if (!pending) {
-                      pending_activation = std::move(current);
+                  if (pending) {
+                    if (pending->active) {
+                      if (current->active && !current->path.empty() && same_added_monitor_source(*current, *pending)) {
+                        monitor = std::move(current);
+                      }
+                    } else {
+                      // An inactive gap must end with the proven interface before activation can refresh it.
+                      may_refresh_path = !current->active && equals_ci(current->path, monitor->path);
                     }
-                  } else if (!pending) {
+                  } else if (current->path.empty()) {
+                    pending_refresh = std::move(current);
+                  } else if (current->active) {
+                    monitor = std::move(current);
+                  } else {
                     may_refresh_path = equals_ci(current->path, monitor->path);
                   }
                 }
