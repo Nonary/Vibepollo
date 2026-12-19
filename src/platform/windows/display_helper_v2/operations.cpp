@@ -28,10 +28,10 @@ namespace display_helper::v2 {
     }
 
     bool matches_confirmed_fallback(const RestoreState::SessionFallback &fallback, Snapshot live, const Snapshot &current) {
-      // Windows may already have extended the intact physical desktop to the
-      // returning Current outputs. Ignore only additions we saw go missing.
+      // Windows may already have activated some of Current's returning groups.
+      // Project out only verified additions to the intact fallback.
       if (!fallback.absent_current_devices.empty() &&
-          codec::canonical_topology(live.m_topology) == codec::canonical_topology(current.m_topology)) {
+          std::ranges::includes(codec::canonical_topology(current.m_topology), codec::canonical_topology(live.m_topology))) {
         const auto original = codec::topology_device_set(fallback.snapshot.m_topology);
         for (const auto &id : codec::topology_device_set(live.m_topology)) {
           if (!original.contains(id)) {
@@ -47,14 +47,15 @@ namespace display_helper::v2 {
     }
 
     bool replays_fallback_mode(const Snapshot &previous, const Snapshot &current, const Snapshot &live) {
-      if (codec::canonical_topology(current.m_topology) != previous.m_topology) {
+      const auto groups = codec::canonical_topology(current.m_topology);
+      if (!std::ranges::includes(previous.m_topology, groups)) {
         return false;
       }
-      if (topology::equal_display_modes(current.m_modes, previous.m_modes)) {
+      if (groups == previous.m_topology && topology::equal_display_modes(current.m_modes, previous.m_modes)) {
         return true;
       }
-      // A different saved refresh rate does not justify undoing a local
-      // resolution change on the same output.
+      // Dropping a group or changing refresh can still replay the saved
+      // resolution over a local edit on a retained display.
       for (const auto &[id, mode] : current.m_modes) {
         const auto saved = previous.m_modes.find(id);
         const auto actual = live.m_modes.find(id);

@@ -1468,7 +1468,7 @@ TEST(DisplayHelperV2RecoveryEngine, LostFallbackMustBeConfirmedAgainWhenNoTierWa
   }
 }
 
-TEST(DisplayHelperV2RecoveryEngine, RequiredMonitorReturnRenewsExhaustedCurrentOnlyWithVerifiedAbsence) {
+static void check_current_return(bool third_inactive) {
   using display_helper::v2::SnapshotTier;
   enum class Return { Unverified, Inactive, Active, Edited, Extended };
   for (const auto &[scenario, exhausted] : {
@@ -1482,8 +1482,11 @@ TEST(DisplayHelperV2RecoveryEngine, RequiredMonitorReturnRenewsExhaustedCurrentO
     RecoveryHarness harness;
     harness.add_device("LG");
     harness.add_device("SECOND");
+    if (third_inactive) {
+      harness.add_device("THIRD");
+    }
     const auto previous = make_snapshot({{"LG"}});
-    auto current = make_snapshot({{"LG"}, {"SECOND"}});
+    auto current = third_inactive ? make_snapshot({{"LG"}, {"THIRD"}, {"SECOND"}}) : make_snapshot({{"LG"}, {"SECOND"}});
     current.m_modes.at("LG").m_resolution = {3840, 2160};
     harness.state.always_restore_from_golden.store(true);
     ASSERT_TRUE(harness.storage.save(SnapshotTier::Golden, make_snapshot({{"LG"}, {"TV"}})));
@@ -1498,7 +1501,7 @@ TEST(DisplayHelperV2RecoveryEngine, RequiredMonitorReturnRenewsExhaustedCurrentO
     }
     ASSERT_EQ(harness.display.apply_calls, failed_calls);
 
-    harness.display.devices.pop_back();
+    harness.display.devices.resize(1);
     harness.display.checked_enumeration_unavailable = scenario == Return::Unverified;
     EXPECT_FALSE(harness.recovery.run(harness.cancellation.token()).success);
     EXPECT_EQ(harness.display.apply_calls, failed_calls);
@@ -1522,6 +1525,15 @@ TEST(DisplayHelperV2RecoveryEngine, RequiredMonitorReturnRenewsExhaustedCurrentO
         harness.display.current = make_snapshot({{"LG"}, {"SECOND"}, {"OTHER"}});
       }
     }
+    if (third_inactive) {
+      // Only SECOND may already be active when both monitors return.
+      harness.display.devices.push_back(make_device("THIRD", "", false));
+      harness.display.on_topology_applied = [&] {
+        for (auto &device : harness.display.devices) {
+          device = make_device(device.m_device_id, "DISPLAY_" + device.m_device_id, true);
+        }
+      };
+    }
     const auto before = harness.display.current;
     EXPECT_FALSE(harness.recovery.run(harness.cancellation.token()).success);
     if (scenario == Return::Inactive || scenario == Return::Active) {
@@ -1534,6 +1546,14 @@ TEST(DisplayHelperV2RecoveryEngine, RequiredMonitorReturnRenewsExhaustedCurrentO
       EXPECT_TRUE(harness.storage.exists(SnapshotTier::Current));
     }
   }
+}
+
+TEST(DisplayHelperV2RecoveryEngine, RequiredMonitorReturnRenewsExhaustedCurrentOnlyWithVerifiedAbsence) {
+  check_current_return(false);
+}
+
+TEST(DisplayHelperV2RecoveryEngine, VerifiedReturnCanActivateRemainingCurrentMonitor) {
+  check_current_return(true);
 }
 
 TEST(DisplayHelperV2RecoveryEngine, UnreadableVirtualDesktopCanRestoreADifferentCompleteTier) {
@@ -1924,14 +1944,14 @@ TEST(DisplayHelperV2RecoveryEngine, RechecksPartialFallbackBeforeOverwritingLoca
   }
 }
 
-static void check_current_after_enumeration_miss(unsigned refresh, bool edited) {
+static void check_current_after_enumeration_miss(unsigned refresh, bool edited, bool narrower = false) {
   using display_helper::v2::SnapshotTier;
   RecoveryHarness harness;
   harness.add_device("LG");
   harness.state.always_restore_from_golden.store(true);
-  const auto saved = make_snapshot({{"LG"}});
+  const auto saved = narrower ? make_snapshot({{"LG"}, {"SECOND"}}) : make_snapshot({{"LG"}});
   ASSERT_TRUE(harness.storage.save(SnapshotTier::Golden, make_snapshot({{"LG"}, {"TV"}})));
-  auto current = saved;
+  auto current = make_snapshot({{"LG"}});
   current.m_modes.at("LG").m_refresh_rate.m_numerator = refresh;
   ASSERT_TRUE(harness.storage.save(SnapshotTier::Current, current));
   ASSERT_TRUE(harness.storage.save(SnapshotTier::Previous, saved));
@@ -1942,6 +1962,9 @@ static void check_current_after_enumeration_miss(unsigned refresh, bool edited) 
       harness.display.devices.clear();
     } else if (harness.display.enumerate_calls == 3) {
       harness.add_device("LG");
+      if (narrower) {
+        harness.add_device("SECOND");
+      }
     }
   };
   ASSERT_FALSE(harness.recovery.run(harness.cancellation.token()).success);
@@ -1956,6 +1979,7 @@ static void check_current_after_enumeration_miss(unsigned refresh, bool edited) 
   EXPECT_EQ(harness.display.apply_calls, edited ? 1 : 2);
   EXPECT_EQ(harness.display.current.m_modes.at("LG").m_resolution.m_width, edited ? 3840u : 1920u);
   EXPECT_EQ(harness.display.current.m_modes.at("LG").m_refresh_rate.m_numerator, edited ? 60000u : refresh);
+  EXPECT_EQ(harness.display.current.m_topology, edited ? saved.m_topology : current.m_topology);
   EXPECT_EQ(harness.storage.exists(SnapshotTier::Current), edited);
   const auto promoted = harness.storage.load(SnapshotTier::Previous);
   ASSERT_TRUE(promoted);
@@ -1969,6 +1993,11 @@ TEST(DisplayHelperV2RecoveryEngine, IdenticalCurrentAfterTemporaryEnumerationMis
 TEST(DisplayHelperV2RecoveryEngine, DifferentRefreshAfterEnumerationMissRespectsLocalResolution) {
   check_current_after_enumeration_miss(59997, true);
   check_current_after_enumeration_miss(59997, false);
+}
+
+TEST(DisplayHelperV2RecoveryEngine, NarrowerCurrentAfterEnumerationMissRespectsLocalResolution) {
+  check_current_after_enumeration_miss(60000, true, true);
+  check_current_after_enumeration_miss(60000, false, true);
 }
 
 TEST(DisplayHelperV2RecoveryEngine, NewlyUsableCurrentSupersedesConfirmedPreviousFallback) {

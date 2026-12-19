@@ -367,13 +367,10 @@ namespace display_helper::v2 {
       return !restorable.empty();
     }
     // An unrelated output can stay active while a required monitor is
-    // disabled. Only the confirmed fallback or the selected boot tier counts.
+    // disabled. Check the confirmed fallback or the first usable restore tier.
     if (const auto fallback = state.pending_session_fallback()) {
       const auto tier = tier_fully_active.find(fallback->tier);
       return tier != tier_fully_active.end() && !tier->second;
-    }
-    if (!state.preserve_active_physical_primary.load(std::memory_order_acquire)) {
-      return false;
     }
     auto order = std::array {SnapshotTier::Current, SnapshotTier::Previous, SnapshotTier::Golden};
     if (state.always_restore_from_golden.load(std::memory_order_acquire)) {
@@ -400,6 +397,7 @@ namespace display_helper::v2 {
 
       RestoreDisplayObservation observation;
       std::set<std::string> available_ids;
+      std::set<std::string> active_virtual;
       bool active_physical_or_unknown = false;
       for (const auto &device : *devices) {
         const auto id = codec::normalize_device_id(device.m_device_id.empty() ? device.m_display_name : device.m_device_id);
@@ -412,12 +410,28 @@ namespace display_helper::v2 {
         }
         if (codec::is_active_display_device(device)) {
           active_physical_or_unknown |= !is_virtual || id.empty();
-          if (!is_virtual && !id.empty()) {
-            observation.active_physical.insert(id);
+          if (!id.empty()) {
+            auto &active = is_virtual ? active_virtual : observation.active_physical;
+            active.insert(id);
           }
         }
       }
       observation.without_physical_desktop = !active_physical_or_unknown;
+
+      // A virtual path can outlive its desktop in enumeration. Require a
+      // capture showing both physical and virtual paths with active modes.
+      bool virtual_extension = false;
+      if (!active_virtual.empty() && !observation.active_physical.empty()) {
+        const auto live = service_.capture();
+        std::set<std::string> confirmed;
+        for (const auto &id : codec::topology_device_set(live.m_topology)) {
+          if (live.m_modes.contains(id)) {
+            confirmed.insert(codec::normalize_device_id(id));
+          }
+        }
+        virtual_extension = std::ranges::includes(confirmed, observation.active_physical) &&
+                            std::ranges::any_of(active_virtual, [&](const auto &id) { return confirmed.contains(id); });
+      }
 
       for (const auto tier : {SnapshotTier::Current, SnapshotTier::Previous, SnapshotTier::Golden}) {
         auto loaded = persistence_.storage().load_with_metadata(tier);
@@ -441,7 +455,7 @@ namespace display_helper::v2 {
         const auto eligible = codec::filter_loaded_snapshot(std::move(*loaded), *devices, exclusions, "physical return");
         if (eligible && !eligible->snapshot.m_modes.empty() &&
             service_.topology_is_valid(eligible->snapshot.m_topology)) {
-          bool fully_active = true;
+          bool fully_active = !virtual_extension;
           for (const auto &id : codec::topology_device_set(eligible->snapshot.m_topology)) {
             const auto normalized = codec::normalize_device_id(id);
             observation.restorable.insert(normalized);
@@ -2799,14 +2813,12 @@ namespace display_helper::v2 {
       return false;
     }
 
-    const bool known_absence = recovery_baseline_present_devices_ && recovery_baseline_missing_saved_display_;
     auto observation = snapshots_.observe_restore_displays(exclusions_vector());
     const bool had_active_output = !recovery_baseline_active_devices_.empty();
     if (observation) {
       // If publication must wait, retain only eligible outputs that were
       // previously inactive. Reconfirm those same IDs after settlement.
-      if (!pending.possible_feedback && pending.message.topology_change && recovery_baseline_present_devices_ &&
-          (window_active || (known_absence && observation->missing_saved_display))) {
+      if (!pending.possible_feedback && pending.message.topology_change && recovery_baseline_present_devices_) {
         for (const auto &id : observation->active_physical) {
           if (recovery_baseline_present_devices_->contains(id) && !recovery_baseline_active_devices_.contains(id) &&
               observation->restorable.contains(id)) {
@@ -2817,22 +2829,25 @@ namespace display_helper::v2 {
       recovery_baseline_active_devices_ = observation->active_physical;
       pending.fallback_lost |= restore_state_.record_physical_observation(
         observation->present, observation->without_physical_desktop, observation->missing_current_devices);
-    }
-    if (window_active) {
-      // Record losses during backoff and retain the return evidence through expiry.
-      pending.sampled_during_window = true;
-      if (observation && recovery_baseline_present_devices_) {
+      // Record newly missing paths before deciding whether to recheck.
+      // Keep them absent across incomplete reads until a tier is usable.
+      if (recovery_baseline_present_devices_) {
         std::erase_if(*recovery_baseline_present_devices_, [&](const auto &id) {
           return !observation->present.contains(id);
         });
         recovery_baseline_missing_saved_display_ |= observation->missing_saved_display;
-      } else if (observation) {
+      }
+    }
+    if (window_active) {
+      pending.sampled_during_window = true;
+      if (observation && !recovery_baseline_present_devices_) {
         recovery_baseline_present_devices_ = std::move(observation->present);
         recovery_baseline_missing_saved_display_ = observation->missing_saved_display;
       }
       return false;
     }
 
+    const bool known_absence = recovery_baseline_present_devices_ && recovery_baseline_missing_saved_display_;
     const auto schedule_recheck = [&] {
       if (pending.rechecks == kMaxRecoveryObservationRechecks) {
         return false;
@@ -2900,16 +2915,10 @@ namespace display_helper::v2 {
         (event.device_arrival || event.power_resume || event.topology_change) && schedule_recheck()) {
       // A later removal withdraws arrival-only evidence. A checked active
       // output observed on resume remains eligible for reconfirmation.
-      if (event.power_resume && waiting_for_return) {
+      if (event.power_resume) {
         pending.verified_active_outputs.merge(active_outputs(observation->restorable));
       } else if (event.event == DisplayEvent::DeviceArrival) {
         pending.provisional_arrival_outputs.merge(active_outputs(observation->restorable));
-      }
-      // Keep known absences until a recheck yields an eligible saved tier.
-      if (recovery_baseline_present_devices_) {
-        std::erase_if(*recovery_baseline_present_devices_, [&](const auto &id) {
-          return !observation->present.contains(id);
-        });
       }
       return false;
     }
