@@ -284,8 +284,9 @@ namespace wl {
   }
 
   void dmabuf_t::abandon_frame() {
-    // Both creation and copy can stall on a particular layout.
-    if (using_explicit_bo && (pending_params || current_wl_buffer)) {
+    // Track deadlines for every retryable submission, including a plain
+    // buffer kept for a snapshot when an explicit allocation didn't fit.
+    if ((pending_params || current_wl_buffer) && get_next_frame()->layout_retry) {
       reject_current_modifier(true);
     }
     // A create request may already have produced a wl_buffer. Keep receiving
@@ -358,7 +359,6 @@ namespace wl {
   ) {
     this->capture_interface = &capture_interface;
     // Reset state
-    using_explicit_bo = false;
     shm_info.supported = false;
     dmabuf_info.supported = false;
 
@@ -524,7 +524,10 @@ namespace wl {
 
   void dmabuf_t::consumer_format_t::update_recovery() {
     if (recovery && recovery->load()) {
+      // Only consumption confirms the switch. Publishing a frame can race
+      // with the next allocation while the replacement is still queued.
       recovery.reset();
+      retry_allocation = false;
     }
 
     for (auto &[modifier, layout] : layouts) {
@@ -561,6 +564,11 @@ namespace wl {
 
     auto allocate_default = [&] {
       current_bo = gbm_bo_create(gbm_device, dmabuf_info.width, dmabuf_info.height, dmabuf_info.format, GBM_BO_USE_RENDERING);
+      // The screencopy request below exports only plane zero. Check both
+      // the initial allocation and any fallback reacquired after a retry.
+      if (current_bo && capture_interface->negotiates_dmabuf_modifiers() && gbm_bo_get_plane_count(current_bo) != 1) {
+        cleanup_gbm();
+      }
       return current_bo ? gbm_bo_get_fd(current_bo) : -1;
     };
     int fd = allocate_default();
@@ -571,7 +579,7 @@ namespace wl {
     const bool linear_allowed = capture_interface->supports_dmabuf_modifier(dmabuf_info.format, linear) && !modifier_rejected(linear);
     const bool has_default = fd >= 0;
     const auto default_modifier = has_default ? gbm_bo_get_modifier(current_bo) : DRM_FORMAT_MOD_INVALID;
-    bool retry_implicit = false;
+    bool retry_without_default = false;
     using_compatible_default = has_default && !advertised.empty() && keep_default_bo(current_bo);
     auto candidate_import = [&](std::uint64_t modifier) {
       if (modifier_rejected(modifier) || !probed_modifier_support(modifier).value_or(false)) {
@@ -579,13 +587,14 @@ namespace wl {
       }
       return egl_modifier_support(modifier).value_or(egl_import_e::unsupported);
     };
-    using_explicit_bo = using_compatible_default;
+    bool using_explicit_bo = using_compatible_default;
     if (!advertised.empty() && !using_explicit_bo) {
       auto release_default = [&] {
         if (fd >= 0) {
           close(std::exchange(fd, -1));
         }
         cleanup_gbm();
+        retry_without_default = false;
       };
       auto try_modifier = [&](std::uint64_t modifier) {
         if (fd >= 0 && default_modifier == modifier && gbm_bo_get_plane_count(current_bo) == 1) {
@@ -603,14 +612,14 @@ namespace wl {
           return gbm_bo_create_with_modifiers2(gbm_device, dmabuf_info.width, dmabuf_info.height, dmabuf_info.format, &modifier, 1, GBM_BO_USE_RENDERING);
         };
         std::unique_ptr<gbm_bo, decltype(&gbm_bo_destroy)> candidate {allocate(), gbm_bo_destroy};
-        if (!candidate && current_bo && default_modifier == DRM_FORMAT_MOD_INVALID) {
-          if (errno == ENOMEM) {
+        if (!candidate && current_bo) {
+          if (errno == ENOMEM && default_modifier == DRM_FORMAT_MOD_INVALID) {
             release_default();
             candidate.reset(allocate());
-          } else if (errno == 0) {
-            // Some drivers leave errno unset. Try the implicit snapshot first,
-            // then allow one capture without holding the default if it fails.
-            retry_implicit = true;
+          } else if (errno == ENOMEM || errno == 0) {
+            // Preserve the default's snapshot route. If capture or import
+            // fails, its rejection frees the slot on the next attempt.
+            retry_without_default = true;
           }
         }
         if (!candidate || gbm_bo_get_modifier(candidate.get()) != modifier || gbm_bo_get_plane_count(candidate.get()) != 1) {
@@ -689,12 +698,11 @@ namespace wl {
           return entry.first == dmabuf_info.format && entry.second != modifier &&
                  entry.second != DRM_FORMAT_MOD_INVALID && candidate_import(entry.second) != egl_import_e::unsupported;
         });
-    } else if (modifier == DRM_FORMAT_MOD_INVALID &&
-               (retry_implicit || format.layouts.contains(modifier)) && !modifier_rejected(modifier)) {
-      // Queued implicit frames must see a failed snapshot even when only
-      // the earlier allocation was eligible for a capacity retry.
+    } else if ((retry_without_default || format.layouts.contains(modifier)) && !modifier_rejected(modifier)) {
+      // Queued plain buffers must see an earlier failed snapshot even if
+      // only the first frame was eligible to retry without the default.
       next_frame->layout_retry = format.layouts[modifier].signal;
-      next_frame->layout_retry_allowed = retry_implicit;
+      next_frame->layout_retry_allowed = retry_without_default;
     }
 
     // Create linux-dmabuf buffer
@@ -753,13 +761,10 @@ namespace wl {
     if (!self->finish_params(params)) {
       return;
     }
-    if (self->using_explicit_bo) {
+    if (self->get_next_frame()->layout_retry) {
       self->reject_current_modifier();
-    }
-    self->cleanup_gbm();
-    self->get_next_frame()->destroy();
-
-    if (self->using_explicit_bo) {
+      self->cleanup_gbm();
+      self->get_next_frame()->destroy();
       // The frame has not received a copy request yet and can still be used.
       self->create_and_copy_dmabuf();
       return;
@@ -785,12 +790,7 @@ namespace wl {
     auto &format = consumer_formats.at(dmabuf_info.format);
     format.update_recovery();
     current_frame->recovery = format.recovery;
-    // Publishing a replacement ends the allocation retry, even if its import
-    // is still pending. A queued frame of the failed layout cannot replace it.
-    if (!current_frame->layout_retry || !current_frame->layout_retry->failed_consumer.load()) {
-      format.retry_allocation = false;
-    }
-    if (using_explicit_bo) {
+    if (current_frame->layout_retry) {
       modifier_states.insert_or_assign({current_frame->sd.fourcc, current_frame->sd.modifier}, modifier_state_e::ready);
     }
 
@@ -815,7 +815,7 @@ namespace wl {
 
   // Failed callback
   void dmabuf_t::failed(zwlr_screencopy_frame_v1 *frame) {
-    const bool retry = using_explicit_bo && current_wl_buffer;
+    const bool retry = current_wl_buffer && get_next_frame()->layout_retry;
     if (retry) {
       reject_current_modifier();
     }

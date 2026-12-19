@@ -103,7 +103,6 @@ namespace wl {
     void create_and_copy_dmabuf();
 
     const interface_t *capture_interface {nullptr};
-    bool using_explicit_bo = false;
     bool using_compatible_default = false;
     enum class modifier_state_e { ready, retrying, rejected };
     std::map<std::pair<std::uint32_t, std::uint64_t>, modifier_state_e> modifier_states;
@@ -204,6 +203,7 @@ namespace wl {
     interface_t &operator=(interface_t &&) = delete;
 
     void listen(wl_registry *registry, bool prefer_linear_dmabuf = false);
+    bool negotiates_dmabuf_modifiers() const { return prefer_linear_dmabuf; }
     bool supports_dmabuf_modifier(std::uint32_t format, std::uint64_t modifier) const;
     std::span<const std::pair<std::uint32_t, std::uint64_t>> advertised_dmabuf_modifiers() const {
       return dmabuf_modifiers;
