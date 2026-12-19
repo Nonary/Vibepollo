@@ -11,6 +11,7 @@
 #include <chrono>
 #include <deque>
 #include <functional>
+#include <map>
 #include <optional>
 #include <set>
 #include <tuple>
@@ -218,6 +219,7 @@ namespace display_helper::v2 {
           RecoveryCompleted completed;
           completed.success = outcome.success;
           completed.snapshot = outcome.snapshot;
+          completed.activated_topology = outcome.activated_topology;
           completed.display_may_have_changed = outcome.display_may_have_changed;
           completed.staged_state_reset_attempted = outcome.staged_state_reset_attempted;
           completed.staged_state_reset_succeeded = outcome.staged_state_reset_succeeded;
@@ -290,11 +292,20 @@ namespace display_helper::v2 {
       std::set<std::string> &observed_absent_devices,
       std::set<std::string> &observed_disabled_devices);
 
-    /// Read-only presence of physical members in the first retained restore
-    /// baseline. Connected inactive members count: restore owns their saved
-    /// active intent. Virtual/excluded/non-baseline outputs never count.
-    std::optional<std::set<std::string>> present_physical_restore_baseline_devices(
-      bool golden_first,
+    struct RestoreDisplayObservation {
+      std::set<std::string> present;
+      std::set<std::string> active_physical;
+      std::set<std::string> restorable;
+      std::map<SnapshotTier, bool> tier_fully_active;
+      std::set<std::string> missing_current_devices;
+      bool missing_saved_display = false;
+      bool without_physical_desktop = false;
+
+      bool needs_activation(const RestoreState &state) const;
+    };
+
+    /// Observe physical presence and membership in any usable saved tier.
+    std::optional<RestoreDisplayObservation> observe_restore_displays(
       const std::vector<std::string> &exclusions
     );
 
@@ -380,6 +391,11 @@ namespace display_helper::v2 {
     bool recovery_worker_in_progress() const;
 
   private:
+    bool reconcile_recovery_display_event(std::chrono::steady_clock::time_point now);
+    void discard_inactive_wake_evidence(const std::set<std::string> &active);
+    bool remember_recovery_return(std::set<std::string> devices, bool independently_active = false);
+    void publish_pending_recovery_return(std::chrono::steady_clock::time_point now);
+
     struct VirtualDisplayRepairIntent {
       std::string resolved_device_id;
       std::uint64_t connection_epoch = 0;
@@ -533,10 +549,40 @@ namespace display_helper::v2 {
     std::optional<ActiveTopology> expected_topology_;
     std::optional<Snapshot> recovery_snapshot_;
     std::optional<std::chrono::steady_clock::time_point> recovery_event_feedback_quiet_until_;
-    // One post-settlement read can reconcile a return notification delivered
-    // during recovery/feedback suppression without making feedback a retry.
-    std::optional<DisplayEventMessage> deferred_recovery_display_event_;
+    // Reconcile deferred events after the worker and its feedback settle.
+    struct DeferredRecoveryDisplayEvent {
+      DisplayEventMessage message;
+      bool possible_feedback = false;
+      bool sampled_during_window = false;
+      bool topology_sampled = false;
+      bool fallback_lost = false;
+      std::set<std::string> provisional_arrival_outputs;
+      std::set<std::string> verified_active_outputs;
+      unsigned rechecks = 0;
+      std::chrono::steady_clock::time_point recheck_after {};
+    };
+    std::optional<DeferredRecoveryDisplayEvent> deferred_recovery_display_event_;
     std::optional<std::set<std::string>> recovery_baseline_present_devices_;
+    std::set<std::string> recovery_baseline_active_devices_;
+    bool recovery_baseline_missing_saved_display_ = false;
+    bool recovery_virtual_retry_used_ = false;
+    bool recovery_device_retry_used_ = false;
+    bool recovery_resume_retry_used_ = false;
+    struct RecoveryRemoval {
+      std::uint64_t generation;
+      std::uint64_t epoch;
+      std::chrono::steady_clock::time_point expires;
+    };
+    std::optional<RecoveryRemoval> recent_recovery_removal_;
+    struct RecoveryReturnHint {
+      std::uint64_t ticket;
+      std::uint64_t epoch;
+      std::set<std::string> devices;
+      std::set<std::string> independently_active_devices;
+      unsigned reads = 0;
+      std::chrono::steady_clock::time_point recheck_after {};
+    };
+    std::optional<RecoveryReturnHint> pending_recovery_return_hint_;
     std::size_t virtual_identity_discoveries_remaining_ = 0;
     std::size_t virtual_identity_repairs_remaining_ = 0;
     std::set<std::string> snapshot_blacklist_;

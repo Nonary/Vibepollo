@@ -312,6 +312,7 @@ namespace display_helper::v2 {
     bool staged_state_reset_attempted = false;
     bool staged_state_reset_succeeded = false;
     std::uint64_t generation = 0;
+    ActiveTopology activated_topology;
   };
 
   struct RecoveryValidationCompleted {
@@ -325,6 +326,10 @@ namespace display_helper::v2 {
     /// Connection that owned the notification before debounce. Zero denotes
     /// restore-mode/autonomous ownership.
     std::uint64_t connection_epoch = 0;
+    bool power_resume = false;
+    bool device_arrival = false;
+    bool topology_change = false;
+    bool device_replug = false;
   };
 
   struct HelperEventMessage {
