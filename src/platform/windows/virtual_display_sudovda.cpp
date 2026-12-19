@@ -2048,34 +2048,36 @@ namespace VDISPLAY_SUDOVDA {
       bool active;
     };
 
-    std::optional<added_monitor_path_t> query_added_monitor_path_inner(
-      const VIRTUAL_DISPLAY_ADD_OUT &output,
-      bool active_only
-    ) {
+    std::optional<added_monitor_path_t> query_added_monitor_path_inner(const VIRTUAL_DISPLAY_ADD_OUT &output) {
       // The driver target may be available only before Windows activates it on
       // another adapter. Read its monitor interface path from the live topology.
-      const UINT path_filter = active_only ? QDC_ONLY_ACTIVE_PATHS : QDC_ALL_PATHS;
       std::vector<DISPLAYCONFIG_PATH_INFO> paths;
-      const auto query_paths = [&](UINT flags) {
-        UINT path_count = 0;
-        UINT mode_count = 0;
-        const LONG size_result = GetDisplayConfigBufferSizes(flags, &path_count, &mode_count);
-        if (size_result != ERROR_SUCCESS) {
-          return size_result;
-        }
+      const auto query_paths = [&](UINT flags) -> LONG {
+        for (int attempt = 0; attempt < 3; ++attempt) {
+          UINT path_count = 0;
+          UINT mode_count = 0;
+          const LONG size_result = GetDisplayConfigBufferSizes(flags, &path_count, &mode_count);
+          if (size_result != ERROR_SUCCESS) {
+            return size_result;
+          }
 
-        paths.resize(path_count);
-        std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
-        const LONG result = QueryDisplayConfig(flags, &path_count, path_count ? paths.data() : nullptr, &mode_count, mode_count ? modes.data() : nullptr, nullptr);
-        if (result == ERROR_SUCCESS) {
           paths.resize(path_count);
+          std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
+          const LONG result = QueryDisplayConfig(flags, &path_count, path_count ? paths.data() : nullptr, &mode_count, mode_count ? modes.data() : nullptr, nullptr);
+          if (result == ERROR_INSUFFICIENT_BUFFER) {
+            continue;
+          }
+          if (result == ERROR_SUCCESS) {
+            paths.resize(path_count);
+          }
+          return result;
         }
-        return result;
+        return ERROR_INSUFFICIENT_BUFFER;
       };
 
-      LONG result = query_paths(path_filter | QDC_VIRTUAL_MODE_AWARE);
+      LONG result = query_paths(QDC_ALL_PATHS | QDC_VIRTUAL_MODE_AWARE);
       if (result == ERROR_INVALID_PARAMETER || result == ERROR_NOT_SUPPORTED) {
-        result = query_paths(path_filter);
+        result = query_paths(QDC_ALL_PATHS);
       }
       if (result != ERROR_SUCCESS) {
         return std::nullopt;
@@ -2126,12 +2128,9 @@ namespace VDISPLAY_SUDOVDA {
       return result;
     }
 
-    std::optional<added_monitor_path_t> query_added_monitor_path(
-      const VIRTUAL_DISPLAY_ADD_OUT &output,
-      bool active_only = false
-    ) {
+    std::optional<added_monitor_path_t> query_added_monitor_path(const VIRTUAL_DISPLAY_ADD_OUT &output) {
       const auto read = [&]() {
-        return query_added_monitor_path_inner(output, active_only);
+        return query_added_monitor_path_inner(output);
       };
       if (auto result = read()) {
         return result;
@@ -3955,14 +3954,27 @@ namespace VDISPLAY_SUDOVDA {
         if (monitor) {
           const auto devices = enumerate_creation_devices();
           if (devices) {
-            if (may_refresh_path && std::none_of(devices->begin(), devices->end(), [&](const auto &device) {
-                  return equals_ci(device.m_monitor_device_path, monitor->path);
-                })) {
-              // The first disappearance may coincide with activation on the original
-              // tuple. Keep the proven path across a remap and guard against target reuse.
-              may_refresh_path = false;
-              if (auto active_monitor = query_added_monitor_path(output, true)) {
-                monitor = std::move(active_monitor);
+            if (may_refresh_path) {
+              bool path_seen = false;
+              for (const auto &device : *devices) {
+                if (equals_ci(device.m_monitor_device_path, monitor->path)) {
+                  path_seen = true;
+                  // An active path can have a GDI name before its source mode or EDID is ready.
+                  if (device.m_info || !device.m_display_name.empty()) {
+                    may_refresh_path = false;
+                    break;
+                  }
+                }
+              }
+
+              if (!path_seen) {
+                // Enumeration can omit an inactive target when its source name is unavailable.
+                // Recheck the exact target before deciding whether it was removed or activated.
+                auto current = query_added_monitor_path(output);
+                may_refresh_path = current && !current->active && equals_ci(current->path, monitor->path);
+                if (current && current->active) {
+                  monitor = std::move(current);
+                }
               }
             }
 
@@ -3984,17 +3996,16 @@ namespace VDISPLAY_SUDOVDA {
               exact_match = &device;
             }
 
-            if (exact_match && exact_match->m_info) {
-              may_refresh_path = false;
-              if (!exact_match->m_display_name.empty() &&
-                  exact_match->m_info->m_resolution.m_width == width &&
-                  exact_match->m_info->m_resolution.m_height == height) {
-                return exact_virtual_display_identity_t {
-                  .device_id = exact_match->m_device_id,
-                  .display_name = platf::from_utf8(exact_match->m_display_name),
-                  .monitor_device_path = platf::from_utf8(exact_match->m_monitor_device_path),
-                };
-              }
+            if (exact_match &&
+                exact_match->m_info &&
+                !exact_match->m_display_name.empty() &&
+                exact_match->m_info->m_resolution.m_width == width &&
+                exact_match->m_info->m_resolution.m_height == height) {
+              return exact_virtual_display_identity_t {
+                .device_id = exact_match->m_device_id,
+                .display_name = platf::from_utf8(exact_match->m_display_name),
+                .monitor_device_path = platf::from_utf8(exact_match->m_monitor_device_path),
+              };
             }
           }
         }

@@ -31,7 +31,7 @@ using UINT = unsigned int;
 using LONG = std::int32_t;
 using HANDLE = void *;
 constexpr LONG ERROR_SUCCESS = 0, ERROR_ACCESS_DENIED = 5;
-constexpr LONG ERROR_NOT_SUPPORTED = 50, ERROR_INVALID_PARAMETER = 87;
+constexpr LONG ERROR_NOT_SUPPORTED = 50, ERROR_INVALID_PARAMETER = 87, ERROR_INSUFFICIENT_BUFFER = 122;
 constexpr UINT QDC_ALL_PATHS = 1, QDC_ONLY_ACTIVE_PATHS = 2;
 constexpr UINT QDC_VIRTUAL_MODE_AWARE = 16, DISPLAYCONFIG_PATH_ACTIVE = 1;
 constexpr UINT DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME = 2;
@@ -66,6 +66,8 @@ struct Target {
   bool active;
   UINT width = 2560;
   bool sudo = true;
+  bool has_source_mode = true;
+  bool has_source_name = true;
 };
 std::vector<Target> before, intermediate, after;
 using namespace std::chrono_literals;
@@ -90,6 +92,7 @@ const auto &targets() {
 bool service_session = false, impersonating = false, user_available = true;
 unsigned impersonation_count = 0;
 bool reject_virtual_sizing = false, reject_virtual_query = false;
+unsigned size_races_remaining = 0, size_races_observed = 0;
 std::ostringstream logs;
 #define BOOST_LOG(level) logs
 
@@ -109,6 +112,11 @@ LONG GetDisplayConfigBufferSizes(UINT flags, UINT *paths, UINT *modes) {
     return ERROR_INVALID_PARAMETER;
   }
   *paths = ccd_paths(flags).size();
+  if (elapsed == 100ms && size_races_remaining > 0 &&
+      !(reject_virtual_query && (flags & QDC_VIRTUAL_MODE_AWARE))) {
+    --*paths;
+    --size_races_remaining;
+  }
   *modes = 1;
   return query_allowed() ? ERROR_SUCCESS : ERROR_ACCESS_DENIED;
 }
@@ -121,6 +129,10 @@ LONG QueryDisplayConfig(UINT flags, UINT *count, DISPLAYCONFIG_PATH_INFO *paths,
     return ERROR_ACCESS_DENIED;
   }
   const auto snapshot = ccd_paths(flags);
+  if (*count < snapshot.size()) {
+    ++size_races_observed;
+    return ERROR_INSUFFICIENT_BUFFER;
+  }
   if (!snapshot.empty()) {
     std::copy(snapshot.begin(), snapshot.end(), paths);
   }
@@ -179,6 +191,9 @@ namespace platf {
           return devices; // libdisplaydevice returns an empty list when CCD fails.
         }
         for (const auto &target : targets()) {
+          if (!target.has_source_name) {
+            continue;
+          }
           display_device::EnumeratedDevice device {};
           device.m_device_id = target.device_id;
           device.m_monitor_device_path = to_utf8(target.path);
@@ -187,7 +202,9 @@ namespace platf {
           }
           if (target.active) {
             device.m_display_name = "Display";
-            device.m_info = display_device::EnumeratedDevice::Info {{target.width, 1440}};
+            if (target.has_source_mode) {
+              device.m_info = display_device::EnumeratedDevice::Info {{target.width, 1440}};
+            }
           }
           devices.push_back(device);
         }
@@ -209,6 +226,7 @@ int main(int argc, char **argv) {
   after = {{render, remapped_target, L"MONITOR-INSTANCE-1", "active-remap", true}};
   std::string expected;
   std::wstring expected_path = L"MONITOR-INSTANCE-1";
+  unsigned expected_size_races = 0;
   if (test == "remapped" || test == "service" || test == "service_vanished" ||
       test == "service_user_lost" || test == "empty_snapshot") {
     service_session = test.starts_with("service");
@@ -229,16 +247,40 @@ int main(int argc, char **argv) {
   } else if (test == "compat_foreign") {
     reject_virtual_query = true;
     before = after = {{render, added.TargetId, L"foreign-monitor", "foreign", true}};
-  } else if (test == "changed_path" || test == "reused_number") {
+  } else if (test == "changed_path" || test == "reused_number" ||
+             test == "inactive_filtered" || test == "service_filtered" ||
+             test == "active_resize" || test == "compat_sizes_resize" ||
+             test == "compat_query_resize" || test == "resize_exhausted") {
     transient_gap = test == "reused_number";
+    service_session = test == "service_filtered";
+    if (test.ends_with("_filtered")) {
+      intermediate = before;
+      intermediate.front().has_source_name = false;
+    }
+    if (test.ends_with("_resize") || test == "resize_exhausted") {
+      reject_virtual_sizing = test == "compat_sizes_resize";
+      reject_virtual_query = test == "compat_query_resize";
+      user_available = false;
+      size_races_remaining = test == "resize_exhausted" ? 4 : 1;
+      expected_size_races = test == "resize_exhausted" ? 3 : 1;
+    }
     after = {{idd, added.TargetId, L"active-interface", "active-exact", true}};
-    if (!transient_gap) {
+    if (!transient_gap && test != "resize_exhausted") {
       expected = "active-exact";
       expected_path = L"active-interface";
     }
-  } else if (test == "active_path_removed") {
+  } else if (test == "active_path_removed" || test == "no_mode_service" ||
+             test == "late_edid_service" || test == "mode_settles") {
+    service_session = test.ends_with("_service");
     intermediate = {{idd, added.TargetId, monitor, "original-active", true, 1920}};
+    intermediate.front().has_source_mode = test != "no_mode_service" && test != "mode_settles";
+    intermediate.front().sudo = test != "late_edid_service";
     after = {{idd, added.TargetId, L"unrelated-interface", "unrelated", true}};
+    if (test == "mode_settles") {
+      after = {{idd, added.TargetId, monitor, "original-active", true}};
+      expected = "original-active";
+      expected_path = monitor;
+    }
   } else if (test == "missing_user") {
     service_session = true;
     user_available = false;
@@ -261,10 +303,12 @@ int main(int argc, char **argv) {
     wait_for_exact_active_device_id(expected, 2560, 1440, {}) :
     wait_for_added_display_identity(added, 2560, 1440, {});
   const auto actual = result ? result->device_id : std::string {};
-  if (actual != expected ||
+  if (actual != expected || size_races_observed != expected_size_races ||
       (result && (result->display_name != L"Display" || result->monitor_device_path != expected_path)) ||
-      (test == "ambiguous" && elapsed != 100ms)) {
-    std::cerr << "Expected '" << expected << "', got '" << actual << "'.\n" << logs.str();
+      ((test == "ambiguous" || test == "mode_settles") && elapsed != 100ms)) {
+    std::cerr << "Expected '" << expected << "', got '" << actual << "'. "
+              << "Buffer races observed: " << size_races_observed << ", expected " << expected_size_races
+              << ".\n" << logs.str();
     return 1;
   }
   if (result) {
@@ -355,6 +399,33 @@ class SudoVdaDisplayIdentity(unittest.TestCase):
 
     def test_activated_path_cannot_be_rebound(self):
         self.check_case("active_path_removed")
+
+    def test_no_mode_service(self):
+        self.check_case("no_mode_service")
+
+    def test_late_edid_service(self):
+        self.check_case("late_edid_service")
+
+    def test_mode_settles(self):
+        self.check_case("mode_settles")
+
+    def test_inactive_filtered(self):
+        self.check_case("inactive_filtered")
+
+    def test_service_filtered(self):
+        self.check_case("service_filtered")
+
+    def test_active_resize(self):
+        self.check_case("active_resize")
+
+    def test_compat_sizes_resize(self):
+        self.check_case("compat_sizes_resize")
+
+    def test_compat_query_resize(self):
+        self.check_case("compat_query_resize")
+
+    def test_resize_exhausted(self):
+        self.check_case("resize_exhausted")
 
     def test_service_without_a_user_fails_closed(self):
         self.check_case("missing_user")
