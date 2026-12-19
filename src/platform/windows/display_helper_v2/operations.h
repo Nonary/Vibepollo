@@ -7,8 +7,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -40,7 +42,8 @@ namespace display_helper::v2 {
     TopologyTransitionOutcome run(
       const ActiveTopology &topology,
       const CancellationToken &token,
-      const MutationBoundary &mutation_boundary = {}
+      const MutationBoundary &mutation_boundary = {},
+      std::optional<std::uint64_t> restore_window_id = std::nullopt
     );
 
   private:
@@ -49,16 +52,32 @@ namespace display_helper::v2 {
     std::optional<ActiveTopology> wait_until_ready(
       const ActiveTopology &requested_topology,
       const CancellationToken &token);
-    bool recover_and_settle(const CancellationToken &token);
+    bool recover_and_settle(
+      const CancellationToken &token,
+      std::optional<std::uint64_t> restore_window_id);
     bool wait_with_cancel(std::chrono::milliseconds duration, const CancellationToken &token);
 
     IDisplaySettings &display_;
     IClock &clock_;
 
+    bool stack_recovery_allowed();
+
+    // Full display-stack recovery (database restore, topology jog, CDS_RESET)
+    // is disruptive. When a restore keeps failing for a reason it cannot fix
+    // (e.g. ERROR_GEN_FAILURE from a wedged virtual display target), repeating
+    // it every retry cycle hammers Windows until DXGI duplication is stuck in
+    // MODE_CHANGE_IN_PROGRESS. Each recovery that is not followed by a
+    // successful transition doubles the cooldown before the next one.
+    std::optional<std::chrono::steady_clock::time_point> last_stack_recovery_;
+    std::optional<std::uint64_t> last_stack_recovery_window_id_;
+    int unproductive_stack_recoveries_ {0};
+
     static constexpr int kMaxTopologyAttempts = 2;
     static constexpr std::chrono::milliseconds kActivationTimeout {5000};
     static constexpr std::chrono::milliseconds kActivationPollInterval {100};
     static constexpr std::chrono::milliseconds kRecoverySettleDelay {500};
+    static constexpr std::chrono::seconds kStackRecoveryBaseCooldown {60};
+    static constexpr std::chrono::seconds kStackRecoveryMaxCooldown {900};
   };
 
   struct ApplyOutcome {
@@ -217,7 +236,9 @@ namespace display_helper::v2 {
       RestoreState &state,
       IClock &clock);
 
-    RecoveryOutcome run(const CancellationToken &token);
+    RecoveryOutcome run(
+      const CancellationToken &token,
+      std::optional<std::uint64_t> restore_window_id = std::nullopt);
 
   private:
     std::optional<codec::ParsedSnapshot> load_filtered(SnapshotTier tier, const char *label);
@@ -226,7 +247,11 @@ namespace display_helper::v2 {
     bool quiet_period(std::chrono::milliseconds duration, std::chrono::milliseconds interval, const CancellationToken &token);
     bool wait_with_cancel(std::chrono::milliseconds duration, const CancellationToken &token);
     bool confirm_matches(const codec::ParsedSnapshot &loaded, const char *label, const CancellationToken &token);
-    bool apply_and_confirm(const codec::ParsedSnapshot &loaded, const char *label, const CancellationToken &token);
+    bool apply_and_confirm(
+      const codec::ParsedSnapshot &loaded,
+      const char *label,
+      const CancellationToken &token,
+      std::optional<std::uint64_t> restore_window_id);
     bool should_skip_golden(const Snapshot &golden);
     bool golden_restore_is_pending();
     std::set<std::string> known_present_devices();

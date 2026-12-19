@@ -1583,6 +1583,16 @@ namespace nvhttp {
           return;
         }
         attempted = true;
+        // A fast auto-reconnect can arrive while the teardown REVERT is still
+        // running. Let it finish first so the retained virtual display is
+        // inactive and gets reused in place instead of departed and recreated.
+        // Leave seven seconds of the usual eight-second startup window for
+        // DISARM, display preparation, and APPLY verification.
+        constexpr auto kStartupBudgetAfterSettle = std::chrono::seconds(7);
+        const auto settle_deadline = deadline - kStartupBudgetAfterSettle;
+        if (std::chrono::steady_clock::now() < settle_deadline) {
+          (void) display_helper_integration::wait_for_recent_restore_to_settle(cancelled, settle_deadline);
+        }
         (void) display_helper_integration::disarm_pending_restore(cancelled, deadline, true);
       };
     }
