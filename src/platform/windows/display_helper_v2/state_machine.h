@@ -392,6 +392,7 @@ namespace display_helper::v2 {
 
   private:
     bool reconcile_recovery_display_event(std::chrono::steady_clock::time_point now);
+    void discard_inactive_wake_evidence(const std::set<std::string> &active);
     bool remember_recovery_return(std::set<std::string> devices, bool independently_active = false);
     void publish_pending_recovery_return(std::chrono::steady_clock::time_point now);
 
@@ -567,6 +568,12 @@ namespace display_helper::v2 {
     bool recovery_virtual_retry_used_ = false;
     bool recovery_device_retry_used_ = false;
     bool recovery_resume_retry_used_ = false;
+    struct RecoveryRemoval {
+      std::uint64_t generation;
+      std::uint64_t epoch;
+      std::chrono::steady_clock::time_point expires;
+    };
+    std::optional<RecoveryRemoval> recent_recovery_removal_;
     struct RecoveryReturnHint {
       std::uint64_t ticket;
       std::uint64_t epoch;

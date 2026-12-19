@@ -5442,7 +5442,7 @@ namespace {
   };
 }  // namespace
 
-TEST(DisplayHelperV2StateMachine, LateEventRechecksNewlyMissingSavedMonitor) {
+static void check_late_absence(bool unknown_baseline) {
   using namespace display_helper::v2;
   for (const auto event : {DisplayEvent::PowerResume, DisplayEvent::DisplayChange, DisplayEvent::DeviceArrival}) {
     for (const bool returns : {false, true}) {
@@ -5450,6 +5450,7 @@ TEST(DisplayHelperV2StateMachine, LateEventRechecksNewlyMissingSavedMonitor) {
       SCOPED_TRACE(returns);
       VirtualDesktopRecoveryHarness harness;
       harness.add_inactive_device("LG");
+      harness.display_settings.path_mapping_incomplete = unknown_baseline;
       ASSERT_TRUE(harness.storage.save(SnapshotTier::Current, harness.baseline));
       harness.display_settings.topology_status = ApplyStatus::Retryable;
       harness.state_machine.handle_message(RevertCommand {
@@ -5459,10 +5460,11 @@ TEST(DisplayHelperV2StateMachine, LateEventRechecksNewlyMissingSavedMonitor) {
       const auto attempts = harness.dispatcher.recovery_dispatch_count;
       const auto reads = harness.display_settings.checked_enumerations;
       harness.display_settings.topology_status = ApplyStatus::Ok;
+      harness.display_settings.path_mapping_incomplete = false;
       harness.display_settings.devices.pop_back();
       const auto generation = harness.cancellation.current_generation();
       DebouncedTrigger debounce(std::chrono::milliseconds(500));
-      if (event == DisplayEvent::DeviceArrival) {
+      if (!unknown_baseline && event == DisplayEvent::DeviceArrival) {
         debounce.notify(harness.clock.now(), generation, 0, DisplayEvent::DeviceRemoval);
       }
       debounce.notify(harness.clock.now(), generation, 0, event);
@@ -5488,6 +5490,225 @@ TEST(DisplayHelperV2StateMachine, LateEventRechecksNewlyMissingSavedMonitor) {
       }
       EXPECT_EQ(harness.display_settings.apply_snapshot_calls, returns ? 1 : 0);
     }
+  }
+}
+
+TEST(DisplayHelperV2StateMachine, LateEventRechecksNewlyMissingSavedMonitor) {
+  check_late_absence(false);
+}
+
+TEST(DisplayHelperV2StateMachine, FirstCheckedAbsenceAfterUnavailableWindowGetsBoundedRechecks) {
+  check_late_absence(true);
+
+  // Unknown followed directly by presence is not a return.
+  using namespace display_helper::v2;
+  VirtualDesktopRecoveryHarness harness;
+  harness.add_inactive_device("LG");
+  ASSERT_TRUE(harness.storage.save(SnapshotTier::Current, harness.baseline));
+  harness.display_settings.path_mapping_incomplete = true;
+  harness.display_settings.topology_status = ApplyStatus::Retryable;
+  harness.state_machine.handle_message(RevertCommand {
+    .generation = harness.cancellation.current_generation(), .immediate = true,
+  });
+  harness.exhaust_failed_window(RestoreScheduler::kRestoreWindowPrimary);
+  const auto attempts = harness.dispatcher.recovery_dispatch_count;
+  harness.display_settings.path_mapping_incomplete = false;
+  harness.display_settings.topology_status = ApplyStatus::Ok;
+  harness.state_machine.handle_message(DisplayEventMessage {
+    DisplayEvent::DeviceArrival, harness.cancellation.current_generation(),
+  });
+  harness.exhaust_failed_window(std::chrono::seconds(2));
+  EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, attempts);
+  EXPECT_EQ(harness.display_settings.apply_snapshot_calls, 0);
+}
+
+TEST(DisplayHelperV2StateMachine, StableIdReplugAcrossDebounceNeedsRecentCheckedRemoval) {
+  using namespace display_helper::v2;
+  using namespace std::chrono_literals;
+  enum class Removal { Recent, Expired, Healthy, Retired, Superseded, Unknown, Feedback };
+  for (const auto removal : {Removal::Expired, Removal::Healthy, Removal::Retired, Removal::Superseded,
+                             Removal::Unknown, Removal::Feedback, Removal::Recent}) {
+    SCOPED_TRACE(static_cast<int>(removal));
+    VirtualDesktopRecoveryHarness harness;
+    harness.add_inactive_device("LG");
+    ASSERT_TRUE(harness.storage.save(SnapshotTier::Current, harness.baseline));
+    std::uint64_t epoch = 7;
+    harness.state_machine.set_connection_epoch_provider([&] { return epoch; });
+    auto &display = harness.display_settings;
+    display.topology_status = ApplyStatus::Retryable;
+    harness.state_machine.handle_message(RevertCommand {
+      .generation = harness.cancellation.current_generation(), .connection_epoch = epoch, .immediate = true,
+    });
+    if (removal == Removal::Feedback) {
+      harness.clock.advance(3min);
+      ASSERT_FALSE(harness.run_recovery().success);
+    } else {
+      harness.exhaust_failed_window(RestoreScheduler::kRestoreWindowPrimary);
+    }
+    const auto attempts = harness.dispatcher.recovery_dispatch_count;
+    if (removal == Removal::Healthy) {
+      display.devices.clear();
+      harness.add_active_device("LG");
+      display.snapshot = make_snapshot("LG");
+      display.topology = display.snapshot.m_topology;
+    }
+
+    // The helper services timers before delivering each debounced message.
+    DebouncedTrigger debounce(500ms);
+    const auto deliver = [&](DisplayEvent event) {
+      debounce.notify(harness.clock.now(), harness.cancellation.current_generation(), epoch, event);
+      for (int tick = 0; tick < 5; ++tick) {
+        harness.clock.advance(100ms);
+        harness.state_machine.handle_tick();
+      }
+      const auto message = debounce.take_if_due(harness.clock.now());
+      ASSERT_TRUE(message);
+      ASSERT_FALSE(message->device_replug);
+      harness.state_machine.handle_message(*message);
+    };
+    display.path_mapping_incomplete = removal == Removal::Unknown;
+    deliver(DisplayEvent::DeviceRemoval);
+    ASSERT_EQ(harness.dispatcher.recovery_dispatch_count, attempts);
+    harness.clock.advance(removal == Removal::Expired ? 2s : 100ms);
+    if (removal == Removal::Retired) {
+      ++epoch;
+    } else if (removal == Removal::Superseded) {
+      harness.cancellation.cancel();
+    }
+    display.path_mapping_incomplete = false;
+    display.topology_status = ApplyStatus::Ok;
+    deliver(DisplayEvent::DeviceArrival);
+    for (int tick = 0; tick < 15; ++tick) {
+      harness.clock.advance(100ms);
+      harness.state_machine.handle_tick();
+    }
+    if (removal == Removal::Recent) {
+      ASSERT_EQ(harness.dispatcher.recovery_dispatch_count, attempts + 1);
+      harness.validate_restored_desktop();
+      EXPECT_EQ(display.apply_snapshot_calls, 1);
+    } else {
+      EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, attempts);
+      EXPECT_EQ(display.apply_snapshot_calls, 0);
+    }
+  }
+}
+
+TEST(DisplayHelperV2StateMachine, MixedDesktopRepairReconfirmsIndependentWakeBeforeParking) {
+  using namespace display_helper::v2;
+  enum class Wake { Active, InactiveBeforeRepair, InactiveDuringRetry, Retired, Feedback };
+  for (const auto wake : {Wake::Active, Wake::InactiveBeforeRepair, Wake::InactiveDuringRetry,
+                          Wake::Retired, Wake::Feedback}) {
+    SCOPED_TRACE(static_cast<int>(wake));
+    VirtualDesktopRecoveryHarness harness;
+    harness.add_inactive_device("LG");
+    ASSERT_TRUE(harness.storage.save(SnapshotTier::Current, harness.baseline));
+    ASSERT_TRUE(harness.storage.save(SnapshotTier::Golden, make_snapshot("TV")));
+    constexpr std::uint64_t ticket = 23;
+    std::uint64_t epoch = 7;
+    harness.state_machine.set_connection_epoch_provider([&] { return epoch; });
+    std::uint64_t revision = 0;
+    bool parked = false;
+    harness.state_machine.set_recovery_status_result_callback(
+      [&](std::uint64_t, RecoveryStatus, std::uint64_t value, bool ack, std::uint64_t) {
+        revision = value;
+        parked = ack;
+      });
+    harness.state_machine.handle_message(RevertCommand {
+      .generation = harness.cancellation.current_generation(), .connection_epoch = epoch,
+      .always_restore_from_golden = true, .immediate = true, .restore_ticket = ticket,
+    });
+    if (wake == Wake::Feedback) {
+      harness.clock.advance(std::chrono::minutes(3));
+    }
+    ASSERT_FALSE(harness.run_recovery().success);
+    auto &display = harness.display_settings;
+    ASSERT_EQ(display.apply_snapshot_calls, 1);
+    if (wake != Wake::Feedback) {
+      harness.clock.advance(std::chrono::minutes(3));
+      harness.state_machine.handle_tick();
+    }
+    const auto lose_physical = [&] {
+      display.devices.pop_back();
+      harness.add_inactive_device("LG");
+      display.snapshot = make_snapshot("SunshineVirtualDisplay");
+      display.topology = display.snapshot.m_topology;
+    };
+    if (wake != Wake::InactiveBeforeRepair) {
+      display.snapshot.m_topology.push_back({"SunshineVirtualDisplay"});
+      display.snapshot.m_modes["SunshineVirtualDisplay"] = display.snapshot.m_modes.at("LG");
+      display.topology = display.snapshot.m_topology;
+    }
+    harness.state_machine.handle_message(DisplayEventMessage {
+      DisplayEvent::PowerResume, harness.cancellation.current_generation(), epoch,
+    });
+    if (wake == Wake::InactiveBeforeRepair) {
+      lose_physical();
+      harness.clock.advance(std::chrono::milliseconds(250));
+      harness.state_machine.handle_tick();
+    }
+    ASSERT_EQ(revision, 0u);
+    if (wake != Wake::Feedback) {
+      ASSERT_EQ(harness.state_machine.state(), State::Recovery);
+      ASSERT_FALSE(harness.run_recovery().success);
+      ASSERT_EQ(display.apply_snapshot_calls, 2);
+      if (wake == Wake::InactiveDuringRetry) {
+        lose_physical();
+      } else if (wake == Wake::Retired) {
+        ++epoch;
+      }
+    }
+    harness.exhaust_failed_window(RestoreScheduler::kRestoreWindowEvent);
+    harness.state_machine.handle_tick();
+    EXPECT_EQ(revision, wake == Wake::Active ? 1u : 0u);
+    if (revision != 0) {
+      harness.state_machine.handle_message(RecoveryStatusCommand {ticket, harness.cancellation.current_generation(), epoch, true});
+    }
+    EXPECT_EQ(parked, wake == Wake::Active);
+  }
+}
+
+TEST(DisplayHelperV2StateMachine, ScheduledRetryRequiresCapturedVirtualExtensionBeforeReplacingLocalMode) {
+  using namespace display_helper::v2;
+  enum class Extension { Receiver, StaleVirtual, StaleWithReceiver, MissingMode, MissingPath, RealVirtual };
+  for (const auto extra : {Extension::Receiver, Extension::StaleVirtual, Extension::StaleWithReceiver,
+                           Extension::MissingMode, Extension::MissingPath, Extension::RealVirtual}) {
+    SCOPED_TRACE(static_cast<int>(extra));
+    VirtualDesktopRecoveryHarness harness;
+    harness.add_inactive_device("LG");
+    harness.baseline = make_snapshot("LG");
+    ASSERT_TRUE(harness.storage.save(SnapshotTier::Current, harness.baseline));
+    ASSERT_TRUE(harness.storage.save(SnapshotTier::Golden, make_snapshot("TV")));
+    harness.state_machine.handle_message(RevertCommand {
+      .generation = harness.cancellation.current_generation(), .always_restore_from_golden = true, .immediate = true,
+    });
+    ASSERT_FALSE(harness.run_recovery().success);
+    auto &display = harness.display_settings;
+    ASSERT_EQ(display.apply_snapshot_calls, 1);
+    display.snapshot.m_modes.at("LG").m_resolution = {3840, 2160};
+    if (extra != Extension::StaleVirtual) {
+      harness.add_active_device("Yamaha");
+      display.snapshot.m_topology.push_back({"Yamaha"});
+      display.snapshot.m_modes["Yamaha"] = harness.baseline.m_modes.at("LG");
+    }
+    if (extra == Extension::Receiver) {
+      display.devices.erase(display.devices.begin());
+    }
+    if (extra == Extension::RealVirtual || extra == Extension::MissingMode) {
+      display.snapshot.m_topology.push_back({"SunshineVirtualDisplay"});
+    }
+    if (extra == Extension::RealVirtual || extra == Extension::MissingPath) {
+      display.snapshot.m_modes["SunshineVirtualDisplay"] = harness.baseline.m_modes.at("LG");
+    }
+    display.topology = display.snapshot.m_topology;
+    const auto local = display.snapshot;
+
+    harness.clock.advance(std::chrono::seconds(1));
+    harness.state_machine.handle_tick();
+    ASSERT_EQ(harness.dispatcher.recovery_dispatch_count, 2);
+    ASSERT_FALSE(harness.run_recovery().success);
+    const bool repair = extra == Extension::RealVirtual;
+    EXPECT_EQ(display.apply_snapshot_calls, repair ? 2 : 1);
+    EXPECT_TRUE(topology::equal_snapshot(display.snapshot, repair ? harness.baseline : local));
   }
 }
 

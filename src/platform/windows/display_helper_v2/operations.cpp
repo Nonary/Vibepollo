@@ -2,6 +2,7 @@
 #include "src/platform/windows/display_helper_v2/topology_policy.h"
 
 #include <algorithm>
+#include <iterator>
 #include <sstream>
 
 #include <boost/algorithm/string/predicate.hpp>
@@ -30,18 +31,25 @@ namespace display_helper::v2 {
     bool matches_confirmed_fallback(const RestoreState::SessionFallback &fallback, Snapshot live, const Snapshot &current) {
       // Windows may already have activated some of Current's returning groups.
       // Project out only verified additions to the intact fallback.
-      if (!fallback.absent_current_devices.empty() &&
-          std::ranges::includes(codec::canonical_topology(current.m_topology), codec::canonical_topology(live.m_topology))) {
-        const auto original = codec::topology_device_set(fallback.snapshot.m_topology);
-        for (const auto &id : codec::topology_device_set(live.m_topology)) {
-          if (!original.contains(id)) {
-            if (!fallback.absent_current_devices.contains(codec::normalize_device_id(id))) {
-              return false;
-            }
-            live.m_modes.erase(id);
-          }
+      if (!fallback.absent_current_devices.empty()) {
+        const auto &original = fallback.snapshot.m_topology;
+        const auto groups = codec::canonical_topology(live.m_topology);
+        if (!std::ranges::includes(groups, original)) {
+          return false;
         }
-        live.m_topology = fallback.snapshot.m_topology;
+        // Previous can include groups that Current will deactivate.
+        ActiveTopology additions;
+        std::ranges::set_difference(groups, original, std::back_inserter(additions));
+        if (!std::ranges::includes(codec::canonical_topology(current.m_topology), additions)) {
+          return false;
+        }
+        for (const auto &id : codec::topology_device_set(additions)) {
+          if (!fallback.absent_current_devices.contains(codec::normalize_device_id(id))) {
+            return false;
+          }
+          live.m_modes.erase(id);
+        }
+        live.m_topology = original;
       }
       return codec::recovery_snapshot_matches(live, fallback.snapshot);
     }
@@ -1243,20 +1251,28 @@ namespace display_helper::v2 {
     if (!devices) {
       return FallbackDesktop::Unavailable;
     }
+    const auto live_ids = codec::topology_device_set(live_topology);
     std::set<std::string> active_physical;
+    bool stale_virtual = false;
     for (const auto &device : *devices) {
       if (!codec::is_active_display_device(device)) {
         continue;
       }
       if (codec::is_virtual_display_device(device)) {
-        return FallbackDesktop::Lost;
+        // Enumeration can outlive the virtual path. Only a captured
+        // extension with a mode justifies replacing the physical desktop.
+        if (live_ids.contains(device.m_device_id) && live.m_modes.contains(device.m_device_id)) {
+          return FallbackDesktop::Lost;
+        }
+        stale_virtual = true;
+        continue;
       }
       if (!live.m_modes.contains(device.m_device_id)) {
         return FallbackDesktop::Unavailable;
       }
       active_physical.insert(device.m_device_id);
     }
-    return active_physical == codec::topology_device_set(live_topology) ?
+    return !stale_virtual && active_physical == live_ids ?
              FallbackDesktop::Intact : FallbackDesktop::Unavailable;
   }
 

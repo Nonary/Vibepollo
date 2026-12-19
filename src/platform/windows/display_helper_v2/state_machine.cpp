@@ -14,6 +14,8 @@ namespace display_helper::v2 {
     constexpr auto kRecoveryFeedbackQuietPeriod = std::chrono::milliseconds(1000);
     constexpr auto kRecoveryObservationRecheckDelay = std::chrono::milliseconds(250);
     constexpr unsigned kMaxRecoveryObservationRechecks = 3;
+    // Allow a second 500 ms debounce interval for the matching arrival.
+    constexpr auto kRecoveryReplugInterval = std::chrono::seconds(1);
     constexpr std::size_t kMaxVirtualIdentityDiscoveriesPerSession = 2;
     constexpr std::size_t kMaxVirtualIdentityRepairsPerSession = 2;
 
@@ -508,7 +510,9 @@ namespace display_helper::v2 {
     system_.clear_pending_hdr_blank();
     recovery_staged_state_reset_succeeded_.reset();
     deferred_recovery_display_event_.reset();
+    recent_recovery_removal_.reset();
     if (auto observation = snapshots_.observe_restore_displays(exclusions_vector())) {
+      discard_inactive_wake_evidence(observation->active_physical);
       restore_state_.record_physical_observation(
         observation->present, observation->without_physical_desktop, observation->missing_current_devices);
       recovery_baseline_present_devices_ = std::move(observation->present);
@@ -2658,6 +2662,14 @@ namespace display_helper::v2 {
       .message = event,
       .possible_feedback = recovering || mutation_worker_active() || quiet,
     };
+    if (event.event == DisplayEvent::DeviceRemoval) {
+      recent_recovery_removal_.reset();
+    } else if (recent_recovery_removal_ && event.event == DisplayEvent::DeviceArrival) {
+      const auto &removal = *recent_recovery_removal_;
+      pending.message.device_replug |= !pending.possible_feedback && now < removal.expires &&
+                                       removal.generation == event.generation && removal.epoch == event.connection_epoch;
+      recent_recovery_removal_.reset();
+    }
     auto &previous = deferred_recovery_display_event_;
     const bool same_owner = previous && previous->message.generation == event.generation &&
                             previous->message.connection_epoch == event.connection_epoch;
@@ -2814,10 +2826,14 @@ namespace display_helper::v2 {
     }
 
     auto observation = snapshots_.observe_restore_displays(exclusions_vector());
+    const bool had_baseline = recovery_baseline_present_devices_.has_value();
     const bool had_active_output = !recovery_baseline_active_devices_.empty();
     if (observation) {
-      // If publication must wait, retain only eligible outputs that were
-      // previously inactive. Reconfirm those same IDs after settlement.
+      discard_inactive_wake_evidence(observation->active_physical);
+      if (!observation->without_physical_desktop) {
+        recent_recovery_removal_.reset();
+      }
+      // A topology notification needs a newly active saved output.
       if (!pending.possible_feedback && pending.message.topology_change && recovery_baseline_present_devices_) {
         for (const auto &id : observation->active_physical) {
           if (recovery_baseline_present_devices_->contains(id) && !recovery_baseline_active_devices_.contains(id) &&
@@ -2836,14 +2852,14 @@ namespace display_helper::v2 {
           return !observation->present.contains(id);
         });
         recovery_baseline_missing_saved_display_ |= observation->missing_saved_display;
+      } else {
+        // The first checked read may itself be the only evidence of absence.
+        recovery_baseline_present_devices_ = observation->present;
+        recovery_baseline_missing_saved_display_ = observation->missing_saved_display;
       }
     }
     if (window_active) {
       pending.sampled_during_window = true;
-      if (observation && !recovery_baseline_present_devices_) {
-        recovery_baseline_present_devices_ = std::move(observation->present);
-        recovery_baseline_missing_saved_display_ = observation->missing_saved_display;
-      }
       return false;
     }
 
@@ -2865,7 +2881,7 @@ namespace display_helper::v2 {
     // checked device IDs unchanged even though activation can now succeed.
     const bool device_event = pending.message.device_arrival || pending.message.event == DisplayEvent::DeviceRemoval;
     const bool device_signal = !pending.possible_feedback && !recovery_device_retry_used_ &&
-      ((pending.message.device_replug && recovery_baseline_present_devices_) || (device_event && pending.fallback_lost));
+      ((pending.message.device_replug && had_baseline) || (device_event && pending.fallback_lost));
     const bool first_topology_check = pending.message.topology_change && !pending.topology_sampled;
     pending.topology_sampled |= pending.message.topology_change;
     if (!observation) {
@@ -2906,18 +2922,27 @@ namespace display_helper::v2 {
                             eligible.begin(), eligible.end(), std::inserter(active, active.end()));
       return active;
     };
+    // A stable ID can survive a replug that spans two debounce deliveries.
+    // Only a checked removal on a desktop needing activation can pair with
+    // the next arrival. Polls must not extend the interval.
+    if (!reopen && !possible_feedback && !recovery_device_retry_used_ && event.event == DisplayEvent::DeviceRemoval &&
+        !recent_recovery_removal_ && observation->without_physical_desktop && eligible_repair) {
+      recent_recovery_removal_ = RecoveryRemoval {event.generation, event.connection_epoch, now + kRecoveryReplugInterval};
+    }
     // Windows can still report the old active paths on the first successful
     // read even when no saved ID is missing. Keep the existing read budget.
     const bool waiting_for_return = known_absence && (observation->missing_saved_display || observation->restorable.empty());
     const bool settling_activity = !eligible_repair && !observation->restorable.empty() &&
                                    ((resume_signal && had_active_output) || (event.topology_change && topology_retry_available));
-    if (!reopen && !possible_feedback && (waiting_for_return || settling_activity) &&
-        (event.device_arrival || event.power_resume || event.topology_change) && schedule_recheck()) {
-      // A later removal withdraws arrival-only evidence. A checked active
-      // output observed on resume remains eligible for reconfirmation.
-      if (event.power_resume) {
-        pending.verified_active_outputs.merge(active_outputs(observation->restorable));
-      } else if (event.event == DisplayEvent::DeviceArrival) {
+    const bool recheck = !reopen && !possible_feedback && (waiting_for_return || settling_activity) &&
+                         (event.device_arrival || event.power_resume || event.topology_change) && schedule_recheck();
+    // A mixed desktop can need immediate repair even though a saved physical
+    // output was already active on resume. Reconfirm that ID after settlement.
+    if (!possible_feedback && event.power_resume && (recheck || (reopen && eligible_repair))) {
+      pending.verified_active_outputs.merge(active_outputs(observation->restorable));
+    }
+    if (recheck) {
+      if (!event.power_resume && event.event == DisplayEvent::DeviceArrival) {
         pending.provisional_arrival_outputs.merge(active_outputs(observation->restorable));
       }
       return false;
@@ -2957,6 +2982,18 @@ namespace display_helper::v2 {
     }
     notify_recovery_status();
     return reopen;
+  }
+
+  void StateMachine::discard_inactive_wake_evidence(const std::set<std::string> &active) {
+    // A worker can reactivate an output after it went dark. That activation
+    // cannot stand in for the independent wake seen before the repair.
+    const auto inactive = [&](const auto &id) { return !active.contains(id); };
+    if (deferred_recovery_display_event_) {
+      std::erase_if(deferred_recovery_display_event_->verified_active_outputs, inactive);
+    }
+    if (pending_recovery_return_hint_) {
+      std::erase_if(pending_recovery_return_hint_->independently_active_devices, inactive);
+    }
   }
 
   bool StateMachine::remember_recovery_return(std::set<std::string> devices, bool independently_active) {
@@ -3007,6 +3044,7 @@ namespace display_helper::v2 {
       hint.recheck_after = now + kRecoveryObservationRecheckDelay;
       return;
     }
+    discard_inactive_wake_evidence(observation->active_physical);
     hint.reads = kMaxRecoveryObservationRechecks + 1;
     const auto is_active = [&](const auto &id) {
       return observation->active_physical.contains(id);
