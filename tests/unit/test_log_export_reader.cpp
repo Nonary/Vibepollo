@@ -172,7 +172,11 @@ TEST_F(LogExportReaderTest, TruncationDuringReadIsReportedWithoutUnsignedUnderfl
   std::istream input {&buffer};
   auto result = log_export::read_log_tail(input, 100);
   ASSERT_TRUE(result);
-  EXPECT_EQ(result->bytes_read, 0u);
+  // libstdc++ reads nothing after the truncation. libc++ on macOS can return
+  // the requested range from the stdio block its seek already buffered. Either
+  // way the count must stay within the request, not wrap around.
+  EXPECT_LE(result->bytes_read, 100u);
+  EXPECT_EQ(result->bytes_read, buffer.bytes_returned);
   EXPECT_TRUE(result->truncated);
   EXPECT_TRUE(result->changed);
   EXPECT_TRUE(result->data.empty());

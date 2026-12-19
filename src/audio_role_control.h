@@ -11,11 +11,12 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <stop_token>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
+
+#include "jthread.h"
 
 namespace audio {
   template<class Role, std::size_t Count>
@@ -55,9 +56,9 @@ namespace audio {
       pending_list_t pending;
       std::wstring steam;
       token_t token;
-      std::jthread worker;
+      util::jthread worker;
 
-      std::pair<handoff_t, std::jthread> begin(ids_t targets) {
+      std::pair<handoff_t, util::jthread> begin(ids_t targets) {
         std::scoped_lock lock(mutex);
         handoff_t handoff {std::move(steam), std::move(pending), 0};
         if (token) {
@@ -98,7 +99,7 @@ namespace audio {
                worker.get_id() == std::this_thread::get_id() && epoch == generation;
       }
 
-      bool owns(const std::stop_token &stop, const token_t &value, std::uint64_t generation) {
+      bool owns(const util::stop_token &stop, const token_t &value, std::uint64_t generation) {
         if (stop.stop_requested() || !value || !value->load(std::memory_order_acquire)) {
           return false;
         }
@@ -113,7 +114,7 @@ namespace audio {
       std::function<ids_t()> defaults;
       std::function<long(Role, const std::wstring &)> write;
       std::function<std::optional<std::wstring>(const std::wstring &)> resolve;
-      std::function<void(std::jthread)> retire;
+      std::function<void(util::jthread)> retire;
       std::function<void(const std::wstring &, pending_list_t, std::uint64_t)> schedule;
       std::function<void(std::uint64_t)> clear_preferred;
       std::function<void(Role, long)> write_failed;
@@ -123,8 +124,14 @@ namespace audio {
         registry_ {registry},
         devices_ {std::move(devices)} {}
 
-    void capture(ids_t defaults) {
+    /**
+     * @param defaults The default endpoint of each role.
+     * @param preferred Per role, an unavailable endpoint that Windows ranks above
+     *        that default (see audio_endpoint_preference.h), or empty.
+     */
+    void capture(ids_t defaults, ids_t preferred = {}) {
       captured_ = std::move(defaults);
+      preferred_ = std::move(preferred);
       captured_valid_ = true;
     }
 
@@ -178,6 +185,7 @@ namespace audio {
         }
         for (const auto &role : inherited) {
           captured_[index(role.role)] = role.preferred_id;
+          preferred_[index(role.role)].clear();
         }
         assigned_ = endpoint;
       }
@@ -224,23 +232,43 @@ namespace audio {
           continue;
         }
         const auto role = static_cast<Role>(n);
+        const auto &preferred = preferred_[n];
+        const bool has_preferred = !preferred.empty() && preferred != captured_[n];
+        // A match by name can resolve to a different active endpoint.
+        const bool preferred_active = has_preferred && devices_.resolve(preferred) == preferred;
         // Best effort: preserve choices observed by this final check. MMDevice
         // has no atomic default-role compare-and-set; a change during the
         // subsequent endpoint write can still be overwritten.
-        const auto latest = devices_.defaults()[n];
+        auto latest = devices_.defaults()[n];
+        if (latest == assigned_ && preferred_active) {
+          const auto result = write(epoch, role, preferred);
+          if (!result) {
+            break;
+          }
+          if (*result >= 0) {
+            continue;
+          }
+          report(role, *result);
+          // Fall back only if the failed write left the stream sink in place.
+          latest = devices_.defaults()[n];
+        }
         if (latest != assigned_) {
           if (!registry_.publish(epoch, role, latest)) {
             break;
           }
           continue;
         }
-        auto result = write(epoch, role, captured_[n]);
+        const auto result = write(epoch, role, captured_[n]);
         if (!result) {
           break;
         }
         if (*result < 0) {
           report(role, *result);
           ++failures;
+          continue;
+        }
+        if (has_preferred && !preferred_active) {
+          restore_preferred_after_fallback(epoch, role, preferred);
         }
       }
       return failures;
@@ -286,7 +314,7 @@ namespace audio {
       schedule(steam, std::move(roles), inherited.assignment_epoch);
     }
 
-    retry_result_e retry(const pending_t &role, const std::stop_token &stop, const token_t &token, std::uint64_t epoch) {
+    retry_result_e retry(const pending_t &role, const util::stop_token &stop, const token_t &token, std::uint64_t epoch) {
       if (!registry_.owns(stop, token, epoch)) {
         return retry_result_e::inactive;
       }
@@ -386,6 +414,35 @@ namespace audio {
       }
     }
 
+    void restore_preferred_after_fallback(std::uint64_t epoch, Role role, const std::wstring &id) {
+      // The endpoint may have returned during the fallback write. Read the live
+      // default after resolving it to catch choices made during either operation.
+      const bool preferred_active = devices_.resolve(id) == id;
+      const auto &fallback = captured_[index(role)];
+      const auto latest = devices_.defaults()[index(role)];
+      if (latest != fallback) {
+        registry_.publish(epoch, role, latest);
+        return;
+      }
+      if (!registry_.current(epoch, role, fallback)) {
+        return;
+      }
+      if (preferred_active) {
+        const auto result = write(epoch, role, id);
+        if (result && *result < 0) {
+          report(role, *result);
+          registry_.publish(epoch, role, devices_.defaults()[index(role)]);
+        }
+        return;
+      }
+
+      // Rank the unavailable endpoint while keeping the fallback as the live default.
+      const auto status = devices_.write(role, id);
+      if (status < 0) {
+        report(role, status);
+      }
+    }
+
     std::optional<long> write(std::uint64_t epoch, Role role, const std::wstring &id) {
       if (!registry_.publish(epoch, role, id)) {
         return std::nullopt;
@@ -409,6 +466,7 @@ namespace audio {
     registry_t &registry_;
     device_api_t devices_;
     ids_t captured_;
+    ids_t preferred_;
     bool captured_valid_ {false};
     std::wstring assigned_;
     handoff_t restore_handoff_;

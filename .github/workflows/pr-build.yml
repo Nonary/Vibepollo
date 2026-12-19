@@ -32,6 +32,8 @@ jobs:
           if errorlevel 1 exit /b 1
           vhf-keyboard-test.exe
           if errorlevel 1 exit /b 1
+          git submodule update --init --depth 1 third-party/moonlight-common-c
+          if errorlevel 1 exit /b 1
           python tests\input\test_disconnect_release.py --compiler msvc
           if errorlevel 1 exit /b 1
 
@@ -70,6 +72,7 @@ jobs:
         run: |
           python3 tests/input/test_vhf_keyboard_mouse_policy.py
           python3 tests/input/test_vhf_keyboard_mouse_integration.py
+          python3 tests/input/test_vhf_idle_recovery.py
           python3 tests/input/test_scroll_backend_fallback.py
       - name: Check SC2026 client-to-driver click fidelity and the firmware attribute relay
         # Missing fixtures in a Steam source remain a failure.

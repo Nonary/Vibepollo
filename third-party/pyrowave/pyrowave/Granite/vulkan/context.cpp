@@ -552,6 +552,8 @@ VkResult Context::create_device_from_profile(const VkDeviceCreateInfo &info, VkD
 #endif
 }
 
+#define SIMULATE_OLD_ANDROID 0
+
 VkApplicationInfo Context::get_promoted_application_info() const
 {
 	auto *inherit_info = instance_factory ? instance_factory->get_existing_create_info() : nullptr;
@@ -561,11 +563,14 @@ VkApplicationInfo Context::get_promoted_application_info() const
 	uint32_t supported_instance_version =
 			inherit_info ? inherit_info->pApplicationInfo->apiVersion : volkGetInstanceVersion();
 
+#if SIMULATE_OLD_ANDROID
+	supported_instance_version = VK_API_VERSION_1_1;
+#endif
+
 	// Granite min-req is 1.1.
 	app_info.apiVersion = std::max(VK_API_VERSION_1_1, app_info.apiVersion);
 
-	// Target Vulkan 1.4 if available,
-	// but the tooling ecosystem isn't quite ready for this yet, so stick to 1.3 for the time being.
+	// Target Vulkan 1.4 if available.
 	app_info.apiVersion = std::max(app_info.apiVersion, std::min(VK_API_VERSION_1_4, supported_instance_version));
 
 	return app_info;
@@ -1090,23 +1095,65 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
 	vkGetPhysicalDeviceQueueFamilyProperties2(gpu, &queue_family_count, nullptr);
 	Util::SmallVector<VkQueueFamilyProperties2> queue_props(queue_family_count);
 	Util::SmallVector<VkQueueFamilyVideoPropertiesKHR> video_queue_props2(queue_family_count);
+	Util::SmallVector<VkQueueFamilyGlobalPriorityProperties> global_prio_support(queue_family_count);
 
 	if ((flags & video_context_flags) != 0 && has_extension(VK_KHR_VIDEO_QUEUE_EXTENSION_NAME))
 		ext.supports_video_queue = true;
+
+	VkPhysicalDeviceGlobalPriorityQueryFeaturesKHR priority_query =
+		{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GLOBAL_PRIORITY_QUERY_FEATURES_KHR };
+	bool query_global_priorities = false;
+
+	if (!inherit_info &&
+	    (flags & (CONTEXT_CREATION_ENABLE_COMPUTE_HIGH_GLOBAL_PRIORITY_BIT |
+	              CONTEXT_CREATION_ENABLE_COMPUTE_REALTIME_GLOBAL_PRIORITY_BIT)) != 0)
+	{
+		VkPhysicalDeviceFeatures2 features2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+		if (ext.device_api_core_version >= VK_API_VERSION_1_4)
+		{
+			ext.vk14_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES;
+			features2.pNext = &ext.vk14_features;
+			vkGetPhysicalDeviceFeatures2(gpu, &features2);
+			query_global_priorities = ext.vk14_features.globalPriorityQuery;
+		}
+		else if (has_extension(VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME))
+		{
+			features2.pNext = &priority_query;
+			vkGetPhysicalDeviceFeatures2(gpu, &features2);
+			query_global_priorities = priority_query.globalPriorityQuery;
+		}
+	}
 
 	for (uint32_t i = 0; i < queue_family_count; i++)
 	{
 		queue_props[i].sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2;
 		if (ext.supports_video_queue)
 		{
+			video_queue_props2[i].pNext = queue_props[i].pNext;
 			queue_props[i].pNext = &video_queue_props2[i];
+
 			video_queue_props2[i].sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_VIDEO_PROPERTIES_KHR;
+		}
+
+		if (query_global_priorities)
+		{
+			global_prio_support[i].pNext = queue_props[i].pNext;
+			queue_props[i].pNext = &global_prio_support[i];
+
+			global_prio_support[i].sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES;
 		}
 	}
 
 	Util::SmallVector<uint32_t> queue_offsets(queue_family_count);
 	Util::SmallVector<Util::SmallVector<float, QUEUE_INDEX_COUNT>> queue_priorities(queue_family_count);
 	vkGetPhysicalDeviceQueueFamilyProperties2(gpu, &queue_family_count, queue_props.data());
+
+#ifdef VULKAN_DEBUG
+	if (query_global_priorities)
+		for (uint32_t i = 0; i < queue_family_count; i++)
+			for (uint32_t j = 0; j < global_prio_support[i].priorityCount; j++)
+				LOGI("Queue family %u supports global priority %u.\n", i, global_prio_support[i].priorities[j]);
+#endif
 
 	if (inherit_info)
 	{
@@ -1179,16 +1226,26 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
 		queue_indices[QUEUE_INDEX_COMPUTE] = queue_indices[QUEUE_INDEX_GRAPHICS];
 	}
 
-	// For transfer, try to find a queue which only supports transfer, e.g. DMA queue.
-	// If not, fallback to a dedicated compute queue.
-	// Finally, fallback to same queue as compute.
-	if (!find_vacant_queue(queue_info.family_indices[QUEUE_INDEX_TRANSFER], queue_indices[QUEUE_INDEX_TRANSFER],
-	                       VK_QUEUE_TRANSFER_BIT, VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT, 0.5f) &&
-	    !find_vacant_queue(queue_info.family_indices[QUEUE_INDEX_TRANSFER], queue_indices[QUEUE_INDEX_TRANSFER],
-	                       VK_QUEUE_COMPUTE_BIT, VK_QUEUE_GRAPHICS_BIT, 0.5f))
+	if ((flags & CONTEXT_CREATION_ENABLE_COMPUTE_REALTIME_GLOBAL_PRIORITY_BIT) != 0)
 	{
+		// Avoid allocating too many queues for REALTIME. HIGH keeps the usual
+		// transfer queue selection so a retry at MEDIUM uses its normal layout.
 		queue_info.family_indices[QUEUE_INDEX_TRANSFER] = queue_info.family_indices[QUEUE_INDEX_COMPUTE];
 		queue_indices[QUEUE_INDEX_TRANSFER] = queue_indices[QUEUE_INDEX_COMPUTE];
+	}
+	else
+	{
+		// For transfer, try to find a queue which only supports transfer, e.g. DMA queue.
+		// If not, fallback to a dedicated compute queue.
+		// Finally, fallback to same queue as compute.
+		if (!find_vacant_queue(queue_info.family_indices[QUEUE_INDEX_TRANSFER], queue_indices[QUEUE_INDEX_TRANSFER],
+							   VK_QUEUE_TRANSFER_BIT, VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT, 0.5f) &&
+			!find_vacant_queue(queue_info.family_indices[QUEUE_INDEX_TRANSFER], queue_indices[QUEUE_INDEX_TRANSFER],
+							   VK_QUEUE_COMPUTE_BIT, VK_QUEUE_GRAPHICS_BIT, 0.5f))
+		{
+			queue_info.family_indices[QUEUE_INDEX_TRANSFER] = queue_info.family_indices[QUEUE_INDEX_COMPUTE];
+			queue_indices[QUEUE_INDEX_TRANSFER] = queue_indices[QUEUE_INDEX_COMPUTE];
+		}
 	}
 
 	if (ext.supports_video_queue)
@@ -1219,6 +1276,14 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
 	VkDeviceCreateInfo device_info = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
 
 	Util::SmallVector<VkDeviceQueueCreateInfo> queue_infos;
+	VkDeviceQueueGlobalPriorityCreateInfo global_prio_info =
+		{ VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO };
+	global_prio_info.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_MEDIUM;
+	size_t prioritized_queue_index = 0;
+
+	if (flags & CONTEXT_CREATION_ENABLE_COMPUTE_REALTIME_GLOBAL_PRIORITY_BIT)
+		flags |= CONTEXT_CREATION_ENABLE_COMPUTE_HIGH_GLOBAL_PRIORITY_BIT;
+
 	for (uint32_t family_index = 0; family_index < queue_family_count; family_index++)
 	{
 		if (queue_offsets[family_index] == 0)
@@ -1228,6 +1293,37 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
 		info.queueFamilyIndex = family_index;
 		info.queueCount = queue_offsets[family_index];
 		info.pQueuePriorities = queue_priorities[family_index].data();
+
+		const auto supports_prio = [](const VkQueueFamilyGlobalPriorityProperties &props,
+		                              VkQueueGlobalPriority prio)
+		{
+			for (uint32_t i = 0; i < props.priorityCount; i++)
+				if (props.priorities[i] == prio)
+					return true;
+			return false;
+		};
+
+		if (family_index == queue_info.family_indices[QUEUE_INDEX_COMPUTE])
+		{
+			if ((flags & CONTEXT_CREATION_ENABLE_COMPUTE_REALTIME_GLOBAL_PRIORITY_BIT) != 0 &&
+			    supports_prio(global_prio_support[family_index], VK_QUEUE_GLOBAL_PRIORITY_REALTIME))
+			{
+				global_prio_info.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_REALTIME;
+			}
+			else if ((flags & CONTEXT_CREATION_ENABLE_COMPUTE_HIGH_GLOBAL_PRIORITY_BIT) != 0 &&
+			         supports_prio(global_prio_support[family_index], VK_QUEUE_GLOBAL_PRIORITY_HIGH))
+			{
+				global_prio_info.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_HIGH;
+			}
+
+			if (global_prio_info.globalPriority != VK_QUEUE_GLOBAL_PRIORITY_MEDIUM)
+			{
+				prioritized_queue_index = queue_infos.size();
+				global_prio_info.pNext = info.pNext;
+				info.pNext = &global_prio_info;
+			}
+		}
+
 		queue_infos.push_back(info);
 	}
 
@@ -1499,7 +1595,6 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
 	};
 
 #define ADD_CHAIN(s, type) add_chain(&(s), sizeof(s), VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ ## type, inherit_info)
-
 	if (ext.supports_video_encode_av1)
 		ADD_CHAIN(ext.av1_features, VIDEO_ENCODE_AV1_FEATURES_KHR);
 
@@ -1540,6 +1635,36 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
 			ADD_CHAIN(ext.storage_8bit_features, 8BIT_STORAGE_FEATURES_KHR);
 			enabled_extensions.push_back(VK_KHR_8BIT_STORAGE_EXTENSION_NAME);
 		}
+
+		if (has_extension(VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME))
+		{
+			ADD_CHAIN(ext.descriptor_indexing_features, DESCRIPTOR_INDEXING_FEATURES);
+			enabled_extensions.push_back(VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME);
+		}
+
+		if (has_extension(VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME))
+		{
+			ADD_CHAIN(ext.scalar_block_layout_features, SCALAR_BLOCK_LAYOUT_FEATURES);
+			enabled_extensions.push_back(VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME);
+		}
+
+		if (has_extension(VK_KHR_SHADER_DRAW_PARAMETERS_EXTENSION_NAME))
+			enabled_extensions.push_back(VK_KHR_SHADER_DRAW_PARAMETERS_EXTENSION_NAME);
+
+		if (has_extension(VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME))
+			enabled_extensions.push_back(VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME);
+
+		if (has_extension(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME))
+		{
+			ADD_CHAIN(ext.buffer_device_address_features, BUFFER_DEVICE_ADDRESS_FEATURES);
+			enabled_extensions.push_back(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
+		}
+
+		if (has_extension(VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME))
+		{
+			ADD_CHAIN(ext.sampler_ycbcr_conversion_features, SAMPLER_YCBCR_CONVERSION_FEATURES);
+			enabled_extensions.push_back(VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME);
+		}
 	}
 
 	if (ext.device_api_core_version >= VK_API_VERSION_1_3)
@@ -1554,16 +1679,19 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
 			enabled_extensions.push_back(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
 		}
 
+		if (has_extension(VK_EXT_SHADER_DEMOTE_TO_HELPER_INVOCATION_EXTENSION_NAME))
+		{
+			ADD_CHAIN(ext.shader_demote_features, SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES);
+			enabled_extensions.push_back(VK_EXT_SHADER_DEMOTE_TO_HELPER_INVOCATION_EXTENSION_NAME);
+		}
+
+#if !SIMULATE_OLD_ANDROID
 		if (has_extension(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME))
 		{
 			ADD_CHAIN(ext.sync2_features, SYNCHRONIZATION_2_FEATURES_KHR);
 			enabled_extensions.push_back(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
 		}
-		else
-		{
-			LOGE("KHR_synchronization2 is not supported. This is a hard requirement for Granite.\n");
-			return false;
-		}
+#endif
 	}
 
 	bool supports_khr_push_descriptor = false;
@@ -1586,7 +1714,8 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
 			ADD_CHAIN(ext.index_type_uint8_features, INDEX_TYPE_UINT8_FEATURES_EXT);
 		}
 
-		if (has_extension(VK_KHR_MAINTENANCE_5_EXTENSION_NAME))
+		// Requires dynamic rendering. Only relevant on newer drivers anyway.
+		if (ext.device_api_core_version >= VK_API_VERSION_1_3 && has_extension(VK_KHR_MAINTENANCE_5_EXTENSION_NAME))
 		{
 			enabled_extensions.push_back(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
 			ADD_CHAIN(ext.maintenance5_features, MAINTENANCE_5_FEATURES_KHR);
@@ -1630,7 +1759,8 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
 		ADD_CHAIN(ext.pageable_device_local_memory_features, PAGEABLE_DEVICE_LOCAL_MEMORY_FEATURES_EXT);
 	}
 
-	if (has_extension(VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME))
+	if (ext.device_api_core_version >= VK_API_VERSION_1_3 &&
+	    has_extension(VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME))
 	{
 		enabled_extensions.push_back(VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME);
 		ADD_CHAIN(ext.device_generated_commands_features, DEVICE_GENERATED_COMMANDS_FEATURES_EXT);
@@ -1642,7 +1772,9 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
 		ADD_CHAIN(ext.descriptor_pool_overallocation_features, DESCRIPTOR_POOL_OVERALLOCATION_FEATURES_NV);
 	}
 
-	if (has_extension(VK_EXT_MESH_SHADER_EXTENSION_NAME))
+	// We don't deal with mesh shader stages in sync2 emulation.
+	// No ancient drivers support mesh shaders anyway.
+	if (ext.device_api_core_version >= VK_API_VERSION_1_3 && has_extension(VK_EXT_MESH_SHADER_EXTENSION_NAME))
 	{
 		enabled_extensions.push_back(VK_EXT_MESH_SHADER_EXTENSION_NAME);
 		ADD_CHAIN(ext.mesh_shader_features, MESH_SHADER_FEATURES_EXT);
@@ -1697,7 +1829,7 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
 		ADD_CHAIN(ext.anti_lag_features, ANTI_LAG_FEATURES_AMD);
 	}
 
-	if (has_extension(VK_KHR_RAY_QUERY_EXTENSION_NAME))
+	if (ext.device_api_core_version >= VK_API_VERSION_1_3 && has_extension(VK_KHR_RAY_QUERY_EXTENSION_NAME))
 	{
 		enabled_extensions.push_back(VK_KHR_RAY_QUERY_EXTENSION_NAME);
 		enabled_extensions.push_back(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
@@ -1736,7 +1868,11 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
 	}
 
 #if !defined(VULKAN_DEBUG)
-	if ((flags & CONTEXT_CREATION_ENABLE_DESCRIPTOR_HEAP_BIT) != 0 &&
+	// Only allow descriptor buffer/heap with sync2 so we don't have to mess around with layout workarounds
+	// more than we need to. There is no driver out there that supports only sync1 but supports DB/heap.
+	// Not even sure it's possible ...
+	if (ext.device_api_core_version >= VK_API_VERSION_1_3 &&
+        (flags & CONTEXT_CREATION_ENABLE_DESCRIPTOR_HEAP_BIT) != 0 &&
 	    has_extension(VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME))
 	{
 		ADD_CHAIN(ext.descriptor_heap_features, DESCRIPTOR_HEAP_FEATURES_EXT);
@@ -1744,7 +1880,8 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
 		ADD_CHAIN(ext.untyped_pointers_features, SHADER_UNTYPED_POINTERS_FEATURES_KHR);
 		enabled_extensions.push_back(VK_KHR_SHADER_UNTYPED_POINTERS_EXTENSION_NAME);
 	}
-	else if ((flags & CONTEXT_CREATION_ENABLE_DESCRIPTOR_BUFFER_BIT) != 0 &&
+	else if (ext.device_api_core_version >= VK_API_VERSION_1_3 &&
+            (flags & CONTEXT_CREATION_ENABLE_DESCRIPTOR_BUFFER_BIT) != 0 &&
 	         has_extension(VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME))
 	{
 		ADD_CHAIN(ext.descriptor_buffer_features, DESCRIPTOR_BUFFER_FEATURES_EXT);
@@ -1898,6 +2035,10 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
 		ext.vk11_features.storagePushConstant16 = VK_TRUE;
 	if (ext.storage_16bit_features.uniformAndStorageBuffer16BitAccess)
 		ext.vk11_features.uniformAndStorageBuffer16BitAccess = VK_TRUE;
+	if (has_extension(VK_KHR_SHADER_DRAW_PARAMETERS_EXTENSION_NAME))
+		ext.vk11_features.shaderDrawParameters = VK_TRUE;
+	if (ext.sampler_ycbcr_conversion_features.samplerYcbcrConversion)
+		ext.vk11_features.samplerYcbcrConversion = VK_TRUE;
 
 	if (ext.storage_8bit_features.storageBuffer8BitAccess)
 		ext.vk12_features.storageBuffer8BitAccess = VK_TRUE;
@@ -1905,11 +2046,27 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
 		ext.vk12_features.storagePushConstant8 = VK_TRUE;
 	if (ext.storage_8bit_features.uniformAndStorageBuffer8BitAccess)
 		ext.vk12_features.uniformAndStorageBuffer8BitAccess = VK_TRUE;
+	if (has_extension(VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME))
+		ext.vk12_features.drawIndirectCount = VK_TRUE;
 
 	if (ext.float16_int8_features.shaderFloat16)
 		ext.vk12_features.shaderFloat16 = VK_TRUE;
 	if (ext.float16_int8_features.shaderInt8)
 		ext.vk12_features.shaderInt8 = VK_TRUE;
+
+	if (ext.descriptor_indexing_features.descriptorBindingPartiallyBound &&
+		ext.descriptor_indexing_features.descriptorBindingSampledImageUpdateAfterBind &&
+		ext.descriptor_indexing_features.descriptorBindingUpdateUnusedWhilePending &&
+		ext.descriptor_indexing_features.runtimeDescriptorArray)
+	{
+		// This is the only field we actually care about.
+		ext.vk12_features.descriptorIndexing = VK_TRUE;
+	}
+
+	if (ext.scalar_block_layout_features.scalarBlockLayout)
+		ext.vk12_features.scalarBlockLayout = VK_TRUE;
+	if (ext.buffer_device_address_features.bufferDeviceAddress)
+		ext.vk12_features.bufferDeviceAddress = VK_TRUE;
 
 	if (ext.subgroup_size_control_features.computeFullSubgroups)
 		ext.vk13_features.computeFullSubgroups = VK_TRUE;
@@ -1918,6 +2075,9 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
 
 	if (ext.sync2_features.synchronization2)
 		ext.vk13_features.synchronization2 = VK_TRUE;
+
+	if (ext.shader_demote_features.shaderDemoteToHelperInvocation)
+		ext.vk13_features.shaderDemoteToHelperInvocation = VK_TRUE;
 
 	if (ext.maintenance5_features.maintenance5)
 		ext.vk14_features.maintenance5 = VK_TRUE;
@@ -1935,6 +2095,8 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
 
 	ext.vk12_features.bufferDeviceAddressCaptureReplay = VK_FALSE;
 	ext.vk12_features.bufferDeviceAddressMultiDevice = VK_FALSE;
+	ext.buffer_device_address_features.bufferDeviceAddressCaptureReplay = VK_FALSE;
+	ext.buffer_device_address_features.bufferDeviceAddressMultiDevice = VK_FALSE;
 	ext.vk12_features.imagelessFramebuffer = VK_FALSE;
 
 	ext.vk13_features.descriptorBindingInlineUniformBlockUpdateAfterBind = VK_FALSE;
@@ -2166,6 +2328,21 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
 		vpGetProfileProperties(profile.profile, &props);
 #endif
 
+	const auto *base_device_features = device_info.pNext;
+	const bool use_priority_extension = priority_query.globalPriorityQuery &&
+	                                    global_prio_info.globalPriority != VK_QUEUE_GLOBAL_PRIORITY_MEDIUM;
+	const bool add_priority_extension = use_priority_extension &&
+		std::none_of(enabled_extensions.begin(), enabled_extensions.end(), [](const char *name) {
+			return strcmp(name, VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME) == 0;
+		});
+	if (use_priority_extension)
+	{
+		priority_query.pNext = const_cast<void *>(base_device_features);
+		device_info.pNext = &priority_query;
+		if (add_priority_extension)
+			enabled_extensions.push_back(VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME);
+	}
+
 	if (inherit_info)
 	{
 		device_info.enabledExtensionCount = inherit_info->enabledExtensionCount;
@@ -2182,24 +2359,53 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
 		LOGI("Enabling device extension: %s.\n", device_info.ppEnabledExtensionNames[i]);
 #endif
 
+	const auto create_requested_device = [&]() -> VkResult {
 #ifdef GRANITE_VULKAN_PROFILES
-	if (!required_profile.empty())
-	{
-		if (create_device_from_profile(device_info, &device) != VK_SUCCESS)
-			return false;
-	}
-	else
+		if (!required_profile.empty())
+			return create_device_from_profile(device_info, &device);
 #endif
-	{
 		if (device_factory)
 		{
 			device = device_factory->create_device(gpu, &device_info);
-			if (device == VK_NULL_HANDLE)
-				return false;
+			return device != VK_NULL_HANDLE ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
 		}
-		else if (vkCreateDevice(gpu, &device_info, nullptr, &device) != VK_SUCCESS)
-			return false;
+		return vkCreateDevice(gpu, &device_info, nullptr, &device);
+	};
+
+	const auto priority_refused = [](VkResult result) {
+		return result == VK_ERROR_NOT_PERMITTED || result == VK_ERROR_INITIALIZATION_FAILED;
+	};
+
+	VkResult result = create_requested_device();
+	if (priority_refused(result) && global_prio_info.globalPriority == VK_QUEUE_GLOBAL_PRIORITY_REALTIME)
+	{
+		device = VK_NULL_HANDLE;
+		global_prio_info.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_HIGH;
+		result = create_requested_device();
 	}
+
+	if (priority_refused(result) && global_prio_info.globalPriority == VK_QUEUE_GLOBAL_PRIORITY_HIGH)
+	{
+		device = VK_NULL_HANDLE;
+		global_prio_info.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_MEDIUM;
+		queue_infos[prioritized_queue_index].pNext = global_prio_info.pNext;
+		device_info.pNext = base_device_features;
+		if (add_priority_extension)
+		{
+			enabled_extensions.pop_back();
+			device_info.enabledExtensionCount = uint32_t(enabled_extensions.size());
+			device_info.ppEnabledExtensionNames = enabled_extensions.empty() ? nullptr : enabled_extensions.data();
+		}
+		result = create_requested_device();
+	}
+
+	if (result != VK_SUCCESS)
+	{
+		device = VK_NULL_HANDLE;
+		return false;
+	}
+
+	ext.global_compute_priority = global_prio_info.globalPriority;
 
 	if (inherit_info)
 	{
@@ -2244,6 +2450,11 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
 	PROMOTE_CALL(CmdWaitEvents2, KHR);
 	PROMOTE_CALL(ResetQueryPool, EXT);
 	PROMOTE_CALL(CmdPushDescriptorSetWithTemplate, KHR);
+	PROMOTE_CALL(CmdDrawIndirectCount, KHR);
+	PROMOTE_CALL(CmdDrawIndexedIndirectCount, KHR);
+	PROMOTE_CALL(GetBufferDeviceAddress, KHR);
+	PROMOTE_CALL(CreateSamplerYcbcrConversion, KHR);
+	PROMOTE_CALL(DestroySamplerYcbcrConversion, KHR);
 #undef PROMOTE_CALL
 
 	for (int i = 0; i < QUEUE_INDEX_COUNT; i++)

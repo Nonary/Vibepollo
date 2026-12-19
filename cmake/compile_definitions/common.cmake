@@ -101,6 +101,7 @@ set(SUNSHINE_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/remote_session.h"
         "${CMAKE_SOURCE_DIR}/src/rtsp_pending_policy.cpp"
         "${CMAKE_SOURCE_DIR}/src/rtsp_pending_policy.h"
+        "${CMAKE_SOURCE_DIR}/src/rtsp_launch_registry.h"
         "${CMAKE_SOURCE_DIR}/src/remote_display_topology.cpp"
         "${CMAKE_SOURCE_DIR}/src/remote_display_topology.h"
         "${CMAKE_SOURCE_DIR}/src/tls_client_identity.cpp"
@@ -326,8 +327,11 @@ include_directories(
         ${WEBRTC_INCLUDE_DIRS}
         ${SQLITE3_INCLUDE_DIRS}
         ${SUNSHINE_FFMPEG_INCLUDE_DIRS}
-        ${OPENSSL_INCLUDE_DIR}
+        # BEFORE prepends these one at a time, so later entries are searched first. Keep OpenSSL
+        # after Opus: on macOS Opus resolves to Homebrew's shared include directory, which may hold
+        # another OpenSSL's headers than the library OPENSSL_ROOT_DIR links.
         ${Opus_INCLUDE_DIR}
+        ${OPENSSL_INCLUDE_DIR}
         ${Boost_INCLUDE_DIRS}  # has to be the last, or we get runtime error on macOS ffmpeg encoder
 )
 

@@ -304,24 +304,17 @@ and generic application preparation. Dedicated application preparation takes
 precedence over its same-application generic representation; unset fields inherit
 the effective global configuration.
 
-An explicit application/client virtual target, virtual mode, or virtual layout
-can lift a lower-level VerifyOnly preparation to the layout's normal preparation.
-For example, global VerifyOnly plus an application extended-primary virtual
-layout prepares the virtual display as primary. An explicit VerifyOnly at the
-same or a higher level remains authoritative. Without a higher virtual override,
-VerifyOnly still verifies an existing extended target without preparing topology.
-Physical selections and explicit client disables do not trigger this promotion.
-The explicit preparation and deferred virtual-only promotion are stored on the
-launch session; they never write into the configuration file or runtime/global
-settings. Windows configuration, monitor-position, and request helpers consume
-that same policy. Linux private-display mode parsing consumes the same effective
-preparation after reserving the virtual target. Promotion applies only while
-creating or configuring a virtual target; a fallback to physical capture retains
-VerifyOnly. WebRTC resolves it before virtual-output selection is consumed.
-Vibepollo also finalizes preparation after resume fills in the running app's
-display settings, retaining the verified client's original display choice.
-These policy rules do not establish that a physical monitor honors a disable
-request; that requires separate runtime evidence.
+An explicit app or client virtual target, mode, or layout can allow normal
+layout preparation despite inherited Disabled or Verify Only. Windows also
+applies a virtual layout under inherited Verify Only when no higher-level
+preparation is set. An explicit paired-client Verify Only retains precedence
+over an app layout, and an explicit Disabled override remains authoritative.
+The resolved preparation and virtual choice are session fields. The Windows
+configuration, monitor-position and request helpers read those same fields.
+Linux private-display mode parsing retains its existing preparation policy.
+Physical fallback uses its own preparation. WebRTC resolves the verified
+client's display choice ahead of application preferences, and resume carries
+the resolved choice when it fills in settings from the running app.
 
 #### Nonblocking client display warning
 
@@ -335,6 +328,17 @@ explicit-choice resolver. The response observer never re-reads mutable settings;
 authentication, success status or persistent settings. Resume uses the application
 actually resolved into the session; it does not import missing app policy merely
 for the warning. Absence of `virtualDisplay` always inherits.
+
+Every warning is written by `add_client_warning()`, which also adds
+`clientWarningMessage`: plain text that a client without its own text for the
+code can show as-is. It writes only to a 200 response, keeps the first warning,
+removes characters XML forbids and leaves out a message over 512 UTF-8 bytes.
+Clients that do not know either field ignore it, and the stream is unchanged.
+
+Vibepollo also sends `clientWarning=virtual_display_unavailable` when the built-in
+Virtual Display app starts on the existing display because its own screen could
+not be created, for example while another stream is ending or a display restore is
+running. Launch and resume still succeed; the message gives the host's reason.
 
 A session flag does not certify the later capture target or physical scanout;
 the warning describes the suppressed request and continued existing-display stream.

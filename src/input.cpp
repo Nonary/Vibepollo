@@ -130,7 +130,7 @@ namespace input {
     }
 
     void move_absolute(const mouse_input::viewport_t &viewport, mouse_input::absolute_position_t position) override {
-      const platf::touch_port_t port {viewport.offset_x, viewport.offset_y, viewport.width, viewport.height};
+      const platf::touch_port_t port {viewport.offset_x, viewport.offset_y, viewport.width, viewport.height, 0, 0, viewport.output_name};
       platf::abs_mouse(_input, port, position.x, position.y);
     }
 
@@ -166,8 +166,14 @@ namespace input {
 
     platf::gamepad_state_t gamepad_state;
     bool guide_key_down = false;
+    bool synthetic_home_down = false;
 
     thread_pool_util::ThreadPool::task_id_t back_timeout_id;
+    thread_pool_util::ThreadPool::task_id_t home_release_id {};
+    // Cancellation cannot recall a callback already dequeued by the worker.
+    // Invalidate it when a timer is replaced or its controller is retired.
+    std::uint64_t back_timeout_generation {};
+    std::uint64_t home_release_generation {};
 
     int id;
     bool alloc_failed {};
@@ -193,13 +199,19 @@ namespace input {
   // Controller packets and timer releases must not release a held bound key.
   void send_gamepad_state(const gamepad_t &gamepad) {
     auto state = gamepad.gamepad_state;
-    if (gamepad.guide_key_down) {
+    if (gamepad.guide_key_down || gamepad.synthetic_home_down) {
       state.buttonFlags |= platf::HOME;
     }
     platf::gamepad_update(platf_input, gamepad.id, state);
   }
 
   void reset_gamepad(gamepad_t &gamepad) {
+    ++gamepad.back_timeout_generation;
+    ++gamepad.home_release_generation;
+    if (gamepad.home_release_id) {
+      task_pool.cancel(gamepad.home_release_id);
+      gamepad.home_release_id = nullptr;
+    }
     if (gamepad.back_timeout_id) {
       task_pool.cancel(gamepad.back_timeout_id);
       gamepad.back_timeout_id = nullptr;
@@ -214,6 +226,7 @@ namespace input {
     gamepad.pending_steam_attributes.reset();
     gamepad.gamepad_state = {};
     gamepad.guide_key_down = false;
+    gamepad.synthetic_home_down = false;
     gamepad.back_button_state = button_state_e::NONE;
   }
 
@@ -300,86 +313,40 @@ namespace input {
     std::size_t total_size = 0;
   };
 
-  struct packet_size_bounds_t {
-    std::size_t min_total_size = 0;
-    std::size_t max_total_size = 0;
-  };
-
-  std::optional<packet_size_bounds_t> packet_size_bounds(std::uint32_t magic) {
-    switch (magic) {
-      case MOUSE_MOVE_REL_MAGIC_GEN5:
-        return packet_size_bounds_t {sizeof(NV_REL_MOUSE_MOVE_PACKET), sizeof(NV_REL_MOUSE_MOVE_PACKET)};
-      case MOUSE_MOVE_ABS_MAGIC:
-        return packet_size_bounds_t {sizeof(NV_ABS_MOUSE_MOVE_PACKET), sizeof(NV_ABS_MOUSE_MOVE_PACKET)};
-      case MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5:
-      case MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5:
-        return packet_size_bounds_t {sizeof(NV_MOUSE_BUTTON_PACKET), sizeof(NV_MOUSE_BUTTON_PACKET)};
-      case SCROLL_MAGIC_GEN5:
-        return packet_size_bounds_t {sizeof(NV_SCROLL_PACKET), sizeof(NV_SCROLL_PACKET)};
-      case SS_HSCROLL_MAGIC:
-        return packet_size_bounds_t {sizeof(SS_HSCROLL_PACKET), sizeof(SS_HSCROLL_PACKET)};
-      case KEY_DOWN_EVENT_MAGIC:
-      case KEY_UP_EVENT_MAGIC:
-        return packet_size_bounds_t {sizeof(NV_KEYBOARD_PACKET), sizeof(NV_KEYBOARD_PACKET)};
-      case UTF8_TEXT_EVENT_MAGIC:
-        return packet_size_bounds_t {sizeof(NV_INPUT_HEADER), sizeof(NV_UNICODE_PACKET)};
-      case MULTI_CONTROLLER_MAGIC_GEN5:
-        return packet_size_bounds_t {sizeof(NV_MULTI_CONTROLLER_PACKET), sizeof(NV_MULTI_CONTROLLER_PACKET)};
-      case SS_TOUCH_MAGIC:
-        return packet_size_bounds_t {sizeof(SS_TOUCH_PACKET), sizeof(SS_TOUCH_PACKET)};
-      case SS_PEN_MAGIC:
-        return packet_size_bounds_t {sizeof(SS_PEN_PACKET), sizeof(SS_PEN_PACKET)};
-      case SS_CONTROLLER_ARRIVAL_MAGIC:
-        return packet_size_bounds_t {sizeof(SS_CONTROLLER_ARRIVAL_PACKET), sizeof(SS_CONTROLLER_ARRIVAL_PACKET)};
-      case SS_CONTROLLER_TOUCH_MAGIC:
-        return packet_size_bounds_t {sizeof(SS_CONTROLLER_TOUCH_PACKET), sizeof(SS_CONTROLLER_TOUCH_PACKET)};
-      case SS_CONTROLLER_MOTION_MAGIC:
-        return packet_size_bounds_t {sizeof(SS_CONTROLLER_MOTION_PACKET), sizeof(SS_CONTROLLER_MOTION_PACKET)};
-      case SS_CONTROLLER_BATTERY_MAGIC:
-        return packet_size_bounds_t {sizeof(SS_CONTROLLER_BATTERY_PACKET), sizeof(SS_CONTROLLER_BATTERY_PACKET)};
-      case SS_STEAM_CONTROLLER_ATTRIBUTES_MAGIC:
-        return packet_size_bounds_t {sizeof(SS_STEAM_CONTROLLER_ATTRIBUTES_PACKET), sizeof(SS_STEAM_CONTROLLER_ATTRIBUTES_PACKET)};
-      default:
-        return std::nullopt;
-    }
-  }
-
+  // The packet table lives in input_validation_policy.cpp, where it is unit tested. A second copy
+  // used to live here and drifted from it: it did not know the DualSense speaker owner binding
+  // (0x55000009), so the host dropped that packet and never produced speaker PCM.
   std::optional<validated_input_packet_t> validate_packet(const std::vector<std::uint8_t> &input_data) {
-    const auto payload = std::string_view {
-      reinterpret_cast<const char *>(input_data.data()),
-      input_data.size()
-    };
-    const auto declared_size = util::packet::read_u32_be(payload, 0);
-    const auto magic = util::packet::read_u32_le(payload, sizeof(std::uint32_t));
-    if (!declared_size || !magic) {
-      BOOST_LOG(warning) << "Ignoring short input packet (" << input_data.size() << " bytes)";
-      return std::nullopt;
+    const auto result = validation::validate_packet(input_data);
+    if (result) {
+      return validated_input_packet_t {result.packet->magic, result.packet->total_size};
     }
 
-    const auto total_size = static_cast<std::size_t>(*declared_size) + sizeof(std::uint32_t);
-    if (total_size != input_data.size()) {
-      BOOST_LOG(warning) << "Ignoring malformed input packet for magic 0x" << util::hex(*magic).to_string_view()
-                         << " (declared=" << total_size << ", actual=" << input_data.size() << ')';
-      return std::nullopt;
+    switch (result.error) {
+      case validation::packet_validation_error_e::short_header:
+        BOOST_LOG(warning) << "Ignoring short input packet (" << input_data.size() << " bytes)";
+        break;
+      case validation::packet_validation_error_e::declared_size_mismatch:
+        BOOST_LOG(warning) << "Ignoring malformed input packet for magic 0x" << util::hex(result.magic).to_string_view()
+                           << " (declared=" << result.total_size << ", actual=" << input_data.size() << ')';
+        break;
+      case validation::packet_validation_error_e::unknown_magic:
+        BOOST_LOG(warning) << "Ignoring unknown input packet magic 0x" << util::hex(result.magic).to_string_view();
+        break;
+      case validation::packet_validation_error_e::invalid_size:
+        {
+          auto expected_size = std::to_string(result.expected_size.min_total_size);
+          if (result.expected_size.min_total_size != result.expected_size.max_total_size) {
+            expected_size += "-" + std::to_string(result.expected_size.max_total_size);
+          }
+          BOOST_LOG(warning) << "Ignoring malformed input packet for magic 0x" << util::hex(result.magic).to_string_view()
+                             << " (size=" << result.total_size << ", expected " << expected_size << ')';
+        }
+        break;
+      case validation::packet_validation_error_e::none:
+        break;
     }
-
-    const auto bounds = packet_size_bounds(*magic);
-    if (!bounds) {
-      BOOST_LOG(warning) << "Ignoring unknown input packet magic 0x" << util::hex(*magic).to_string_view();
-      return std::nullopt;
-    }
-
-    if (total_size < bounds->min_total_size || total_size > bounds->max_total_size) {
-      auto expected_size = std::to_string(bounds->min_total_size);
-      if (bounds->min_total_size != bounds->max_total_size) {
-        expected_size += "-" + std::to_string(bounds->max_total_size);
-      }
-      BOOST_LOG(warning) << "Ignoring malformed input packet for magic 0x" << util::hex(*magic).to_string_view()
-                         << " (size=" << total_size << ", expected " << expected_size << ')';
-      return std::nullopt;
-    }
-
-    return validated_input_packet_t {*magic, total_size};
+    return std::nullopt;
   }
 
   /**
@@ -850,7 +817,7 @@ namespace input {
     };
 
     mouse_controller->move_absolute(
-      {abs_port.offset_x, abs_port.offset_y, abs_port.width, abs_port.height},
+      {abs_port.offset_x, abs_port.offset_y, abs_port.width, abs_port.height, touch_port.output_name},
       {tpcoords->first, tpcoords->second}
     );
   }
@@ -1726,33 +1693,37 @@ namespace input {
       if (platf::BACK & bf_new) {
         // Don't emulate home button if timeout < 0
         if (config::input.back_button_timeout >= 0ms) {
-          auto f = [input, controller = packet->controllerNumber]() {
+          const auto generation = ++gamepad.back_timeout_generation;
+          auto f = [input, controller = packet->controllerNumber, generation]() {
             auto &gamepad = input->gamepads[controller];
-
-            auto &state = gamepad.gamepad_state;
-
-            // Force the back button up
-            gamepad.back_button_state = button_state_e::UP;
-            state.buttonFlags &= ~platf::BACK;
-            send_gamepad_state(gamepad);
-
-            // Press Home button
-            state.buttonFlags |= platf::HOME;
-            send_gamepad_state(gamepad);
-
-            // Sleep for a short time to allow the input to be detected
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-
-            // Release Home button
-            state.buttonFlags &= ~platf::HOME;
-            send_gamepad_state(gamepad);
-
+            if (gamepad.id < 0 || generation != gamepad.back_timeout_generation) return;
             gamepad.back_timeout_id = nullptr;
+
+            // Force Back up without changing the client's native Home state.
+            gamepad.back_button_state = button_state_e::UP;
+            gamepad.gamepad_state.buttonFlags &= ~platf::BACK;
+            send_gamepad_state(gamepad);
+
+            gamepad.synthetic_home_down = true;
+            send_gamepad_state(gamepad);
+            if (gamepad.home_release_id) task_pool.cancel(gamepad.home_release_id);
+            const auto release_generation = ++gamepad.home_release_generation;
+            auto release = [input, controller, release_generation]() {
+              auto &gamepad = input->gamepads[controller];
+              if (gamepad.id < 0 || release_generation != gamepad.home_release_generation) return;
+              gamepad.home_release_id = nullptr;
+              gamepad.synthetic_home_down = false;
+              send_gamepad_state(gamepad);
+            };
+            // The shared input worker must continue servicing mouse, keyboard,
+            // controller packets and disconnects throughout the Home pulse.
+            gamepad.home_release_id = task_pool.pushDelayed(std::move(release), 100ms).task_id;
           };
 
           gamepad.back_timeout_id = task_pool.pushDelayed(std::move(f), config::input.back_button_timeout).task_id;
         }
       } else if (gamepad.back_timeout_id) {
+        ++gamepad.back_timeout_generation;
         task_pool.cancel(gamepad.back_timeout_id);
         gamepad.back_timeout_id = nullptr;
       }
@@ -1779,10 +1750,10 @@ namespace input {
     short deltaY;
 
     // Batching is safe as long as the result doesn't overflow a 16-bit integer
-    if (!__builtin_add_overflow(util::endian::big(dest->deltaX), util::endian::big(src->deltaX), &deltaX)) {
+    if (__builtin_add_overflow(util::endian::big(dest->deltaX), util::endian::big(src->deltaX), &deltaX)) {
       return batch_result_e::terminate_batch;
     }
-    if (!__builtin_add_overflow(util::endian::big(dest->deltaY), util::endian::big(src->deltaY), &deltaY)) {
+    if (__builtin_add_overflow(util::endian::big(dest->deltaY), util::endian::big(src->deltaY), &deltaY)) {
       return batch_result_e::terminate_batch;
     }
 
@@ -1819,7 +1790,7 @@ namespace input {
     short scrollAmt;
 
     // Batching is safe as long as the result doesn't overflow a 16-bit integer
-    if (!__builtin_add_overflow(util::endian::big(dest->scrollAmt1), util::endian::big(src->scrollAmt1), &scrollAmt)) {
+    if (__builtin_add_overflow(util::endian::big(dest->scrollAmt1), util::endian::big(src->scrollAmt1), &scrollAmt)) {
       return batch_result_e::terminate_batch;
     }
 
@@ -1839,7 +1810,7 @@ namespace input {
     short scrollAmt;
 
     // Batching is safe as long as the result doesn't overflow a 16-bit integer
-    if (!__builtin_add_overflow(util::endian::big(dest->scrollAmount), util::endian::big(src->scrollAmount), &scrollAmt)) {
+    if (__builtin_add_overflow(util::endian::big(dest->scrollAmount), util::endian::big(src->scrollAmount), &scrollAmt)) {
       return batch_result_e::terminate_batch;
     }
 
@@ -2264,61 +2235,8 @@ namespace input {
     }
 
     const auto packet = validate_packet(input_data);
-    if (!packet) {
+    if (!packet || !validation::packet_permitted(packet->magic, permission)) {
       return;
-    }
-
-    // Have some input permission
-    // Otherwise have all input permission
-    if ((permission & crypto::PERM::_all_inputs) != crypto::PERM::_all_inputs) {
-      // Check permission
-      switch (packet->magic) {
-        case MULTI_CONTROLLER_MAGIC_GEN5:
-        case SS_CONTROLLER_ARRIVAL_MAGIC:
-        case SS_CONTROLLER_TOUCH_MAGIC:
-        case SS_CONTROLLER_MOTION_MAGIC:
-        case SS_CONTROLLER_BATTERY_MAGIC:
-        case SS_STEAM_CONTROLLER_ATTRIBUTES_MAGIC:
-          if (!(permission & crypto::PERM::input_controller)) {
-            return;
-          } else {
-            break;
-          }
-        case MOUSE_MOVE_REL_MAGIC_GEN5:
-        case MOUSE_MOVE_ABS_MAGIC:
-        case MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5:
-        case MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5:
-        case SCROLL_MAGIC_GEN5:
-        case SS_HSCROLL_MAGIC:
-          if (!(permission & crypto::PERM::input_mouse)) {
-            return;
-          } else {
-            break;
-          }
-        case KEY_DOWN_EVENT_MAGIC:
-        case KEY_UP_EVENT_MAGIC:
-        case UTF8_TEXT_EVENT_MAGIC:
-          if (!(permission & crypto::PERM::input_kbd)) {
-            return;
-          } else {
-            break;
-          }
-        case SS_TOUCH_MAGIC:
-          if (!(permission & crypto::PERM::input_touch)) {
-            return;
-          } else {
-            break;
-          }
-        case SS_PEN_MAGIC:
-          if (!(permission & crypto::PERM::input_pen)) {
-            return;
-          } else {
-            break;
-          }
-        default:
-          // Unknown input event
-          return;
-      }
     }
     {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);

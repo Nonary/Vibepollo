@@ -2,6 +2,7 @@
 #include <gtest/gtest.h>
 #include <future>
 #include <cstring>
+#include <iostream>
 
 TEST(PyroWaveUdpProbe, EarlyReturnsKeepTheOriginalDeadline) {
   using namespace std::chrono;
@@ -68,8 +69,17 @@ static void handshakeProbe(const char* address) {
   receiver.send_to(buffer(wrong), target);
   receiver.send_to(buffer(token.data(), token.size() - 1), target);
   if (local.is_v4()) {
-    ip::udp::socket stranger(io, {ip::make_address("127.0.0.2"), 0});
-    stranger.send_to(buffer(token), target);
+    // Linux routes all of 127.0.0.0/8 to loopback. macOS assigns only 127.0.0.1
+    // unless an alias is added to lo0, so there the wrong-IP sender is unavailable.
+    ip::udp::socket stranger(io, ip::udp::v4());
+    boost::system::error_code bind_error;
+    stranger.bind({ip::make_address("127.0.0.2"), 0}, bind_error);
+    if (bind_error == boost::system::errc::address_not_available) {
+      std::cerr << "127.0.0.2 is not assigned to loopback; skipping the wrong-IP token check\n";
+    } else {
+      ASSERT_FALSE(bind_error) << bind_error.message();
+      stranger.send_to(buffer(token), target);
+    }
   }
   const auto warmup_until = steady_clock::now() + milliseconds(250);
   unsigned warmups = 0;

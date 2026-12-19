@@ -34,7 +34,9 @@ refresh_prefix = source[refresh_start:refresh_end]
 
 program = r'''
 #include "src/platform/linux/kmsgrab_hdr.h"
+#include "src/platform/linux/kmsgrab_framebuffer.h"
 #include <algorithm>
+#include "src/platform/linux/capture_target.h"
 #include <cassert>
 #include <chrono>
 #include <cstdint>
@@ -74,7 +76,7 @@ void reset(std::vector<read_e> sequence) {
 }
 }
 namespace kms {
-inline std::mutex display_mutex;
+inline std::timed_mutex display_mutex;
 using prop_t=std::unique_ptr<drmModePropertyRes>;
 using obj_prop_t=std::unique_ptr<drmModeObjectProperties>;
 using prop_blob_t=std::unique_ptr<drmModePropertyBlobRes>;
@@ -125,15 +127,46 @@ prop_blob_t drmModeGetPropertyBlob(int fd, std::uint64_t id) {
   blob->data=&fake::metadata;
   return blob;
 }
+struct plane_state_t { unsigned plane_id, crtc_id, fb_id; };
+using plane_t=std::unique_ptr<plane_state_t>;
+struct framebuffer_t { unsigned handles[4]{1}; };
+using fb_t=std::unique_ptr<framebuffer_t>;
+inline bool plane_readable=true, fb_readable=true;
+inline plane_state_t current_plane{1,7,10};
+inline plane_t drmModeGetPlane(int, int id) {
+  assert(id==1);
+  return plane_readable ? std::make_unique<plane_state_t>(current_plane) : nullptr;
+}
 struct card_t {
+  std::optional<std::vector<std::pair<prop_t,std::uint64_t>>> routed_connector_props(unsigned, unsigned) { return {}; }
   struct { int el=7; } fd;
+  // Mimic the production plane iterator's arrow and get accessors.
+  struct plane_iterator {
+    plane_state_t *value;
+    bool operator!=(const plane_iterator &other) const { return value!=other.value; }
+    plane_iterator &operator++() { ++value; return *this; }
+    plane_state_t *operator->() const { return value; }
+    plane_state_t *get() const { return value; }
+  };
+  plane_state_t other_plane{2,7,0};
+  unsigned other_type=DRM_PLANE_TYPE_PRIMARY;
+  plane_iterator begin() { return {&other_plane}; }
+  plane_iterator end() { return {&other_plane+1}; }
+  unsigned plane_props(unsigned id) const { assert(id==2); return other_type; }
+  std::optional<uint64_t> prop_value_by_name(unsigned type, std::string_view name) {
+    assert(name=="type"); return type;
+  }
+  fb_t fb(plane_state_t*) { return fb_readable ? std::make_unique<framebuffer_t>() : nullptr; }
+  unsigned bound_crtc=7;
+  drmModeConnection connection=DRM_MODE_CONNECTED;
   struct connector_t { int connection=DRM_MODE_CONNECTED; unsigned encoder_id=4; };
   struct encoder_t { unsigned crtc_id=7; };
-  std::optional<connector_t> connector(unsigned id) { assert(id==1); return connector_t{}; }
-  std::optional<encoder_t> encoder(unsigned id) { assert(id==4); return encoder_t{}; }
+  std::optional<connector_t> connector(unsigned id) { assert(id==1); return connector_t{connection,4}; }
+  std::optional<encoder_t> encoder(unsigned id) { assert(id==4); return encoder_t{bound_crtc}; }
 '''
 for marker in (
     "      std::vector<std::pair<prop_t, std::uint64_t>> props(",
+    "      std::vector<std::pair<prop_t, std::uint64_t>> read_properties(",
     "      std::vector<std::pair<prop_t, std::uint64_t>> connector_props(",
     "      std::optional<std::uint64_t> prop_value_by_name(",
 ):
@@ -145,7 +178,13 @@ namespace platf::kms {
 struct display_vram_t : display_t {
   card_t card;
   std::optional<unsigned> connector_id=1;
+  bool qualified_connector=false;
+  int plane_id=1;
   unsigned crtc_id=7;
+  bool pending_exported_frame=false;
+  struct { bool event_capture_enabled() const { return false; } } presentation_mode;
+  framebuffer_gap_t framebuffer_gap;
+  std::chrono::steady_clock::time_point next_gap_topology_check{};
   std::optional<std::uint64_t> hdr_metadata_blob_id;
   hdr::generation_t hdr_metadata_generation;
   explicit display_vram_t(mem_type_e) {}
@@ -155,6 +194,8 @@ struct display_vram_t : display_t {
 '''
 program += init_lookup + "\n    return 0;\n  }\n"
 program += function("      bool sdr_capture_allowed(") + "\n" + function("      bool is_hdr() {") + "\n"
+for marker in ("      bool gap_topology_changed()", "      capture_e framebuffer_status(", "      capture_e acquire_plane_framebuffer("):
+    program += function(marker) + "\n"
 program += refresh_prefix + r'''
     (void)sd;
     (void)frame_timestamp;
@@ -174,7 +215,8 @@ struct display_ram_t : display_vram_t {
 };
 }
 namespace platf {
-static std::vector<std::string> kms_display_names_unlocked(mem_type_e) { return {"DP-1"}; }
+std::shared_ptr<display_t> kms_display(mem_type_e, const std::string &, const ::video::config_t &, const capture_deadline_t & = {});
+static std::vector<std::string> kms_display_names_unlocked(mem_type_e, bool = false, const capture_deadline_t & = {}) { return {"DP-1"}; }
 '''
 program += function("  std::shared_ptr<display_t> kms_display(")
 program += r'''
@@ -263,6 +305,55 @@ int main(int argc, char **argv) {
     std::optional<std::chrono::steady_clock::time_point> timestamp;
     assert(capture->refresh(surface,timestamp)==capture_e::ok);
     assert(fake::reads==4 && fake::blob_reads==3 && fake::frame_boundaries==1);
+  } else if (boundary=="gap") {
+    setenv("VIBEPOLLO_SESSION_BACKEND","kwin",1);
+    fake::reset({read_e::zero,read_e::zero,read_e::pq_blob});
+    auto base=kms_display(mem_type_e::system,"DP-1",video::config_t{});
+    auto capture=std::dynamic_pointer_cast<kms::display_vram_t>(base);
+    assert(capture);
+    egl::owned_surface_t surface;
+    std::optional<std::chrono::steady_clock::time_point> timestamp;
+    auto refresh=[&]() { return capture->refresh(surface,timestamp); };
+    assert(refresh()==capture_e::ok);
+    const auto reads_before_gap=fake::reads;
+    kms::current_plane.fb_id=0;
+    assert(refresh()==capture_e::timeout);
+    kms::current_plane.fb_id=42;
+    kms::fb_readable=false;
+    assert(refresh()==capture_e::timeout);
+    kms::fb_readable=true;
+    assert(refresh()==capture_e::reinit);
+    assert(fake::reads==reads_before_gap && !capture->hdr_metadata_generation.commit_pending());
+    assert(fake::frame_boundaries==1);
+
+    kms::current_plane.fb_id=0;
+    capture->card.other_plane.fb_id=24;
+    capture->card.other_type=DRM_PLANE_TYPE_CURSOR;
+    assert(refresh()==capture_e::timeout);
+    capture->card.other_type=DRM_PLANE_TYPE_PRIMARY;
+    capture->card.other_plane.crtc_id=9;
+    capture->next_gap_topology_check={};
+    assert(refresh()==capture_e::timeout);
+    capture->card.other_plane.crtc_id=7;
+    for (auto type : {DRM_PLANE_TYPE_PRIMARY, DRM_PLANE_TYPE_OVERLAY}) {
+      capture->card.other_type=type;
+      capture->next_gap_topology_check={};
+      assert(refresh()==capture_e::reinit);
+    }
+    capture->card.other_plane.fb_id=0;
+    capture->card.bound_crtc=9;
+    capture->next_gap_topology_check={};
+    assert(refresh()==capture_e::reinit);
+    capture->card.bound_crtc=7;
+    capture->card.connection=DRM_MODE_DISCONNECTED;
+    capture->next_gap_topology_check={};
+    assert(refresh()==capture_e::reinit);
+    capture->card.connection=DRM_MODE_CONNECTED;
+    kms::current_plane={1,9,42};
+    assert(refresh()==capture_e::reinit);
+    kms::plane_readable=false;
+    assert(refresh()==capture_e::reinit);
+    assert(fake::reads==reads_before_gap && fake::frame_boundaries==1);
   } else if (boundary=="kwin") {
     setenv("VIBEPOLLO_SESSION_BACKEND","kwin",1);
     // Preserve inherited KWin ID-comparison semantics, including unknown IDs.
@@ -303,7 +394,7 @@ with tempfile.TemporaryDirectory(prefix="hyprland-property-") as directory:
          "-I",str(root),str(cpp), "-o", str(binary)], check=True
     )
     boundaries = (sys.argv[3],) if len(sys.argv) > 3 else (
-        "init", "refresh", "second-list", "second-missing", "second-state", "healthy", "kwin"
+        "init", "refresh", "second-list", "second-missing", "second-state", "healthy", "kwin", "gap"
     )
     for boundary in boundaries:
         subprocess.run([str(binary), boundary], check=True)

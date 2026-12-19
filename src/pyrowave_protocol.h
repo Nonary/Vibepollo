@@ -24,8 +24,7 @@ namespace pyrowave::protocol {
   /// `x-nv-vqos[0].bitStreamFormat` value selecting PyroWave (0/1/2 are H.264/HEVC/AV1).
   constexpr int BITSTREAM_FORMAT = 3;
 
-  /// First eight hex digits of the vendored pyrowave commit (third-party/pyrowave/VENDOR.txt).
-  /// The PyroWave bitstream carries no version field, so both ends must match.
+  /// GameStream compatibility identifier for the original and frozen v1 bitstream.
   constexpr std::string_view BITSTREAM_ID = "186f0393";
 
   /// RTSP DESCRIBE capability marker. No RTP payload type 99 is ever sent.
@@ -57,6 +56,11 @@ namespace pyrowave::protocol {
   constexpr int SHARD_OVERHEAD_BYTES = 16;
   /// The short frame header occupies the start of the first shard's payload.
   constexpr std::size_t FRAME_HEADER_BYTES = 8;
+  constexpr std::size_t CAPTURE_TIMING_BYTES = sizeof(std::uint64_t);
+
+  constexpr std::size_t frame_header_bytes(bool capture_timing) {
+    return FRAME_HEADER_BYTES + (capture_timing ? CAPTURE_TIMING_BYTES : 0);
+  }
 
   /// `NV_VIDEO_PACKET::extraFlags` bit set on a record-framed shard whose frame data
   /// starts with a record, where a client that lost a record header resumes parsing.

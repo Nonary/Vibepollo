@@ -933,6 +933,7 @@ namespace config {
 
     video_t::virtual_display_mode_e::per_client,  // virtual_display_mode
     video_t::virtual_display_layout_e::exclusive,  // virtual_display_layout
+    true,  // virtual_display_keep_while_paused
 
     4,  // virtual_display_max_clients
     false,  // remote_monitor_mute_audio
@@ -977,7 +978,7 @@ namespace config {
     },  // display_device
 
     0,  // max_bitrate
-    20,  // minimum_fps_target (0 = framerate)
+    20,  // minimum_fps_target (FPS; 0 uses the capture/encoder path fallback)
     true,  // wgc_pacing_smoothing
     "1920x1080x60",  // fallback_mode
     false,  // ignore_encoder_probe_failure
@@ -1096,7 +1097,7 @@ namespace config {
     #endif
 
     int default_min_log_level() {
-      if (version_compare::is_prerelease_channel(PROJECT_VERSION)) {
+      if (version_compare::is_prerelease_build(PROJECT_BUILD_CHANNEL, PROJECT_VERSION)) {
         return 1;
       }
       return 2;
@@ -1139,11 +1140,13 @@ namespace config {
     // Only completed applies publish this setting; the control thread never
     // reads the mutable/reset-in-progress configuration objects.
     std::atomic<std::uint32_t> g_control_peer_timeout_ms {0};
+    std::atomic<bool> g_pyrowave_high_priority {true};
 
     hardware_metrics_config_t g_hardware_metrics_config;
 
     const video_t default_video = video;
     const audio_t default_audio = audio;
+    std::atomic_bool g_base_stream_audio {default_audio.stream};
     const stream_t default_stream = stream;
     const input_t default_input = input;
     const frame_limiter_t default_frame_limiter = frame_limiter;
@@ -1152,6 +1155,7 @@ namespace config {
     const sunshine_t default_sunshine = sunshine;
 
     std::unordered_map<std::string, std::string> command_line_overrides;
+    std::bitset<flag::FLAG_SIZE> command_line_flag_toggles;
 
     void reset_runtime_config_to_defaults() {
       const auto preserved_username = sunshine.username;
@@ -1179,6 +1183,10 @@ namespace config {
 
   std::chrono::milliseconds get_control_peer_timeout() {
     return std::chrono::milliseconds {g_control_peer_timeout_ms.load(std::memory_order_acquire)};
+  }
+
+  bool get_pyrowave_high_priority() {
+    return g_pyrowave_high_priority.load(std::memory_order_acquire);
   }
 
   hardware_metrics_settings_t get_hardware_metrics_settings() {
@@ -1465,6 +1473,30 @@ namespace config {
     input = to_bool(tmp);
   }
 
+#ifdef _WIN32
+  bool vulkan_hdr_layer_preference(std::string_view file_content) {
+    auto vars = parse_config(file_content);
+    merge_config_overrides(vars, command_line_overrides);
+    bool enabled = default_video.dd.vulkan_hdr_layer;
+    bool_f(vars, "vulkan_hdr_layer", enabled);
+    return enabled;
+  }
+#endif
+
+  // The merged setting can be empty, in which case bool_f keeps the compiled default.
+  static bool stream_audio_from_vars(const std::unordered_map<std::string, std::string> &vars, bool fallback) {
+    const auto it = vars.find("stream_audio");
+    if (it == vars.end()) {
+      return fallback;
+    }
+    auto value = it->second;
+    return value.empty() ? default_audio.stream : to_bool(value);
+  }
+
+  bool stream_audio_for_session(const std::unordered_map<std::string, std::string> &overrides) {
+    return stream_audio_from_vars(overrides, g_base_stream_audio.load());
+  }
+
   void double_f(std::unordered_map<std::string, std::string> &vars, const std::string &name, double &input) {
     std::string tmp;
     string_f(vars, name, tmp);
@@ -1700,21 +1732,21 @@ namespace config {
     }
   }
 
-  int apply_flags(const char *line) {
+  int apply_flags(const char *line, std::bitset<flag::FLAG_SIZE> &target) {
     int ret = 0;
     while (*line != '\0') {
       switch (*line) {
         case '0':
-          config::sunshine.flags[config::flag::PIN_STDIN].flip();
+          target[flag::PIN_STDIN].flip();
           break;
         case '1':
-          config::sunshine.flags[config::flag::FRESH_STATE].flip();
+          target[flag::FRESH_STATE].flip();
           break;
         case '2':
-          config::sunshine.flags[config::flag::FORCE_VIDEO_HEADER_REPLACE].flip();
+          target[flag::FORCE_VIDEO_HEADER_REPLACE].flip();
           break;
         case 'p':
-          config::sunshine.flags[config::flag::UPNP].flip();
+          target[flag::UPNP].flip();
           break;
         default:
           BOOST_LOG(warning) << "config: Unrecognized flag: ["sv << *line << ']' << std::endl;
@@ -1793,6 +1825,8 @@ namespace config {
     int_between_f(vars, "hevc_mode", video.hevc_mode, {0, 3});
     int_between_f(vars, "av1_mode", video.av1_mode, {0, 3});
     bool_f(vars, "pyrowave", video.pyrowave);
+    bool pyrowave_high_priority = true;
+    bool_f(vars, "pyrowave_high_priority", pyrowave_high_priority);
     int_f(vars, "min_threads", video.min_threads);
     string_f(vars, "sw_preset", video.sw.sw_preset);
     if (!video.sw.sw_preset.empty()) {
@@ -1935,7 +1969,7 @@ namespace config {
     string_f(vars, "output_name", video.output_name);
 
     const auto virtual_display_mode_it = vars.find("virtual_display_mode");
-    const bool virtual_display_mode_specified =
+    [[maybe_unused]] const bool virtual_display_mode_specified =
       virtual_display_mode_it != vars.end() && !virtual_display_mode_it->second.empty();
     generic_f(vars, "virtual_display_mode", video.virtual_display_mode, virtual_display_mode_from_view);
 #ifdef _WIN32
@@ -1957,6 +1991,7 @@ namespace config {
     }
 #endif
     generic_f(vars, "virtual_display_layout", video.virtual_display_layout, virtual_display_layout_from_view);
+    bool_f(vars, "virtual_display_keep_while_paused", video.virtual_display_keep_while_paused);
     int_between_f(vars, "virtual_display_max_clients", video.virtual_display_max_clients, {1, 8});
     bool_f(vars, "remote_monitor_mute_audio", video.remote_monitor_mute_audio);
     bool_f(vars, "remote_monitor_disconnect_on_stream_end", video.remote_monitor_disconnect_on_stream_end);
@@ -2150,7 +2185,6 @@ namespace config {
     string_f(vars, "virtual_sink", audio.virtual_sink);
     bool_f(vars, "stream_audio", audio.stream);
     string_restricted_f(vars, "audio_format", audio.format, {"opus"sv, "ac3"sv, "eac3"sv});
-    bool_f(vars, "high_quality_audio", audio.high_quality_audio);
     bool_f(vars, "audio_sink_capture_only", audio.sink_capture_only);
     bool_f(vars, "install_steam_audio_drivers", audio.install_steam_drivers);
     bool_f(vars, "keep_sink_default", audio.keep_default);
@@ -2217,7 +2251,7 @@ namespace config {
     }
 #endif
 
-    int_between_f(vars, "fec_percentage", stream.fec_percentage, {1, 255});
+    int_between_f(vars, "fec_percentage", stream.fec_percentage, {0, 255});
     int_between_f(vars, "pacing_max_bitrate_kbps", stream.pacing_max_bitrate_kbps, {0, 10000000});
     int_between_f(vars, "packetsize", stream.packetsize, {0, PACKETSIZE_MAX});
     vars.erase("pyrowave_send_rate_mbps");
@@ -2285,6 +2319,7 @@ namespace config {
     bool_f(vars, "enable_input_only_mode", input.enable_input_only_mode);
 
     bool_f(vars, "system_tray", sunshine.system_tray);
+    bool_f(vars, "lid_close_ends_streams", sunshine.lid_close_ends_streams);
     bool_f(vars, "hide_tray_controls", sunshine.hide_tray_controls);
     bool_f(vars, "enable_pairing", sunshine.enable_pairing);
     bool_f(vars, "enable_discovery", sunshine.enable_discovery);
@@ -2370,9 +2405,10 @@ namespace config {
     config::apply_playnite(vars);
 #endif
 
+    sunshine.flags ^= command_line_flag_toggles;
     auto it = vars.find("flags"s);
     if (it != std::end(vars)) {
-      apply_flags(it->second.c_str());
+      apply_flags(it->second.c_str(), sunshine.flags);
 
       vars.erase(it);
     }
@@ -2452,6 +2488,7 @@ namespace config {
     // Publish the completed timeout after configuration parsing and side effects succeed.
     // A pending CONNECT can keep using the last completed policy during apply.
     g_control_peer_timeout_ms.store(static_cast<std::uint32_t>(control_peer_timeout.count()), std::memory_order_release);
+    g_pyrowave_high_priority.store(pyrowave_high_priority, std::memory_order_release);
 
     // Publish only after parsing and apply_config side effects succeed. Reset
     // and failed applies leave the preceding completed settings visible.
@@ -2462,6 +2499,7 @@ namespace config {
   }
 
   int parse(int argc, char *argv[]) {
+    std::bitset<flag::FLAG_SIZE> cli_flag_toggles;
     std::unordered_map<std::string, std::string> cmd_vars;
 #ifdef _WIN32
     bool shortcut_launch = false;
@@ -2490,7 +2528,7 @@ namespace config {
 
           break;
         }
-        if (apply_flags(line + 1)) {
+        if (apply_flags(line + 1, cli_flag_toggles)) {
           logging::print_help(*argv);
           return -1;
         }
@@ -2536,15 +2574,18 @@ namespace config {
       auto vars = parse_config(file_handler::read_file(sunshine.config_file.c_str()));
 
       command_line_overrides = cmd_vars;
+      command_line_flag_toggles = cli_flag_toggles;
 
       merge_config_overrides(vars, cmd_vars);
       update_base_adapter_config_snapshot(vars);
       update_base_session_input_config_snapshot(vars);
 
+      const auto base_stream_audio = stream_audio_from_vars(vars, default_audio.stream);
       // Apply the config. Note: This will try to create any paths
       // referenced in the config, so we may receive exceptions if
       // the path is incorrect or inaccessible.
       apply_config(std::move(vars));
+      g_base_stream_audio.store(base_stream_audio);
       config_loaded = true;
 
       // Persist snapshot exclusion devices to vibeshine_state.json on startup so the display
@@ -2630,6 +2671,7 @@ namespace config {
     std::shared_mutex g_apply_gate;  // writers=apply; readers=session start/resume
     std::shared_mutex g_output_override_mutex;
     std::optional<std::string> g_runtime_output_name_override;
+    std::optional<std::string> g_exclusive_private_capture;
     std::uint64_t g_next_runtime_output_override_lease {0};
     std::uint64_t g_runtime_output_override_lease {0};
 #ifdef _WIN32
@@ -3075,17 +3117,19 @@ namespace config {
     }
 #endif
 
-    std::uint64_t set_runtime_output_name_override_impl(std::optional<std::string> output_name) {
+    std::uint64_t set_runtime_output_name_override_impl(std::optional<std::string> output_name, std::optional<std::string> exclusive_private_capture = std::nullopt, bool replace_private_only = false) {
 #ifdef _WIN32
       bool should_schedule_deferred_reapply = false;
 #endif
       std::uint64_t lease = 0;
 
       std::unique_lock<std::shared_mutex> lock(g_output_override_mutex);
+      if (replace_private_only && !g_exclusive_private_capture) return 0;
       // Increment for every publication or clear. A recovery rollback can
       // therefore clear only the exact override it published, even if a
       // newer session selects the same device id.
       lease = ++g_next_runtime_output_override_lease;
+      g_exclusive_private_capture = std::move(exclusive_private_capture);
       if (!output_name) {
         g_runtime_output_name_override.reset();
         g_runtime_output_override_lease = 0;
@@ -3245,8 +3289,8 @@ namespace config {
     (void) set_runtime_output_name_override_impl(std::move(output_name));
   }
 
-  runtime_output_override_lease_t set_runtime_output_name_override_with_lease(std::string output_name) {
-    return set_runtime_output_name_override_impl(std::move(output_name));
+  runtime_output_override_lease_t set_runtime_output_name_override_with_lease(std::string output_name, std::optional<std::string> exclusive_private_capture) {
+    return set_runtime_output_name_override_impl(std::move(output_name), std::move(exclusive_private_capture));
   }
 
   bool clear_runtime_output_name_override_if_lease(runtime_output_override_lease_t lease) {
@@ -3257,6 +3301,7 @@ namespace config {
     std::unique_lock<std::shared_mutex> lock(g_output_override_mutex);
     bool cleared = false;
     if (g_runtime_output_override_lease == lease) {
+      g_exclusive_private_capture.reset();
       g_runtime_output_name_override.reset();
       g_runtime_output_override_lease = 0;
       cleared = true;
@@ -3298,6 +3343,15 @@ namespace config {
     }
   }
 #endif
+
+  runtime_output_override_lease_t replace_retained_private_capture(std::optional<std::string> physical_output) {
+    return set_runtime_output_name_override_impl(std::move(physical_output), std::nullopt, true);
+  }
+
+  std::optional<std::string> exclusive_private_capture_output() {
+    std::shared_lock<std::shared_mutex> lock(g_output_override_mutex);
+    return g_exclusive_private_capture;
+  }
 
   std::optional<std::string> runtime_output_name_override() {
     std::shared_lock<std::shared_mutex> lock(g_output_override_mutex);
@@ -3354,6 +3408,7 @@ namespace config {
       update_base_adapter_config_snapshot(vars);
       update_base_session_input_config_snapshot(vars);
 
+      const auto base_stream_audio = stream_audio_from_vars(vars, default_audio.stream);
       // Apply runtime overrides (per-app) on top of file values so hot-apply and deferred reloads
       // keep the effective config consistent while an app is running.
       const auto runtime_overrides = runtime_overrides_snapshot();
@@ -3364,6 +3419,7 @@ namespace config {
 
       auto install_effective_configuration = [&] {
         apply_config(std::move(vars));
+        g_base_stream_audio.store(base_stream_audio);
         if (sunshine.session_history_enabled != prev_session_history_enabled && has_active_stream_sessions()) {
           BOOST_LOG(info) << "Hot-apply: deferring session history enablement change until active sessions end.";
           sunshine.session_history_enabled = prev_session_history_enabled;
