@@ -1147,6 +1147,10 @@
       "settings": "Settings"
     },
     "browser_stream": {
+      "lock_mouse": "Lock Mouse",
+      "unlock_mouse": "Release Mouse (Escape / Ctrl+Alt+Shift+Z)",
+      "mouse_lock_denied": "Mouse lock was denied. Check your browser permissions and try again.",
+      "mouse_lock_unsupported": "This browser does not support mouse lock.",
       "capabilities": {
         "available": "Available",
         "hdr_ready": "HDR ready",

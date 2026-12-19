@@ -1187,6 +1187,20 @@ namespace webrtc_stream {
     }
 
     std::optional<short> map_dom_code_to_vk(std::string_view code, std::string_view key) {
+      // Firmware Fn combinations may report a media key with an unidentified
+      // physical code. Prefer its semantic key before interpreting F1-F24.
+      if (code == "MediaTrackNext" || key == "MediaTrackNext") {
+        return 0xB0;
+      }
+      if (code == "MediaTrackPrevious" || key == "MediaTrackPrevious") {
+        return 0xB1;
+      }
+      if (code == "MediaStop" || key == "MediaStop") {
+        return 0xB2;
+      }
+      if (code == "MediaPlayPause" || key == "MediaPlayPause") {
+        return 0xB3;
+      }
       if (code.size() == 4 && code.rfind("Key", 0) == 0) {
         char letter = static_cast<char>(std::toupper(static_cast<unsigned char>(code[3])));
         return static_cast<short>(letter);
@@ -1330,6 +1344,9 @@ namespace webrtc_stream {
       }
       if (code == "Backslash") {
         return 0xDC;
+      }
+      if (code == "IntlBackslash") {
+        return 0xE2;
       }
       if (code == "Semicolon") {
         return 0xBA;
@@ -1603,6 +1620,22 @@ namespace webrtc_stream {
       auto &gamepad_mutex = input_state->gamepad_mutex;
       auto &webrtc_gamepads = input_state->gamepads;
 
+      if (type == "mouse_move_relative") {
+        const double dx = message.value("dx", 0.0);
+        const double dy = message.value("dy", 0.0);
+        if (!std::isfinite(dx) || !std::isfinite(dy)) {
+          return;
+        }
+        NV_REL_MOUSE_MOVE_PACKET packet {};
+        packet.header.size = util::endian::big<std::uint32_t>(sizeof(packet) - sizeof(packet.header.size));
+        packet.header.magic = util::endian::little<std::uint32_t>(MOUSE_MOVE_REL_MAGIC_GEN5);
+        packet.deltaX = util::endian::big(static_cast<int16_t>(std::lround(std::clamp(dx, -32768.0, 32767.0))));
+        packet.deltaY = util::endian::big(static_cast<int16_t>(std::lround(std::clamp(dy, -32768.0, 32767.0))));
+        std::vector<uint8_t> data(sizeof(packet));
+        std::memcpy(data.data(), &packet, sizeof(packet));
+        input::passthrough(input_ctx, std::move(data), input_permission);
+        return;
+      }
       if (type == "mouse_move") {
         const double x = message.value("x", 0.0);
         const double y = message.value("y", 0.0);
