@@ -37,6 +37,7 @@
 #include "src/thread_safe.h"
 #include "src/utility.h"
 #include "src/video_colorspace.h"
+#include "src/video_capture_qualification.h"
 
 extern "C" {
 #include <moonlight-common-c/src/Limelight.h>
@@ -592,6 +593,9 @@ namespace platf {
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
     std::optional<std::chrono::steady_clock::time_point> host_processing_timestamp;
     std::optional<std::chrono::steady_clock::time_point> capture_pacing_timestamp;
+    // Set only by a backend that obtained a real frame from the reserved connector.
+    std::shared_ptr<capture_qualification_t> capture_qualification;
+    capture_route_e capture_route = capture_route_e::direct;
 
     virtual ~img_t() = default;
   };
@@ -756,7 +760,15 @@ namespace platf {
     // Capture backends that can preserve frames while absolute-input geometry
     // changes publish their latest immutable mapping here. Other backends keep
     // using the ordinary display fields and their existing reinit behavior.
+#ifdef __linux__
+    // Keep the geometry owner while capture continues after an exclusive
+    // transaction. Joining encoders read the same mapping as the owner.
+    std::atomic<std::shared_ptr<capture_qualification_t>> input_geometry_owner;
+#endif
     virtual std::optional<input_geometry_snapshot_t> input_geometry_snapshot() const {
+#ifdef __linux__
+      if (const auto owner = input_geometry_owner.load()) return owner->input_geometry();
+#endif
       return std::nullopt;
     }
 
@@ -915,6 +927,10 @@ namespace platf {
     int width, height;
     int logical_width, logical_height;
     std::string input_output_name;
+#ifdef __linux__
+    // Connector actually opened, used to verify explicit switches before delivering frames.
+    std::string captured_connector;
+#endif
 
   protected:
     // collect capture timing data (at loglevel debug)
@@ -978,7 +994,7 @@ namespace platf {
    * @brief Name the current thread for use with development tools.
    * @note On Linux this will be truncated after 15 characters.
    */
-  void set_thread_name(const std::string &name);
+  void set_thread_name(std::string_view name);
 
   void enable_mouse_keys();
 
@@ -1047,6 +1063,11 @@ namespace platf {
     // Output: a rejected segmented batch may be retried as individual packets.
     // Terminal errors, cancellation and exhausted pressure retries forbid that.
     bool allow_fallback {true};
+    // Windows only: a segmented message repeatedly would block. The video
+    // sender can try individual datagrams on a later frame.
+    bool segmented_send_would_block {false};
+    // Native error from the failed batch (zero when no socket error is available).
+    int socket_error {0};
 
     /**
      * @brief Returns a payload buffer descriptor for the given payload offset.
@@ -1081,6 +1102,10 @@ namespace platf {
     uint16_t target_port;
     boost::asio::ip::address &source_address;
     std::function<bool()> send_cancelled {};
+    // Windows video recovery attempts each datagram once on the shared sender.
+    bool retry_on_pressure {true};
+    // Native error from the failed datagram.
+    int socket_error {0};
   };
 
   bool send(send_info_t &send_info);

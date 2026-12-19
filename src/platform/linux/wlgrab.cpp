@@ -69,7 +69,8 @@ namespace wl {
       }
       display.roundtrip();
 
-      auto monitor = interface.monitors[0].get();
+      if (interface.monitors.empty()) return -1;
+      auto monitor = interface.monitors.front().get();
 
       if (!display_name.empty()) {
         // Match by xdg_output name first (stable across hotplug, e.g.
@@ -91,6 +92,7 @@ namespace wl {
         }
       }
 
+      captured_connector = monitor->name;
       output = monitor->output;
 
       offset_x = monitor->viewport.offset_x;
@@ -243,6 +245,7 @@ namespace wl {
       gl::ctx.BindTexture(GL_TEXTURE_2D, 0);
 
       img_out->frame_timestamp = current_frame->frame_timestamp;
+      img_out->host_processing_timestamp = current_frame->host_processing_timestamp;
 
       return platf::capture_e::ok;
     }
@@ -364,6 +367,7 @@ namespace wl {
 
       img->sd = current_frame->sd;
       img->frame_timestamp = current_frame->frame_timestamp;
+      img->host_processing_timestamp = current_frame->host_processing_timestamp;
 
       // Prevent dmabuf from closing the file descriptors.
       std::fill_n(current_frame->sd.fds, 4, -1);

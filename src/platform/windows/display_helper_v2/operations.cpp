@@ -210,7 +210,7 @@ namespace display_helper::v2 {
       // an error, so this is the precise point at which rollback/recovery is
       // no longer optional.
       outcome.display_may_have_changed = true;
-      const auto apply_status = display_.apply_topology(topology);
+      const auto apply_status = display_.apply_topology(topology, [&token] { return token.is_cancelled(); });
       if (apply_status == ApplyStatus::Fatal || apply_status == ApplyStatus::HelperUnavailable ||
           apply_status == ApplyStatus::InvalidRequest) {
         outcome.status = apply_status;
@@ -312,7 +312,8 @@ namespace display_helper::v2 {
       return outcome;
     }
 
-    if ((token.is_cancelled() || clock_.now() >= request.deadline)) {
+    const auto cancelled = [&] { return token.is_cancelled() || clock_.now() >= request.deadline; };
+    if (cancelled()) {
       outcome.status = ApplyStatus::Fatal;
       return outcome;
     }
@@ -340,10 +341,8 @@ namespace display_helper::v2 {
       // Do not snapshot, reset SettingsManager, toggle unrelated HDR, or replay
       // the original physical topology and position overrides in this lane.
       outcome.display_may_have_changed = true;
-      outcome.status = display_.reactivate_virtual_target(*request.configuration, [&] {
-        return token.is_cancelled() || clock_.now() >= request.deadline;
-      });
-      if (token.is_cancelled() || clock_.now() >= request.deadline) {
+      outcome.status = display_.reactivate_virtual_target(*request.configuration, cancelled);
+      if (cancelled()) {
         outcome.status = ApplyStatus::Fatal;
       }
       return outcome;
@@ -369,8 +368,8 @@ namespace display_helper::v2 {
         outcome.status = ApplyStatus::Fatal;
         return outcome;
       }
-      outcome.status = display_.apply(*request.configuration);
-      if ((token.is_cancelled() || clock_.now() >= request.deadline)) {
+      outcome.status = display_.apply(*request.configuration, cancelled);
+      if (cancelled()) {
         outcome.status = ApplyStatus::Fatal;
       }
       if (exclusive && outcome.status != ApplyStatus::Ok && !restore_exclusive_topology(display_, *request.exclusive_pre_apply_topology)) {
@@ -405,7 +404,7 @@ namespace display_helper::v2 {
       };
     }
 
-    if ((token.is_cancelled() || clock_.now() >= request.deadline)) {
+    if (cancelled()) {
       outcome.status = ApplyStatus::Fatal;
       return outcome;
     }
@@ -444,7 +443,7 @@ namespace display_helper::v2 {
       }
     }
 
-    if ((token.is_cancelled() || clock_.now() >= request.deadline)) {
+    if (cancelled()) {
       outcome.status = ApplyStatus::Fatal;
       return outcome;
     }
@@ -455,9 +454,9 @@ namespace display_helper::v2 {
     // topology captured above.
     if (!exclusive && request.topology && display_.topology_is_valid(*request.topology)) {
       outcome.display_may_have_changed = true;
-      (void) display_.apply_topology(*request.topology);
+      (void) display_.apply_topology(*request.topology, cancelled);
     }
-    if ((token.is_cancelled() || clock_.now() >= request.deadline)) {
+    if (cancelled()) {
       outcome.status = ApplyStatus::Fatal;
       return outcome;
     }
@@ -466,9 +465,9 @@ namespace display_helper::v2 {
     // SettingsManager may retain its original-state transaction even when a
     // later mode/HDR step fails, so recovery must reset it after this call.
     outcome.staged_state_prepared = true;
-    outcome.status = display_.apply(*request.configuration);
+    outcome.status = display_.apply(*request.configuration, cancelled);
 
-    if ((token.is_cancelled() || clock_.now() >= request.deadline)) {
+    if (cancelled()) {
       outcome.status = ApplyStatus::Fatal;
       if (exclusive && !restore_exclusive_topology(display_, *outcome.exclusive_pre_apply_topology)) {
         BOOST_LOG(error) << "Display helper v2: failed to restore pre-APPLY Exclusive topology after cancellation.";
@@ -481,12 +480,11 @@ namespace display_helper::v2 {
       apply_refresh_rate_overrides(request, token);
     }
 
-    if ((token.is_cancelled() || clock_.now() >= request.deadline)) {
+    if (cancelled()) {
       outcome.status = ApplyStatus::Fatal;
     }
 
     if (outcome.status == ApplyStatus::Ok && request.hdr_blank && !request.settings_only_repair) {
-      const auto cancelled = [&] { return token.is_cancelled() || clock_.now() >= request.deadline; };
       if (cancelled() || !display_.blank_hdr_states(std::chrono::milliseconds(1000), cancelled)) {
         outcome.status = cancelled() ? ApplyStatus::Fatal : ApplyStatus::HdrStateFailed;
       }
@@ -895,7 +893,7 @@ namespace display_helper::v2 {
       if (token.is_cancelled()) {
         return false;
       }
-      if (!display_.apply_snapshot_settings(base)) {
+      if (!display_.apply_snapshot_settings(base, [&token] { return token.is_cancelled(); })) {
         BOOST_LOG(warning) << "Restore (" << label << "): post-topology settings stage failed.";
         return false;
       }
