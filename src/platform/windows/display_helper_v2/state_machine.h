@@ -412,7 +412,8 @@ namespace display_helper::v2 {
       std::uint64_t generation;
     };
 
-    bool retarget_virtual_display_device_id(const std::string &resolved_device_id);
+    bool retarget_virtual_display_device_id(const std::string &resolved, std::function<bool()> owner = {});
+    void start_virtual_replacement(const std::string &resolved, std::function<bool()> owner = {});
     ApplyRequest verification_request() const;
     ApplyRequest physical_return_request() const;
     std::function<bool()> stream_owner_guard(std::uint64_t idle_generation) const;
@@ -518,6 +519,7 @@ namespace display_helper::v2 {
     bool baseline_topology_repair_in_flight_ = false;
     bool physical_resample_available_ = false;
     std::optional<VirtualDisplayRepairIntent> uncommitted_replacement_;
+    bool replacement_arrival_pending_ = false;
     // Same-id physical returns may be inactive after monitor power loss.
     // Evidence is scoped to the current explicit APPLY, never a later session.
     std::set<std::string> observed_absent_baseline_devices_;
@@ -557,11 +559,14 @@ namespace display_helper::v2 {
     std::optional<ActiveTopology> expected_topology_;
     std::set<std::string> admitted_physical_returns_;
     std::optional<VerificationCompleted> deferred_physical_return_check_;
-    struct PendingPhysicalReturn {
+    struct PendingDisplayObservation {
       std::uint64_t generation;
       std::uint64_t epoch;
       std::uint64_t idle_generation;
       std::chrono::steady_clock::time_point expires;
+    };
+    std::optional<PendingDisplayObservation> pending_replacement_;
+    struct PendingPhysicalReturn : PendingDisplayObservation {
       bool remaining_only = false;
       bool needs_observation = true;
     };

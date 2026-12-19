@@ -791,6 +791,7 @@ namespace display_helper::v2 {
     const ApplyRequest &request,
     std::chrono::milliseconds delay,
     bool reset_virtual_display) {
+    replacement_arrival_pending_ = false;
     active_mutation_worker_ = ActiveMutationWorker {
       .kind = MutationWorkerKind::Apply,
       .generation = apply_.dispatch_apply(request, delay, reset_virtual_display),
@@ -1047,7 +1048,19 @@ namespace display_helper::v2 {
     return request;
   }
 
-  bool StateMachine::retarget_virtual_display_device_id(const std::string &resolved) {
+  void StateMachine::start_virtual_replacement(const std::string &resolved, std::function<bool()> owner) {
+    if (!virtual_identity_repair_available() || !retarget_virtual_display_device_id(resolved, std::move(owner))) {
+      return;
+    }
+    consume_virtual_identity_repair();
+    system_.cancel_operations();
+    reset_exclusive_rollback_snapshot_for_verified_reapply(current_request_, session_was_verified_);
+    verification_reapply_available_ = true;
+    transition(State::InProgress, ApplyAction::Apply);
+    dispatch_apply_worker(current_request_, std::chrono::milliseconds(0), false);
+  }
+
+  bool StateMachine::retarget_virtual_display_device_id(const std::string &resolved, std::function<bool()> replacement_owner) {
     if (!current_request_.virtual_layout || !current_request_.configuration || resolved.empty()) {
       return false;
     }
@@ -1058,9 +1071,10 @@ namespace display_helper::v2 {
       return false;
     }
 
-    std::function<bool()> replacement_owner;
     if (current_request_.incidental_replay_peers) {
-      replacement_owner = stream_owner_guard(stream_owner_state().idle_generation);
+      if (!replacement_owner) {
+        replacement_owner = stream_owner_guard(stream_owner_state().idle_generation);
+      }
       if (!replacement_owner()) {
         return false;
       }
@@ -1076,7 +1090,7 @@ namespace display_helper::v2 {
       if (!live && can_replay()) {
         live = snapshots_.coherent_active_topology();
       }
-      if (!live || !can_replay()) {
+      if (!live || !can_replay() || !replacement_owner()) {
         return false;
       }
       // Preserve required outputs while the replacement is coming online.
@@ -1088,16 +1102,25 @@ namespace display_helper::v2 {
                     << (previous.empty() ? std::string("(empty)") : previous)
                     << "' to '" << resolved << "' for monitoring re-apply.";
 
+    pending_replacement_.reset();
     uncommitted_replacement_.reset();
     current_request_.replacement_owner = std::move(replacement_owner);
     cfg.m_device_id = resolved;
 
-    if (current_request_.topology) {
-      for (auto &group : *current_request_.topology) {
+    if (current_request_.topology && !previous.empty()) {
+      auto &saved = *current_request_.topology;
+      // Both virtual IDs can be active during a return. Promote the new
+      // target to the old one's slot before preflight checks for duplicates.
+      if (current_request_.incidental_replay_peers && topology::contains_device(saved, previous)) {
+        const auto promoted = [&](const auto &id) { return boost::iequals(id, resolved); };
+        std::erase_if(*current_request_.incidental_replay_peers, promoted);
+        for (auto &group : saved) {
+          std::erase_if(group, promoted);
+        }
+        std::erase_if(saved, [](const auto &group) { return group.empty(); });
+      }
+      for (auto &group : saved) {
         for (auto &device_id : group) {
-          if (previous.empty()) {
-            continue;
-          }
           if (boost::iequals(device_id, previous)) {
             device_id = resolved;
           }
@@ -1339,6 +1362,7 @@ namespace display_helper::v2 {
     deferred_apply_completion_.reset();
     virtual_identity_discoveries_remaining_ = kMaxVirtualIdentityDiscoveriesPerSession;
     pending_return_identity_probe_available_ = true;
+    pending_replacement_.reset();
     uncommitted_replacement_.reset();
     virtual_identity_repairs_remaining_ = kMaxVirtualIdentityRepairsPerSession;
     BOOST_LOG(info) << "Display helper: received Apply command"
@@ -1451,7 +1475,15 @@ namespace display_helper::v2 {
     // mutation. Re-observe at the fence instead of replaying an event-time id
     // that may already have disappeared or reverted to the active request.
     const std::string resolved_device_id = virtual_display_.device_id();
-    if (resolved_device_id.empty() || retry_retired()) {
+    if (retry_retired()) {
+      return;
+    }
+    if (resolved_device_id.empty()) {
+      // Charge an empty removal to ordinary discovery if possible. The
+      // reserved observation still belongs to the uncommitted replacement.
+      if (intent.retry_owner && consume_virtual_identity_discovery()) {
+        uncommitted_replacement_ = intent;
+      }
       BOOST_LOG(debug) << "Display helper: dropping queued virtual-display repair because identity is unavailable at dispatch.";
       return;
     }
@@ -1998,12 +2030,17 @@ namespace display_helper::v2 {
       }
       if (!baseline_topology_repair && current_request_.replacement_owner && current_request_.replacement_owner() &&
           session_was_verified_ && virtual_identity_repair_available()) {
-        uncommitted_replacement_ = VirtualDisplayRepairIntent {
+        VirtualDisplayRepairIntent retry {
           .resolved_device_id = current_request_.configuration->m_device_id,
           .connection_epoch = current_connection_epoch_,
           .generation = completed.generation,
           .retry_owner = current_request_.replacement_owner,
         };
+        if (replacement_arrival_pending_) {
+          enqueue_deferred_mutation_command(std::move(retry), "uncommitted virtual-display replacement");
+        } else {
+          uncommitted_replacement_ = std::move(retry);
+        }
       }
     }
 
@@ -2209,12 +2246,15 @@ namespace display_helper::v2 {
       if (!expected_topology_ || state_ != State::Verification) {
         return;
       }
+      // RESET can drain a replacement before this result is committed. An
+      // idle boundary can retire the check altogether. Keep positive evidence
+      // as optional peers only, to be confirmed live by the next owner.
+      if (!is_stale_connection(current_connection_epoch_)) {
+        remember_return_peers(completed.healthy_returns);
+      }
       if (!owns_physical_return() || system_.now() >= baseline_topology_repair_deadline_) {
         finish_physical_return();
         return;
-      }
-      if (!completed.verified_topology) {
-        remember_return_peers(completed.healthy_returns);
       }
       if (baseline_topology_admission_check && staged_state_reset_pending_) {
         deferred_physical_return_check_ = completed;
@@ -2286,18 +2326,21 @@ namespace display_helper::v2 {
       remember_return_topology(*completed.verified_topology);
     }
 
-    if (completed.success) {
-      if (baseline_topology_admission_check || baseline_topology_repair_check) {
-        BOOST_LOG(info) << "Display helper: active physical baseline topology and settings verified.";
-        // Windows may have restored the first panel without any write. Keep
-        // the same budget for siblings still absent when it returned.
-        for (const auto &id : completed.healthy_returns) {
-          observed_absent_baseline_devices_.erase(codec::normalize_device_id(id));
-        }
-        if (completed.verified_topology && !observed_absent_baseline_devices_.empty()) {
+    if (baseline_topology_admission_check || baseline_topology_repair_check) {
+      for (const auto &id : completed.healthy_returns) {
+        admitted_physical_returns_.erase(id);
+        observed_absent_baseline_devices_.erase(codec::normalize_device_id(id));
+      }
+      // A confirmed return retires that panel even if confirmation of the
+      // desktop or primary is unavailable. Keep the original window only
+      // for still-absent siblings, and only until the first mutation.
+      const bool no_repair_needed = baseline_topology_admission_check &&
+                                    admitted_physical_returns_.empty() && !completed.virtual_settings_mismatch;
+      if (completed.success || no_repair_needed) {
+        if (!completed.healthy_returns.empty() && !observed_absent_baseline_devices_.empty()) {
           pending_physical_return_ = PendingPhysicalReturn {
-            completed.generation, current_connection_epoch_, physical_return_idle_generation_,
-            baseline_topology_repair_deadline_, true};
+            {completed.generation, current_connection_epoch_, physical_return_idle_generation_,
+             baseline_topology_repair_deadline_}, true};
         }
         finish_physical_return();
         if (pending_physical_return_) {
@@ -2306,7 +2349,9 @@ namespace display_helper::v2 {
         }
         return;
       }
+    }
 
+    if (completed.success) {
       const bool initial_verification = !verification_result_sent_;
       const bool disconnected_settlement = transient_disconnect_settlement_requested_;
       if (initial_verification) {
@@ -2350,13 +2395,6 @@ namespace display_helper::v2 {
     }
 
     if (baseline_topology_admission_check) {
-      for (const auto &id : completed.healthy_returns) {
-        admitted_physical_returns_.erase(id);
-      }
-      if (admitted_physical_returns_.empty() && !completed.virtual_settings_mismatch) {
-        finish_physical_return();
-        return;
-      }
       BOOST_LOG(warning) << "Display helper: physical-return verification did not stick; running one bounded repair.";
       verification_reapply_available_ = false;
       baseline_topology_repair_in_flight_ = true;
@@ -2706,8 +2744,8 @@ namespace display_helper::v2 {
       // observation window and require fresh active ownership and readback.
       if (!pending_physical_return_ || pending_physical_return_->idle_generation != owner.idle_generation) {
         pending_physical_return_ = PendingPhysicalReturn {
-          system_.current_generation(), current_connection_epoch_, owner.idle_generation,
-          system_.now() + kBaselineTopologyRepairBudget};
+          {system_.current_generation(), current_connection_epoch_, owner.idle_generation,
+           system_.now() + kBaselineTopologyRepairBudget}};
       }
       return false;
     }
@@ -2822,6 +2860,19 @@ namespace display_helper::v2 {
       const bool same_virtual_device = current_request_.configuration &&
                                        !resolved.empty() &&
                                        boost::iequals(current_request_.configuration->m_device_id, resolved);
+      if (!same_virtual_device && current_request_.incidental_replay_peers) {
+        const auto owner = stream_owner_state();
+        if (owner.ownership != StreamOwnership::Active) {
+          // Resume can publish the replacement before the watchdog ping.
+          // Keep one observation window, never the event-time device ID.
+          if (!pending_replacement_ || pending_replacement_->idle_generation != owner.idle_generation) {
+            pending_replacement_ = PendingDisplayObservation {
+              event.generation, current_connection_epoch_, owner.idle_generation,
+              std::min(current_request_.deadline, system_.now() + kBaselineTopologyRepairBudget)};
+          }
+          return;
+        }
+      }
       if (mutation_worker_active() || staged_state_reset_pending_) {
         // RefreshRate intentionally keeps the monitoring state while its
         // Windows mutation is running, and RESET owns the same serialization
@@ -2852,14 +2903,7 @@ namespace display_helper::v2 {
       }
 
       BOOST_LOG(info) << "Display helper: display event while monitoring virtual display, re-applying configuration.";
-      if (!retarget_virtual_display_device_id(resolved) || !consume_virtual_identity_repair()) {
-        return;
-      }
-      system_.cancel_operations();
-      reset_exclusive_rollback_snapshot_for_verified_reapply(current_request_, session_was_verified_);
-      verification_reapply_available_ = true;
-      transition(State::InProgress, ApplyAction::Apply);
-      dispatch_apply_worker(current_request_, std::chrono::milliseconds(0), false);
+      start_virtual_replacement(resolved);
       return;
     }
 
@@ -2874,7 +2918,12 @@ namespace display_helper::v2 {
         BOOST_LOG(warning) << "Display helper: ignoring virtual-display identity event during Apply after this session exhausted its bounded repair allowance.";
         return;
       }
+      // Arrival can precede the worker's completion message. Only a failed
+      // pre-write observation may turn this signal into one more lookup.
+      const bool replacement_arrival = event.event == DisplayEvent::DeviceArrival &&
+                                       current_request_.replacement_owner && mutation_worker_active();
       if (!consume_virtual_identity_discovery()) {
+        replacement_arrival_pending_ |= replacement_arrival;
         BOOST_LOG(warning) << "Display helper: ignoring virtual-display identity event during Apply after this session exhausted its bounded discovery allowance.";
         return;
       }
@@ -2884,6 +2933,7 @@ namespace display_helper::v2 {
         return;
       }
       if (boost::iequals(current_request_.configuration->m_device_id, resolved)) {
+        replacement_arrival_pending_ |= replacement_arrival;
         BOOST_LOG(debug) << "Display helper: same-id event during Apply is already represented by the current transaction.";
         return;
       }
@@ -2900,14 +2950,7 @@ namespace display_helper::v2 {
       }
 
       BOOST_LOG(info) << "Display helper: virtual display identity changed during verification; replacing the read-only gate with one Apply.";
-      if (!retarget_virtual_display_device_id(resolved) || !consume_virtual_identity_repair()) {
-        return;
-      }
-      system_.cancel_operations();
-      reset_exclusive_rollback_snapshot_for_verified_reapply(current_request_, session_was_verified_);
-      verification_reapply_available_ = true;
-      transition(State::InProgress, ApplyAction::Apply);
-      dispatch_apply_worker(current_request_, std::chrono::milliseconds(0), false);
+      start_virtual_replacement(resolved);
       return;
     }
 
@@ -3050,12 +3093,28 @@ namespace display_helper::v2 {
   }
 
   void StateMachine::handle_tick() {
+    const auto expired = [&](const PendingDisplayObservation &pending, const StreamOwnerState &owner) {
+      return state_ != State::VirtualDisplayMonitoring || is_stale(pending.generation) ||
+             is_stale_connection(pending.epoch) || pending.epoch != current_connection_epoch_ ||
+             system_.now() >= pending.expires || owner.idle_generation != pending.idle_generation;
+    };
+    if (pending_replacement_) {
+      const auto owner = stream_owner_state();
+      if (expired(*pending_replacement_, owner) || transient_disconnect_settlement_requested_) {
+        pending_replacement_.reset();
+      } else if (owner.ownership == StreamOwnership::Active && !mutation_worker_active() &&
+                 !staged_state_reset_pending_ && deferred_mutation_commands_.empty()) {
+        const auto pending = std::exchange(pending_replacement_, std::nullopt);
+        const auto resolved = virtual_display_.device_id();
+        if (!expired(*pending, stream_owner_state())) {
+          start_virtual_replacement(resolved, stream_owner_guard(pending->idle_generation));
+        }
+      }
+    }
     if (pending_physical_return_) {
       const auto &pending = *pending_physical_return_;
       const auto owner = stream_owner_state();
-      if (state_ != State::VirtualDisplayMonitoring || is_stale(pending.generation) ||
-          is_stale_connection(pending.epoch) || pending.epoch != current_connection_epoch_ ||
-          system_.now() >= pending.expires || owner.idle_generation != pending.idle_generation) {
+      if (expired(pending, owner)) {
         pending_physical_return_.reset();
       } else if (pending.needs_observation && owner.ownership == StreamOwnership::Active) {
         // Re-observe the desktop instead of replaying a topology captured before ownership.
