@@ -112,10 +112,12 @@ namespace wl {
     struct consumer_layout_t {
       std::shared_ptr<egl::wayland_layout_retry_t> signal = std::make_shared<egl::wayland_layout_retry_t>();
       bool rejected = false;
+      bool had_fallback = false;
     };
     struct consumer_format_t {
       std::map<std::uint64_t, consumer_layout_t> layouts;
       std::shared_ptr<std::atomic_bool> recovery;
+      bool retry_allocation = false;
       void update_recovery();
     };
     std::map<std::uint32_t, consumer_format_t> consumer_formats;

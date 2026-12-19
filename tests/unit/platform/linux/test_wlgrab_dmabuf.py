@@ -155,11 +155,14 @@ gbm_bo alternate_bo {tiled_alt, 1, 14};
 uint32_t legacy_offset = 64;
 int tiled_attempts = 0, tiled_destroys = 0;
 bool fail_allocation = false, fail_default = false, one_buffer = false;
+int capacity_errno = ENOMEM, closes_before_default = 0;
 int legacy_destroys = 0;
 int linear_attempts = 0, legacy_attempts = 0, linear_destroys = 0, legacy_closes = 0;
 
 gbm_bo *gbm_bo_create(gbm_device *, uint32_t w, uint32_t h, uint32_t format, uint32_t use) {
   assert(w == 64 && h == 32 && format == ab24 && use == GBM_BO_USE_RENDERING);
+  // Only the new default and its export compete for this capture slot.
+  closes_before_default = legacy_closes;
   ++legacy_attempts;
   return fail_default ? nullptr : &legacy;
 }
@@ -167,21 +170,24 @@ gbm_bo *gbm_bo_create_with_modifiers2(gbm_device *, uint32_t w, uint32_t h, uint
                                    const uint64_t *modifiers, unsigned count, uint32_t use) {
   assert(w == 64 && h == 32 && format == ab24 && use == GBM_BO_USE_RENDERING);
   assert(count == 1);
+  auto allocate = [](gbm_bo *bo) -> gbm_bo * {
+    if (one_buffer && (legacy_destroys < legacy_attempts || legacy_closes == closes_before_default)) {
+      if (capacity_errno) errno = capacity_errno;
+      return nullptr;
+    }
+    return bo;
+  };
   if (modifiers[0] == tiled) {
     ++tiled_attempts;
-    return &tiled_bo;
+    return allocate(&tiled_bo);
   }
   if (modifiers[0] == tiled_alt) {
     ++alt_attempts;
-    return alt_allocation_fails ? nullptr : &alternate_bo;
+    return alt_allocation_fails ? nullptr : allocate(&alternate_bo);
   }
   assert(modifiers[0] == DRM_FORMAT_MOD_LINEAR);
   ++linear_attempts;
-  if (one_buffer && (legacy_destroys < legacy_attempts || legacy_closes < legacy_attempts)) {
-    errno = ENOMEM;
-    return nullptr;
-  }
-  return fail_allocation ? nullptr : &linear;
+  return allocate(fail_allocation ? nullptr : &linear);
 }
 void gbm_bo_destroy(gbm_bo *bo) {
   legacy_destroys += bo == &legacy;
@@ -909,8 +915,10 @@ auto capture_one(dmabuf_t &capture) {
   return *capture.current_frame;
 }
 
-platf::capture_e allocation_failure(dmabuf_t &capture) {
-  fail_default = fail_allocation = alt_allocation_fails = true;
+platf::capture_e allocation_failure(dmabuf_t &capture, bool export_failure = false) {
+  fail_default = !export_failure;
+  if (export_failure) legacy.fd = -1;
+  fail_allocation = alt_allocation_fails = true;
   tiled_bo.fd = -1;
   zwlr_screencopy_frame_v1 frame {&capture};
   wl_output output {&frame};
@@ -922,6 +930,86 @@ platf::capture_e allocation_failure(dmabuf_t &capture) {
   };
   std::shared_ptr<platf::img_t> image;
   return grab.snapshot(0, image, 1s, false);
+}
+
+void test_switch_miss(dmabuf_t &capture, std::string_view scenario) {
+  capture.egl_consumer = platf::mem_type_e::vaapi;
+  legacy.modifier = DRM_FORMAT_MOD_LINEAR;
+  importable_modifier = tiled;
+  encode_fixture_t pyro;
+  egl_converter_t egl;
+  egl.rgb_import.fail_tiled = true;
+  const auto tile = capture_one(capture);
+  assert(tile.sd.modifier == tiled && pyro.encode(tile) == 0);
+  const bool inflight = scenario == "switch-inflight";
+  zwlr_screencopy_frame_v1 queued {&capture};
+  if (inflight) {
+    start(capture, queued);
+    deliver_created(params[1]);
+  }
+  assert(egl.convert(tile) == 0 && egl.converted_frame.repeats_previous);
+  if (inflight) {
+    capture.ready(&queued, 0, 0, 0);
+    assert(pyro.encode(*capture.current_frame) == 1);
+  }
+
+  assert(allocation_failure(capture, scenario == "switch-export") == platf::capture_e::timeout);
+  assert(submissions == 1 + inflight && tiled_attempts == submissions && pyro.encode(tile) == 1);
+  if (scenario == "switch-persistent") {
+    assert(allocation_failure(capture) == platf::capture_e::error);
+    assert(submissions == 1 && tiled_attempts == 1);
+    return;
+  }
+  legacy.fd = 11;
+  fail_default = fail_allocation = false;
+  const auto replacement = capture_one(capture);
+  assert(replacement.sd.modifier == DRM_FORMAT_MOD_LINEAR && tiled_attempts == 1 + inflight);
+  assert(egl.convert(replacement) == 0 && !egl.converted_frame.repeats_previous);
+  assert(pyro.encode(replacement) == 0 && cpu_uploads == 1);
+  assert(allocation_failure(capture) == platf::capture_e::reinit);
+}
+
+void test_rejected_default(dmabuf_t &capture, bool limited) {
+  legacy.modifier = DRM_FORMAT_MOD_LINEAR;
+  one_buffer = limited;
+  imports_both = linear_import_fails = cpu_fails = true;
+  encode_fixture_t pyro;
+  const auto first = capture_one(capture);
+  assert(first.sd.fds[0] == legacy.fd && pyro.encode(first) == 1);
+  assert(pyro.encoder.snapshots == 1 && cpu_uploads == 1);
+  const auto retry = capture_one(capture);
+  assert(retry.sd.modifier == tiled && pyro.encode(retry) == 0);
+  assert(legacy_closes == 1 && pyro.encoder.snapshots == 1 && cpu_uploads == 1);
+}
+
+void test_no_errno(dmabuf_t &capture, std::string_view scenario) {
+  one_buffer = true;
+  capacity_errno = 0;
+  snapshot_succeeds = scenario == "capacity-snapshot";
+  fail_allocation = scenario == "capacity-unavailable";
+  encode_fixture_t pyro;
+  const auto first = capture_one(capture);
+  assert(first.sd.modifier == implicit && linear_attempts == 1 && legacy_closes == 0);
+  if (scenario == "capacity-queued") {
+    // Export fails on a second frame before the first snapshot fails.
+    one_buffer = false;
+    linear.fd = -1;
+    const auto queued = capture_one(capture);
+    assert(queued.sd.modifier == implicit && !queued.layout_retry_allowed);
+    assert(pyro.encode(first) == 1 && pyro.encode(queued) == 1 && pyro.encoder.snapshots == 1);
+    linear.fd = 12;
+    one_buffer = true;
+    assert(pyro.encode(capture_one(capture)) == 0 && submitted.modifier == DRM_FORMAT_MOD_LINEAR);
+    return;
+  }
+  assert(pyro.encode(first) == (snapshot_succeeds ? 0 : 1) && pyro.encoder.snapshots == 1);
+  if (snapshot_succeeds) return;
+
+  const auto retry = capture_one(capture);
+  assert(pyro.encode(first) == 1 && pyro.encoder.snapshots == 1);
+  assert(retry.sd.modifier == (fail_allocation ? implicit : DRM_FORMAT_MOD_LINEAR));
+  assert(pyro.encode(retry) == (fail_allocation ? -1 : 0));
+  assert(legacy_closes == 1 && submissions == 2 && cpu_uploads == 0);
 }
 
 void test_one_buffer(dmabuf_t &capture, bool unavailable) {
@@ -976,7 +1064,10 @@ void test_allocation_during_retry(dmabuf_t &capture) {
   assert(allocation_failure(capture) == platf::capture_e::reinit);
 }
 
-void test_copy_timeouts(dmabuf_t &capture, bool persistent) {
+void test_timeouts(dmabuf_t &capture, std::string_view scenario) {
+  const bool params_late = scenario.starts_with("params-timeout-");
+  const bool once = scenario == "params-timeout-once";
+  const bool persistent = !once && !scenario.ends_with("-transient");
   legacy.modifier = DRM_FORMAT_MOD_LINEAR;
   importable_modifier = tiled;
   encode_fixture_t pyro;
@@ -984,11 +1075,13 @@ void test_copy_timeouts(dmabuf_t &capture, bool persistent) {
     zwlr_screencopy_frame_v1 frame {&capture};
     wl_output output {&frame};
     wlr_t grab {capture, capture.capture, &output};
-    const bool late_tile = persistent || i % 2 == 0;
+    const bool late_tile = persistent || (once ? i == 0 : i % 2 == 0);
+    const bool fallback = persistent && i >= 2;
+    const bool pending = params_late && late_tile && !fallback;
     grab.display.next_event = [&] {
       if (submissions == i) {
         start(capture, frame);
-        deliver_created(params[i]);
+        if (!params_late || !late_tile || submitted.modifier != tiled) deliver_created(params[i]);
         return true;
       }
       if (submitted.modifier == tiled && late_tile) return false;
@@ -997,9 +1090,15 @@ void test_copy_timeouts(dmabuf_t &capture, bool persistent) {
     };
     std::shared_ptr<platf::img_t> image;
     const auto status = grab.snapshot(0, image, 1s, false);
-    assert(frame.destroyed && params[i].buffer.copies == 1 && params[i].buffer.destroys == 1);
-    const bool fallback = persistent && i >= 2;
-    assert(submitted.modifier == (fallback ? DRM_FORMAT_MOD_LINEAR : tiled));
+    assert(frame.destroyed && submitted.modifier == (fallback ? DRM_FORMAT_MOD_LINEAR : tiled));
+    const bool failed = pending && scenario == "params-timeout-failed";
+    if (pending) {
+      assert(!params[i].destroyed && capture.abandoned_params.size() == 1);
+      if (failed) deliver_failed(params[i]);
+      else deliver_created(params[i]);
+    }
+    assert(params[i].destroyed && capture.abandoned_params.empty());
+    assert(params[i].buffer.copies == !pending && params[i].buffer.destroys == !failed);
     if (fallback || !late_tile) {
       assert(status == platf::capture_e::ok && pyro.encode(*capture.current_frame) == 0);
     } else {
@@ -1365,8 +1464,20 @@ int main(int argc, const char **argv) {
     test_allocation_during_retry(capture);
     return 0;
   }
-  if (scenario.starts_with("copy-timeout-")) {
-    test_copy_timeouts(capture, scenario == "copy-timeout-persistent");
+  if (scenario.starts_with("switch-")) {
+    test_switch_miss(capture, scenario);
+    return 0;
+  }
+  if (scenario.starts_with("rejected-default-")) {
+    test_rejected_default(capture, scenario == "rejected-default-one");
+    return 0;
+  }
+  if (scenario.starts_with("capacity-")) {
+    test_no_errno(capture, scenario);
+    return 0;
+  }
+  if (scenario.starts_with("copy-timeout-") || scenario.starts_with("params-timeout-")) {
+    test_timeouts(capture, scenario);
     return 0;
   }
   if (scenario == "retire" || scenario == "stay") {
@@ -1899,6 +2010,47 @@ class WlgrabDmabufTest(unittest.TestCase):
 
     def test_success_resets_copy_timeout_retry(self):
         self.exercise("copy-timeout-transient")
+
+    def test_late_params(self):
+        self.exercise("params-timeout-created")
+
+    def test_late_failure(self):
+        self.exercise("params-timeout-failed")
+
+    def test_late_once(self):
+        self.exercise("params-timeout-once")
+
+    def test_success_resets_params_timeout_retry(self):
+        self.exercise("params-timeout-transient")
+
+    def test_single_miss_on_switch(self):
+        for scenario in ("switch-allocation", "switch-export"):
+            with self.subTest(scenario=scenario):
+                self.exercise(scenario)
+
+    def test_miss_with_rejected_frame_in_flight(self):
+        self.exercise("switch-inflight")
+
+    def test_persistent_miss(self):
+        self.exercise("switch-persistent")
+
+    def test_one_rejected(self):
+        self.exercise("rejected-default-one")
+
+    def test_two_rejected(self):
+        self.exercise("rejected-default-two")
+
+    def test_one_no_errno(self):
+        self.exercise("capacity-retry")
+
+    def test_no_errno_snapshot_succeeds(self):
+        self.exercise("capacity-snapshot")
+
+    def test_queued_implicit_frame_observes_failed_snapshot(self):
+        self.exercise("capacity-queued")
+
+    def test_no_errno_persistent(self):
+        self.exercise("capacity-unavailable")
 
     def test_retire(self):
         self.exercise("retire")
