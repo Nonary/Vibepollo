@@ -559,15 +559,18 @@ namespace {
       restore_stage_order.push_back("rotation");
       rotation_apply_calls.push_back(layout_rotations);
       if (on_rotation_applied) on_rotation_applied();
+      if (active_layout && apply_layout_rotations_result) {
+        active_layout = layout_rotations;
+      }
       return apply_layout_rotations_result;
     }
 
-    bool current_layout_matches(const codec::layout_rotation_map_t &) override {
+    bool current_layout_matches(const codec::layout_rotation_map_t &expected) override {
       ++current_layout_matches_calls;
       if (on_current_layout_matches) {
         on_current_layout_matches();
       }
-      return layout_matches_result;
+      return layout_matches_result && (!active_layout || *active_layout == expected);
     }
 
     bool reassert_layout_rotations(const codec::layout_rotation_map_t &layout_rotations) override {
@@ -611,6 +614,7 @@ namespace {
     bool ineffective_origins = false;
     bool apply_layout_rotations_result = true;
     bool layout_matches_result = true;
+    std::optional<codec::layout_rotation_map_t> active_layout;
     bool reassert_result = true;
     bool hdr_apply_result = true;
     bool ineffective_hdr = false;
@@ -1467,8 +1471,14 @@ TEST(DisplayHelperV2RecoveryEngine, LostFallbackMustBeConfirmedAgainWhenNoTierWa
 TEST(DisplayHelperV2RecoveryEngine, RequiredMonitorReturnRenewsExhaustedCurrentOnlyWithVerifiedAbsence) {
   using display_helper::v2::SnapshotTier;
   enum class Return { Unverified, Inactive, Active, Edited, Extended };
-  for (const auto scenario : {Return::Unverified, Return::Inactive, Return::Active, Return::Edited, Return::Extended}) {
+  for (const auto &[scenario, exhausted] : {
+         std::pair {Return::Unverified, true}, std::pair {Return::Inactive, true}, std::pair {Return::Active, true},
+         std::pair {Return::Edited, true}, std::pair {Return::Extended, true},
+         std::pair {Return::Unverified, false}, std::pair {Return::Active, false}, std::pair {Return::Edited, false},
+       }) {
     SCOPED_TRACE(static_cast<int>(scenario));
+    SCOPED_TRACE(exhausted);
+    const int failed_calls = exhausted ? 4 : 2;
     RecoveryHarness harness;
     harness.add_device("LG");
     harness.add_device("SECOND");
@@ -1483,18 +1493,20 @@ TEST(DisplayHelperV2RecoveryEngine, RequiredMonitorReturnRenewsExhaustedCurrentO
     harness.display.ineffective_ids.insert("LG");
     harness.display.on_hdr_applied = [&] { harness.display.current = previous; };
     ASSERT_FALSE(harness.recovery.run(harness.cancellation.token()).success);
-    ASSERT_FALSE(harness.recovery.run(harness.cancellation.token()).success);
-    ASSERT_EQ(harness.display.apply_calls, 4);
+    if (exhausted) {
+      ASSERT_FALSE(harness.recovery.run(harness.cancellation.token()).success);
+    }
+    ASSERT_EQ(harness.display.apply_calls, failed_calls);
 
     harness.display.devices.pop_back();
     harness.display.checked_enumeration_unavailable = scenario == Return::Unverified;
     EXPECT_FALSE(harness.recovery.run(harness.cancellation.token()).success);
-    EXPECT_EQ(harness.display.apply_calls, 4);
+    EXPECT_EQ(harness.display.apply_calls, failed_calls);
 
     harness.display.checked_enumeration_unavailable = false;
     harness.display.on_hdr_applied = {};
     harness.display.ineffective_ids.clear();
-    if (scenario == Return::Inactive || scenario == Return::Unverified) {
+    if (scenario == Return::Inactive || (scenario == Return::Unverified && exhausted)) {
       harness.display.devices.push_back(make_device("SECOND", "", false));
       harness.display.on_topology_applied = [&] {
         harness.display.devices.back() = make_device("SECOND", "DISPLAY_SECOND", true);
@@ -1513,11 +1525,11 @@ TEST(DisplayHelperV2RecoveryEngine, RequiredMonitorReturnRenewsExhaustedCurrentO
     const auto before = harness.display.current;
     EXPECT_FALSE(harness.recovery.run(harness.cancellation.token()).success);
     if (scenario == Return::Inactive || scenario == Return::Active) {
-      EXPECT_EQ(harness.display.apply_calls, 5);
+      EXPECT_EQ(harness.display.apply_calls, failed_calls + 1);
       EXPECT_TRUE(codec::equal_snapshots_strict(harness.display.current, current));
       EXPECT_FALSE(harness.storage.exists(SnapshotTier::Current));
     } else {
-      EXPECT_EQ(harness.display.apply_calls, 4);
+      EXPECT_EQ(harness.display.apply_calls, failed_calls);
       EXPECT_TRUE(codec::equal_snapshots_strict(harness.display.current, before));
       EXPECT_TRUE(harness.storage.exists(SnapshotTier::Current));
     }
@@ -1738,6 +1750,59 @@ TEST(DisplayHelperV2RecoveryEngine, CurrentHdrRecoversAfterTransientFailure) {
   EXPECT_TRUE(codec::equal_snapshots_strict(*promoted, current));
 }
 
+TEST(DisplayHelperV2RecoveryEngine, FailedCurrentRetriesRequestedPlacementOnlyOnUntouchedFallback) {
+  using namespace display_helper::v2;
+  enum class Change { Primary, Origin, Rotation, LocalMode, LocalRotation };
+  for (const auto change : {Change::Primary, Change::Origin, Change::Rotation, Change::LocalMode, Change::LocalRotation}) {
+    SCOPED_TRACE(static_cast<int>(change));
+    RecoveryHarness harness;
+    harness.add_device("LG");
+    harness.add_device("SECOND");
+    harness.state.always_restore_from_golden.store(true);
+    auto previous = make_snapshot({{"LG"}, {"SECOND"}});
+    previous.m_origins["SECOND"] = {1920, 0};
+    const codec::layout_rotation_map_t layout {{"SECOND", 0}};
+    auto current = previous;
+    auto requested = layout;
+    if (change == Change::Primary) {
+      current.m_primary_device = "SECOND";
+    } else if (change == Change::Rotation) {
+      requested.at("SECOND") = 180;
+    } else {
+      current.m_origins.at("SECOND") = {-1920, 0};
+    }
+    ASSERT_TRUE(harness.storage.save(SnapshotTier::Golden, make_snapshot({{"TV"}})));
+    ASSERT_TRUE(harness.storage.save(SnapshotTier::Current, current, requested));
+    ASSERT_TRUE(harness.storage.save(SnapshotTier::Previous, previous, layout));
+    harness.display.current = previous;
+    harness.display.active_layout = layout;
+    harness.display.ineffective_ids.insert("LG");
+    harness.display.apply_layout_rotations_result = false;
+    ASSERT_FALSE(harness.recovery.run(harness.cancellation.token()).success);
+    ASSERT_EQ(harness.display.apply_calls, 2);
+
+    harness.display.ineffective_ids.clear();
+    harness.display.apply_layout_rotations_result = true;
+    if (change == Change::LocalMode) {
+      harness.display.current.m_modes.at("LG").m_resolution = {3840, 2160};
+    } else if (change == Change::LocalRotation) {
+      harness.display.active_layout->at("SECOND") = 90;
+    }
+    const auto before = harness.display.current;
+    const auto before_layout = harness.display.active_layout;
+    const bool edited = change == Change::LocalMode || change == Change::LocalRotation;
+    EXPECT_FALSE(harness.recovery.run(harness.cancellation.token()).success);
+    EXPECT_EQ(harness.display.apply_calls, edited ? 2 : 3);
+    EXPECT_EQ(harness.storage.exists(SnapshotTier::Current), edited);
+    EXPECT_TRUE(codec::equal_snapshots_strict(harness.display.current, edited ? before : current));
+    EXPECT_EQ(*harness.display.active_layout, edited ? *before_layout : requested);
+    const auto promoted = harness.storage.load_with_metadata(SnapshotTier::Previous);
+    ASSERT_TRUE(promoted);
+    EXPECT_TRUE(codec::equal_snapshots_strict(promoted->snapshot, edited ? previous : current));
+    EXPECT_EQ(promoted->layout_rotations, edited ? layout : requested);
+  }
+}
+
 TEST(DisplayHelperV2RecoveryEngine, FailedCurrentHdrDoesNotReplayOverConfirmedPrevious) {
   using display_helper::v2::SnapshotTier;
   RecoveryHarness harness;
@@ -1859,14 +1924,16 @@ TEST(DisplayHelperV2RecoveryEngine, RechecksPartialFallbackBeforeOverwritingLoca
   }
 }
 
-TEST(DisplayHelperV2RecoveryEngine, IdenticalCurrentAfterTemporaryEnumerationMiss) {
+static void check_current_after_enumeration_miss(unsigned refresh, bool edited) {
   using display_helper::v2::SnapshotTier;
   RecoveryHarness harness;
   harness.add_device("LG");
   harness.state.always_restore_from_golden.store(true);
   const auto saved = make_snapshot({{"LG"}});
   ASSERT_TRUE(harness.storage.save(SnapshotTier::Golden, make_snapshot({{"LG"}, {"TV"}})));
-  ASSERT_TRUE(harness.storage.save(SnapshotTier::Current, saved));
+  auto current = saved;
+  current.m_modes.at("LG").m_refresh_rate.m_numerator = refresh;
+  ASSERT_TRUE(harness.storage.save(SnapshotTier::Current, current));
   ASSERT_TRUE(harness.storage.save(SnapshotTier::Previous, saved));
   harness.display.current = make_snapshot({{"VIRTUAL"}});
   harness.display.on_enumerate = [&] {
@@ -1882,11 +1949,26 @@ TEST(DisplayHelperV2RecoveryEngine, IdenticalCurrentAfterTemporaryEnumerationMis
   ASSERT_EQ(harness.display.apply_calls, 1);
   ASSERT_TRUE(codec::equal_snapshots_strict(harness.display.current, saved));
 
-  harness.display.current.m_modes.at("LG").m_resolution = {3840, 2160};
+  if (edited) {
+    harness.display.current.m_modes.at("LG").m_resolution = {3840, 2160};
+  }
   EXPECT_FALSE(harness.recovery.run(harness.cancellation.token()).success);
-  EXPECT_EQ(harness.display.apply_calls, 1);
-  EXPECT_EQ(harness.display.current.m_modes.at("LG").m_resolution.m_width, 3840u);
-  EXPECT_TRUE(harness.storage.exists(SnapshotTier::Current));
+  EXPECT_EQ(harness.display.apply_calls, edited ? 1 : 2);
+  EXPECT_EQ(harness.display.current.m_modes.at("LG").m_resolution.m_width, edited ? 3840u : 1920u);
+  EXPECT_EQ(harness.display.current.m_modes.at("LG").m_refresh_rate.m_numerator, edited ? 60000u : refresh);
+  EXPECT_EQ(harness.storage.exists(SnapshotTier::Current), edited);
+  const auto promoted = harness.storage.load(SnapshotTier::Previous);
+  ASSERT_TRUE(promoted);
+  EXPECT_TRUE(codec::equal_snapshots_strict(*promoted, edited ? saved : current));
+}
+
+TEST(DisplayHelperV2RecoveryEngine, IdenticalCurrentAfterTemporaryEnumerationMiss) {
+  check_current_after_enumeration_miss(60000, true);
+}
+
+TEST(DisplayHelperV2RecoveryEngine, DifferentRefreshAfterEnumerationMissRespectsLocalResolution) {
+  check_current_after_enumeration_miss(59997, true);
+  check_current_after_enumeration_miss(59997, false);
 }
 
 TEST(DisplayHelperV2RecoveryEngine, NewlyUsableCurrentSupersedesConfirmedPreviousFallback) {

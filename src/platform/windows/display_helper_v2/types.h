@@ -312,6 +312,7 @@ namespace display_helper::v2 {
     bool staged_state_reset_attempted = false;
     bool staged_state_reset_succeeded = false;
     std::uint64_t generation = 0;
+    ActiveTopology activated_topology;
   };
 
   struct RecoveryValidationCompleted {

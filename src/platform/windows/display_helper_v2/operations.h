@@ -98,6 +98,8 @@ namespace display_helper::v2 {
     /// never treats a failed backend reset as a clean session.
     bool staged_state_reset_attempted = false;
     bool staged_state_reset_succeeded = false;
+    /// Last topology known to be active even though settings did not confirm.
+    ActiveTopology activated_topology;
   };
 
   /**
@@ -113,6 +115,7 @@ namespace display_helper::v2 {
       Snapshot snapshot;
       CurrentAttempt current_attempt = CurrentAttempt::NotFailed;
       std::set<std::string> absent_current_devices;
+      codec::layout_rotation_map_t layout_rotations;
     };
 
     std::atomic<bool> always_restore_from_golden {false};
@@ -168,7 +171,7 @@ namespace display_helper::v2 {
         return true;
       }
       if (pending_session_fallback_->tier == SnapshotTier::Previous &&
-          pending_session_fallback_->current_attempt == CurrentAttempt::Retried) {
+          pending_session_fallback_->current_attempt != CurrentAttempt::NotFailed) {
         pending_session_fallback_->absent_current_devices.insert(missing_current.begin(), missing_current.end());
       }
       return false;
@@ -266,7 +269,7 @@ namespace display_helper::v2 {
     enum class FallbackDesktop { Intact, Lost, Unavailable };
     FallbackDesktop observe_fallback_desktop(const Snapshot &live, const ActiveTopology &fallback);
     std::optional<EnumeratedDeviceList> observe_no_physical_desktop(const ActiveTopology &live);
-    std::optional<codec::ParsedSnapshot> load_returned_current(RestoreState::SessionFallback &fallback);
+    std::optional<codec::ParsedSnapshot> load_retry_current(RestoreState::SessionFallback &fallback);
     bool read_stable_snapshot(
       Snapshot &out, std::chrono::milliseconds deadline, std::chrono::milliseconds interval,
       const CancellationToken &token, bool protect_fallback = false);

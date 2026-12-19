@@ -30,7 +30,7 @@ namespace display_helper::v2 {
     bool matches_confirmed_fallback(const RestoreState::SessionFallback &fallback, Snapshot live, const Snapshot &current) {
       // Windows may already have extended the intact physical desktop to the
       // returning Current outputs. Ignore only additions we saw go missing.
-      if (fallback.current_attempt == RestoreState::CurrentAttempt::Retried &&
+      if (!fallback.absent_current_devices.empty() &&
           codec::canonical_topology(live.m_topology) == codec::canonical_topology(current.m_topology)) {
         const auto original = codec::topology_device_set(fallback.snapshot.m_topology);
         for (const auto &id : codec::topology_device_set(live.m_topology)) {
@@ -44,6 +44,26 @@ namespace display_helper::v2 {
         live.m_topology = fallback.snapshot.m_topology;
       }
       return codec::recovery_snapshot_matches(live, fallback.snapshot);
+    }
+
+    bool replays_fallback_mode(const Snapshot &previous, const Snapshot &current, const Snapshot &live) {
+      if (codec::canonical_topology(current.m_topology) != previous.m_topology) {
+        return false;
+      }
+      if (topology::equal_display_modes(current.m_modes, previous.m_modes)) {
+        return true;
+      }
+      // A different saved refresh rate does not justify undoing a local
+      // resolution change on the same output.
+      for (const auto &[id, mode] : current.m_modes) {
+        const auto saved = previous.m_modes.find(id);
+        const auto actual = live.m_modes.find(id);
+        if (saved != previous.m_modes.end() && saved->second.m_resolution == mode.m_resolution &&
+            (actual == live.m_modes.end() || actual->second.m_resolution != mode.m_resolution)) {
+          return true;
+        }
+      }
+      return false;
     }
 
     const char *tier_to_string(SnapshotTier tier) {
@@ -1265,7 +1285,7 @@ namespace display_helper::v2 {
     return devices;
   }
 
-  std::optional<codec::ParsedSnapshot> RecoveryOperation::load_returned_current(RestoreState::SessionFallback &fallback) {
+  std::optional<codec::ParsedSnapshot> RecoveryOperation::load_retry_current(RestoreState::SessionFallback &fallback) {
     auto current = storage_.load_with_metadata(SnapshotTier::Current);
     if (!current || current->snapshot.m_modes.empty()) {
       return std::nullopt;
@@ -1298,7 +1318,9 @@ namespace display_helper::v2 {
     if (recorded_absence) {
       state_.set_pending_session_fallback(fallback);
     }
-    if (!returned) {
+    // The first retry only needs an untouched fallback. Further retries
+    // require a checked absence followed by the return of a Current output.
+    if (fallback.current_attempt == RestoreState::CurrentAttempt::Retried && !returned) {
       return std::nullopt;
     }
     return codec::filter_loaded_snapshot(std::move(*current), *devices, exclusions, "current");
@@ -1324,6 +1346,7 @@ namespace display_helper::v2 {
     std::optional<Snapshot> restored;
     bool preserved_live_desktop = false;
     auto restored_session_tier = SnapshotTier::Current;
+    codec::layout_rotation_map_t restored_layouts;
     std::optional<RestoreState::SessionFallback> preserved_fallback;
     using CurrentAttempt = RestoreState::CurrentAttempt;
     auto current_attempt = CurrentAttempt::NotFailed;
@@ -1345,6 +1368,9 @@ namespace display_helper::v2 {
       bool settings_attempted = false;
       if (apply_and_confirm(loaded, label, token, &settings_attempted)) {
         return true;
+      }
+      if (settings_attempted) {
+        outcome.activated_topology = loaded.snapshot.m_topology;
       }
       Snapshot after;
       if (have_before && !settings_attempted && !token.is_cancelled() &&
@@ -1407,9 +1433,9 @@ namespace display_helper::v2 {
 
     auto try_session = [&](SnapshotTier tier, const char *label, bool &attempted) -> bool {
       attempted = false;
-      const bool exhausted_current = preserved_fallback && preserved_fallback->current_attempt == CurrentAttempt::Retried;
-      auto loaded = exhausted_current ?
-                      load_returned_current(*preserved_fallback) :
+      const bool retry_current = preserved_fallback && preserved_fallback->current_attempt != CurrentAttempt::NotFailed;
+      auto loaded = retry_current ?
+                      load_retry_current(*preserved_fallback) :
                       load_filtered(tier, label, repair_observation ? &*repair_observation : nullptr);
       if (!loaded) {
         BOOST_LOG(info) << label << " snapshot not available.";
@@ -1426,20 +1452,18 @@ namespace display_helper::v2 {
       if (preserved_fallback) {
         const auto &previous = preserved_fallback->snapshot;
         const auto &current = loaded->snapshot;
-        const bool same_modes = codec::canonical_topology(current.m_topology) == previous.m_topology &&
-                                topology::equal_display_modes(current.m_modes, previous.m_modes);
-        const bool untouched = matches_confirmed_fallback(*preserved_fallback, std::move(live_fallback), current);
-        // A transient load miss can leave an identical Current unattempted.
-        // Its later availability must not undo a local edit to Previous.
-        if (!untouched && same_modes) {
+        const auto &layouts = preserved_fallback->layout_rotations;
+        const bool replay = !retry_current && replays_fallback_mode(previous, current, live_fallback);
+        const bool untouched = matches_confirmed_fallback(*preserved_fallback, std::move(live_fallback), current) &&
+                               (layouts.empty() || display_.current_layout_matches(layouts));
+        if (!untouched && (retry_current || replay)) {
           return false;
         }
-        if (preserved_fallback->current_attempt != CurrentAttempt::NotFailed) {
-          const bool changes_hdr = std::any_of(current.m_hdr_states.begin(), current.m_hdr_states.end(), [&](const auto &entry) {
-            const auto saved = previous.m_hdr_states.find(entry.first);
-            return entry.second && (saved == previous.m_hdr_states.end() || saved->second != entry.second);
-          });
-          if (!untouched || (same_modes && !changes_hdr)) {
+        if (retry_current) {
+          // Compare in the request direction. An omitted field in Current
+          // does not request a change to the confirmed Previous desktop.
+          if (codec::recovery_snapshot_matches(previous, current) &&
+              (!loaded->has_layout_data || std::ranges::includes(layouts, loaded->layout_rotations))) {
             return false;
           }
           current_attempt = CurrentAttempt::Retried;
@@ -1464,6 +1488,9 @@ namespace display_helper::v2 {
         }
         preserved_live_desktop = preserve_live;
         restored_session_tier = tier;
+        if (loaded->has_layout_data) {
+          restored_layouts = std::move(loaded->layout_rotations);
+        }
         outcome.staged_state_reset_attempted = true;
         outcome.staged_state_reset_succeeded = display_.reset_staged_apply_state();
         if (!outcome.staged_state_reset_succeeded) {
@@ -1594,6 +1621,7 @@ namespace display_helper::v2 {
           std::move(*restored),
           current_attempt,
           {},
+          std::move(restored_layouts),
         });
         BOOST_LOG(info) << "Restore: session fallback confirmed while golden snapshot remains pending.";
         return outcome;

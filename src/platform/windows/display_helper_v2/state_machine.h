@@ -11,6 +11,7 @@
 #include <chrono>
 #include <deque>
 #include <functional>
+#include <map>
 #include <optional>
 #include <set>
 #include <tuple>
@@ -218,6 +219,7 @@ namespace display_helper::v2 {
           RecoveryCompleted completed;
           completed.success = outcome.success;
           completed.snapshot = outcome.snapshot;
+          completed.activated_topology = outcome.activated_topology;
           completed.display_may_have_changed = outcome.display_may_have_changed;
           completed.staged_state_reset_attempted = outcome.staged_state_reset_attempted;
           completed.staged_state_reset_succeeded = outcome.staged_state_reset_succeeded;
@@ -294,9 +296,12 @@ namespace display_helper::v2 {
       std::set<std::string> present;
       std::set<std::string> active_physical;
       std::set<std::string> restorable;
+      std::map<SnapshotTier, bool> tier_fully_active;
       std::set<std::string> missing_current_devices;
       bool missing_saved_display = false;
       bool without_physical_desktop = false;
+
+      bool needs_activation(const RestoreState &state) const;
     };
 
     /// Observe physical presence and membership in any usable saved tier.
