@@ -73,11 +73,17 @@ loader_signature = loader[:loader.index("      std::error_code ec;")]
 loader_filter = loader[loader.index("      if (raw_topology)"):]
 if "static bool is_required_physical_id(" in legacy:
     controller_methods += extract("static bool is_required_physical_id(")
-if "bool only_virtual_displays_active(" in legacy:
+if "bool no_other_physical_display_active(" in legacy:
+    controller_methods += extract("bool no_other_physical_display_active(")
+elif "bool only_virtual_displays_active(" in legacy:
     controller_methods += extract("bool only_virtual_displays_active(")
+if "bool golden_target_matches(" in legacy:
     service_snapshot_checks = extract("static std::set<std::string> snapshot_device_set(") + extract("bool golden_target_matches(")
 else:
     service_snapshot_checks = ""
+for signature in ("bool golden_ready_to_commit(", "bool session_tiers_unavailable("):
+    if signature in legacy:
+        service_snapshot_checks += extract(signature)
 if "live_desktop_to_preserve(" in legacy:
     controller_methods += extract(
         "std::optional<display_device::DisplaySettingsSnapshot> live_desktop_to_preserve(")
@@ -104,7 +110,9 @@ if deferred_bookkeeping:
 restore_types = restore_methods = initial_attempt = retry_attempt = completion = ""
 capture_at_apply = disarm = ""
 has_restore_completion = "bool confirm_restore_attempt(" in legacy
+worker = ""
 if has_restore_completion:
+    worker = legacy[legacy.index("  class ShellRefreshWorker"):legacy.index("  // Simple framed protocol")]
     poller = function(legacy, "static void restore_poll_proc(")
     statements = re.findall(
         r"(?m)^[ \t]*(?:attempt = self->current_restore_attempt\([^;]+;|"
@@ -178,12 +186,14 @@ program = ("#define TEST_RESTORE_OPTION_CHANGES\n" if has_restore_completion els
 #include <functional>
 #include <iostream>
 #include <iterator>
+#include <latch>
 #include <map>
 #include <optional>
 #include <set>
 #include <span>
 #include <stop_token>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 using namespace std::chrono_literals;
@@ -309,6 +319,7 @@ struct DisplayController {
     return validation_succeeds;
   }
   std::string signature(const Snapshot &) const { return "recorded"; }
+  auto snapshot_layout_rotations() const { return live_rotations; }
   bool current_layout_matches(const layout_rotation_map_t &expected) const { return live_rotations == expected; }
   bool apply_snapshot(const Snapshot &s, const layout_rotation_map_t *rotations = nullptr) {
     applied.push_back(s);
@@ -325,6 +336,8 @@ struct DisplayController {
   }
 ''' + controller_methods + r'''
 };
+std::function<void()> refresh_shell_after_display_change;
+''' + worker + r'''
 struct ServiceState {
   DisplayController controller;
   fs::path session_current_path, session_previous_path, golden_path;
@@ -345,7 +358,12 @@ struct ServiceState {
   std::condition_variable restore_event_cv;
   unsigned restore_publications_pending = 0;
   struct Pump { void stop() {} } event_pump;
-  struct Refresh { void request() {} bool idle() const { return true; } } shell_refresh;
+  struct Refresh {
+    int requests = 0;
+    ShellRefreshWorker *worker = nullptr;
+    void request() { ++requests; if (worker) worker->request(); }
+    bool idle() const { return !worker || worker->idle(); }
+  } shell_refresh;
   bool restore_event_flag = false;
   std::atomic<bool> command_worker_stop {false};
   int unresolved = 0;
@@ -789,6 +807,31 @@ void golden_verification(const fs::path &root, const std::string &name) {
   display.on_apply = [&] { display.devices = devices; };
   assert(!state.run_attempt(false) && display.live == session);
   display.applied.clear();
+  if (name.starts_with("final_")) {
+    bool reloaded = false;
+    display.on_snapshot_load = [&](const fs::path &path) {
+      if (path != state.golden_path || display.applied.empty()) return;
+      reloaded = true;
+      // C stays connected and loadable, but may no longer be active.
+      if (name == "final_inactive") {
+        display.live = snapshot({"A"});
+        display.devices[2].m_display_name.clear();
+        display.devices[2].m_info.reset();
+      }
+      if (name == "final_rotation") display.live_rotations["C"] = 0;
+      if (name == "final_mode") display.live.m_modes["A"] = 50;
+    };
+    const bool stable = name == "final_stable";
+    assert(state.run_attempt(true) == stable && reloaded);
+    assert(state.pending_restore_exit.has_value() == stable);
+    if (stable) {
+      assert(display.live == golden && !fs::exists(state.session_previous_path));
+    } else {
+      assert(state.restore_requested && contents(state.session_previous_path) == "session");
+      assert(state.recovery_status.value() == display_helper::recovery_status::status::active);
+    }
+    return;
+  }
   int samples = 0;
   display.on_apply = [&] {
     samples = 0;
@@ -840,14 +883,29 @@ void partial_golden(const fs::path &root, const std::string &name) {
   display.live = snapshot({"V"});
   display.devices = {{"V", "DISPLAY_V", "Sunshine Virtual Display", {}, 1},
                      {"A", "", "Physical", {}, {}}, {"B", "", "Physical", {}, {}}};
-  if (name == "partial_backup") f.save(state.session_previous_path, session, "session");
+  const bool disconnected = name.starts_with("partial_disconnected");
+  const auto &tier = name.ends_with("_current") ? state.session_current_path : state.session_previous_path;
+  if (disconnected) {
+    display.devices.pop_back();
+    f.save(tier, session, "session");
+    if (name.ends_with("_both")) f.save(state.session_current_path, snapshot({"D"}), "other");
+  }
+  if (name == "partial_no_active") {
+    display.devices.erase(display.devices.begin());
+    display.live = {};
+  }
+  if (name == "partial_unknown") display.enumeration_known = false;
+  if (name == "partial_unreadable") std::ofstream(state.session_current_path) << "unreadable";
+  const bool backup = name == "partial_backup" || name == "partial_mixed";
+  if (backup) f.save(state.session_previous_path, session, "session");
+  if (name == "partial_mixed") f.save(state.session_current_path, snapshot({"D"}), "other");
   if (name == "partial_excluded") display.exclusions = {" c "};
   if (name == "partial_physical") display.devices[2].m_info = 1;
   if (name == "partial_invalid") display.validation_succeeds = false;
   f.save(state.golden_path, name == "partial_no_primary" ? snapshot({"C", "A"}) : golden, "golden");
-  state.always_restore_from_golden = name != "partial_session_first";
+  state.always_restore_from_golden = !name.ends_with("_session_first");
   state.recovery_status.begin(7, 7, 1);
-  if (name == "partial_boot") {
+  if (name.ends_with("_boot") || name == "partial_boot_invalid" || name.starts_with("partial_retry")) {
     configure_boot(state);
     state.restore_origin_epoch = state.connected_epoch = 0;
     state.recovery_status.supersede();
@@ -856,25 +914,130 @@ void partial_golden(const fs::path &root, const std::string &name) {
       display.devices[0].m_display_name.clear();
       display.devices[0].m_info.reset();
       display.devices[1].m_info = 1;
+      if (name.starts_with("partial_retry") && display.applied.size() == 1) display.live.m_modes["A"] = 50;
     };
+    if (name == "partial_boot_invalid") {
+      state.on_wait = [&] {
+        if (!display.validation_succeeds) return;
+        display.devices.push_back({"C", "", "Physical", {}, {}});
+        display.validation_succeeds = false;
+      };
+    }
+    if (name.starts_with("partial_retry_")) {
+      display.on_validate = [&](const auto &) {
+        if (display.applied.empty()) return;
+        if (name == "partial_retry_user") {
+          display.live = session;
+          display.devices[2].m_info = 1;
+        }
+        if (name == "partial_retry_mode") display.live.m_modes["A"] = 75;
+        if (name == "partial_retry_rotation") display.live_rotations["A"] = 90;
+        if (name == "partial_retry_cancel") ++state.restore_cancel_generation;
+        if (name == "partial_retry_target") display.files.at("golden").snapshot.m_modes["A"] = 120;
+        if (name == "partial_retry_unknown") display.enumeration_known = false;
+      };
+      assert(!state.run_attempt(false));
+      assert(display.applied == std::vector<Snapshot> {primary});
+      if (name == "partial_retry_user") assert(display.live == session);
+      if (name == "partial_retry_mode") assert(display.live.m_modes.at("A") == 75);
+      if (name == "partial_retry_rotation") assert(display.live_rotations.at("A") == 90);
+      assert(!state.pending_restore_exit && !state.golden_retry.fallback && state.shell_refresh.requests == 0);
+      return;
+    }
     ServiceState::restore_poll_proc({}, &state);
     state.poll_restore_exit();
     assert(!state.running && state.unresolved == 1 && state.steady_now_ms() >= 120000);
-    assert(display.applied == std::vector<Snapshot> {primary} && contents(state.golden_path) == "golden");
+    assert(display.applied == std::vector<Snapshot>(name == "partial_retry" ? 2 : 1, primary));
+    assert(display.live == primary && contents(state.golden_path) == "golden");
+    assert(state.shell_refresh.requests == 1);
+    if (disconnected) assert(contents(state.session_previous_path) == "session");
     return;
   }
   const bool complete = state.run_attempt(false);
-  if (name == "partial_physical" || name == "partial_no_primary" || name == "partial_invalid") {
+  if (name == "partial_physical" || name == "partial_no_primary" || name == "partial_invalid" ||
+      name == "partial_unknown" || name == "partial_unreadable") {
     assert(!complete && display.applied.empty());
     return;
   }
-  assert(display.applied == std::vector<Snapshot> {name == "partial_backup" ? session : primary});
+  assert(display.applied == std::vector<Snapshot> {backup ? session : primary});
   assert(complete == (name == "partial_excluded"));
   if (complete) return;
   assert(!state.pending_restore_exit && state.restore_requested && contents(state.golden_path) == "golden");
-  if (name == "partial_backup") assert(contents(state.session_previous_path) == "session");
+  if (backup) assert(contents(state.session_previous_path) == "session");
+  if (disconnected) assert(contents(tier) == "session");
+  if (name == "partial_mixed" || name.ends_with("_both")) assert(contents(state.session_current_path) == "other");
   display.devices.push_back({"C", "", "Physical", {}, {}});
   assert(state.run_attempt(true) && display.live == golden && display.applied.size() == 2);
+}
+
+void refresh_order(const fs::path &root, const std::string &name) {
+  Fixture f(root, name);
+  auto &state = f.state;
+  auto &display = state.controller;
+  const bool partial = name == "refresh_partial";
+  const bool unchanged = name == "refresh_unchanged";
+  const bool failed = name == "refresh_failure";
+  const bool terminal = name == "refresh_terminal";
+  const bool boot = name == "refresh_boot";
+  const std::string target = partial ? "A" : "B";
+  display.devices = {{"V", "DISPLAY_V", "Sunshine Virtual Display", {}, 1}, {target, "", "Physical", {}, {}}};
+  display.live = snapshot({"V"});
+  if (!partial) f.save(state.session_current_path, snapshot({"B"}), "session");
+  if (!terminal) f.save(state.golden_path, snapshot({"A", "C"}), "golden");
+  const auto activate = [&] {
+    display.devices[0].m_info.reset();
+    display.devices[0].m_display_name.clear();
+    display.devices[1].m_info = 1;
+  };
+  if (unchanged) {
+    activate();
+    display.live = snapshot({"B"});
+    display.live_rotations = {{"B", 90}};
+  }
+  display.apply_succeeds = !failed;
+  display.on_apply = activate;
+  state.always_restore_from_golden = true;
+  state.restore_active_until_ms = 120000;
+  if (boot) {
+    configure_boot(state);
+    state.restore_origin_epoch = state.connected_epoch = 0;
+  } else {
+    state.recovery_status.begin(7, 7, 1);
+  }
+
+  // Hold an older APPLY broadcast after it samples the desktop. Only the
+  // production restore paths can enqueue a subsequent notification.
+  std::latch sampled {1}, release {1};
+  std::vector<std::string> notifications;
+  refresh_shell_after_display_change = [&] {
+    notifications.push_back(display.live.m_primary_device);
+    if (notifications.size() == 1) {
+      sampled.count_down();
+      release.wait();
+    }
+  };
+  {
+    ShellRefreshWorker worker;
+    state.shell_refresh.worker = &worker;
+    worker.request();
+    sampled.wait();
+    ServiceState::restore_poll_proc({}, &state);
+    state.poll_restore_exit();
+    assert(state.running);
+    release.count_down();
+  }
+  refresh_shell_after_display_change = {};
+  state.shell_refresh.worker = nullptr;
+  state.poll_restore_exit();
+  assert(state.running == (!boot && !terminal));
+  assert(state.shell_refresh.requests == (failed || unchanged ? 0 : 1));
+  std::vector<std::string> expected {unchanged ? "B" : "V"};
+  if (!failed && !unchanged) expected.push_back(target);
+  assert(notifications == expected);
+  if (!boot) {
+    using display_helper::recovery_status::status;
+    assert(state.recovery_status.value() == (terminal ? status::restored : status::failed));
+  }
 }
 
 void export_during_restore(const fs::path &root, const std::string &name) {
@@ -938,9 +1101,9 @@ void missing_golden_poll(const fs::path &root, const std::string &name) {
   int waits = 0, probes = 0;
   state.on_wait = [&] {
     ++waits;
-    if (manual && waits > 1 && name != "poll_manual_complete") assert(display.live.m_modes.at("B") == 75);
+    if (manual && waits > 1) assert(display.live.m_modes.at("B") == 75);
+    if (waits == 2 && name == "poll_manual_invalid_then_valid") display.validation_succeeds = true;
     if (name == "poll_manual_complete" && waits == 2) {
-      assert(display.live.m_modes.at("B") == 75);
       display.devices = devices;
     }
     if (name == "poll_extended" && waits == 3) display.devices = devices;
@@ -949,6 +1112,10 @@ void missing_golden_poll(const fs::path &root, const std::string &name) {
     if (name == "poll_lost") display.live = snapshot({"DUMMY"});
     if (manual) display.live.m_modes["B"] = 75;
     if (name.starts_with("poll_manual_")) display.devices.push_back({"A", "", "Physical", {}, {}});
+    if (name.starts_with("poll_manual_invalid")) {
+      display.devices.push_back({"C", "", "Physical", {}, {}});
+      display.validation_succeeds = false;
+    }
     if (name == "poll_newer_live") {
       state.connected_epoch = 2;
       state.command_worker_stop = false;
@@ -987,7 +1154,7 @@ void missing_golden_poll(const fs::path &root, const std::string &name) {
     }
     return;
   }
-  if (name == "poll_manual_complete") {
+  if (name == "poll_manual_complete" || name == "poll_manual_invalid_then_valid") {
     assert(state.recovery_status.value() == status::restored && display.live == golden);
     assert((display.applied == std::vector<Snapshot> {session, golden}));
     return;
@@ -1035,18 +1202,25 @@ void retry_after_fallback(const fs::path &root, const std::string &name) {
   display.on_apply = {};
   display.applied.clear();
 
-  if (name == "retry_clamped") {
+  if (name == "retry_clamped" || name == "retry_clamped_manual") {
+    if (name == "retry_clamped_manual") display.live.m_modes["B"] = 75;
     display.on_apply = [&] {
       if (display.live == golden) display.live.m_modes["G"] = 50;
     };
     assert(!state.run_attempt(true));
     assert((display.applied == std::vector<Snapshot> {golden, golden, session}));
+    assert(display.live == session);
     display.applied.clear();
     const auto fallback_time = FixtureClock::now();
+    auto expected = session;
+    if (name == "retry_clamped_manual") {
+      expected.m_modes["B"] = 75;
+      display.live = expected;
+    }
     for (int poll = 0; poll < 2; ++poll) {
       FixtureClock::value += 5s;
       assert(!state.run_attempt(true));
-      assert(display.applied.empty() && display.live == session);
+      assert(display.applied.empty() && display.live == expected);
       assert(state.restore_requested && !state.pending_restore_exit);
       assert(contents(state.session_previous_path) == "session");
     }
@@ -1102,7 +1276,8 @@ int main(int argc, char **argv) {
   else if (name.starts_with("export_")) export_during_restore(root, name);
   else if (name.starts_with("partial_") && name != "partial_baseline") partial_golden(root, name);
   else if (name.starts_with("poll_")) missing_golden_poll(root, name);
-  else if (name.starts_with("quiet_") || name.starts_with("validation_")) golden_verification(root, name);
+  else if (name.starts_with("refresh_")) refresh_order(root, name);
+  else if (name.starts_with("quiet_") || name.starts_with("validation_") || name.starts_with("final_")) golden_verification(root, name);
   else if (name.starts_with("retry_")) retry_after_fallback(root, name);
 #endif
   else exact_restore_control(root, name);
@@ -1134,6 +1309,13 @@ if has_restore_completion:
     cases += ["partial_only", "partial_session_first", "partial_backup", "partial_excluded",
               "partial_no_primary", "partial_physical", "partial_boot", "partial_invalid", "export_changed", "export_session_first",
               "export_exclusion", "export_unchanged", "export_late"]
+    cases += ["partial_disconnected_current", "partial_disconnected_previous", "partial_disconnected_session_first",
+              "partial_disconnected_boot", "partial_disconnected_both", "partial_mixed", "partial_no_active",
+              "partial_unknown", "partial_unreadable", "partial_retry_target", "partial_retry_unknown",
+              "final_inactive", "final_rotation", "final_mode", "final_stable",
+              "poll_manual_invalid", "poll_manual_invalid_then_valid", "partial_boot_invalid", "retry_clamped_manual",
+              "partial_retry", "partial_retry_user", "partial_retry_mode", "partial_retry_rotation", "partial_retry_cancel",
+              "refresh_session", "refresh_partial", "refresh_boot", "refresh_failure", "refresh_terminal", "refresh_unchanged"]
 if args.cases:
     selected = args.cases.split(",")
     if any(name not in cases for name in selected):

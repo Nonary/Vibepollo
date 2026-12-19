@@ -495,7 +495,7 @@ struct ServiceState {
     std::optional<Fallback> fallback;
   };
   std::mutex golden_snapshot_mutex;
-  bool golden_target_matches(int, bool) { return true; }
+  bool golden_ready_to_commit(int) { return true; }
   void commit_restored_snapshot(RestoredSnapshot) {}
   bool try_restore_once_if_valid(std::stop_token st, uint64_t generation, bool golden_first, bool prefer_golden,
                                  RestoredSnapshot &snapshot, GoldenRetry &retry) {

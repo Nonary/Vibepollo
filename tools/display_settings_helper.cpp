@@ -1314,9 +1314,11 @@ namespace {
     std::optional<LoadedSnapshot> load_display_settings_snapshot_with_metadata(
       const std::filesystem::path &path,
       display_device::ActiveTopology *raw_topology = nullptr,
-      bool *missing_physical = nullptr
+      bool *missing_physical = nullptr,
+      bool *all_disconnected = nullptr
     ) const {
       if (missing_physical) *missing_physical = false;
+      if (all_disconnected) *all_disconnected = false;
       std::error_code ec;
       if (!std::filesystem::exists(path, ec)) {
         return std::nullopt;
@@ -1397,7 +1399,7 @@ namespace {
         enumerated_devices.push_back(id);
         auto norm = normalize_device_id(id);
         if (is_virtual_display_device(d)) {
-          if (missing_physical) known_virtual.insert(norm);
+          if (missing_physical || all_disconnected) known_virtual.insert(norm);
           if (is_active_display_device(d)) {
             virtual_devices_norm.insert(std::move(norm));
           }
@@ -1412,15 +1414,17 @@ namespace {
 
       // Check the saved topology against this same enumeration before filtering
       // can turn a partial golden layout into an apparent exact match.
-      if (missing_physical) {
+      bool missing = false;
+      if (missing_physical || all_disconnected) {
         for (const auto &group : snap.m_topology) {
           for (const auto &id : group) {
             const auto norm = normalize_device_id(id);
             if (!valid_devices_norm.contains(norm) && is_required_physical_id(norm, exclusions_norm, known_virtual)) {
-              *missing_physical = true;
+              missing = true;
             }
           }
         }
+        if (missing_physical) *missing_physical = missing;
       }
 
       if (!virtual_devices_norm.empty()) {
@@ -1468,6 +1472,9 @@ namespace {
       }
 
       if (filtered_topology.empty()) {
+        // Only a known enumeration with a missing required output proves
+        // unavailability. A read error or an excluded-only file does not.
+        if (all_disconnected) *all_disconnected = missing && !snap.m_modes.empty();
         BOOST_LOG(warning) << "Snapshot load rejected: all devices filtered for path=" << path.string();
         std::vector<std::string> snapshot_devices;
         for (const auto &grp : snap.m_topology) {
@@ -1631,16 +1638,14 @@ namespace {
       }
     }
 
-    bool only_virtual_displays_active() const {
+    bool no_other_physical_display_active(const std::set<std::string> &allowed = {}) const {
       const auto devices = enumerate_nonempty_devices_known(display_device::DeviceEnumerationDetail::Minimal);
       if (!devices) return false;
-      bool active = false;
       for (const auto &device : *devices) {
-        if (!is_active_display_device(device)) continue;
-        if (!is_virtual_display_device(device)) return false;
-        active = true;
+        if (is_active_display_device(device) && !is_virtual_display_device(device) &&
+            !allowed.contains(device.m_device_id)) return false;
       }
-      return active;
+      return true;
     }
 
     // Boot-only caller policy: a stale session snapshot must not narrow an
@@ -3797,6 +3802,27 @@ namespace {
              saved->has_layout_data == expected.has_layout_data && saved->layout_rotations == expected.layout_rotations;
     }
 
+    bool session_tiers_unavailable() {
+      for (const auto &path : {session_current_path, session_previous_path}) {
+        std::error_code ec;
+        if (!std::filesystem::exists(path, ec) && !ec) continue;
+        bool disconnected = false;
+        (void) controller.load_display_settings_snapshot_with_metadata(path, nullptr, nullptr, &disconnected);
+        if (!disconnected) return false;
+      }
+      return true;
+    }
+
+    bool golden_ready_to_commit(const DisplayController::LoadedSnapshot &expected) {
+      // An inactive output still passes the file's availability filter. Sample
+      // the active desktop after the last reload under golden_snapshot_mutex.
+      if (!golden_target_matches(expected, false)) return false;
+      const auto live = controller.snapshot();
+      return equal_snapshots_strict(live, expected.snapshot) &&
+             (expected.snapshot.m_origins.empty() || live.m_origins == expected.snapshot.m_origins) &&
+             (!expected.has_layout_data || controller.current_layout_matches(expected.layout_rotations));
+    }
+
     // Apply the golden snapshot (if available) and verify the system now matches it.
     // Performs up to two attempts (initial + one retry) with short pauses to allow
     // Windows to settle. Returns true only if the post-apply signature exactly
@@ -3841,13 +3867,27 @@ namespace {
                equal_snapshots_strict(controller.snapshot(), golden) &&
                controller.missing_devices_for_topology(golden.m_topology).empty() && !interrupted();
       };
+      std::optional<display_device::DisplaySettingsSnapshot> first_result;
+      DisplayController::layout_rotation_map_t first_rotations;
       const auto apply_if_current = [&] {
         if (should_cancel() || !controller.validate_topology_with_os(golden.m_topology)) return false;
         std::lock_guard lock(golden_snapshot_mutex);
         if (!golden_target_matches(loaded, partial) || !controller.missing_devices_for_topology(golden.m_topology).empty()) {
           return false;
         }
-        if (partial && !controller.only_virtual_displays_active()) return false;
+        if (partial) {
+          if (!session_tiers_unavailable()) return false;
+          if (first_result) {
+            // The first write may have enabled the primary before its mode
+            // settled. Retry only on the desktop that write left behind.
+            if (!controller.no_other_physical_display_active(snapshot_device_set(golden))) return false;
+            const auto live = controller.snapshot();
+            if (!equal_snapshots_strict(live, *first_result) || live.m_origins != first_result->m_origins ||
+                controller.snapshot_layout_rotations() != first_rotations) return false;
+          } else if (!controller.no_other_physical_display_active()) {
+            return false;
+          }
+        }
         if (should_cancel()) return false;
         written = loaded;
         (void) controller.apply_snapshot(golden, require_layout_match ? &golden_layouts : nullptr);
@@ -3882,6 +3922,10 @@ namespace {
         return false;
       }
       if (!apply_if_current()) return false;
+      if (partial) {
+        first_result = controller.snapshot();
+        first_rotations = controller.snapshot_layout_rotations();
+      }
       display_device::DisplaySettingsSnapshot cur;
       const bool got_stable = read_stable_snapshot(cur, 2000ms, 150ms, st);
       if (should_cancel()) {
@@ -3934,7 +3978,8 @@ namespace {
       uint64_t guard_generation,
       bool &attempted,
       bool &preserved_live_desktop,
-      display_device::ActiveTopology &session_topology
+      display_device::ActiveTopology &session_topology,
+      bool &session_written
     ) {
       attempted = false;
       preserved_live_desktop = false;
@@ -4038,6 +4083,7 @@ namespace {
       if (preserve_live || should_cancel()) {
         return false;
       }
+      session_written = true;
       (void) controller.apply_snapshot(base, require_layout_match ? &base_layouts : nullptr);
       display_device::DisplaySettingsSnapshot cur;
       const bool got_stable = read_stable_snapshot(cur, 2000ms, 150ms, st);
@@ -4130,7 +4176,7 @@ namespace {
       // A missing monitor can return before we try previous. Allow a second
       // probe only if we haven't already attempted a golden write this pass.
       const auto epoch = current_connection_epoch();
-      bool incomplete_golden = false;
+      bool golden_pending = false;
       bool verified_subset = false;
       std::optional<DisplayController::LoadedSnapshot> written_golden;
       auto try_golden = [&]() -> bool {
@@ -4151,22 +4197,22 @@ namespace {
           valid = false;
         }
         if (cancelled()) return false;
-        incomplete_golden = missing_physical;
+        golden_pending = missing_physical || golden.has_value();
         if (missing_physical) {
           golden_retry.rejected.reset();
           note_golden_restore_issue("missing_devices");
-          // Without a session baseline a virtual-only desktop may be stranded.
-          // Activate the available saved primary provisionally. Never confirm
-          // this subset or retire recovery for the missing physical outputs.
-          if (golden && valid && !path_exists(session_current_path) && !path_exists(session_previous_path)) {
+          // A disconnected session baseline is still worth keeping. Use
+          // the saved primary provisionally until the full layout returns.
+          if (golden && valid && controller.no_other_physical_display_active() && session_tiers_unavailable()) {
             const auto &snap = golden->snapshot;
             const auto &primary = snap.m_primary_device;
             if (!primary.empty() && snap.m_modes.contains(primary) && snapshot_device_set(snap).contains(primary) &&
-                controller.is_topology_valid(snap) && controller.only_virtual_displays_active()) {
+                controller.is_topology_valid(snap)) {
               golden_retry.fallback.reset();
               verified_subset = apply_golden_and_confirm(st, guard_generation, golden_first, *golden, golden_retry, written_golden, true);
-              if (verified_subset) {
+              if (verified_subset && !cancelled()) {
                 golden_retry.fallback = GoldenRetry::Fallback {guard_generation, epoch, canonical_topology(snap.m_topology)};
+                if (written_golden) shell_refresh.request();
               }
             }
           }
@@ -4174,7 +4220,6 @@ namespace {
         }
         if (golden) {
           if (auto missing = controller.missing_devices_for_topology(golden->snapshot.m_topology); !missing.empty()) {
-            incomplete_golden = true;
             golden_retry.rejected.reset();
             std::string joined;
             for (size_t i = 0; i < missing.size(); ++i) {
@@ -4205,6 +4250,7 @@ namespace {
 
       // Lambda to try session snapshots (current then previous)
       display_device::ActiveTopology session_topology;
+      bool session_written = false;
       bool tried_golden_before_previous = false;
       auto try_session_snapshots = [&]() -> bool {
         bool attempted_current = false;
@@ -4216,7 +4262,8 @@ namespace {
           guard_generation,
           attempted_current,
           preserved_live_desktop,
-          session_topology
+          session_topology,
+          session_written
         );
         if (restored_current) {
           restored_snapshot = preserved_live_desktop ? RestoredSnapshot::Session : RestoredSnapshot::CurrentSession;
@@ -4247,7 +4294,8 @@ namespace {
           guard_generation,
           attempted_previous,
           preserved_live_desktop,
-          session_topology
+          session_topology,
+          session_written
         );
         if (restored_previous) {
           restored_snapshot = RestoredSnapshot::Session;
@@ -4267,10 +4315,11 @@ namespace {
           reset_pending_golden_session_fallbacks();
           return true;
         }
-        // Once a physical fallback has verified, polling for absent outputs
-        // must not undo the user's mode changes on that same desktop.
+        // A missing output, a rejected topology or a deferred retry can
+        // leave the verified desktop untouched. Preserve manual mode changes
+        // until a golden write or loss of the fallback requires repair.
         const auto &fallback = golden_retry.fallback;
-        if (incomplete_golden && !written_golden && fallback &&
+        if (golden_pending && !written_golden && fallback &&
             fallback->generation == guard_generation && fallback->epoch == epoch) {
           if (prefer_golden_if_missing) {
             tried_golden_before_previous = true;
@@ -4279,7 +4328,7 @@ namespace {
               return true;
             }
           }
-          if (incomplete_golden && !written_golden && fallback) {
+          if (golden_pending && !written_golden && fallback) {
             const auto live = controller.snapshot();
             if (canonical_topology(live.m_topology) == fallback->topology && controller.is_topology_valid(live) &&
                 controller.missing_devices_for_topology(live.m_topology).empty()) {
@@ -4310,6 +4359,7 @@ namespace {
               // Protect either verified session tier for a later session-first
               // REVERT and free the current slot for APPLY. Golden stays pending.
               commit_restored_snapshot(restored_snapshot, "session fallback");
+              if (session_written || written_golden) shell_refresh.request();
               // A returning display can make the same target viable. Otherwise
               // only a failed write starts the cooldown, never a fallback recheck.
               if (missing_physical) {
@@ -4659,7 +4709,7 @@ namespace {
       std::unique_lock golden_lock(golden_snapshot_mutex, std::defer_lock);
       if (snapshot == RestoredSnapshot::Golden) {
         golden_lock.lock();
-        if (!retry.verified || !golden_target_matches(*retry.verified, false)) return false;
+        if (!retry.verified || !golden_ready_to_commit(*retry.verified)) return false;
       }
       std::lock_guard lock(restore_event_mutex);
       if (generation != restore_cancel_generation.load(std::memory_order_acquire) ||

@@ -319,7 +319,7 @@ struct SuccessfulRestoreState {
   enum class RestoredSnapshot { Golden, Session, CurrentSession };
   struct GoldenRetry { std::optional<int> verified; };
   std::mutex golden_snapshot_mutex;
-  bool golden_target_matches(int, bool) { return true; }
+  bool golden_ready_to_commit(int) { return true; }
   void commit_restored_snapshot(RestoredSnapshot) {}
   std::uint64_t epoch = 3;
   unsigned notices = 0;
