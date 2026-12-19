@@ -2046,9 +2046,16 @@ namespace VDISPLAY_SUDOVDA {
     struct added_monitor_path_t {
       std::string path;
       bool active;
+      LUID source_adapter;
+      UINT source_id;
     };
 
-    std::optional<added_monitor_path_t> query_added_monitor_path_inner(const VIRTUAL_DISPLAY_ADD_OUT &output) {
+    struct added_monitor_query_t {
+      bool topology_read = false;
+      std::optional<added_monitor_path_t> target;
+    };
+
+    added_monitor_query_t query_added_monitor_path_inner(const VIRTUAL_DISPLAY_ADD_OUT &output) {
       // The driver target may be available only before Windows activates it on
       // another adapter. Read its monitor interface path from the live topology.
       std::vector<DISPLAYCONFIG_PATH_INFO> paths;
@@ -2080,7 +2087,7 @@ namespace VDISPLAY_SUDOVDA {
         result = query_paths(QDC_ALL_PATHS);
       }
       if (result != ERROR_SUCCESS) {
-        return std::nullopt;
+        return {};
       }
 
       for (const auto &path : paths) {
@@ -2094,17 +2101,18 @@ namespace VDISPLAY_SUDOVDA {
         target_name.header.size = sizeof(target_name);
         target_name.header.adapterId = target.adapterId;
         target_name.header.id = target.id;
+        std::string monitor_path;
         if (DisplayConfigGetDeviceInfo(&target_name.header) == ERROR_SUCCESS && target_name.monitorDevicePath[0] != L'\0') {
-          auto monitor_path = platf::to_utf8(target_name.monitorDevicePath);
-          if (!monitor_path.empty()) {
-            return added_monitor_path_t {std::move(monitor_path), (path.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0};
-          }
+          monitor_path = platf::to_utf8(target_name.monitorDevicePath);
         }
-        // Other entries for this target describe alternate sources.
-        break;
+        // Active paths precede alternate inactive sources in the CCD result.
+        return {true, added_monitor_path_t {
+          std::move(monitor_path), (path.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0,
+          path.sourceInfo.adapterId, path.sourceInfo.id,
+        }};
       }
 
-      return std::nullopt;
+      return {true, std::nullopt};
     }
 
     template<class Read>
@@ -2128,11 +2136,11 @@ namespace VDISPLAY_SUDOVDA {
       return result;
     }
 
-    std::optional<added_monitor_path_t> query_added_monitor_path(const VIRTUAL_DISPLAY_ADD_OUT &output) {
+    added_monitor_query_t query_added_monitor_path(const VIRTUAL_DISPLAY_ADD_OUT &output) {
       const auto read = [&]() {
         return query_added_monitor_path_inner(output);
       };
-      if (auto result = read()) {
+      if (auto result = read(); result.topology_read) {
         return result;
       }
       return read_display_state_as_user(read);
@@ -3944,36 +3952,56 @@ namespace VDISPLAY_SUDOVDA {
       const auto deadline = std::chrono::steady_clock::now() + kIdentityTimeout;
 
       std::optional<added_monitor_path_t> monitor;
+      std::optional<added_monitor_path_t> pending_activation;
       bool may_refresh_path = false;
       while (!stop_token.stop_requested() && std::chrono::steady_clock::now() < deadline) {
         if (!monitor) {
-          monitor = query_added_monitor_path(output);
-          may_refresh_path = monitor && !monitor->active;
+          auto query = query_added_monitor_path(output);
+          if (query.target && !query.target->path.empty()) {
+            monitor = std::move(query.target);
+            may_refresh_path = !monitor->active;
+          }
         }
 
         if (monitor) {
           const auto devices = enumerate_creation_devices();
+          // An active target with delayed metadata gets one follow-up poll.
+          const auto pending = std::exchange(pending_activation, std::nullopt);
           if (devices) {
-            if (may_refresh_path) {
+            if (may_refresh_path || pending) {
               bool path_seen = false;
+              bool path_active = false;
               for (const auto &device : *devices) {
                 if (equals_ci(device.m_monitor_device_path, monitor->path)) {
                   path_seen = true;
                   // An active path can have a GDI name before its source mode or EDID is ready.
                   if (device.m_info || !device.m_display_name.empty()) {
-                    may_refresh_path = false;
+                    path_active = true;
                     break;
                   }
                 }
               }
 
-              if (!path_seen) {
+              if (path_active) {
+                may_refresh_path = false;
+              } else if (!path_seen || pending) {
                 // Enumeration can omit an inactive target when its source name is unavailable.
-                // Recheck the exact target before deciding whether it was removed or activated.
-                auto current = query_added_monitor_path(output);
-                may_refresh_path = current && !current->active && equals_ci(current->path, monitor->path);
-                if (current && current->active) {
-                  monitor = std::move(current);
+                // Once the tuple disappears, keep the proven path for a possible adapter remap.
+                auto query = query_added_monitor_path(output);
+                may_refresh_path = false;
+                if (auto &current = query.target; current) {
+                  if (current->active) {
+                    const bool same_source = !pending ||
+                      (luid_equal(current->source_adapter, pending->source_adapter) &&
+                       current->source_id == pending->source_id);
+                    if (same_source && !current->path.empty()) {
+                      monitor = std::move(current);
+                    } else if (!pending) {
+                      pending_activation = std::move(current);
+                    }
+                  } else if (!pending) {
+                    may_refresh_path = equals_ci(current->path, monitor->path);
+                  }
                 }
               }
             }

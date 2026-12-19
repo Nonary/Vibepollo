@@ -25,6 +25,7 @@ FAKES = r"""
 #include <sstream>
 #include <stop_token>
 #include <string>
+#include <utility>
 #include <vector>
 
 using UINT = unsigned int;
@@ -68,8 +69,11 @@ struct Target {
   bool sudo = true;
   bool has_source_mode = true;
   bool has_source_name = true;
+  bool target_name_fails = false;
+  LUID source_adapter = adapter;
+  UINT source_id = id;
 };
-std::vector<Target> before, intermediate, after;
+std::vector<Target> before, intermediate, after, activation, impersonated_activation, follow_up;
 using namespace std::chrono_literals;
 std::chrono::milliseconds elapsed {};
 auto clock_now() { return std::chrono::steady_clock::time_point {elapsed}; }
@@ -83,8 +87,16 @@ const auto &targets() {
   if (elapsed < 100ms) {
     return elapsed >= 50ms && !intermediate.empty() ? intermediate : before;
   }
-  if (transient_gap && elapsed < 150ms) {
-    return empty;
+  if (elapsed < 150ms) {
+    if (!activation.empty()) {
+      return activation;
+    }
+    if (transient_gap) {
+      return empty;
+    }
+  }
+  if (elapsed < 200ms && !follow_up.empty()) {
+    return follow_up;
   }
   return disappears && elapsed >= 225ms ? peer : after;
 }
@@ -97,11 +109,19 @@ std::ostringstream logs;
 #define BOOST_LOG(level) logs
 
 bool query_allowed() { return !service_session || impersonating; }
+bool temporarily_deny_ccd = false;
+bool ccd_allowed() {
+  return query_allowed() && (!temporarily_deny_ccd || elapsed != 100ms || impersonating);
+}
+const auto &ccd_targets() {
+  return elapsed == 100ms && impersonating && !impersonated_activation.empty() ?
+    impersonated_activation : targets();
+}
 std::vector<DISPLAYCONFIG_PATH_INFO> ccd_paths(UINT flags) {
   std::vector<DISPLAYCONFIG_PATH_INFO> paths;
-  for (const auto &target : targets()) {
+  for (const auto &target : ccd_targets()) {
     if ((flags & QDC_ALL_PATHS) || target.active) {
-      paths.push_back({{target.adapter, target.id}, {target.adapter, target.id, true},
+      paths.push_back({{target.source_adapter, target.source_id}, {target.adapter, target.id, true},
                        target.active ? DISPLAYCONFIG_PATH_ACTIVE : 0});
     }
   }
@@ -118,14 +138,14 @@ LONG GetDisplayConfigBufferSizes(UINT flags, UINT *paths, UINT *modes) {
     --size_races_remaining;
   }
   *modes = 1;
-  return query_allowed() ? ERROR_SUCCESS : ERROR_ACCESS_DENIED;
+  return ccd_allowed() ? ERROR_SUCCESS : ERROR_ACCESS_DENIED;
 }
 LONG QueryDisplayConfig(UINT flags, UINT *count, DISPLAYCONFIG_PATH_INFO *paths,
                         UINT *, DISPLAYCONFIG_MODE_INFO *, void *) {
   if (reject_virtual_query && (flags & QDC_VIRTUAL_MODE_AWARE)) {
     return ERROR_NOT_SUPPORTED;
   }
-  if (!query_allowed()) {
+  if (!ccd_allowed()) {
     return ERROR_ACCESS_DENIED;
   }
   const auto snapshot = ccd_paths(flags);
@@ -140,12 +160,15 @@ LONG QueryDisplayConfig(UINT flags, UINT *count, DISPLAYCONFIG_PATH_INFO *paths,
   return ERROR_SUCCESS;
 }
 LONG DisplayConfigGetDeviceInfo(DISPLAYCONFIG_DEVICE_INFO_HEADER *header) {
-  if (!query_allowed() || header->type != DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME) {
+  if (!ccd_allowed() || header->type != DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME) {
     return ERROR_ACCESS_DENIED;
   }
-  for (const auto &target : targets()) {
+  for (const auto &target : ccd_targets()) {
     if (target.adapter != header->adapterId || target.id != header->id) {
       continue;
+    }
+    if (target.target_name_fails) {
+      return ERROR_ACCESS_DENIED;
     }
     auto *name = reinterpret_cast<DISPLAYCONFIG_TARGET_DEVICE_NAME *>(header);
     std::wcscpy(name->monitorDevicePath, target.path.c_str());
@@ -191,7 +214,7 @@ namespace platf {
           return devices; // libdisplaydevice returns an empty list when CCD fails.
         }
         for (const auto &target : targets()) {
-          if (!target.has_source_name) {
+          if (!target.has_source_name || target.path.empty() || target.target_name_fails) {
             continue;
           }
           display_device::EnumeratedDevice device {};
@@ -227,6 +250,7 @@ int main(int argc, char **argv) {
   std::string expected;
   std::wstring expected_path = L"MONITOR-INSTANCE-1";
   unsigned expected_size_races = 0;
+  std::optional<std::chrono::milliseconds> expected_resolution_time;
   if (test == "remapped" || test == "service" || test == "service_vanished" ||
       test == "service_user_lost" || test == "empty_snapshot") {
     service_session = test.starts_with("service");
@@ -269,6 +293,55 @@ int main(int argc, char **argv) {
       expected = "active-exact";
       expected_path = L"active-interface";
     }
+  } else if (test == "remap_after_reuse" || test == "interread_moved" || test == "temporary_deny") {
+    activation = peer;
+    impersonated_activation = {{idd, added.TargetId, L"replacement-interface", "replacement", true}};
+    if (test == "temporary_deny") {
+      temporarily_deny_ccd = true;
+      after = impersonated_activation = {{idd, added.TargetId, L"active-interface", "active-exact", true}};
+      expected = "active-exact";
+      expected_path = L"active-interface";
+    } else {
+      if (test == "remap_after_reuse") {
+        expected = "active-remap";
+      } else {
+        after.clear();
+      }
+      after.push_back({render, remapped_target + 1, L"replacement-interface", "replacement", true});
+    }
+    if (!expected.empty()) {
+      expected_resolution_time = 150ms;
+    }
+  } else if (test == "delayed_name" || test == "metadata_failure" || test == "service_name_late" ||
+             test == "new_source" || test == "changed_adapter" || test == "late_removed" ||
+             test == "metadata_still_pending" || test == "pending_before_remap") {
+    service_session = test == "service_name_late";
+    user_available = service_session;
+    activation = {{idd, added.TargetId, L"", "pending", true}};
+    if (test == "metadata_failure") {
+      activation.front().path = L"active-interface";
+      activation.front().target_name_fails = true;
+    }
+    if (test == "pending_before_remap") {
+      expected = "active-remap";
+    } else {
+      after = {{idd, added.TargetId, L"active-interface", "active-exact", true}};
+      if (test == "new_source") {
+        ++after.front().source_id;
+      } else if (test == "changed_adapter") {
+        ++after.front().source_adapter.HighPart;
+      } else if (test == "late_removed") {
+        follow_up = peer;
+      } else if (test == "metadata_still_pending") {
+        follow_up = activation;
+      } else {
+        expected = "active-exact";
+        expected_path = L"active-interface";
+      }
+    }
+    if (!expected.empty()) {
+      expected_resolution_time = 150ms;
+    }
   } else if (test == "active_path_removed" || test == "no_mode_service" ||
              test == "late_edid_service" || test == "mode_settles") {
     service_session = test.ends_with("_service");
@@ -305,10 +378,11 @@ int main(int argc, char **argv) {
   const auto actual = result ? result->device_id : std::string {};
   if (actual != expected || size_races_observed != expected_size_races ||
       (result && (result->display_name != L"Display" || result->monitor_device_path != expected_path)) ||
-      ((test == "ambiguous" || test == "mode_settles") && elapsed != 100ms)) {
+      ((test == "ambiguous" || test == "mode_settles") && elapsed != 100ms) ||
+      (expected_resolution_time && elapsed != *expected_resolution_time)) {
     std::cerr << "Expected '" << expected << "', got '" << actual << "'. "
               << "Buffer races observed: " << size_races_observed << ", expected " << expected_size_races
-              << ".\n" << logs.str();
+              << ". Elapsed " << elapsed.count() << " ms.\n" << logs.str();
     return 1;
   }
   if (result) {
@@ -339,10 +413,11 @@ class SudoVdaDisplayIdentity(unittest.TestCase):
             "normalize_display_name",
             "is_virtual_display_device",
         )]
-        # The PR head has the original resolver and no session-aware enumeration helper.
-        if "struct added_monitor_path_t" in source:
-            functions.append(block(source, "added_monitor_path_t"))
-            functions.append("template<class Read>\n" + block(source, "read_display_state_as_user"))
+        functions.append(block(source, "added_monitor_path_t"))
+        # The pinned comparison revision has no separate topology-read result.
+        if "struct added_monitor_query_t" in source:
+            functions.append(block(source, "added_monitor_query_t"))
+        functions.append("template<class Read>\n" + block(source, "read_display_state_as_user"))
         functions.extend(block(source, name) for name in (
             "query_added_monitor_path_inner",
             "query_added_monitor_path",
@@ -426,6 +501,39 @@ class SudoVdaDisplayIdentity(unittest.TestCase):
 
     def test_resize_exhausted(self):
         self.check_case("resize_exhausted")
+
+    def test_remap_after_reuse(self):
+        self.check_case("remap_after_reuse")
+
+    def test_interread_moved(self):
+        self.check_case("interread_moved")
+
+    def test_temporary_deny(self):
+        self.check_case("temporary_deny")
+
+    def test_delayed_name(self):
+        self.check_case("delayed_name")
+
+    def test_metadata_failure(self):
+        self.check_case("metadata_failure")
+
+    def test_service_name_late(self):
+        self.check_case("service_name_late")
+
+    def test_new_source(self):
+        self.check_case("new_source")
+
+    def test_changed_adapter(self):
+        self.check_case("changed_adapter")
+
+    def test_late_removed(self):
+        self.check_case("late_removed")
+
+    def test_metadata_still_pending(self):
+        self.check_case("metadata_still_pending")
+
+    def test_pending_before_remap(self):
+        self.check_case("pending_before_remap")
 
     def test_service_without_a_user_fails_closed(self):
         self.check_case("missing_user")
