@@ -21,7 +21,8 @@ namespace pyrowave::linux_gpu::import_diagnostics {
     implicit_modifier,
     invalid_fd,
     modifier_not_advertised,
-    invalid_plane_count
+    invalid_plane_count,
+    linear_filter_unsupported
   };
 
   struct check_t {
@@ -32,8 +33,12 @@ namespace pyrowave::linux_gpu::import_diagnostics {
     VkFormatFeatureFlags tiling_features = 0;
   };
 
-  // Keep the importer's existing acceptance rules. Feature bits are evidence,
-  // not a new gate; Granite validates the complete image usage at creation.
+  inline bool supports_linear_sampling(VkFormatFeatureFlags features) {
+    constexpr auto required = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    return (features & required) == required;
+  }
+
+  // The conversion shader samples the imported image with LinearClamp.
   inline check_t classify(const egl::surface_descriptor_t &surface, VkFormat format, const std::vector<VkDrmFormatModifierPropertiesEXT> &modifiers) {
     if (format == VK_FORMAT_UNDEFINED) {
       return {rejection_e::unsupported_format};
@@ -46,8 +51,14 @@ namespace pyrowave::linux_gpu::import_diagnostics {
     }
     for (const auto &modifier : modifiers) {
       if (modifier.drmFormatModifier == surface.modifier) {
+        auto rejection = rejection_e::none;
+        if (!modifier.drmFormatModifierPlaneCount || modifier.drmFormatModifierPlaneCount > 4) {
+          rejection = rejection_e::invalid_plane_count;
+        } else if (!supports_linear_sampling(modifier.drmFormatModifierTilingFeatures)) {
+          rejection = rejection_e::linear_filter_unsupported;
+        }
         return {
-          modifier.drmFormatModifierPlaneCount && modifier.drmFormatModifierPlaneCount <= 4 ? rejection_e::none : rejection_e::invalid_plane_count,
+          rejection,
           modifiers.size(),
           true,
           modifier.drmFormatModifierPlaneCount,
@@ -105,6 +116,10 @@ namespace pyrowave::linux_gpu::import_diagnostics {
         prefix = "GPU cannot import capture modifier";
         reason = "invalid-plane-count";
         break;
+      case rejection_e::linear_filter_unsupported:
+        prefix = "GPU cannot linearly sample capture modifier";
+        reason = "linear-filter-unsupported";
+        break;
     }
     std::string fourcc;
     for (unsigned i = 0; i < 4; ++i) {
@@ -127,7 +142,8 @@ namespace pyrowave::linux_gpu::import_diagnostics {
         << ", VkFormat=" << std::dec << static_cast<int>(format)
         << ", modifier=0x" << std::hex << surface.modifier
         << ", advertised_modifiers=" << std::dec;
-    if (check.rejection == rejection_e::modifier_not_advertised || check.rejection == rejection_e::invalid_plane_count) {
+    if (check.rejection == rejection_e::modifier_not_advertised || check.rejection == rejection_e::invalid_plane_count ||
+        check.rejection == rejection_e::linear_filter_unsupported) {
       out << check.advertised_modifiers;
     } else {
       out << "not-queried";

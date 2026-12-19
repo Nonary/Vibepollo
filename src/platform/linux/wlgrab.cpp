@@ -11,6 +11,7 @@
 #include "src/logging.h"
 #include "src/platform/common.h"
 #include "src/video.h"
+#include "src/video_capture_source.h"
 #include "vaapi.h"
 #include "wayland.h"
 
@@ -48,7 +49,12 @@ namespace wl {
         return -1;
       }
 
-      interface.listen(display.registry());
+      const bool prefer_linear_dmabuf = mem_type != platf::mem_type_e::system &&
+        (config.shared_capture_pyrowave || ::video::consumer_is_pyrowave(config));
+      if (prefer_linear_dmabuf && config.shared_capture_other_codec) {
+        dmabuf.require_egl_import(mem_type);
+      }
+      interface.listen(display.registry(), prefer_linear_dmabuf);
 
       display.roundtrip();
 
@@ -125,6 +131,16 @@ namespace wl {
       return 0;
     }
 
+    bool commit_pending_capture_metadata() override {
+      // The capture worker has released its pool and waited for the encoders.
+      // Retain this display only for the pending DMA-BUF layout switch.
+      return dmabuf.status == dmabuf_t::DRAIN;
+    }
+
+    bool tracks_capture_codec_mix() const override {
+      return mem_type != platf::mem_type_e::system;
+    }
+
     int dummy_img(platf::img_t *img) override {
       return 0;
     }
@@ -133,18 +149,27 @@ namespace wl {
       auto to = std::chrono::steady_clock::now() + timeout;
 
       // Dispatch events until we get a new frame or the timeout expires
-      dmabuf.listen(interface.screencopy_manager, interface.dmabuf_interface, output, cursor);
+      dmabuf.listen(interface, output, cursor);
       do {
         auto remaining_time_ms = std::chrono::duration_cast<std::chrono::milliseconds>(to - std::chrono::steady_clock::now());
         if (remaining_time_ms.count() < 0 || !display.dispatch(remaining_time_ms)) {
+          dmabuf.abandon_frame();
           return platf::capture_e::timeout;
         }
       } while (dmabuf.status == dmabuf_t::WAITING);
 
+      if (dmabuf.status == dmabuf_t::RETRY) {
+        return platf::capture_e::timeout;
+      }
+
+      if (dmabuf.status == dmabuf_t::ERROR) {
+        return platf::capture_e::error;
+      }
+
       auto current_frame = dmabuf.current_frame;
 
       if (
-        dmabuf.status == dmabuf_t::REINIT ||
+        dmabuf.status == dmabuf_t::REINIT || dmabuf.status == dmabuf_t::DRAIN ||
         current_frame->sd.width != width ||
         current_frame->sd.height != height
       ) {
@@ -363,6 +388,10 @@ namespace wl {
       img->sequence = sequence;
 
       img->sd = current_frame->sd;
+      img->capture_render_device = dmabuf.render_device();
+      img->wayland_layout_retry = std::move(current_frame->layout_retry);
+      img->wayland_layout_retry_allowed = current_frame->layout_retry_allowed;
+      img->wayland_recovery = std::move(current_frame->recovery);
       img->frame_timestamp = current_frame->frame_timestamp;
 
       // Prevent dmabuf from closing the file descriptors.

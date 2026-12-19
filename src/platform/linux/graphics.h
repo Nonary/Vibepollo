@@ -6,7 +6,11 @@
 
 // standard includes
 #include <array>
+#include <atomic>
+#include <memory>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <string_view>
 
 // lib includes
@@ -272,12 +276,20 @@ namespace egl {
   };
 #endif
 
+  // Each encoder owns its identity. Queued images and the capture producer
+  // can observe its retirement without extending the encoder's lifetime.
+  struct wayland_layout_consumer_t {};
+
   // Keep the fallback state on the encoder/capture GL owner thread.
   class rgb_import_t {
   public:
     std::optional<rgb_t> prepare(display_t::pointer display, gbm::device *device, const surface_descriptor_t &surface);
+    bool can_retry_layout() const { return context_restored; }
+    const auto &layout_consumer_id() const { return consumer_id; }
 
   private:
+    bool context_restored = true;
+    std::shared_ptr<wayland_layout_consumer_t> consumer_id = std::make_shared<wayland_layout_consumer_t>();
 #if defined(__linux__)
     gpu_snapshot_t snapshot;
     bool snapshot_logged = false;
@@ -315,6 +327,40 @@ namespace egl {
     std::vector<std::uint8_t> buffer;
   };
 
+  struct wayland_layout_retry_t {
+    struct failure_t {
+      std::weak_ptr<wayland_layout_consumer_t> consumer;
+      bool worked_for_consumer;
+      bool worked_for_any;
+    };
+    std::atomic<std::shared_ptr<const failure_t>> failed_consumer;
+
+    bool request(const std::shared_ptr<wayland_layout_consumer_t> &consumer, bool allowed) {
+      std::lock_guard lock(mutex);
+      if (failed_consumer.load()) {
+        return true;
+      }
+      const bool proven = successful_consumers.contains(consumer);
+      if (!allowed && !proven) {
+        return false;
+      }
+      // Keep the failure visible to all queued frames even after retirement.
+      failed_consumer.store(std::make_shared<failure_t>(consumer, proven, !successful_consumers.empty()));
+      return true;
+    }
+
+    void mark_working(const std::shared_ptr<wayland_layout_consumer_t> &consumer) {
+      std::lock_guard lock(mutex);
+      if (!failed_consumer.load() && successful_consumers.insert(consumer).second) {
+        std::erase_if(successful_consumers, [](const auto &id) { return id.expired(); });
+      }
+    }
+
+  private:
+    std::mutex mutex;
+    std::set<std::weak_ptr<wayland_layout_consumer_t>, std::owner_less<>> successful_consumers;
+  };
+
   // Allow cursor and the underlying image to be kept together
   class img_descriptor_t: public cursor_t {
   public:
@@ -324,10 +370,36 @@ namespace egl {
 
     void reset() {
       reset_surface(sd);
+      wayland_layout_retry.reset();
+      wayland_recovery.reset();
+      wayland_layout_retry_allowed = false;
     }
 
     surface_descriptor_t sd;
     std::string capture_render_device;
+    // Shared by queued wlgrab frames that can request another capture layout.
+    std::shared_ptr<wayland_layout_retry_t> wayland_layout_retry;
+    bool wayland_layout_retry_allowed = false;
+    // Shared only by frames published during the same recovery attempt.
+    std::shared_ptr<std::atomic_bool> wayland_recovery;
+
+    bool wayland_layout_retry_pending() const {
+      return wayland_layout_retry && wayland_layout_retry->failed_consumer.load();
+    }
+
+    bool request_wayland_layout_retry(const std::shared_ptr<wayland_layout_consumer_t> &consumer) const {
+      return wayland_layout_retry && wayland_layout_retry->request(consumer, wayland_layout_retry_allowed);
+    }
+
+    void mark_wayland_layout_working(const std::shared_ptr<wayland_layout_consumer_t> &consumer) const {
+      if (wayland_layout_retry) {
+        wayland_layout_retry->mark_working(consumer);
+      }
+      if (wayland_recovery) {
+        wayland_recovery->store(true);
+      }
+    }
+
     int capture_offset_x = 0;
     int capture_offset_y = 0;
 

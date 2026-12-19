@@ -21,6 +21,7 @@ namespace video {
     policy::rational_t display_refresh {0, 1};
     int rounded_refresh = 0;
     bool adjust_to_display = false;
+    bool track_codec_mix = false;
   };
 
   template<class Config>
@@ -68,13 +69,19 @@ namespace video {
 
   // The shared capture must be restarted when a consumer joins that needs
   // something the running capture was not set up for: a different pace, or
-  // stable images for PyroWave. A PyroWave consumer leaving needs no restart;
-  // the copy path it forced stays correct for the consumers that remain, and
-  // the next restart goes back to whatever the remaining demand allows.
+  // stable images for PyroWave. Backends that negotiate a shared layout
+  // also restart when the last PyroWave consumer leaves or EGL demand changes.
   template<class Config>
   bool same_capture_demand(const Config &running, const Config &demand, const capture_pacing_context_t &context = {}) {
     if constexpr (requires { demand.shared_capture_pyrowave; }) {
       if (demand.shared_capture_pyrowave && !running.shared_capture_pyrowave) {
+        return false;
+      }
+    }
+    if constexpr (requires { demand.shared_capture_pyrowave; demand.shared_capture_other_codec; }) {
+      if (context.track_codec_mix &&
+          (running.shared_capture_pyrowave != demand.shared_capture_pyrowave ||
+           (demand.shared_capture_pyrowave && running.shared_capture_other_codec != demand.shared_capture_other_codec))) {
         return false;
       }
     }
@@ -91,11 +98,14 @@ namespace video {
     using config_t = std::decay_t<decltype(contexts.front().config)>;
     std::optional<config_t> result;
     bool any_pyrowave = false;
+    bool any_other_codec = false;
     for (const auto &context : contexts) {
       if (!context.images->running()) {
         continue;
       }
-      any_pyrowave = any_pyrowave || consumer_is_pyrowave(context.config);
+      const bool pyrowave = consumer_is_pyrowave(context.config);
+      any_pyrowave = any_pyrowave || pyrowave;
+      any_other_codec = any_other_codec || !pyrowave;
       if (!result) {
         result = context.config;
         continue;
@@ -112,6 +122,9 @@ namespace video {
     if constexpr (requires { result->shared_capture_pyrowave; }) {
       if (result) {
         result->shared_capture_pyrowave = any_pyrowave;
+        if constexpr (requires { result->shared_capture_other_codec; }) {
+          result->shared_capture_other_codec = any_other_codec;
+        }
       }
     }
     return result;

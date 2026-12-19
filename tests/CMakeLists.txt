@@ -1684,6 +1684,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND SUNSHINE_TEST_ENABLE_COMPONENT)
 
     find_program(SUNSHINE_TEST_PYTHON_EXECUTABLE NAMES python3)
     if(SUNSHINE_TEST_PYTHON_EXECUTABLE)
+        add_test(NAME test_component_linux_wlgrab_dmabuf
+            COMMAND "${SUNSHINE_TEST_PYTHON_EXECUTABLE}" -m unittest -v test_wlgrab_dmabuf)
+        set_tests_properties(test_component_linux_wlgrab_dmabuf PROPERTIES LABELS "component" TIMEOUT 45
+            WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}/unit/platform/linux"
+            ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1;WLGRAB_TEST_CXX=${CMAKE_CXX_COMPILER}")
         add_test(NAME test_component_linux_kms_encoder_tiers
             COMMAND "${SUNSHINE_TEST_PYTHON_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/platform/linux/test_kms_encoder_tiers.py"
                 "${SUNSHINE_TEST_REPOSITORY_ROOT}" "${CMAKE_CXX_COMPILER}")

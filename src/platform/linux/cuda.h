@@ -28,6 +28,8 @@ namespace video {
   struct config_t;
 }
 
+class file_t;
+
 namespace cuda {
 
   namespace nvfbc {
@@ -61,6 +63,7 @@ namespace cuda {
   /** Create a paced blank GL/CUDA display for a Remote Input transport. */
   std::shared_ptr<platf::display_t> make_black_display(const video::config_t &config);
 
+  file_t open_drm_fd_for_cuda_device(int index);
   int init();
 }  // namespace cuda
 
