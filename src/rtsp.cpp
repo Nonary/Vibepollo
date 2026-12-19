@@ -16,6 +16,7 @@ extern "C" {
 #include <format>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <mutex>
 #include <unordered_map>
 #include <set>
@@ -41,6 +42,7 @@ extern "C" {
 #include "logging.h"
 #include "network.h"
 #include "nvhttp.h"
+#include "process.h"
 #include "pyrowave_protocol.h"
 #include "pyrowave_bandwidth.h"
 #if defined(_WIN32)
@@ -50,6 +52,8 @@ extern "C" {
 #endif
 #include "hardware_metrics_session.h"
 #include "rtsp.h"
+#include "rtsp_launch_registry.h"
+#include "rtsp_audio_policy.h"
 #include "rtsp_pending_policy.h"
 #include "stream.h"
 #include "sync.h"
@@ -126,9 +130,23 @@ namespace {
     }
   }
 }  // namespace
+#else
+namespace {
+  // The Vulkan HDR layer only exists on Windows.
+  void set_vulkan_hdr_layer_streaming_active(bool) {}
+}  // namespace
 #endif
 
 namespace rtsp_stream {
+  // The legacy RTSP C API exposes mutable pointers although it only reads these
+  // protocol/header constants while constructing a response.
+  char rtsp_protocol[] = "RTSP/1.0";
+  char cseq_header[] = "CSeq";
+  char session_header[] = "Session";
+  char session_value[] = "DEADBEEFCAFE;timeout = 90";
+  char transport_header[] = "Transport";
+  char connect_data_header[] = "X-SS-Connect-Data";
+  char ping_payload_header[] = "X-SS-Ping-Payload";
   void free_msg(PRTSP_MESSAGE msg) {
     freeMessage(msg);
 
@@ -170,10 +188,10 @@ namespace rtsp_stream {
   class socket_t;
 
   using msg_t = util::safe_ptr<RTSP_MESSAGE, free_msg>;
-  using cmd_func_t = std::function<bool(rtsp_server_t *server, std::shared_ptr<socket_t>, std::shared_ptr<launch_session_t>, msg_t &&)>;
+  using cmd_func_t = std::function<bool(rtsp_server_t *server, std::shared_ptr<socket_t>, std::shared_ptr<launch_session_t>, const msg_t &)>;
 
   void print_msg(PRTSP_MESSAGE msg);
-  bool cmd_not_found(rtsp_server_t *server, std::shared_ptr<socket_t>, std::shared_ptr<launch_session_t>, msg_t &&req);
+  bool cmd_not_found(rtsp_server_t *server, std::shared_ptr<socket_t>, std::shared_ptr<launch_session_t>, const msg_t &req);
   void respond(tcp::socket &sock, launch_session_t &session, POPTION_ITEM options, int statuscode, const char *status_msg, int seqn, const std::string_view &payload);
 
   void apply_rtx_hdr_stream_policy(video::config_t &config) {
@@ -195,6 +213,11 @@ namespace rtsp_stream {
 
   bool activates_vulkan_hdr_layer_for_stream(const video::config_t &config) {
     return config.dynamicRange != 0 && !config.prefer_sdr_10bit && !config.force_sdr;
+  }
+
+  static bool session_still_running(const std::weak_ptr<stream::session_t> &weak_session) {
+    const auto session = weak_session.lock();
+    return session && stream::session::state(*session) == stream::session::state_e::RUNNING;
   }
 
   std::shared_ptr<launch_session_t> launch_session_t::clone_for_startup() const {
@@ -220,6 +243,8 @@ namespace rtsp_stream {
     snapshot->audio_codec_offered = audio_codec_offered;
     snapshot->device_name = device_name;
     snapshot->input_only = input_only;
+    snapshot->stream_audio = stream_audio;
+    snapshot->stream_audio_inherited = stream_audio_inherited;
     snapshot->gcpersist = gcpersist;
     snapshot->guide_button = guide_button;
     snapshot->client_display_mode_override = client_display_mode_override;
@@ -235,6 +260,7 @@ namespace rtsp_stream {
     snapshot->client_do_cmds = client_do_cmds;
     snapshot->client_undo_cmds = client_undo_cmds;
     snapshot->virtual_display = virtual_display;
+    snapshot->capture_display_recovery = capture_display_recovery;
     snapshot->normal_vdd_identity_token = normal_vdd_identity_token;
     snapshot->normal_vdd_owner_uuid = normal_vdd_owner_uuid;
     snapshot->virtual_display_guid_bytes = virtual_display_guid_bytes;
@@ -732,7 +758,7 @@ namespace rtsp_stream {
       handle_plaintext_payload(socket, ec, buf_size);
     }
 
-    void handle_data(msg_t &&req) {
+    void handle_data(msg_t req) {
       handle_data_fn(shared_from_this(), std::move(req));
     }
 
@@ -797,14 +823,14 @@ namespace rtsp_stream {
       return 0;
     }
 
-    void handle_msg(std::shared_ptr<socket_t> socket, msg_t &&req) {
+    void handle_msg(std::shared_ptr<socket_t> socket, msg_t req) {
       auto session = socket->session;
       auto func = _map_cmd_cb.find(req->message.request.command);
       bool defer_socket_shutdown = false;
       if (func != std::end(_map_cmd_cb)) {
-        defer_socket_shutdown = func->second(this, socket, session, std::move(req));
+        defer_socket_shutdown = func->second(this, socket, session, req);
       } else {
-        cmd_not_found(this, socket, session, std::move(req));
+        cmd_not_found(this, socket, session, req);
       }
 
       if (!defer_socket_shutdown) {
@@ -887,6 +913,9 @@ namespace rtsp_stream {
     ) {
       stream::session::cleanup_reservation_t cleanup_reservation;
       std::unique_lock<std::mutex> lifecycle_lock(nvhttp::stream_lifecycle_mutex());
+      // This worker no longer counts as a pending startup, and it may have been
+      // the last thing a deferred pause was waiting on.
+      stream::session::retry_deferred_last_session_pause();
       const stream::session::shared_runtime_finalize_context_t finalize_context {
         .virtual_display_guid_bytes = virtual_display_guid_bytes,
       };
@@ -931,37 +960,25 @@ namespace rtsp_stream {
         std::lock_guard<std::mutex> lock(_launch_sessions_mutex);
         const auto now = std::chrono::steady_clock::now();
         expired_guids = expire_launch_sessions_locked(now, &expired_owners, &expired_sessions);
-        const bool duplicate_id = std::any_of(_launch_sessions.begin(), _launch_sessions.end(), [launch_session_id](const launch_session_entry_t &entry) {
-          return entry.session && entry.session->id == launch_session_id;
-        });
-        const bool duplicate_plaintext =
-          !launch_session->rtsp_cipher &&
-          std::any_of(_launch_sessions.begin(), _launch_sessions.end(), [&launch_session, now](const launch_session_entry_t &entry) {
-            return entry.session &&
-                   !entry.session->rtsp_cipher &&
-                   entry.expires_at > now &&
-                   entry.session->rtsp_source_address == launch_session->rtsp_source_address;
-          });
-        if (_launch_sessions.size() >= remote_session::max_client_vdds * 2) {
-          BOOST_LOG(error) << "RTSP pending-launch registry is full; refusing launch " << launch_session_id;
-        } else if (duplicate_id) {
-          BOOST_LOG(error) << "RTSP pending-launch ID collision for " << launch_session_id;
-        } else if (duplicate_plaintext) {
-          plaintext_route_warning =
-            "Plaintext RTSP has more than one pending launch for one source address; rejecting the new launch.";
-          BOOST_LOG(error) << plaintext_route_warning;
-        } else {
-          _launch_sessions.emplace_back(
-            launch_session_entry_t {
-              .session = std::move(launch_session),
-              .expires_at = now + config::stream.ping_timeout,
-            }
-          );
-          accepted = true;
-          BOOST_LOG(debug) << "Queued RTSP launch session "sv << launch_session_id
-                           << " [pending launches: "sv << _launch_sessions.size() << ']';
+        switch (_launch_sessions.add(std::move(launch_session), now, config::stream.ping_timeout, remote_session::max_client_vdds * 2)) {
+          case pending_launches_t::add_result_e::full:
+            BOOST_LOG(error) << "RTSP pending-launch registry is full; refusing launch " << launch_session_id;
+            break;
+          case pending_launches_t::add_result_e::duplicate_id:
+            BOOST_LOG(error) << "RTSP pending-launch ID collision for " << launch_session_id;
+            break;
+          case pending_launches_t::add_result_e::duplicate_plaintext_source:
+            plaintext_route_warning =
+              "Plaintext RTSP has more than one pending launch for one source address; rejecting the new launch.";
+            BOOST_LOG(error) << plaintext_route_warning;
+            break;
+          case pending_launches_t::add_result_e::added:
+            accepted = true;
+            BOOST_LOG(debug) << "Queued RTSP launch session "sv << launch_session_id
+                             << " [pending launches: "sv << _launch_sessions.pending_count() << ']';
+            break;
         }
-        pending_launches_remain = !_launch_sessions.empty();
+        pending_launches_remain = _launch_sessions.pending_count() != 0;
       }
 
       finalize_expired_launch_sessions(expired_guids, pending_launches_remain, expired_owners, expired_sessions);
@@ -996,12 +1013,26 @@ namespace rtsp_stream {
       }
     }
 
+    // The caller holds the stream lifecycle gate, which also protects publication.
+    bool has_pending_monitor_launch(std::string_view client_uuid, std::uint64_t generation) {
+      std::lock_guard lock {_launch_sessions_mutex};
+      const auto now = std::chrono::steady_clock::now();
+      return std::ranges::any_of(_launch_sessions.entries(), [&](const auto &entry) {
+        const auto &pending = entry.session;
+        return pending && pending_launches_t::is_live(entry, now) && pending->role == remote_session::role_e::monitor &&
+               !pending->monitor_stream_published && pending->client_uuid == client_uuid &&
+               pending->role_generation == generation;
+      });
+    }
+
     bool retain_pending_runtime_holds(const std::shared_ptr<launch_session_t> &snapshot) {
       std::lock_guard lock {_launch_sessions_mutex};
       const auto now = std::chrono::steady_clock::now();
-      for (const auto &entry : _launch_sessions) {
+      // A claimed startup stays live past its original deadline; see is_live().
+      for (const auto &entry : _launch_sessions.entries()) {
         if (entry.session && entry.session->id == snapshot->id &&
-            entry.session->unique_id == snapshot->unique_id && entry.expires_at > now) {
+            entry.session->unique_id == snapshot->unique_id && pending_launches_t::is_live(entry, now) &&
+            (entry.session->role != remote_session::role_e::monitor || !entry.session->monitor_stream_published)) {
           audio::copy_launch_audio_guard(*entry.session, *snapshot);
           snapshot->display_power_guard = entry.session->display_power_guard;
           snapshot->exact_target_hold = entry.session->exact_target_hold;
@@ -1016,7 +1047,7 @@ namespace rtsp_stream {
     void reconcile_abandoned_monitor_locked(const std::shared_ptr<launch_session_t> &pending) {
       if (pending && pending->role == remote_session::role_e::monitor && !pending->client_uuid.empty() &&
           !pending->monitor_stream_published) {
-        remote_session::notify_monitor_transport_lost(pending->client_uuid, pending->role_generation);
+        nvhttp::end_remote_monitor_transport(pending->client_uuid, pending->role_generation);
       }
     }
 
@@ -1028,22 +1059,21 @@ namespace rtsp_stream {
       bool pending_launches_remain = false;
       {
         std::lock_guard lock {_launch_sessions_mutex};
-        const auto it = std::find_if(_launch_sessions.begin(), _launch_sessions.end(), [&](const auto &entry) {
-          return entry.session && entry.session->id == expected->id;
+        // Launch IDs are unique in the registry, so this removes at most one launch.
+        const auto removed_sessions = _launch_sessions.remove_if([&](const launch_session_t &pending) {
+          return pending.id == expected->id && pending.unique_id == expected->unique_id &&
+                 pending.client_uuid == expected->client_uuid && pending.role == expected->role &&
+                 pending.role_generation == expected->role_generation && !pending.monitor_stream_published;
         });
-        if (it == _launch_sessions.end()) return;
-        const auto &pending = it->session;
-        if (pending->unique_id != expected->unique_id || pending->client_uuid != expected->client_uuid ||
-            pending->role != expected->role || pending->role_generation != expected->role_generation ||
-            pending->monitor_stream_published) return;
-        retired = std::move(it->session);
-        _launch_sessions.erase(it);
-        pending_launches_remain = !_launch_sessions.empty();
+        if (removed_sessions.empty()) return;
+        retired = removed_sessions.front();
+        pending_launches_remain = _launch_sessions.pending_count() != 0;
       }
       if (!pending_launches_remain) set_pending_vulkan_hdr_layer_stream(false);
       release_pending_runtime_holds(retired);
       reconcile_abandoned_monitor_locked(retired);
-      // run_startup's finish_startup retains this worker's GUID for cleanup.
+      // run_startup's finish_startup retains this worker's GUID for cleanup and,
+      // with the worker no longer pending, retries a deferred pause.
     }
 
     void retry_abandoned_monitor(const std::shared_ptr<launch_session_t> &pending) {
@@ -1084,9 +1114,36 @@ namespace rtsp_stream {
       }
     }
 
-    void session_clear(uint32_t launch_session_id) {
+    // The control owner can take the registry mutex without waiting for
+    // lifecycle ownership or releasing runtime holds on its thread.
+    void attach_launch_session(uint32_t launch_session_id) {
+      std::lock_guard lock {_launch_sessions_mutex};
+      for (auto &entry : _launch_sessions.entries()) {
+        if (entry.session && entry.session->id == launch_session_id && !entry.control_attached) {
+          // This cleanup may be abandoned when the I/O context stops. The
+          // shutdown clear() owns any remaining holds, so use an uncounted post.
+          asio::post(io_context, [this, launch = entry.session] {
+            session_clear(launch->id, launch);
+          });
+          entry.control_attached = true;
+          return;
+        }
+      }
+    }
+
+    void session_clear(uint32_t launch_session_id, const std::shared_ptr<launch_session_t> &attached = {}) {
       host_stream_control::activity_guard_t activity;
-      if (!activity) return;
+      if (!activity) {
+        // A terminal attempt can close admission and then abort. Retry so an
+        // attached entry that no longer expires still releases its holds.
+        if (attached && !stopping.load(std::memory_order_acquire)) {
+          auto timer = std::make_shared<boost::asio::steady_timer>(io_context, std::chrono::milliseconds(100));
+          timer->async_wait([this, launch_session_id, timer, attached](const boost::system::error_code &ec) {
+            if (!ec && !stopping.load(std::memory_order_acquire)) session_clear(launch_session_id, attached);
+          });
+        }
+        return;
+      }
       std::vector<std::shared_ptr<launch_session_t>> removed_pending_sessions;
       stream::session::cleanup_reservation_t cleanup_reservation;
       std::unique_lock<std::mutex> lifecycle_lock(nvhttp::stream_lifecycle_mutex());
@@ -1095,22 +1152,15 @@ namespace rtsp_stream {
       std::optional<std::array<std::uint8_t, 16>> virtual_display_guid_bytes;
       {
         std::lock_guard<std::mutex> lock(_launch_sessions_mutex);
-        for (auto it = _launch_sessions.begin(); it != _launch_sessions.end();) {
-          if (it->session && it->session->id == launch_session_id) {
-            const auto &guid_bytes = it->session->virtual_display_guid_bytes;
-            if (std::any_of(guid_bytes.begin(), guid_bytes.end(), [](const std::uint8_t byte) {
-                  return byte != 0;
-                })) {
-              virtual_display_guid_bytes = guid_bytes;
-            }
-            removed_pending_sessions.push_back(it->session);
-            it = _launch_sessions.erase(it);
-            removed = true;
-          } else {
-            ++it;
-          }
+        const auto removed_sessions = _launch_sessions.remove_if([&](const launch_session_t &session) {
+          return session.id == launch_session_id && (!attached || attached.get() == &session);
+        });
+        for (const auto &session : removed_sessions) {
+          note_virtual_display_guid(session->virtual_display_guid_bytes, virtual_display_guid_bytes);
+          removed_pending_sessions.push_back(session);
         }
-        pending_launches_remain = !_launch_sessions.empty();
+        removed = !removed_sessions.empty();
+        pending_launches_remain = _launch_sessions.pending_count() != 0;
       }
 
       for (const auto &pending : removed_pending_sessions) {
@@ -1121,6 +1171,7 @@ namespace rtsp_stream {
         BOOST_LOG(debug) << "Attempted to clear unknown RTSP launch session: "sv << launch_session_id;
       } else if (!pending_launches_remain) {
         set_pending_vulkan_hdr_layer_stream(false);
+        stream::session::retry_deferred_last_session_pause();
       }
       if (removed) {
         const stream::session::shared_runtime_finalize_context_t finalize_context {
@@ -1149,27 +1200,19 @@ namespace rtsp_stream {
     // Vibepollo stores launch entries separately; this query never expires them,
     // so either mode provides the conservative non-reentrant snapshot.
     bool has_pending_launch_or_startup([[maybe_unused]] bool expire_pending = true) {
-      bool has_pending_launch = false;
-      {
-        std::lock_guard<std::mutex> lock(_launch_sessions_mutex);
-        has_pending_launch = !_launch_sessions.empty();
-      }
-      return has_pending_launch || startup_count() > 0;
+      return has_other_pending_launch_or_startup(0);
+    }
+
+    bool has_other_pending_launch_or_startup(uint32_t launch_session_id) {
+      std::lock_guard lock {_launch_sessions_mutex};
+      return _launch_sessions.contains_other_than([launch_session_id](uint32_t id) {
+        return id == launch_session_id;
+      }) || startup_count() > 0;
     }
 
     bool has_launch_session(uint32_t id, std::string_view unique_id) {
       std::lock_guard<std::mutex> lock(_launch_sessions_mutex);
-      const auto now = std::chrono::steady_clock::now();
-      return std::any_of(
-        _launch_sessions.begin(),
-        _launch_sessions.end(),
-        [id, unique_id, now](const launch_session_entry_t &entry) {
-          return entry.session &&
-                 entry.session->id == id &&
-                 entry.session->unique_id == unique_id &&
-                 entry.expires_at > now;
-        }
-      );
+      return _launch_sessions.contains_live(id, unique_id, std::chrono::steady_clock::now());
     }
 
     // RTSP sends OPTIONS, DESCRIBE, SETUP, and ANNOUNCE on separate TCP
@@ -1178,33 +1221,33 @@ namespace rtsp_stream {
     // worker for a pending launch.
     bool claim_launch_startup(uint32_t id, std::string_view unique_id) {
       std::lock_guard<std::mutex> lock(_launch_sessions_mutex);
-      const auto now = std::chrono::steady_clock::now();
-      for (auto &entry : _launch_sessions) {
-        if (!entry.session ||
-            entry.session->id != id ||
-            entry.session->unique_id != unique_id ||
-            entry.expires_at <= now) {
-          continue;
-        }
-        if (entry.startup_claimed) {
-          return false;
-        }
-        entry.startup_claimed = true;
-        return true;
-      }
-      return false;
+      return _launch_sessions.claim_startup(id, unique_id, std::chrono::steady_clock::now());
     }
 
     void release_launch_startup_claim(uint32_t id, std::string_view unique_id) {
-      std::lock_guard<std::mutex> lock(_launch_sessions_mutex);
-      for (auto &entry : _launch_sessions) {
-        if (entry.session &&
-            entry.session->id == id &&
-            entry.session->unique_id == unique_id) {
-          entry.startup_claimed = false;
-          return;
-        }
+      {
+        std::lock_guard<std::mutex> lock(_launch_sessions_mutex);
+        _launch_sessions.release_startup(id, unique_id);
       }
+      // The deadline may have passed while the claim suspended expiry.
+      asio::post(io_context, [this]() {
+        arm_launch_timer();
+      });
+    }
+
+    /**
+     * @brief Hand a claimed launch back to the expiry timer once its startup worker finishes.
+     * @param started Whether the stream session started. A started session gets a fresh
+     *                ping_timeout for PLAY and the control connection, which clears the launch.
+     */
+    void finish_launch_startup(uint32_t id, std::string_view unique_id, bool started) {
+      {
+        std::lock_guard<std::mutex> lock(_launch_sessions_mutex);
+        _launch_sessions.finish_startup(id, unique_id, started, std::chrono::steady_clock::now(), config::stream.ping_timeout);
+      }
+      asio::post(io_context, [this]() {
+        arm_launch_timer();
+      });
     }
 
     bool vulkan_hdr_layer_active_locked() {
@@ -1219,9 +1262,7 @@ namespace rtsp_stream {
         _session_state->vulkan_hdr_layer_pending_stream = active;
         vulkan_hdr_layer_active = vulkan_hdr_layer_active_locked();
       }
-#ifdef _WIN32
       set_vulkan_hdr_layer_streaming_active(vulkan_hdr_layer_active);
-#endif
     }
 
     void cancel_pending_launches(std::string_view reason) {
@@ -1234,19 +1275,19 @@ namespace rtsp_stream {
       bool cleared = false;
       {
         std::lock_guard<std::mutex> lock(_launch_sessions_mutex);
-        for (const auto &entry : _launch_sessions) {
-          if (entry.session) {
-            removed_pending_sessions.push_back(entry.session);
-            const auto &guid_bytes = entry.session->virtual_display_guid_bytes;
-            if (std::any_of(guid_bytes.begin(), guid_bytes.end(), [](const std::uint8_t byte) {
-                  return byte != 0;
-                })) {
-              virtual_display_guid_bytes = guid_bytes;
-            }
-          }
+        // Full teardown owns the app lifecycle. A later callback must not
+        // replay the previous join's pause hooks during quit or shutdown.
+        proc::proc.rtsp_pause = proc::rtsp_pause_e::terminating;
+        raised_timer.cancel();
+        const auto canceled = _launch_sessions.clear();
+        for (const auto &session : canceled) {
+          removed_pending_sessions.push_back(session);
+          note_virtual_display_guid(session->virtual_display_guid_bytes, virtual_display_guid_bytes);
         }
-        cleared = !_launch_sessions.empty();
-        _launch_sessions.clear();
+        cleared = !canceled.empty();
+        if (cleared) {
+          BOOST_LOG(info) << "Canceled "sv << canceled.size() << " pending RTSP launch(es) (reason="sv << reason << ").";
+        }
       }
       for (const auto &launch_session : removed_pending_sessions) {
         release_pending_runtime_holds(launch_session);
@@ -1255,7 +1296,6 @@ namespace rtsp_stream {
           nvhttp::notify_remote_input_transport_lost(launch_session->client_uuid, launch_session->role_generation);
         }
       }
-      raised_timer.cancel();
       if (!cleared) {
         return;
       }
@@ -1313,14 +1353,22 @@ namespace rtsp_stream {
         }
         vulkan_hdr_layer_active = vulkan_hdr_layer_active_locked();
       }
-#ifdef _WIN32
       set_vulkan_hdr_layer_streaming_active(vulkan_hdr_layer_active);
-#endif
 
-      // Stop and join outside the lock
-      for (auto &slot : to_cleanup) {
-        stream::session::stop(*slot);
-        stream::session::join(*slot);
+      bool needs_expiry = false;
+      {
+        std::lock_guard lock {_launch_sessions_mutex};
+        const auto now = std::chrono::steady_clock::now();
+        for (const auto &session : to_cleanup) {
+          needs_expiry |= _launch_sessions.mark_departed(stream::session::launch_session_id(*session), now);
+        }
+      }
+      for (const auto &session : to_cleanup) {
+        stream::session::stop(*session);
+        stream::session::join(*session);
+      }
+      if (needs_expiry) {
+        asio::post(io_context, [this] { arm_launch_timer(); });
       }
     }
 
@@ -1337,9 +1385,7 @@ namespace rtsp_stream {
         _session_state->vulkan_hdr_layer_sessions.erase(session.get());
         vulkan_hdr_layer_active = vulkan_hdr_layer_active_locked();
       }
-#ifdef _WIN32
       set_vulkan_hdr_layer_streaming_active(vulkan_hdr_layer_active);
-#endif
     }
 
     /**
@@ -1349,6 +1395,10 @@ namespace rtsp_stream {
     void insert(const std::shared_ptr<stream::session_t> &session, const std::string &client_uuid, bool hdr_enabled) {
       const bool has_uuid = !client_uuid.empty();
       [[maybe_unused]] bool vulkan_hdr_layer_active = false;
+      // This stream takes the app over, and its own last join decides the pause.
+      if (proc::proc.rtsp_pause != proc::rtsp_pause_e::terminating) {
+        proc::proc.rtsp_pause = proc::rtsp_pause_e::ready;
+      }
       {
         auto lg = _session_state.lock();
         _session_state->sessions.emplace(session);
@@ -1365,9 +1415,7 @@ namespace rtsp_stream {
         _session_state->vulkan_hdr_layer_pending_stream = false;
         vulkan_hdr_layer_active = vulkan_hdr_layer_active_locked();
       }
-#ifdef _WIN32
       set_vulkan_hdr_layer_streaming_active(vulkan_hdr_layer_active);
-#endif
       if (has_uuid) {
         nvhttp::mark_client_last_seen(client_uuid);
       }
@@ -1397,7 +1445,9 @@ namespace rtsp_stream {
       return out;
     }
 
-    client_disconnect_result_t disconnect_client(const std::string &client_uuid, const bool graceful) {
+    client_disconnect_result_t disconnect_client(
+      const std::string &client_uuid, const bool graceful, const std::function<void()> &before_removal
+    ) {
       host_stream_control::activity_guard_t activity;
       if (!activity) return {};
       if (client_uuid.empty()) {
@@ -1409,20 +1459,21 @@ namespace rtsp_stream {
       bool removed_pending = false;
       client_disconnect_result_t result;
       [[maybe_unused]] bool vulkan_hdr_layer_active = false;
+      // Startup publishes under this gate. Scan both registries before a
+      // pending launch can become a running stream, then join outside the gate.
+      std::unique_lock lifecycle_lock {nvhttp::stream_lifecycle_mutex()};
+      if (before_removal) before_removal();
       {
         std::lock_guard<std::mutex> lock {_launch_sessions_mutex};
-        for (auto it = _launch_sessions.begin(); it != _launch_sessions.end();) {
-          const auto &pending = it->session;
-          if (pending && pending->client_uuid == client_uuid) {
-            result.pending_roles.push_back(pending->role);
-            result.pending_generations.push_back(pending->role_generation);
-            removed_pending_sessions.push_back(pending);
-            it = _launch_sessions.erase(it);
-            removed_pending = true;
-          } else {
-            ++it;
-          }
+        const auto removed_sessions = _launch_sessions.remove_if([&client_uuid](const launch_session_t &pending) {
+          return pending.client_uuid == client_uuid;
+        }, false);
+        for (const auto &pending : removed_sessions) {
+          result.pending_roles.push_back(pending->role);
+          result.pending_generations.push_back(pending->role_generation);
+          removed_pending_sessions.push_back(pending);
         }
+        removed_pending = !removed_sessions.empty();
       }
       for (const auto &pending : removed_pending_sessions) release_pending_runtime_holds(pending);
       {
@@ -1441,9 +1492,8 @@ namespace rtsp_stream {
         }
         vulkan_hdr_layer_active = vulkan_hdr_layer_active_locked();
       }
-#ifdef _WIN32
       set_vulkan_hdr_layer_streaming_active(vulkan_hdr_layer_active);
-#endif
+      lifecycle_lock.unlock();
 
       for (auto &slot : to_cleanup) {
         stream::session::mark_client_disconnected(*slot);
@@ -1453,6 +1503,19 @@ namespace rtsp_stream {
           stream::session::stop(*slot);
         }
         stream::session::join(*slot);
+      }
+      if (removed_pending) {
+        stream::session::cleanup_reservation_t cleanup_reservation;
+        // After the joins, so a last join here makes the pause decision itself.
+        lifecycle_lock.lock();
+        stream::session::retry_deferred_last_session_pause();
+        std::optional<std::array<std::uint8_t, 16>> guid;
+        for (const auto &pending : removed_pending_sessions) {
+          note_virtual_display_guid(pending->virtual_display_guid_bytes, guid);
+        }
+        if (!has_pending_launch_or_startup()) set_pending_vulkan_hdr_layer_stream(false);
+        (void) stream::session::finalize_shared_runtime_if_idle("rtsp_client_disconnected", {.virtual_display_guid_bytes = guid});
+        lifecycle_lock.unlock();
       }
       for (const auto &pending : removed_pending_sessions) reconcile_abandoned_monitor(pending);
       if (!to_cleanup.empty()) {
@@ -1484,27 +1547,22 @@ namespace rtsp_stream {
         lifecycle_lock.lock();
       }
       const bool all_clients = client_uuid.empty();
+      if (all_clients && role == remote_session::role_e::game) {
+        // Game-wide disconnect is used by quit and app replacement.
+        proc::proc.rtsp_pause = proc::rtsp_pause_e::terminating;
+      }
       {
         std::lock_guard<std::mutex> lock {_launch_sessions_mutex};
-        for (auto it = _launch_sessions.begin(); it != _launch_sessions.end();) {
-          const auto &pending = it->session;
-          if (pending &&
-              pending_policy::disconnect_scope_matches(pending->role, role, pending->client_uuid == client_uuid, all_clients) &&
-              (!generation || pending->role_generation == *generation)) {
-            const auto &guid_bytes = pending->virtual_display_guid_bytes;
-            if (std::any_of(guid_bytes.begin(), guid_bytes.end(), [](const std::uint8_t byte) {
-                  return byte != 0;
-                })) {
-              virtual_display_guid_bytes = guid_bytes;
-            }
-            removed_pending_sessions.push_back(pending);
-            it = _launch_sessions.erase(it);
-            removed_pending = true;
-          } else {
-            ++it;
-          }
+        const auto removed_sessions = _launch_sessions.remove_if([&](const launch_session_t &pending) {
+          return pending_policy::disconnect_scope_matches(pending.role, role, pending.client_uuid == client_uuid, all_clients) &&
+                 (!generation || pending.role_generation == *generation);
+        });
+        for (const auto &pending : removed_sessions) {
+          note_virtual_display_guid(pending->virtual_display_guid_bytes, virtual_display_guid_bytes);
+          removed_pending_sessions.push_back(pending);
         }
-        pending_launches_remain = !_launch_sessions.empty();
+        removed_pending = !removed_sessions.empty();
+        pending_launches_remain = _launch_sessions.pending_count() != 0;
       }
       for (const auto &pending : removed_pending_sessions) release_pending_runtime_holds(pending);
       {
@@ -1531,10 +1589,10 @@ namespace rtsp_stream {
 #endif
       for (auto &session : to_cleanup) {
         stream::session::stop(*session);
-        stream::session::join(*session, lifecycle_lock_held);
+        stream::session::join(*session, lifecycle_lock_held, lifecycle_lock_held && !all_clients);
       }
-      if (removed_pending) {
-        if (!pending_launches_remain) {
+      if (removed_pending || (lifecycle_lock_held && !to_cleanup.empty())) {
+        if (removed_pending && !pending_launches_remain) {
           set_pending_vulkan_hdr_layer_stream(false);
         }
         asio::post(io_context, [this]() {
@@ -1546,6 +1604,11 @@ namespace rtsp_stream {
         stream::session::cleanup_reservation_t cleanup_reservation;
         if (!lifecycle_lock_held) {
           lifecycle_lock.lock();
+        }
+        // A caller retaining lifecycle may replace this role before releasing
+        // the gate. The posted timer checks again after that decision.
+        if (removed_pending && !lifecycle_lock_held) {
+          stream::session::retry_deferred_last_session_pause();
         }
         const stream::session::shared_runtime_finalize_context_t finalize_context {
           .virtual_display_guid_bytes = virtual_display_guid_bytes,
@@ -1622,13 +1685,18 @@ namespace rtsp_stream {
     }
 
   private:
-    struct launch_session_entry_t {
-      std::shared_ptr<launch_session_t> session;
-      std::chrono::steady_clock::time_point expires_at;
-      bool accepted = false;
-      bool startup_claimed = false;
-      std::string remote_address;
-    };
+    using pending_launches_t = launch_registry_t<launch_session_t>;
+
+    static void note_virtual_display_guid(
+      const std::array<std::uint8_t, 16> &guid_bytes,
+      std::optional<std::array<std::uint8_t, 16>> &virtual_display_guid_bytes
+    ) {
+      if (std::any_of(guid_bytes.begin(), guid_bytes.end(), [](const std::uint8_t byte) {
+            return byte != 0;
+          })) {
+        virtual_display_guid_bytes = guid_bytes;
+      }
+    }
 
     struct route_candidates_t {
       std::shared_ptr<launch_session_t> plaintext;
@@ -1644,6 +1712,9 @@ namespace rtsp_stream {
       for (const auto &pending : expired_sessions) {
         release_pending_runtime_holds(pending);
         reconcile_abandoned_monitor(pending);
+      }
+      if (!expired_sessions.empty() && !pending_launches_remain) {
+        stream::session::retry_deferred_last_session_pause();
       }
       for (const auto &owner : pending_policy::expired_remote_input_owners(expired_owners)) {
         nvhttp::notify_remote_input_transport_lost(owner.client_uuid, owner.generation);
@@ -1687,8 +1758,8 @@ namespace rtsp_stream {
           std::chrono::steady_clock::now(),
           &expired_owners, &expired_sessions
         );
-        for (const auto &entry : _launch_sessions) {
-          if (!entry.session) {
+        for (const auto &entry : _launch_sessions.entries()) {
+          if (entry.control_attached || !entry.session) {
             continue;
           }
           if (entry.session->rtsp_cipher) {
@@ -1710,7 +1781,7 @@ namespace rtsp_stream {
           }
           result.plaintext = entry.session;
         }
-        pending_launches_remain = !_launch_sessions.empty();
+        pending_launches_remain = _launch_sessions.pending_count() != 0;
         arm_launch_timer_locked();
       }
       finalize_expired_launch_sessions(expired_guids, pending_launches_remain, expired_owners, expired_sessions);
@@ -1737,8 +1808,8 @@ namespace rtsp_stream {
           &expired_owners, &expired_sessions
         );
 
-        for (auto &entry : _launch_sessions) {
-          if (entry.session != candidate || !entry.session || entry.session->rtsp_cipher) {
+        for (auto &entry : _launch_sessions.entries()) {
+          if (entry.control_attached || entry.session != candidate || !entry.session || entry.session->rtsp_cipher) {
             continue;
           }
           if (entry.accepted) {
@@ -1757,7 +1828,7 @@ namespace rtsp_stream {
                            << (remote_address.empty() ? ""sv : " for "sv) << remote_address;
         }
 
-        pending_launches_remain = !_launch_sessions.empty();
+        pending_launches_remain = _launch_sessions.pending_count() != 0;
         arm_launch_timer_locked();
       }
 
@@ -1781,12 +1852,12 @@ namespace rtsp_stream {
           std::chrono::steady_clock::now(),
           &expired_owners, &expired_sessions
         );
-        for (const auto &entry : _launch_sessions) {
-          if (entry.session && entry.session->rtsp_cipher) {
+        for (const auto &entry : _launch_sessions.entries()) {
+          if (!entry.control_attached && entry.session && entry.session->rtsp_cipher) {
             candidates.push_back(entry.session);
           }
         }
-        pending_launches_remain = !_launch_sessions.empty();
+        pending_launches_remain = _launch_sessions.pending_count() != 0;
         arm_launch_timer_locked();
       }
       finalize_expired_launch_sessions(expired_guids, pending_launches_remain, expired_owners, expired_sessions);
@@ -1811,9 +1882,9 @@ namespace rtsp_stream {
         std::lock_guard<std::mutex> lock(_launch_sessions_mutex);
         const auto now = std::chrono::steady_clock::now();
         expired_guids = expire_launch_sessions_locked(now, &expired_owners, &expired_sessions);
-        for (auto &entry : _launch_sessions) {
+        for (auto &entry : _launch_sessions.entries()) {
           if (entry.session != candidate ||
-              entry.expires_at <= now ||
+              !pending_launches_t::is_live(entry, now) ||
               !entry.session->rtsp_cipher ||
               entry.session->id != candidate->id ||
               entry.session->unique_id != candidate->unique_id) {
@@ -1823,7 +1894,7 @@ namespace rtsp_stream {
           reserved = entry.session;
           break;
         }
-        pending_launches_remain = !_launch_sessions.empty();
+        pending_launches_remain = _launch_sessions.pending_count() != 0;
         arm_launch_timer_locked();
       }
       finalize_expired_launch_sessions(expired_guids, pending_launches_remain, expired_owners, expired_sessions);
@@ -1832,7 +1903,15 @@ namespace rtsp_stream {
 
     void arm_launch_timer() {
       host_stream_control::activity_guard_t activity;
-      if (!activity) return;
+      if (!activity) {
+        // A terminal request may reopen admission without clearing launches.
+        // Keep checking until admission reopens or the server stops.
+        std::lock_guard lock {_launch_sessions_mutex};
+        if (!stopping.load(std::memory_order_acquire)) {
+          wait_for_launch_timer_locked(std::chrono::steady_clock::now() + std::chrono::milliseconds(100));
+        }
+        return;
+      }
       stream::session::cleanup_reservation_t cleanup_reservation;
       std::unique_lock<std::mutex> lifecycle_lock(nvhttp::stream_lifecycle_mutex());
       std::vector<std::array<std::uint8_t, 16>> expired_guids;
@@ -1845,10 +1924,15 @@ namespace rtsp_stream {
           std::chrono::steady_clock::now(),
           &expired_owners, &expired_sessions
         );
-        pending_launches_remain = !_launch_sessions.empty();
+        pending_launches_remain = _launch_sessions.pending_count() != 0;
         arm_launch_timer_locked();
       }
       finalize_expired_launch_sessions(expired_guids, pending_launches_remain, expired_owners, expired_sessions);
+      // The last queued worker can lose its admission ticket after its entry
+      // was removed. Reconcile even when this tick had no launches to expire.
+      if (stream::session::retry_deferred_last_session_pause()) {
+        (void) stream::session::finalize_shared_runtime_if_idle("rtsp_abandoned_launch");
+      }
     }
 
     std::vector<std::array<std::uint8_t, 16>> expire_launch_sessions_locked(
@@ -1857,44 +1941,35 @@ namespace rtsp_stream {
       std::vector<std::shared_ptr<launch_session_t>> *expired_sessions = nullptr
     ) {
       std::vector<std::array<std::uint8_t, 16>> expired_guids;
-      for (auto it = _launch_sessions.begin(); it != _launch_sessions.end();) {
-        if (it->expires_at > now) {
-          ++it;
-          continue;
+      for (const auto &session : _launch_sessions.expire(now)) {
+        if (expired_sessions) expired_sessions->push_back(session);
+        BOOST_LOG(debug) << "Event timeout: "sv << session->unique_id;
+        expired_guids.push_back(session->virtual_display_guid_bytes);
+        if (expired_owners) {
+          expired_owners->push_back({
+            .role = session->role,
+            .client_uuid = session->client_uuid,
+            .generation = session->role_generation,
+          });
         }
-
-        if (it->session) {
-          if (expired_sessions) expired_sessions->push_back(it->session);
-          BOOST_LOG(debug) << "Event timeout: "sv << it->session->unique_id;
-          expired_guids.push_back(it->session->virtual_display_guid_bytes);
-          if (expired_owners) {
-            expired_owners->push_back({
-              .role = it->session->role,
-              .client_uuid = it->session->client_uuid,
-              .generation = it->session->role_generation,
-            });
-          }
-        }
-        it = _launch_sessions.erase(it);
       }
       return expired_guids;
     }
 
     void arm_launch_timer_locked() {
       raised_timer.cancel();
-      if (_launch_sessions.empty()) {
+
+      // finish_launch_startup() re-arms the timer for running startups.
+      const auto next_expiry = _launch_sessions.next_expiry();
+      if (!next_expiry) {
         return;
       }
 
-      const auto next_expiry = std::min_element(
-        _launch_sessions.begin(),
-        _launch_sessions.end(),
-        [](const launch_session_entry_t &lhs, const launch_session_entry_t &rhs) {
-          return lhs.expires_at < rhs.expires_at;
-        }
-      )->expires_at;
+      wait_for_launch_timer_locked(*next_expiry);
+    }
 
-      raised_timer.expires_at(next_expiry);
+    void wait_for_launch_timer_locked(std::chrono::steady_clock::time_point deadline) {
+      raised_timer.expires_at(deadline);
       raised_timer.async_wait([this](const boost::system::error_code &ec) {
         if (!ec) {
           arm_launch_timer();
@@ -1913,7 +1988,7 @@ namespace rtsp_stream {
 
     sync_util::sync_t<session_state_t> _session_state;
     std::mutex _launch_sessions_mutex;
-    std::vector<launch_session_entry_t> _launch_sessions;
+    pending_launches_t _launch_sessions;
     std::string plaintext_route_warning;
 
     boost::asio::io_context io_context;
@@ -1943,11 +2018,19 @@ namespace rtsp_stream {
   }
 
   void launch_session_clear(uint32_t launch_session_id) {
-    server.session_clear(launch_session_id);
+    server.attach_launch_session(launch_session_id);
   }
 
   bool has_pending_launch_or_startup(bool expire_pending) {
     return server.has_pending_launch_or_startup(expire_pending);
+  }
+
+  bool has_pending_monitor_launch(std::string_view client_uuid, std::uint64_t generation) {
+    return server.has_pending_monitor_launch(client_uuid, generation);
+  }
+
+  bool has_other_pending_launch_or_startup(uint32_t launch_session_id) {
+    return server.has_other_pending_launch_or_startup(launch_session_id);
   }
 
   void set_vulkan_hdr_layer_pending_stream(bool active) {
@@ -1994,9 +2077,11 @@ namespace rtsp_stream {
     return disconnect_client_sessions_with_result(client_uuid).disconnected;
   }
 
-  client_disconnect_result_t disconnect_client_sessions_with_result(const std::string &client_uuid, const bool graceful) {
+  client_disconnect_result_t disconnect_client_sessions_with_result(
+    const std::string &client_uuid, const bool graceful, const std::function<void()> &before_removal
+  ) {
     server.clear(false);
-    return server.disconnect_client(client_uuid, graceful);
+    return server.disconnect_client(client_uuid, graceful, before_removal);
   }
 
   int send(tcp::socket &sock, const std::string_view &sv) {
@@ -2095,37 +2180,39 @@ namespace rtsp_stream {
 
   void respond(tcp::socket &sock, launch_session_t &session, POPTION_ITEM options, int statuscode, const char *status_msg, int seqn, const std::string_view &payload) {
     msg_t resp {new msg_t::element_type};
-    createRtspResponse(resp.get(), nullptr, 0, const_cast<char *>("RTSP/1.0"), statuscode, const_cast<char *>(status_msg), seqn, options, const_cast<char *>(payload.data()), (int) payload.size());
+    std::string mutable_status {status_msg};
+    std::string mutable_payload {payload};
+    createRtspResponse(resp.get(), nullptr, 0, rtsp_protocol, statuscode, mutable_status.data(), seqn, options, mutable_payload.data(), (int) mutable_payload.size());
 
     respond(sock, session, resp);
   }
 
-  bool cmd_not_found(rtsp_server_t *server, std::shared_ptr<socket_t> socket, std::shared_ptr<launch_session_t> session, msg_t &&req) {
+  bool cmd_not_found(rtsp_server_t *server, std::shared_ptr<socket_t> socket, std::shared_ptr<launch_session_t> session, const msg_t &req) {
     respond(socket->sock, *session, nullptr, 404, "NOT FOUND", req->sequenceNumber, {});
     return false;
   }
 
-  bool cmd_option(rtsp_server_t *server, std::shared_ptr<socket_t> socket, std::shared_ptr<launch_session_t> session, msg_t &&req) {
+  bool cmd_option(rtsp_server_t *server, std::shared_ptr<socket_t> socket, std::shared_ptr<launch_session_t> session, const msg_t &req) {
     OPTION_ITEM option {};
 
     // I know these string literals will not be modified
-    option.option = const_cast<char *>("CSeq");
+    option.option = cseq_header;
 
     auto seqn_str = std::to_string(req->sequenceNumber);
-    option.content = const_cast<char *>(seqn_str.c_str());
+    option.content = seqn_str.data();
 
     respond(socket->sock, *session, &option, 200, "OK", req->sequenceNumber, {});
     return false;
   }
 
-  bool cmd_describe(rtsp_server_t *server, std::shared_ptr<socket_t> socket, std::shared_ptr<launch_session_t> session, msg_t &&req) {
+  bool cmd_describe(rtsp_server_t *server, std::shared_ptr<socket_t> socket, std::shared_ptr<launch_session_t> session, const msg_t &req) {
     OPTION_ITEM option {};
 
     // I know these string literals will not be modified
-    option.option = const_cast<char *>("CSeq");
+    option.option = cseq_header;
 
     auto seqn_str = std::to_string(req->sequenceNumber);
-    option.content = const_cast<char *>(seqn_str.c_str());
+    option.content = seqn_str.data();
 
     std::stringstream ss;
 
@@ -2143,6 +2230,7 @@ namespace rtsp_stream {
 
     // Tell the client about our supported features
     ss << "a=x-ss-general.featureFlags:" << (uint32_t) platf::get_capabilities() << std::endl;
+    ss << "a=x-ss-video.captureTiming:1" << std::endl;
 
     // Always request new control stream encryption if the client supports it
     uint32_t encryption_flags_supported = SS_ENC_CONTROL_V2 | SS_ENC_AUDIO;
@@ -2220,7 +2308,7 @@ namespace rtsp_stream {
     return false;
   }
 
-  bool cmd_setup(rtsp_server_t *server, std::shared_ptr<socket_t> socket, std::shared_ptr<launch_session_t> session, msg_t &&req) {
+  bool cmd_setup(rtsp_server_t *server, std::shared_ptr<socket_t> socket, std::shared_ptr<launch_session_t> session, const msg_t &req) {
     OPTION_ITEM options[4] {};
 
     auto &seqn = options[0];
@@ -2228,10 +2316,10 @@ namespace rtsp_stream {
     auto &port_option = options[2];
     auto &payload_option = options[3];
 
-    seqn.option = const_cast<char *>("CSeq");
+    seqn.option = cseq_header;
 
     auto seqn_str = std::to_string(req->sequenceNumber);
-    seqn.content = const_cast<char *>(seqn_str.c_str());
+    seqn.content = seqn_str.data();
 
     std::string_view target {req->message.request.target};
     auto begin = std::find(std::begin(target), std::end(target), '=') + 1;
@@ -2246,30 +2334,30 @@ namespace rtsp_stream {
     } else if (type == "control"sv) {
       port = net::map_port(stream::CONTROL_PORT);
     } else {
-      cmd_not_found(server, socket, session, std::move(req));
+      cmd_not_found(server, socket, session, req);
       return false;
     }
 
     seqn.next = &session_option;
 
-    session_option.option = const_cast<char *>("Session");
-    session_option.content = const_cast<char *>("DEADBEEFCAFE;timeout = 90");
+    session_option.option = session_header;
+    session_option.content = session_value;
 
     session_option.next = &port_option;
 
     // Moonlight merely requires 'server_port=<port>'
     auto port_value = std::format("server_port={}", static_cast<int>(port));
 
-    port_option.option = const_cast<char *>("Transport");
+    port_option.option = transport_header;
     port_option.content = port_value.data();
 
     // Send identifiers that will be echoed in the other connections
     auto connect_data = std::to_string(session->control_connect_data);
     if (type == "control"sv) {
-      payload_option.option = const_cast<char *>("X-SS-Connect-Data");
+      payload_option.option = connect_data_header;
       payload_option.content = connect_data.data();
     } else {
-      payload_option.option = const_cast<char *>("X-SS-Ping-Payload");
+      payload_option.option = ping_payload_header;
       payload_option.content = session->av_ping_payload.data();
     }
 
@@ -2279,62 +2367,41 @@ namespace rtsp_stream {
     return false;
   }
 
-  bool cmd_announce(rtsp_server_t *server, std::shared_ptr<socket_t> socket, std::shared_ptr<launch_session_t> session, msg_t &&req) {
-    // Capture before parsing: cancellation may clear this launch while the
-    // io_context is still validating ANNOUNCE, before worker submission.
-    const auto intake_ticket = host_stream_control::request_ticket();
-    OPTION_ITEM option {};
-
-    // I know these string literals will not be modified
-    option.option = const_cast<char *>("CSeq");
-
-    auto seqn_str = std::to_string(req->sequenceNumber);
-    option.content = const_cast<char *>(seqn_str.c_str());
-
-    std::string_view payload {req->payload, (size_t) req->payloadLength};
-
+  std::unordered_map<std::string_view, std::string_view> parse_announce_attributes(std::string_view payload) {
     std::vector<std::string_view> lines;
 
     auto whitespace = [](char ch) {
       return ch == '\n' || ch == '\r';
     };
 
-    {
-      auto pos = std::begin(payload);
-      auto begin = pos;
-      while (pos != std::end(payload)) {
-        if (whitespace(*pos++)) {
-          lines.emplace_back(begin, pos - begin - 1);
+    auto pos = std::begin(payload);
+    auto begin = pos;
+    while (pos != std::end(payload)) {
+      if (whitespace(*pos++)) {
+        lines.emplace_back(begin, pos - begin - 1);
 
-          while (pos != std::end(payload) && whitespace(*pos)) {
-            ++pos;
-          }
-          begin = pos;
+        while (pos != std::end(payload) && whitespace(*pos)) {
+          ++pos;
         }
+        begin = pos;
       }
     }
 
-    std::string_view client;
     std::unordered_map<std::string_view, std::string_view> args;
-
     for (auto line : lines) {
-      auto type = line.substr(0, 2);
-      if (type == "s="sv) {
-        client = line.substr(2);
-      } else if (type == "a=") {
+      if (line.substr(0, 2) == "a="sv) {
         auto pos = line.find(':');
-
         auto name = line.substr(2, pos - 2);
         auto val = line.substr(pos + 1);
 
-        if (val[val.size() - 1] == ' ') {
-          val = val.substr(0, val.size() - 1);
+        if (!val.empty() && val.back() == ' ') {
+          val.remove_suffix(1);
         }
         args.emplace(name, val);
       }
     }
 
-    // Initialize any omitted parameters to defaults
+    // Initialize any omitted parameters to defaults.
     args.try_emplace("x-nv-video[0].encoderCscMode"sv, "0"sv);
     args.try_emplace("x-nv-vqos[0].bitStreamFormat"sv, "0"sv);
     args.try_emplace("x-nv-video[0].dynamicRangeMode"sv, "0"sv);
@@ -2350,13 +2417,222 @@ namespace rtsp_stream {
     args.try_emplace("x-ss-video[0].chromaSamplingType"sv, "0"sv);
     args.try_emplace("x-ss-video[0].intraRefresh"sv, "0"sv);
     args.try_emplace("x-nv-video[0].clientRefreshRateX100"sv, "0"sv);
+    return args;
+  }
 
-    stream::config_t config {};
-    config.gen1_framegen_fix = false;
-    config.gen2_framegen_fix = false;
-    config.frame_generation_enabled = false;
+  bool configure_pyrowave_announce(
+    stream::config_t &config,
+    const std::unordered_map<std::string_view, std::string_view> &args,
+    tcp::socket &socket,
+    launch_session_t &session,
+    OPTION_ITEM &option,
+    int sequence_number,
+    bool &pyrowave_session
+  ) {
+    pyrowave_session = config.monitor.videoFormat == pyrowave::protocol::BITSTREAM_FORMAT;
+    if (pyrowave_session) {
+      // Aurora's adaptive-FEC attribute or our record-framing feature bit selects
+      // record framing; other PyroWave clients get length-prefixed frames.
+      std::optional<std::uint32_t> pyrowave_features;
+      if (const auto it = args.find(pyrowave::protocol::ANNOUNCE_FEATURES); it != args.end()) {
+        pyrowave_features = (std::uint32_t) util::from_view(it->second);
+      }
+      const bool pyrowave_adaptive_fec = args.contains(pyrowave::protocol::ANNOUNCE_ADAPTIVE_FEC);
+      config.monitor.pyrowave_framing = pyrowave::policy::select_framing(pyrowave_adaptive_fec, pyrowave_features);
+      config.monitor.pyrowave_frame_header_bytes = pyrowave::protocol::frame_header_bytes(config.capture_timing);
+      config.monitor.packetsize = config.packetsize;
+      config.monitor.pyrowave_min_parity_shards = std::max(2, config.minRequiredFecPackets);
+      if (const auto it = args.find("x-ss-video[0].pyrowaveLinkMbps"sv); it != args.end()) {
+        const auto link_mbps = util::from_view(it->second);
+        if (link_mbps <= 0 || link_mbps > 400000) {
+          respond(socket, session, &option, 400, "BAD REQUEST", sequence_number, {});
+          return false;
+        }
+        config.monitor.pyrowave_peer_link_bps = std::uint64_t(link_mbps) * 1'000'000;
+      }
+      if (const auto it = args.find("x-ss-video[0].pyrowavePaceMbps"sv); it != args.end()) {
+        const auto pace_mbps = util::from_view(it->second);
+        if (pace_mbps <= 0 || pace_mbps > 400000) {
+          respond(socket, session, &option, 400, "BAD REQUEST", sequence_number, {});
+          return false;
+        }
+        config.monitor.pyrowave_peer_pace_bps = std::uint64_t(pace_mbps) * 1'000'000;
+      }
+      if (const auto it = args.find("x-ss-video[0].pyrowaveHybrid"sv); it != args.end() && it->second != "0"sv) {
+        respond(socket, session, &option, 400, "BAD REQUEST", sequence_number, {});
+        return false;
+      }
+      // Retired compression transports must not be negotiated as native framing.
+      if (const auto it = args.find("x-ss-video[0].pyrowaveCompression"sv); it != args.end() && it->second != "0"sv) {
+        respond(socket, session, &option, 400, "BAD REQUEST", sequence_number, {});
+        return false;
+      }
+      BOOST_LOG(info) << "Client requested PyroWave: framing="sv
+                      << (config.monitor.pyrowave_framing == pyrowave::policy::framing_e::records ? "records"sv : "length-prefixed"sv)
+                      << ", features="sv << pyrowave_features.value_or(0)
+                      << ", adaptiveFec="sv << (pyrowave_adaptive_fec ? "sent"sv : "absent"sv)
+                      << ", packetSize="sv << config.packetsize;
+    }
+    return true;
+  }
 
-    std::int64_t configuredBitrateKbps;
+  bool configure_announce_audio(
+    audio::config_t &audio_config,
+    const std::unordered_map<std::string_view, std::string_view> &args,
+    const msg_t &req,
+    tcp::socket &socket,
+    std::shared_ptr<launch_session_t> session,
+    OPTION_ITEM &option,
+    int sequence_number,
+    audio::dolby_codec_e &selected_audio_codec
+  ) {
+    // A client that explicitly accepts Dolby negotiates quality through AudioQuality.
+    // Keep the legacy Host-based stereo quality detection exclusively for Opus.
+    const auto audio_accept = args.find("x-ss-audio-codec-accept"sv);
+    const std::string_view accepted_audio_codec =
+      audio_accept == args.end() ? std::string_view {} : std::string_view {audio_accept->second};
+    const bool client_accepted_audio_codec =
+      !session->audio_codec_offered.empty() && audio_accept != args.end() &&
+      audio_accept->second == session->audio_codec_offered;
+
+    if (audio_config.channels == 2 && !client_accepted_audio_codec) {
+      for (auto option = req->options; option != nullptr; option = option->next) {
+        if ("Host"sv == option->option) {
+          std::string_view content {option->content};
+          BOOST_LOG(debug) << "Found Host: "sv << content;
+          audio_config.flags[audio::config_t::HIGH_QUALITY] = (content.find("0.0.0.0"sv) == std::string::npos);
+        }
+      }
+    } else if (audio_config.channels != 2 && session->surround_params.length() > 3) {
+      // Channels
+      std::uint8_t c = session->surround_params[0] - '0';
+      // Streams
+      std::uint8_t n = session->surround_params[1] - '0';
+      // Coupled streams
+      std::uint8_t m = session->surround_params[2] - '0';
+      auto valid = false;
+      if ((c == 6 || c == 8) && c == audio_config.channels && n + m == c && session->surround_params.length() == c + 3) {
+        audio_config.customStreamParams.channelCount = c;
+        audio_config.customStreamParams.streams = n;
+        audio_config.customStreamParams.coupledStreams = m;
+        valid = true;
+        for (std::uint8_t i = 0; i < c; i++) {
+          audio_config.customStreamParams.mapping[i] = session->surround_params[i + 3] - '0';
+          if (audio_config.customStreamParams.mapping[i] >= c) {
+            valid = false;
+            break;
+          }
+        }
+      }
+      audio_config.flags[audio::config_t::CUSTOM_SURROUND_PARAMS] = valid;
+    }
+    // Select Dolby only when ANNOUNCE accepts the exact codec offered in DESCRIBE.
+    const bool ac3_encoder_available = session->audio_codec_offered == "AC3"sv && audio::ac3_available();
+    const bool eac3_encoder_available = session->audio_codec_offered == "EAC3"sv && audio::eac3_available();
+    const bool selected_encoder_available = ac3_encoder_available || eac3_encoder_available;
+    const bool supported_dolby_channel_count = audio_config.channels == 2 || audio_config.channels == 6;
+
+    // Once a client has explicitly accepted an advertised codec, do not silently
+    // change the negotiated codec if its encoder or requested channel layout is unsupported.
+    if (client_accepted_audio_codec && (!selected_encoder_available || !supported_dolby_channel_count)) {
+      BOOST_LOG(error) << "Client accepted a Dolby codec that cannot be provided for the requested stream";
+      respond(socket, *session, &option, 400, "BAD REQUEST", sequence_number, {});
+      return false;
+    }
+    selected_audio_codec = audio::configure_dolby_audio(
+      audio_config,
+      session->audio_codec_offered,
+      accepted_audio_codec,
+      ac3_encoder_available,
+      eac3_encoder_available,
+      audio_config.flags[audio::config_t::HIGH_QUALITY]
+    );
+    if (config::audio.format != "opus"sv && session->audio_codec_offered.empty()) {
+      BOOST_LOG(warning) << "Dolby audio format ["sv << config::audio.format
+                         << "] was selected, but its FFmpeg encoder is unavailable; using Opus"sv;
+    } else if (!session->audio_codec_offered.empty() && !client_accepted_audio_codec) {
+      BOOST_LOG(info) << "Client did not accept "sv << session->audio_codec_offered << "; falling back to Opus"sv;
+    }
+
+    if (session->continuous_audio) {
+      BOOST_LOG(info) << "Client requested continuous audio"sv;
+      audio_config.flags[audio::config_t::CONTINUOUS_AUDIO] = true;
+    }
+
+    audio_config.input_only = session->input_only || session->role == remote_session::role_e::input;
+
+    return true;
+  }
+
+  bool adjust_announce_video_bitrate(
+    stream::config_t &config,
+    std::int64_t configuredBitrateKbps,
+    bool pyrowave_session,
+    tcp::socket &socket,
+    launch_session_t &session,
+    OPTION_ITEM &option,
+    int sequence_number
+  ) {
+    // If the client sent a configured bitrate, we will choose the actual bitrate ourselves
+    // by using FEC percentage and audio quality settings. If the calculated bitrate ends up
+    // too low, we'll allow it to exceed the limits rather than reducing the encoding bitrate
+    // down to nearly nothing.
+    if (configuredBitrateKbps) {
+      BOOST_LOG(debug) << "Client configured bitrate is "sv << configuredBitrateKbps << " Kbps"sv;
+
+      // Preserve the original wire-bandwidth budget the client asked for so the
+      // UI can show it alongside the post-adjustment encoder bitrate.
+      config.monitor.client_requested_bitrate = static_cast<int>(configuredBitrateKbps);
+
+      // If the FEC percentage isn't too high, adjust the configured bitrate to ensure video
+      // traffic doesn't exceed the user's selected bitrate when the FEC shards are included.
+      // PyroWave only adds parity to its few critical packets (see stream.cpp), so it
+      // reserves its baseline parity and packet overhead in the per-frame budget.
+      if (config::stream.fec_percentage <= 80 && !pyrowave_session) {
+        configuredBitrateKbps /= 100.f / (100 - config::stream.fec_percentage);
+      }
+
+      // Account for the selected audio codec's bitrate without changing the Opus calculation.
+      int audioBitrateAdjustment {};
+      if (config.audio.use_ac3 || config.audio.use_eac3) {
+        audioBitrateAdjustment = audio::dolby_bitrate_kbps(
+          config.audio.use_eac3,
+          config.audio.high_quality_dolby,
+          config.audio.channels
+        );
+      } else {
+        audioBitrateAdjustment = (config.audio.flags[audio::config_t::HIGH_QUALITY] ? 256 : 96) * config.audio.channels;
+      }
+      // Audio adds two parity packets for every four data packets. Include
+      // that fixed 50% FEC cost inside PyroWave's total wire budget too.
+      if (pyrowave_session) audioBitrateAdjustment = (audioBitrateAdjustment * 3 + 1) / 2;
+      configuredBitrateKbps -= pyrowave_session ? audioBitrateAdjustment :
+                                                   std::min((std::int64_t) audioBitrateAdjustment, configuredBitrateKbps / 5);
+
+      // Reduce it by another 500Kbps to account for A/V packet overhead and control data
+      // traffic (capped at 10% reduction).
+      configuredBitrateKbps -= pyrowave_session ? 500 : std::min((std::int64_t) 500, configuredBitrateKbps / 10);
+      if (pyrowave_session && configuredBitrateKbps <= 0) {
+        BOOST_LOG(warning) << "PyroWave bandwidth budget cannot accommodate audio and control overhead";
+        respond(socket, session, &option, 400, "BAD REQUEST", sequence_number, {});
+        return false;
+      }
+
+      BOOST_LOG(debug) << "Final adjusted video encoding bitrate is "sv << configuredBitrateKbps << " Kbps"sv;
+      config.monitor.bitrate = (int) configuredBitrateKbps;
+    }
+    return true;
+  }
+
+  bool parse_announce_stream_config(
+    stream::config_t &config,
+    const std::unordered_map<std::string_view, std::string_view> &args,
+    std::shared_ptr<socket_t> socket,
+    std::shared_ptr<launch_session_t> session,
+    const msg_t &req,
+    OPTION_ITEM &option,
+    std::int64_t &configuredBitrateKbps
+  ) {
     config.audio.flags[audio::config_t::HOST_AUDIO] = session->host_audio;
     try {
       config.audio.channels = (int) util::from_view(args.at("x-nv-audio.surround.numChannels"sv));
@@ -2469,137 +2745,16 @@ namespace rtsp_stream {
       respond(socket->sock, *session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
       return false;
     }
+    return true;
+  }
 
-    // When using stereo audio, the audio quality is (strangely) indicated by whether the Host field
-    // in the RTSP message matches a local interface's IP address. Fortunately, Moonlight always sends
-    // 0.0.0.0 when it wants low quality, so it is easy to check without enumerating interfaces.
-    if (config.audio.channels == 2) {
-      for (auto option = req->options; option != nullptr; option = option->next) {
-        if ("Host"sv == option->option) {
-          std::string_view content {option->content};
-          BOOST_LOG(debug) << "Found Host: "sv << content;
-          config.audio.flags[audio::config_t::HIGH_QUALITY] = (content.find("0.0.0.0"sv) == std::string::npos);
-        }
-      }
-    } else if (session->surround_params.length() > 3) {
-      // Channels
-      std::uint8_t c = session->surround_params[0] - '0';
-      // Streams
-      std::uint8_t n = session->surround_params[1] - '0';
-      // Coupled streams
-      std::uint8_t m = session->surround_params[2] - '0';
-      auto valid = false;
-      if ((c == 6 || c == 8) && c == config.audio.channels && n + m == c && session->surround_params.length() == c + 3) {
-        config.audio.customStreamParams.channelCount = c;
-        config.audio.customStreamParams.streams = n;
-        config.audio.customStreamParams.coupledStreams = m;
-        valid = true;
-        for (std::uint8_t i = 0; i < c; i++) {
-          config.audio.customStreamParams.mapping[i] = session->surround_params[i + 3] - '0';
-          if (config.audio.customStreamParams.mapping[i] >= c) {
-            valid = false;
-            break;
-          }
-        }
-      }
-      config.audio.flags[audio::config_t::CUSTOM_SURROUND_PARAMS] = valid;
-    }
-    // Select Dolby only when ANNOUNCE accepts the exact codec offered in DESCRIBE.
-    const auto audio_accept = args.find("x-ss-audio-codec-accept"sv);
-    const std::string_view accepted_audio_codec =
-      audio_accept == args.end() ? std::string_view {} : std::string_view {audio_accept->second};
-    const bool client_accepted_audio_codec =
-      !session->audio_codec_offered.empty() && audio_accept != args.end() &&
-      audio_accept->second == session->audio_codec_offered;
-    const bool ac3_encoder_available = session->audio_codec_offered == "AC3"sv && audio::ac3_available();
-    const bool eac3_encoder_available = session->audio_codec_offered == "EAC3"sv && audio::eac3_available();
-    const bool selected_encoder_available = ac3_encoder_available || eac3_encoder_available;
-    const bool supported_dolby_channel_count = config.audio.channels == 2 || config.audio.channels == 6;
-
-    // Once a client has explicitly accepted an advertised codec, do not silently
-    // change the negotiated codec if its encoder or requested channel layout is unsupported.
-    if (client_accepted_audio_codec && (!selected_encoder_available || !supported_dolby_channel_count)) {
-      BOOST_LOG(error) << "Client accepted a Dolby codec that cannot be provided for the requested stream";
-      respond(socket->sock, *session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
-      return false;
-    }
-    const auto selected_audio_codec = audio::configure_dolby_audio(
-      config.audio,
-      session->audio_codec_offered,
-      accepted_audio_codec,
-      ac3_encoder_available,
-      eac3_encoder_available,
-      config::audio.high_quality_audio
-    );
-    if (config::audio.format != "opus"sv && session->audio_codec_offered.empty()) {
-      BOOST_LOG(warning) << "Dolby audio format ["sv << config::audio.format
-                         << "] was selected, but its FFmpeg encoder is unavailable; using Opus"sv;
-    } else if (!session->audio_codec_offered.empty() && !client_accepted_audio_codec) {
-      BOOST_LOG(info) << "Client did not accept "sv << session->audio_codec_offered << "; falling back to Opus"sv;
-    }
-
-    if (session->continuous_audio) {
-      BOOST_LOG(info) << "Client requested continuous audio"sv;
-      config.audio.flags[audio::config_t::CONTINUOUS_AUDIO] = true;
-    }
-
-    config.audio.input_only =
-      session->input_only || session->role == remote_session::role_e::input;
-
-    if (config.monitor.vrr_low_latency) {
-      BOOST_LOG(info) << "Client requested VRR low-latency stream policy";
-    }
-
-    const bool pyrowave_session = config.monitor.videoFormat == pyrowave::protocol::BITSTREAM_FORMAT;
-    if (pyrowave_session) {
-      // Aurora's adaptive-FEC attribute or our record-framing feature bit selects
-      // record framing; other PyroWave clients get length-prefixed frames.
-      std::optional<std::uint32_t> pyrowave_features;
-      if (const auto it = args.find(pyrowave::protocol::ANNOUNCE_FEATURES); it != args.end()) {
-        pyrowave_features = (std::uint32_t) util::from_view(it->second);
-      }
-      const bool pyrowave_adaptive_fec = args.contains(pyrowave::protocol::ANNOUNCE_ADAPTIVE_FEC);
-      config.monitor.pyrowave_framing = pyrowave::policy::select_framing(pyrowave_adaptive_fec, pyrowave_features);
-      config.monitor.packetsize = config.packetsize;
-      config.monitor.pyrowave_min_parity_shards = std::max(2, config.minRequiredFecPackets);
-      if (const auto it = args.find("x-ss-video[0].pyrowaveLinkMbps"sv); it != args.end()) {
-        const auto link_mbps = util::from_view(it->second);
-        if (link_mbps <= 0 || link_mbps > 400000) {
-          respond(socket->sock, *session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
-          return false;
-        }
-        config.monitor.pyrowave_peer_link_bps = std::uint64_t(link_mbps) * 1'000'000;
-      }
-      if (const auto it = args.find("x-ss-video[0].pyrowavePaceMbps"sv); it != args.end()) {
-        const auto pace_mbps = util::from_view(it->second);
-        if (pace_mbps <= 0 || pace_mbps > 400000) {
-          respond(socket->sock, *session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
-          return false;
-        }
-        config.monitor.pyrowave_peer_pace_bps = std::uint64_t(pace_mbps) * 1'000'000;
-      }
-      if (const auto it = args.find("x-ss-video[0].pyrowaveHybrid"sv); it != args.end() && it->second != "0"sv) {
-        respond(socket->sock, *session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
-        return false;
-      }
-      // Retired compression transports must not be negotiated as native framing.
-      if (const auto it = args.find("x-ss-video[0].pyrowaveCompression"sv); it != args.end() && it->second != "0"sv) {
-        respond(socket->sock, *session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
-        return false;
-      }
-      BOOST_LOG(info) << "Client requested PyroWave: framing="sv
-                      << (config.monitor.pyrowave_framing == pyrowave::policy::framing_e::records ? "records"sv : "length-prefixed"sv)
-                      << ", features="sv << pyrowave_features.value_or(0)
-                      << ", adaptiveFec="sv << (pyrowave_adaptive_fec ? "sent"sv : "absent"sv)
-                      << ", packetSize="sv << config.packetsize;
-    }
-
-    const bool prefer_10bit_sdr = effective_10bit_sdr_requested(*session);
+  void configure_announce_dynamic_range(stream::config_t &config, const launch_session_t &session, bool pyrowave_session) {
+    const bool prefer_10bit_sdr = effective_10bit_sdr_requested(session);
     const bool hevc_main10 = config.monitor.videoFormat == 1 && video::active_hevc_mode >= 3;
     const bool av1_main10 = config.monitor.videoFormat == 2 && video::active_av1_mode >= 3;
     const bool pyrowave_10bit = pyrowave_session && video::active_pyrowave_mode >= 2;
     const bool supports_10bit_dynamic_range = hevc_main10 || av1_main10 || pyrowave_10bit;
-    config.monitor.force_sdr = session->force_sdr;
+    config.monitor.force_sdr = session.force_sdr;
     if (prefer_10bit_sdr) {
       if (supports_10bit_dynamic_range) {
         BOOST_LOG(info) << "Client requested HDR, but 10-bit SDR is enabled for it; encoding Main10 without HDR";
@@ -2613,112 +2768,131 @@ namespace rtsp_stream {
     } else if (config.monitor.dynamicRange == 0) {
       // A PyroWave bitstream does not carry its bit depth: the client sizes its planes
       // from the profile it negotiated, so never upgrade an 8-bit PyroWave request.
-      if (session->enable_hdr && supports_10bit_dynamic_range && !pyrowave_session) {
+      if (session.enable_hdr && supports_10bit_dynamic_range && !pyrowave_session) {
         BOOST_LOG(info) << "RTSP ANNOUNCE requested SDR while launch HDR is enabled; using HDR 10-bit encode";
         config.monitor.dynamicRange = 1;
       }
     }
     apply_rtx_hdr_stream_policy(config.monitor);
+  }
 
-#if defined(_WIN32) || defined(__linux__)
-    if (pyrowave_session) {
-      boost::system::error_code local_ec, remote_ec;
-      const auto local = socket->sock.local_endpoint(local_ec);
-      const auto remote = socket->sock.remote_endpoint(remote_ec);
-      if (!local_ec && !remote_ec) {
-        const auto link_bps = pyrowave::bandwidth::pacing_link_bps(
-          platf::routed_link_bps(local.address(), remote.address()), config.monitor.pyrowave_peer_link_bps);
-        if (link_bps) {
-          const auto limit_kbps = static_cast<std::int64_t>(link_bps / 1000);
-          const auto requested = configuredBitrateKbps ? configuredBitrateKbps : config.monitor.bitrate;
-          configuredBitrateKbps = std::min<std::int64_t>(requested, limit_kbps);
-          if (configuredBitrateKbps < requested) {
-            BOOST_LOG(warning) << "PyroWave bandwidth capped at " << configuredBitrateKbps
-                               << " kbps for the routed wired link, including FEC and headers";
-          }
-        }
-      }
-    }
-
-#endif
-
-    // If the client sent a configured bitrate, we will choose the actual bitrate ourselves
-    // by using FEC percentage and audio quality settings. If the calculated bitrate ends up
-    // too low, we'll allow it to exceed the limits rather than reducing the encoding bitrate
-    // down to nearly nothing.
-    if (configuredBitrateKbps) {
-      BOOST_LOG(debug) << "Client configured bitrate is "sv << configuredBitrateKbps << " Kbps"sv;
-
-      // Preserve the original wire-bandwidth budget the client asked for so the
-      // UI can show it alongside the post-adjustment encoder bitrate.
-      config.monitor.client_requested_bitrate = static_cast<int>(configuredBitrateKbps);
-
-      // If the FEC percentage isn't too high, adjust the configured bitrate to ensure video
-      // traffic doesn't exceed the user's selected bitrate when the FEC shards are included.
-      // PyroWave only adds parity to its few critical packets (see stream.cpp), so it
-      // reserves its baseline parity and packet overhead in the per-frame budget.
-      if (config::stream.fec_percentage <= 80 && !pyrowave_session) {
-        configuredBitrateKbps /= 100.f / (100 - config::stream.fec_percentage);
-      }
-
-      // Account for the selected audio codec's bitrate without changing the Opus calculation.
-      int audioBitrateAdjustment {};
-      if (config.audio.use_ac3 || config.audio.use_eac3) {
-        audioBitrateAdjustment = audio::dolby_bitrate_kbps(
-          config.audio.use_eac3,
-          config.audio.high_quality_dolby,
-          config.audio.channels
-        );
-      } else {
-        audioBitrateAdjustment = (config.audio.flags[audio::config_t::HIGH_QUALITY] ? 256 : 96) * config.audio.channels;
-      }
-      // Audio adds two parity packets for every four data packets. Include
-      // that fixed 50% FEC cost inside PyroWave's total wire budget too.
-      if (pyrowave_session) audioBitrateAdjustment = (audioBitrateAdjustment * 3 + 1) / 2;
-      configuredBitrateKbps -= pyrowave_session ? audioBitrateAdjustment :
-                                                   std::min((std::int64_t) audioBitrateAdjustment, configuredBitrateKbps / 5);
-
-      // Reduce it by another 500Kbps to account for A/V packet overhead and control data
-      // traffic (capped at 10% reduction).
-      configuredBitrateKbps -= pyrowave_session ? 500 : std::min((std::int64_t) 500, configuredBitrateKbps / 10);
-      if (pyrowave_session && configuredBitrateKbps <= 0) {
-        BOOST_LOG(warning) << "PyroWave bandwidth budget cannot accommodate audio and control overhead";
-        respond(socket->sock, *session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
-        return false;
-      }
-
-      BOOST_LOG(debug) << "Final adjusted video encoding bitrate is "sv << configuredBitrateKbps << " Kbps"sv;
-      config.monitor.bitrate = (int) configuredBitrateKbps;
-    }
-
+  bool validate_announce_video_and_encryption(
+    const stream::config_t &config,
+    bool pyrowave_session,
+    tcp::socket &socket,
+    launch_session_t &session,
+    OPTION_ITEM &option,
+    int sequence_number
+  ) {
     if (config.monitor.videoFormat == 1 && video::active_hevc_mode == 1) {
       BOOST_LOG(warning) << "HEVC is disabled, yet the client requested HEVC"sv;
 
-      respond(socket->sock, *session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
+      respond(socket, session, &option, 400, "BAD REQUEST", sequence_number, {});
       return false;
     }
 
     if (config.monitor.videoFormat == 2 && video::active_av1_mode == 1) {
       BOOST_LOG(warning) << "AV1 is disabled, yet the client requested AV1"sv;
 
-      respond(socket->sock, *session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
+      respond(socket, session, &option, 400, "BAD REQUEST", sequence_number, {});
       return false;
     }
 
     if (pyrowave_session && video::active_pyrowave_mode < 2) {
       BOOST_LOG(warning) << "PyroWave is disabled or unsupported, yet the client requested PyroWave"sv;
 
-      respond(socket->sock, *session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
+      respond(socket, session, &option, 400, "BAD REQUEST", sequence_number, {});
       return false;
     }
 
     // Check that any required encryption is enabled
-    auto encryption_mode = net::encryption_mode_for_address(socket->sock.remote_endpoint().address());
+    auto encryption_mode = net::encryption_mode_for_address(socket.remote_endpoint().address());
     if (encryption_mode == config::ENCRYPTION_MODE_MANDATORY &&
         (config.encryptionFlagsEnabled & (SS_ENC_VIDEO | SS_ENC_AUDIO)) != (SS_ENC_VIDEO | SS_ENC_AUDIO)) {
       BOOST_LOG(error) << "Rejecting client that cannot comply with mandatory encryption requirement"sv;
 
-      respond(socket->sock, *session, &option, 403, "Forbidden", req->sequenceNumber, {});
+      respond(socket, session, &option, 403, "Forbidden", sequence_number, {});
+      return false;
+    }
+    return true;
+  }
+
+  bool cmd_announce(rtsp_server_t *server, std::shared_ptr<socket_t> socket, std::shared_ptr<launch_session_t> session, const msg_t &req) {
+    // Capture before parsing: cancellation may clear this launch while the
+    // io_context is still validating ANNOUNCE, before worker submission.
+    const auto intake_ticket = host_stream_control::request_ticket();
+    OPTION_ITEM option {};
+
+    // I know these string literals will not be modified
+    option.option = cseq_header;
+
+    auto seqn_str = std::to_string(req->sequenceNumber);
+    option.content = seqn_str.data();
+
+    auto args = parse_announce_attributes(std::string_view {req->payload, (size_t) req->payloadLength});
+
+    stream::config_t config {};
+    if (auto timing = args.find("x-ml-video.captureTiming"sv); timing != args.end()) {
+      config.capture_timing = timing->second == "1"sv;
+    }
+    config.gen1_framegen_fix = false;
+    config.gen2_framegen_fix = false;
+    config.frame_generation_enabled = false;
+
+    std::int64_t configuredBitrateKbps;
+    if (!parse_announce_stream_config(config, args, socket, session, req, option, configuredBitrateKbps)) {
+      return false;
+    }
+
+    audio::dolby_codec_e selected_audio_codec {};
+    if (!configure_announce_audio(config.audio, args, req, socket->sock, session, option, req->sequenceNumber, selected_audio_codec)) {
+      return false;
+    }
+    const bool high_quality_audio_selected = config.audio.high_quality_dolby;
+
+    if (config.monitor.vrr_low_latency) {
+      BOOST_LOG(info) << "Client requested VRR low-latency stream policy";
+    }
+
+    bool pyrowave_session = false;
+    if (!configure_pyrowave_announce(config, args, socket->sock, *session, option, req->sequenceNumber, pyrowave_session)) {
+      return false;
+    }
+
+    configure_announce_dynamic_range(config, *session, pyrowave_session);
+
+    if (pyrowave_session) {
+      std::uint64_t routed_bps = 0;
+#if defined(_WIN32) || defined(__linux__)
+      boost::system::error_code local_ec, remote_ec;
+      const auto local = socket->sock.local_endpoint(local_ec);
+      const auto remote = socket->sock.remote_endpoint(remote_ec);
+      if (!local_ec && !remote_ec) {
+        routed_bps = platf::routed_link_bps(local.address(), remote.address());
+      }
+#endif
+      const auto link_kbps = pyrowave::bandwidth::pacing_link_bps(routed_bps, config.monitor.pyrowave_peer_link_bps) / 1000;
+      if (link_kbps > 0) {
+        config.monitor.pyrowave_link_bitrate_limit_kbps = static_cast<int>(
+          std::min<std::uint64_t>(link_kbps, std::numeric_limits<int>::max())
+        );
+        const auto requested = configuredBitrateKbps ? configuredBitrateKbps : config.monitor.bitrate;
+        configuredBitrateKbps = std::min<std::int64_t>(requested, config.monitor.pyrowave_link_bitrate_limit_kbps);
+        if (configuredBitrateKbps < requested) {
+          BOOST_LOG(warning) << "PyroWave bandwidth capped at " << configuredBitrateKbps
+                             << " kbps for the routed or peer link, including FEC and headers";
+        }
+      }
+    }
+
+    const int bitrate_limit_kbps = pyrowave_session ? std::numeric_limits<int>::max() : video::policy::MAX_ENCODER_BITRATE_KBPS;
+    configuredBitrateKbps = std::min<std::int64_t>(configuredBitrateKbps, bitrate_limit_kbps);
+
+    if (!adjust_announce_video_bitrate(config, configuredBitrateKbps, pyrowave_session, socket->sock, *session, option, req->sequenceNumber)) {
+      return false;
+    }
+
+    if (!validate_announce_video_and_encryption(config, pyrowave_session, socket->sock, *session, option, req->sequenceNumber)) {
       return false;
     }
 
@@ -2750,7 +2924,12 @@ namespace rtsp_stream {
       auto launch_session = session->clone_for_startup();
       server->run_startup(
         launch_session->virtual_display_guid_bytes,
-        [server, socket = std::move(socket), session = std::move(session), launch_session, config = std::move(config), remote_address = std::move(remote_address), client_uuid, sequence_number, selected_audio_codec](bool admitted) mutable {
+        [server, socket = std::move(socket), session = std::move(session), launch_session, config = std::move(config), remote_address = std::move(remote_address), client_uuid, sequence_number, selected_audio_codec, high_quality_audio_selected](bool admitted) mutable {
+        // The claim suspends expiry, so hand the launch back to the timer on every exit.
+        auto startup_claim_guard = util::fail_guard([server, launch_session]() {
+          server->finish_launch_startup(launch_session->id, launch_session->unique_id, false);
+        });
+
         // Apply deferred updates and take the hot-apply gate on the startup worker so
         // display/config churn cannot stall the RTSP io_context.
         std::unique_lock<std::mutex> lifecycle_lock(nvhttp::stream_lifecycle_mutex());
@@ -2759,10 +2938,10 @@ namespace rtsp_stream {
           // waited for lifecycle ownership. Never resurrect that stale request.
           server->post([server, socket = std::move(socket), session = std::move(session), sequence_number, virtual_display_guid_bytes = launch_session->virtual_display_guid_bytes]() mutable {
             OPTION_ITEM completion_option {};
-            completion_option.option = const_cast<char *>("CSeq");
+            completion_option.option = cseq_header;
             auto completion_seqn = std::to_string(sequence_number);
-            completion_option.content = const_cast<char *>(completion_seqn.c_str());
-            BOOST_LOG(info) << "Discarding canceled or expired RTSP startup request.";
+            completion_option.content = completion_seqn.data();
+            BOOST_LOG(info) << "Discarding canceled, expired or duplicate RTSP startup request.";
             respond(socket->sock, *session, &completion_option, 503, "Service Unavailable", sequence_number, {});
             server->shutdown_socket(*socket);
           });
@@ -2777,6 +2956,10 @@ namespace rtsp_stream {
         config::maybe_apply_deferred();
         auto _hot_apply_gate = config::acquire_apply_read_gate();
 
+        if (launch_session->stream_audio && launch_session->stream_audio_inherited) {
+          launch_session->stream_audio = config::stream_audio_for_session({});
+        }
+
         config.gen1_framegen_fix = launch_session->gen1_framegen_fix;
         config.gen2_framegen_fix = launch_session->gen2_framegen_fix;
         config.frame_generation_enabled = launch_session->frame_generation_enabled;
@@ -2790,22 +2973,41 @@ namespace rtsp_stream {
         int startup_status = 500;
         bool failed_before_control_registration = false;
         std::string startup_error;
+        const bool session_ids = (config.mlFeatureFlags & ML_FF_SESSION_ID_V1) != 0;
+        const bool monitor_transport_conflict = session->role == remote_session::role_e::monitor &&
+                                                !nvhttp::can_start_remote_monitor(client_uuid, session->role_generation, session_ids);
 
-        try {
-          stream_session = stream::session::alloc(config, *launch_session);
-          const auto result = stream::session::start(*stream_session, remote_address);
-          startup_failed = result != 0;
-          // Both explicit error returns precede control registration.
-          failed_before_control_registration = result == -1 || result == stream::session::START_PACING_REJECTED;
-          if (result == stream::session::START_PACING_REJECTED) {
-            startup_status = 400;
-            startup_error = "Requested video demand cannot fit the configured pacing ceiling with FEC and packet headers";
+        if (monitor_transport_conflict) {
+          // Legacy control and A/V setup use the source address. Multiple
+          // monitor connections under this pairing need distinct session IDs.
+          startup_error = "Running multiple Remote Monitor screens requires a client with session ID support.";
+          server->retire_failed_monitor_start_locked(launch_session);
+          if (session->new_monitor_display) {
+            nvhttp::end_remote_monitor_transport(client_uuid, session->role_generation, "Remote Monitor transport is incompatible");
           }
-        } catch (const std::exception &e) {
-          startup_error = e.what();
-        } catch (...) {
-          startup_error = "unknown exception";
+        } else {
+          // The original pending launch owns this layout. Transfer it once to
+          // the admitted encoder while holding the lifecycle lock.
+          config.monitor.capture_qualification = std::move(session->capture_qualification);
+          try {
+            stream_session = stream::session::alloc(config, *launch_session);
+            const auto result = stream::session::start(*stream_session, remote_address);
+            startup_failed = result != 0;
+            // Both explicit error returns precede control registration.
+            failed_before_control_registration = result == -1 || result == stream::session::START_PACING_REJECTED;
+            if (result == stream::session::START_PACING_REJECTED) {
+              startup_status = 400;
+              startup_error = "Requested video demand cannot fit the configured pacing ceiling with FEC and packet headers";
+            }
+          } catch (const std::exception &e) {
+            startup_error = e.what();
+          } catch (...) {
+            startup_error = "unknown exception";
+          }
         }
+
+        startup_claim_guard.disable();
+        server->finish_launch_startup(launch_session->id, launch_session->unique_id, !startup_failed);
 
         const bool stream_hdr_enabled = activates_vulkan_hdr_layer_for_stream(config.monitor);
         if (!startup_failed) {
@@ -2813,33 +3015,72 @@ namespace rtsp_stream {
           // Cancellation can then find and synchronously join every started
           // session instead of racing the posted RTSP response callback.
           server->insert(stream_session, client_uuid, stream_session && stream_hdr_enabled);
-          if (session->role == remote_session::role_e::monitor) session->monitor_stream_published = true;
+          if (session->role == remote_session::role_e::monitor) {
+            session->monitor_stream_published = true;
+            nvhttp::notify_remote_monitor_started(session->client_uuid, session->role_generation, session_ids);
+          }
         }
+        if (startup_failed && config.monitor.capture_qualification) config.monitor.capture_qualification->cancel();
         if (failed_before_control_registration) server->retire_failed_monitor_start_locked(launch_session);
         // Ownership is published, so drop the gate before the local reference goes out of
         // scope. A failed start can hold the last reference, and ~session_t may then run
         // end_broadcast(), which joins a control thread that itself waits on this gate.
+        _hot_apply_gate.unlock();
         lifecycle_lock.unlock();
-        server->post([server, socket = std::move(socket), session = std::move(session), sequence_number, startup_failed, startup_status, startup_error = std::move(startup_error), virtual_display_guid_bytes = launch_session->virtual_display_guid_bytes, audio_codec_name = std::string(audio::dolby_codec_name(selected_audio_codec))]() mutable {
+        // Weak, so the reply never becomes the session's owner.
+        std::weak_ptr<stream::session_t> started_session;
+        if (!startup_failed) {
+          started_session = stream_session;
+        }
+        server->post([server, socket = std::move(socket), session = std::move(session), sequence_number, startup_failed, startup_status, startup_error = std::move(startup_error), started_session = std::move(started_session), launch_session_id = launch_session->id, virtual_display_guid_bytes = launch_session->virtual_display_guid_bytes, send_audio_codec_header = should_send_audio_codec_header(selected_audio_codec),
+                      send_audio_quality_header = should_send_audio_quality_header(selected_audio_codec),
+                      high_quality_audio_selected,
+                      audio_codec_name = std::string(audio::dolby_codec_name(selected_audio_codec))]() mutable {
           OPTION_ITEM completion_option {};
-          completion_option.option = const_cast<char *>("CSeq");
+          completion_option.option = cseq_header;
           auto completion_seqn = std::to_string(sequence_number);
-          completion_option.content = const_cast<char *>(completion_seqn.c_str());
+          completion_option.content = completion_seqn.data();
 
-          if (startup_failed) {
-            if (startup_error.empty()) {
-              BOOST_LOG(error) << "Failed to start a streaming session"sv;
-            } else {
-              BOOST_LOG(error) << "Failed to start a streaming session: "sv << startup_error;
+          switch (pending_policy::announce_reply(startup_failed, session_still_running(started_session))) {
+            case pending_policy::announce_reply_e::startup_failed:
+              if (startup_error.empty()) {
+                BOOST_LOG(error) << "Failed to start a streaming session"sv;
+              } else {
+                BOOST_LOG(error) << "Failed to start a streaming session: "sv << startup_error;
+              }
+              respond(socket->sock, *session, &completion_option, startup_status, startup_status == 400 ? "BAD REQUEST" : "Internal Server Error", sequence_number, {});
+              break;
+            case pending_policy::announce_reply_e::stopped_before_reply:
+              BOOST_LOG(warning) << "Streaming session stopped before its ANNOUNCE reply was sent; reporting the start as failed."sv;
+              // finish_launch_startup() renewed this launch for a control stream that
+              // will never attach. Clear it before replying so the client's retry from
+              // the same source is not refused as a duplicate.
+              server->session_clear(launch_session_id);
+              respond(socket->sock, *session, &completion_option, 503, "Service Unavailable", sequence_number, {});
+              break;
+            case pending_policy::announce_reply_e::ok: {
+              OPTION_ITEM audio_codec_option {};
+              std::string audio_codec_header {"X-SS-Audio-Codec"};
+              OPTION_ITEM audio_quality_option {};
+              std::string audio_quality_header {"x-nv-audio.surround.AudioQuality"};
+              std::string audio_quality_value {high_quality_audio_selected ? "1" : "0"};
+              if (send_audio_codec_header) {
+                audio_codec_option.option = audio_codec_header.data();
+                audio_codec_option.content = audio_codec_name.data();
+                completion_option.next = &audio_codec_option;
+              }
+              if (send_audio_quality_header) {
+                audio_quality_option.option = audio_quality_header.data();
+                audio_quality_option.content = audio_quality_value.data();
+                if (send_audio_codec_header) {
+                  audio_codec_option.next = &audio_quality_option;
+                } else {
+                  completion_option.next = &audio_quality_option;
+                }
+              }
+              respond(socket->sock, *session, &completion_option, 200, "OK", sequence_number, {});
+              break;
             }
-            respond(socket->sock, *session, &completion_option, startup_status, startup_status == 400 ? "BAD REQUEST" : "Internal Server Error", sequence_number, {});
-          } else {
-            OPTION_ITEM audio_codec_option {};
-            std::string audio_codec_header {"X-SS-Audio-Codec"};
-            audio_codec_option.option = audio_codec_header.data();
-            audio_codec_option.content = audio_codec_name.data();
-            completion_option.next = &audio_codec_option;
-            respond(socket->sock, *session, &completion_option, 200, "OK", sequence_number, {});
           }
 
           server->shutdown_socket(*socket);
@@ -2861,14 +3102,14 @@ namespace rtsp_stream {
     return true;
   }
 
-  bool cmd_play(rtsp_server_t *server, std::shared_ptr<socket_t> socket, std::shared_ptr<launch_session_t> session, msg_t &&req) {
+  bool cmd_play(rtsp_server_t *server, std::shared_ptr<socket_t> socket, std::shared_ptr<launch_session_t> session, const msg_t &req) {
     OPTION_ITEM option {};
 
     // I know these string literals will not be modified
-    option.option = const_cast<char *>("CSeq");
+    option.option = cseq_header;
 
     auto seqn_str = std::to_string(req->sequenceNumber);
-    option.content = const_cast<char *>(seqn_str.c_str());
+    option.content = seqn_str.data();
 
     respond(socket->sock, *session, &option, 200, "OK", req->sequenceNumber, {});
     return false;
@@ -2899,12 +3140,10 @@ namespace rtsp_stream {
       while (!shutdown_event->peek() || server.total_startup_count() > 0) {
         server.iterate();
 
-        if (broadcast_shutdown_event->peek()) {
-          server.clear();
-        } else {
-          // cleanup all stopped sessions
-          server.clear(false);
-        }
+        // Clear every session while the broadcast shuts down, otherwise only
+        // stopped ones. Launches queued for the next stream are kept either way.
+        const auto clear = pending_policy::rtsp_loop_clear(broadcast_shutdown_event->peek());
+        server.clear(clear.all_sessions, clear.preserve_pending_launches);
       }
 
       server.clear();

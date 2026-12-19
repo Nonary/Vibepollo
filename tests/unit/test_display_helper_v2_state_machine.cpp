@@ -219,11 +219,11 @@ namespace {
 
   class FakeDisplaySettings final : public display_helper::v2::IDisplaySettings {
   public:
-    display_helper::v2::ApplyStatus apply(const display_device::SingleDisplayConfiguration &) override {
+    display_helper::v2::ApplyStatus apply(const display_device::SingleDisplayConfiguration &, const std::function<bool()> &) override {
       return apply_status;
     }
 
-    display_helper::v2::ApplyStatus apply_topology(const display_device::ActiveTopology &requested) override {
+    display_helper::v2::ApplyStatus apply_topology(const display_device::ActiveTopology &requested, const std::function<bool()> &) override {
       if (enact_restore && topology_status == display_helper::v2::ApplyStatus::Ok) {
         topology = requested;
         for (auto &device : devices) {

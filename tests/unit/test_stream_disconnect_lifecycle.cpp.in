@@ -4,8 +4,10 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <iostream>
 #include <map>
@@ -15,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -24,6 +27,20 @@
 #endif
 
 using namespace std::string_view_literals;
+using namespace std::chrono_literals;
+using time_point = std::chrono::steady_clock::time_point;
+constexpr int ML_FF_HAPTICS_PCM = 1;
+constexpr int ML_FF_SESSION_ID_V1 = 2;
+namespace boost::asio::ip { std::string make_address(const std::string &value) { return value; } }
+namespace boost::system { using system_error = std::system_error; using error_code = std::error_code; }
+constexpr int CONTROL_PORT = 47999;
+struct sockaddr {};
+namespace platf {
+  std::string from_sockaddr(const sockaddr *) { return "fixture"; }
+}
+#include "rtsp_launch_registry.h"
+#include "rtsp_pending_policy.cpp"
+namespace controller_speaker_pcm { constexpr int session_feature = 4; }
 using std::uint8_t;
 using std::uint32_t;
 
@@ -49,17 +66,41 @@ struct log_stub_t {
   template<class T> log_stub_t &operator<<(const T &) { return *this; }
 };
 #define BOOST_LOG(level) log_stub_t {}
-#define TUPLE_2D(port, addr, ignored) const int port = 0; const std::string addr = "fixture"
+#define TUPLE_2D(port, addr, ignored) [[maybe_unused]] const int port = 0; const std::string addr = "fixture"
 
-struct ENetPacket { std::string bytes; };
+struct ENetPacket {
+  std::string bytes;
+  const char *data = bytes.data();
+  std::size_t dataLength = bytes.size();
+};
 struct peer_t {
+  struct { sockaddr address; } address {}, localAddress {};
   bool connected = true;
   bool send_failure = false;
   std::vector<ENetPacket *> queued;
   std::vector<std::string> wire;
 };
-struct host_t { std::vector<peer_t *> peers; };
+struct host_t { std::vector<peer_t *> peers; unsigned totalReceivedPackets = 0; };
+enum { ENET_EVENT_TYPE_NONE, ENET_EVENT_TYPE_CONNECT, ENET_EVENT_TYPE_RECEIVE, ENET_EVENT_TYPE_DISCONNECT };
+struct ENetEvent { int type; peer_t *peer; uint32_t data; ENetPacket *packet; };
+std::optional<ENetEvent> next_control_event;
+using enet_uint32 = uint32_t;
+constexpr int ENET_PEER_TIMEOUT_LIMIT = 32;
+constexpr int ENET_TIME_OVERFLOW = 86400000;
+void enet_peer_timeout(peer_t *, enet_uint32, enet_uint32, enet_uint32) {}
+int enet_host_service(host_t *, ENetEvent *event, enet_uint32) {
+  if (!next_control_event) return 0;
+  *event = *next_control_event;
+  next_control_event.reset();
+  return 1;
+}
+namespace config {
+  struct { std::chrono::milliseconds ping_timeout = 10s; } stream;
+  constexpr auto max_control_peer_timeout = 60s;
+  std::chrono::milliseconds get_control_peer_timeout() { return 0ms; }
+}
 constexpr int ENET_PACKET_FLAG_RELIABLE = 1;
+[[maybe_unused]] constexpr int ENET_PACKET_FLAG_UNSEQUENCED = 2;
 constexpr int ML_HAPTICS_CHANNEL = 1;
 ENetPacket *enet_packet_create(const void *data, std::size_t size, int flags) {
   require(flags == ENET_PACKET_FLAG_RELIABLE, "termination must remain reliable");
@@ -94,7 +135,11 @@ void enet_peer_disconnect_now(peer_t *peer, int) {
   peer->connected = false;
 }
 
-namespace net { using peer_t = ::peer_t *; }
+namespace net {
+  using peer_t = ::peer_t *;
+  using packet_t = std::unique_ptr<ENetPacket, decltype([](ENetPacket *packet) { enet_packet_destroy(packet); })>;
+  int map_port(int port) { return port; }
+}
 namespace crypto {
   enum class PERM { none = 0, _allow_view = 1 };
   int operator&(PERM a, PERM b) { return static_cast<int>(a) & static_cast<int>(b); }
@@ -123,6 +168,7 @@ namespace util {
   }
 }
 namespace input {
+  bool has_gamepad(int) { return false; }
   // Record only the permission handoff; real Guide behavior is tested separately.
   int guide_permission_updates = 0;
   int guide_permission_input = 0;
@@ -143,14 +189,17 @@ namespace input {
 }
 
 namespace proc {
+  /* PRODUCTION_PAUSE_STATE */
   struct proc_t {
+    /* PRODUCTION_PAUSE_FIELD */
     int app_id = 42;
     int terminations = 0;
     int pause_continued = 0;
     struct { bool terminate_on_pause = false; } _app;
     std::string _app_name = "retained game";
     int current_app_id() { return app_id; }
-    int running() { return app_id; }
+    std::function<void()> poll;
+    int running() { if (poll) poll(); return app_id; }
     void terminate(bool, bool, bool, bool) { ++terminations; app_id = 0; }
     void pause(bool stream_lifecycle_lock_held);
   } proc;
@@ -180,6 +229,15 @@ struct signal_t {
 
 /* PRODUCTION_PACKET_TYPES */
 constexpr int IDX_TERMINATION = 7;
+namespace nvhttp {
+  void notify_remote_monitor_stopping(std::string_view, std::uint64_t) {}
+}
+namespace stream { struct session_t; }
+namespace rtsp_stream {
+  std::vector<std::shared_ptr<stream::session_t>> get_sessions_snapshot();
+  void launch_session_clear(uint32_t launch_session_id);
+  bool has_pending_launch_or_startup(bool expire_pending = true);
+}
 namespace stream {
   /* PRODUCTION_REASON */
   namespace session {
@@ -188,6 +246,7 @@ namespace stream {
   struct state_t {
     std::atomic<session::state_e> value {session::state_e::RUNNING};
     session::state_e load(std::memory_order order = std::memory_order_seq_cst) { return value.load(order); }
+    operator session::state_e() { return load(); }
     void store(session::state_e next, std::memory_order order = std::memory_order_seq_cst) {
       value.store(next, order);
       if (next == session::state_e::STOPPING && after_state_publish) {
@@ -205,25 +264,41 @@ namespace stream {
     }
   };
   struct session_t;
+  namespace session {
+    void stop(session_t &);
+    /* PRODUCTION_APP_EXIT_DECLARATION */
+  }
   struct control_server_t {
     collection_t<std::vector<session_t *>> _sessions;
     collection_t<std::map<peer_t *, session_t *>> _peer_to_session;
     std::shared_ptr<host_t> _host = std::make_shared<host_t>();
+    session_t *get_session(net::peer_t peer, uint32_t connect_data);
+    void iterate(std::chrono::milliseconds timeout);
+    void call(std::uint16_t, session_t *, std::string_view, bool);
     /* PRODUCTION_SEND_METHOD */
     /* PRODUCTION_FLUSH_METHOD */
   };
   struct broadcast_t { control_server_t control_server; };
   struct session_t {
     state_t state;
+    int control_receives = 0;
     /* PRODUCTION_REASON_FIELD */
     int input = 1;
+    std::atomic_bool tracked_game_exited {false};
+    time_point pingTimeout = time_point {} + 10s;
+    uint32_t launch_session_id = 0;
+    std::string localAddress;
     event_t shutdown_storage;
     event_t *shutdown_event = &shutdown_storage;
     signal_t controlEnd;
     std::shared_ptr<broadcast_t> broadcast_ref = std::make_shared<broadcast_t>();
-    struct { int controlProtocolType = 0; unsigned encryptionFlagsEnabled = 0; } config;
+    struct { int controlProtocolType = 0; unsigned encryptionFlagsEnabled = 0, mlFeatureFlags = 0; } config;
     struct {
       peer_t *peer = nullptr;
+      unsigned enet_recv_baseline = 0;
+      uint32_t connect_data = 0;
+      std::string expected_peer_address;
+      std::optional<time_point> app_exit_deadline;
       std::uint32_t seq = 41;
       std::vector<std::uint8_t> outgoing_iv = std::vector<std::uint8_t>(16, 0);
       struct {
@@ -246,9 +321,19 @@ namespace stream {
     std::atomic_bool client_disconnected {false};
     std::mutex metadata_mutex;
     std::string device_name = "device";
+    std::string device_uuid = "target";
+    remote_session::role_e remote_role = remote_session::role_e::game;
+    std::uint64_t remote_role_generation = 0;
     crypto::PERM permission = crypto::PERM::_allow_view;
     bool joined = false;
   };
+  struct decoded_t { std::uint16_t type; std::string_view payload; };
+  std::optional<decoded_t> decode_control_packet(std::string_view bytes) { return decoded_t {1, bytes}; }
+  void control_server_t::call(std::uint16_t, session_t *session, std::string_view, bool) {
+    ++session->control_receives;
+  }
+  /* PRODUCTION_GET_CONTROL_SESSION */
+  /* PRODUCTION_CONTROL_ITERATE */
   /* PRODUCTION_WIRE_HEADER */
   /* PRODUCTION_WIRE_TERMINATION */
   /* PRODUCTION_WIRE_ENCRYPTED */
@@ -257,13 +342,22 @@ namespace stream {
   void while_starting_do_nothing(state_t &state) {
     require(state.load() != session::state_e::STARTING, "fixture must not wait on startup");
   }
-  void drain_once(control_server_t *server) {
+  void drain_once(control_server_t *server, time_point now = {}, bool poll_app = false) {
+    if (poll_app) {
+      /* PRODUCTION_CONTROL_POLL */
+    }
+    const bool game_runtime_active = proc::proc.current_app_id() > 0;
+    const std::optional process_terminated_since {time_point {}};
+    constexpr auto pending_peer_termination_grace = 1s;
+    /* PRODUCTION_APP_EXIT_GRACE */
+    [[maybe_unused]] bool has_game_session_pending_or_draining = false;
+    [[maybe_unused]] bool has_processless_live_session = false;
+    [[maybe_unused]] bool haptics_client = false;
     const auto previous_owner = std::exchange(control_owner, true);
     /* PRODUCTION_SEND_TERMINATION */
     (void) send_termination;  // The baseline STOPPING branch does not use it.
     for (auto pos = server->_sessions->begin(); pos != server->_sessions->end();) {
-      auto session = *pos;
-      /* PRODUCTION_STOPPING */
+      /* PRODUCTION_CONTROL_DISPATCH */
       ++pos;
     }
     control_owner = previous_owner;
@@ -277,33 +371,119 @@ namespace stream {
     void join(stream::session_t &session) {
       drain_once(&session.broadcast_ref->control_server);
       require(session.controlEnd.raised, "join must observe control completion");
-      const bool rtsp_pending = !session.broadcast_ref->control_server._sessions->empty();
+      const bool rtsp_pending = rtsp_stream::has_pending_launch_or_startup();
       const bool webrtc_active = false;
+      [[maybe_unused]] const bool defer_pause_until_unlock = false;
       /* PRODUCTION_PAUSE_GATE */
       session.joined = true;
     }
     /* PRODUCTION_REQUEST_STOP */
     /* PRODUCTION_STOP */
     /* PRODUCTION_GRACEFUL_STOP */
+    /* PRODUCTION_APP_EXIT_STOP */
+    /* PRODUCTION_PUBLISH_GAME_EXIT */
     /* PRODUCTION_UPDATE_DEVICE */
   }
 }
 
-namespace remote_session {
-  enum class role_e { input, monitor };
-  bool release_monitor(const std::string &, std::uint64_t, const char *) { return false; }
+namespace stream::session {
+  struct cleanup_reservation_t { ~cleanup_reservation_t() {} };
+  struct shared_runtime_finalize_context_t {
+    std::optional<std::array<std::uint8_t, 16>> virtual_display_guid_bytes;
+  };
+  bool retry_deferred_last_session_pause() { return false; }
+  bool finalize_shared_runtime_if_idle(std::string_view, const shared_runtime_finalize_context_t & = {}) { return false; }
 }
+namespace nvhttp {
+  std::mutex &stream_lifecycle_mutex();
+  void notify_remote_input_transport_lost(const std::string &, std::uint64_t);
+}
+namespace boost::asio {
+  struct io_context {
+    std::deque<std::function<void()>> pending;
+    bool stopped = false;
+
+    unsigned run_one() {
+      if (stopped || pending.empty()) return 0;
+      auto task = std::move(pending.front());
+      pending.pop_front();
+      task();
+      return 1;
+    }
+    unsigned run_one_for(std::chrono::milliseconds) { return run_one(); }
+    void stop() { stopped = true; }
+  };
+  void post(io_context &io, std::function<void()> task) { io.pending.push_back(std::move(task)); }
+  struct steady_timer {
+    io_context &io;
+    steady_timer(io_context &io, std::chrono::milliseconds): io {io} {}
+    void async_wait(std::function<void(const boost::system::error_code &)> callback) {
+      post(io, [callback = std::move(callback)] { callback({}); });
+    }
+  };
+}
+namespace asio = boost::asio;
 namespace rtsp_stream {
+  struct launch_session_t {
+    uint32_t id = 0;
+    std::string unique_id, client_uuid, rtsp_source_address;
+    bool rtsp_cipher = false;
+    remote_session::role_e role = remote_session::role_e::game;
+    std::uint64_t role_generation = 0;
+    std::array<std::uint8_t, 16> virtual_display_guid_bytes {};
+    std::shared_ptr<int> runtime_hold = std::make_shared<int>();
+    unsigned hold_releases = 0;
+  };
   struct client_disconnect_result_t {
     bool disconnected;
     std::vector<remote_session::role_e> pending_roles;
     std::vector<std::uint64_t> pending_generations;
   };
   stream::session_t *route_session = nullptr;
+  std::function<void()> before_monitor_scan;
+  std::vector<std::shared_ptr<stream::session_t>> sessions;
+  std::vector<std::shared_ptr<stream::session_t>> get_sessions_snapshot() { return sessions; }
+  void publish_game_exit() {
+    /* PRODUCTION_PUBLISH_CALL */
+  }
+  bool lifecycle_busy = false;
+  time_point fixture_now = time_point {} + 1s;
   struct server_t {
-    void clear(bool) {}
-    client_disconnect_result_t disconnect_client(const std::string &, const bool graceful = false) {
+    using pending_launches_t = launch_registry_t<launch_session_t>;
+    pending_launches_t _launch_sessions;
+    std::mutex _launch_sessions_mutex;
+    std::string plaintext_route_warning;
+    asio::io_context io_context;
+    host_stream_control::startup_dispatch_t startup_tasks;
+    std::atomic_bool stopping {false};
+    struct timer_t {
+      std::optional<time_point> deadline;
+      std::function<void(const boost::system::error_code &)> callback;
+      void cancel() { deadline.reset(); callback = {}; }
+      void expires_at(time_point value) { deadline = value; }
+      void async_wait(decltype(callback) handler) { callback = std::move(handler); }
+      void fire() { auto handler = std::exchange(callback, {}); handler({}); }
+    } raised_timer;
+    unsigned session_count() const { return 0; }
+    /* PRODUCTION_RTSP_POST */
+    /* PRODUCTION_LAUNCH_REGISTRY */
+
+    void release_pending_runtime_holds(const std::shared_ptr<launch_session_t> &launch) {
+      ++launch->hold_releases;
+      launch->runtime_hold.reset();
+    }
+    void reconcile_abandoned_monitor(const std::shared_ptr<launch_session_t> &) {}
+    void reconcile_abandoned_monitor_locked(const std::shared_ptr<launch_session_t> &) {}
+    void set_pending_vulkan_hdr_layer_stream(bool) {}
+    void clear(bool all = true) {
+      if (all) cancel_pending_launches("rtsp_sessions_terminated");
+    }
+    client_disconnect_result_t disconnect_client(
+      const std::string &, const bool graceful = false, const std::function<void()> &before_removal = {}
+    ) {
       (void) graceful;
+      if (before_monitor_scan) before_monitor_scan();
+      if (before_removal) before_removal();
       require(route_session, "route target missing");
       std::vector<std::shared_ptr<stream::session_t>> to_cleanup;
       to_cleanup.emplace_back(route_session, [](auto *) {});
@@ -311,24 +491,69 @@ namespace rtsp_stream {
       return {true, {}, {}};
     }
   } server;
+  bool has_pending_launch_or_startup(bool expire_pending) {
+    return server.has_pending_launch_or_startup(expire_pending);
+  }
+  auto add_launch(uint32_t id, time_point expiry) {
+    auto launch = std::make_shared<launch_session_t>();
+    launch->id = id;
+    launch->rtsp_cipher = true;
+    server._launch_sessions.entries().push_back({.session = launch, .expires_at = expiry, .remote_address = {}});
+    return launch;
+  }
+  std::optional<std::uint64_t> live_input = 9;
+  unsigned input_retirements = 0;
+  bool disconnect_remote_role_session(const std::string &client, remote_session::role_e role,
+                                      std::uint64_t generation, bool lifecycle_held) {
+    require(client == "input" && role == remote_session::role_e::input && lifecycle_held,
+            "retry must target the old input owner under lifecycle ownership");
+    require(live_input == generation, "retry must target the exact live generation");
+    live_input.reset();
+    ++input_retirements;
+    return true;
+  }
+  /* PRODUCTION_LAUNCH_SESSION_CLEAR */
   /* PRODUCTION_RTSP_DECLARATION */
   /* PRODUCTION_RTSP_WITH_RESULT */
   /* PRODUCTION_RTSP_WITHOUT_RESULT */
-  namespace pending_policy {
-    struct pending_owner_t {
-      remote_session::role_e role;
-      std::string client_uuid;
-      std::uint64_t generation;
-    };
-    std::vector<pending_owner_t> disconnect_input_owners_to_forget(const std::vector<pending_owner_t> &) { return {}; }
-  }
 }
 namespace config { struct { bool remote_monitor_disconnect_on_client_disconnect = false; } video; }
 namespace nvhttp {
   std::mutex lifecycle_mutex;
-  std::mutex &stream_lifecycle_mutex() { return lifecycle_mutex; }
-  std::optional<std::uint64_t> remote_owner_generation(const std::string &, remote_session::role_e) { return std::nullopt; }
-  void forget_remote_owner(const std::string &, remote_session::role_e, std::uint64_t) {}
+  struct remote_role_owner_t { std::uint64_t generation; };
+  std::vector<remote_role_owner_t> monitor_owners;
+  std::vector<std::uint64_t> released_monitors;
+  std::vector<remote_role_owner_t> remote_monitor_owners(std::string_view client_uuid) {
+    return client_uuid == "target" ? monitor_owners : std::vector<remote_role_owner_t> {};
+  }
+  bool request_remote_monitor_release(std::string_view client_uuid, std::uint64_t generation, std::string_view) {
+    require(client_uuid == "target", "disconnect must release only the requested client's monitors");
+    released_monitors.push_back(generation);
+    return true;
+  }
+  std::mutex &stream_lifecycle_mutex() {
+    require(!rtsp_stream::lifecycle_busy, "control attachment waited on app cleanup");
+    return lifecycle_mutex;
+  }
+  std::map<std::string, std::uint64_t> input_owners;
+  std::optional<std::uint64_t> remote_owner_generation(const std::string &client, remote_session::role_e role) {
+    const auto it = input_owners.find(client);
+    if (role == remote_session::role_e::input && it != input_owners.end()) return it->second;
+    return std::nullopt;
+  }
+  void forget_remote_owner(const std::string &client, remote_session::role_e role, std::uint64_t generation) {
+    if (remote_owner_generation(client, role) == generation) input_owners.erase(client);
+  }
+  void notify_remote_input_transport_lost(const std::string &client, std::uint64_t generation) {
+    forget_remote_owner(client, remote_session::role_e::input, generation);
+  }
+  std::mutex normal_http_app_transition_mutex, remote_input_cleanup_mutex;
+  void replace_input() {
+    std::unique_lock lock {stream_lifecycle_mutex()};
+    const auto synthetic_control = remote_session::control_e::input;
+    const struct { std::string uuid; } request_client_identity {"input"};
+    /* PRODUCTION_INPUT_REPLACEMENT */
+  }
   void cleanup_virtual_display_if_idle_locked() {}
   /* PRODUCTION_NVHTTP_DISCONNECT */
 }
@@ -402,7 +627,12 @@ int main(int argc, char **argv) {
   try {
     require(argc == 2, "expected one test case");
     const std::string name = argv[1];
-    fixture_t f(name != "pending_peer");
+    const bool pause_attachment = name == "disconnect_before_attachment_cleanup" ||
+                                  name == "disconnect_after_attachment_cleanup" ||
+                                  name == "terminate_before_attachment_cleanup" ||
+                                  name == "separate_pending_launch_blocks_pause";
+    const bool input_expiry = name.starts_with("attached_input_expires_before_queued_clear");
+    fixture_t f(name != "pending_peer" && !pause_attachment && !input_expiry);
     auto &session = f.session;
     rtsp_stream::route_session = &session;
     if (name == "devices_disconnect" || name == "paused_application" || name == "configured_termination") {
@@ -417,6 +647,14 @@ int main(int argc, char **argv) {
         require(proc::proc.app_id == 42 && proc::proc.terminations == 0 && proc::proc.pause_continued == 1,
                 "disconnect must retain the app and enter its existing pause path");
       }
+    } else if (name == "devices_disconnect_multiple_monitors") {
+      config::video.remote_monitor_disconnect_on_client_disconnect = true;
+      nvhttp::monitor_owners = {{101}, {102}};
+      rtsp_stream::before_monitor_scan = [] { nvhttp::monitor_owners.push_back({103}); };
+      require(nvhttp::disconnect_client("target"), "Devices route did not report disconnect");
+      require(nvhttp::released_monitors == std::vector<std::uint64_t> {101, 102, 103},
+              "Devices disconnect must capture monitor ownership at the RTSP removal boundary");
+      f.completed(true);
     } else if (name == "request_ownership") {
       stream::session::graceful_stop(session);
       require(!session.controlEnd.raised, "requester published control completion prematurely");
@@ -486,6 +724,218 @@ int main(int argc, char **argv) {
         require(std::count(effects.begin(), effects.end(), "send") == 0,
                 "failed encryption must not enqueue an empty or plaintext termination");
       }
+    } else if (name.starts_with("tracked_exit_")) {
+      stream::session_t monitor;
+      peer_t monitor_peer;
+      monitor.remote_role = remote_session::role_e::monitor;
+      monitor.control.peer = &monitor_peer;
+      f.server._sessions->push_back(&monitor);
+      f.server._host->peers.push_back(&monitor_peer);
+      rtsp_stream::sessions = {{&session, [](auto *) {}}, {&monitor, [](auto *) {}}};
+      if (name == "tracked_exit_transport_failure") stream::session::stop(session);
+      const auto start = time_point {} + 1s;
+      rtsp_stream::publish_game_exit();
+      require(!monitor.tracked_game_exited && off_owner_transport_calls == 0,
+              "game exit publication touched the monitor or accessed ENet");
+      if (name == "tracked_exit_flush") {
+        proc::proc.app_id = 0;
+      } else if (name != "tracked_exit_transport_failure") {
+        proc::proc.poll = [] { throw std::runtime_error("control synchronously polled process cleanup"); };
+      }
+      stream::drain_once(&f.server, start, true);
+      if (name == "tracked_exit_transport_failure") {
+        f.completed(false);
+      } else {
+        require(f.peer.connected && !session.controlEnd.raised && f.peer.wire.size() == 1,
+                "termination must reach the wire while launcher cleanup still owns the app");
+        stream::drain_once(&f.server, start + 500ms, true);
+        require(f.peer.connected && f.peer.wire.size() == 1, "termination must be queued exactly once");
+        if (name == "tracked_exit_peer_disconnect") session.client_disconnected = true;
+        stream::drain_once(&f.server, start + (session.client_disconnected ? 600ms : 1s), true);
+        f.completed(true);
+      }
+      require(monitor_peer.connected && monitor_peer.wire.empty() && !monitor.controlEnd.raised,
+              "ending a game must leave the Remote Monitor peer running");
+      rtsp_stream::sessions.clear();
+    } else if (pause_attachment || input_expiry) {
+      session.launch_session_id = 73;
+      session.config.mlFeatureFlags = ML_FF_SESSION_ID_V1;
+      session.control.connect_data = 13;
+      f.server._host->peers.push_back(&f.peer);
+      const auto launch = rtsp_stream::add_launch(73, rtsp_stream::fixture_now + 1s);
+      if (input_expiry) {
+        session.remote_role = launch->role = remote_session::role_e::input;
+        launch->client_uuid = "input";
+        launch->role_generation = 9;
+        nvhttp::input_owners = {{"input", 9}, {"unattached", 10}};
+        const auto other = rtsp_stream::add_launch(74, rtsp_stream::fixture_now + 2s);
+        other->role = remote_session::role_e::input;
+        other->client_uuid = "unattached";
+        other->role_generation = 10;
+        rtsp_stream::server.arm_launch_timer();
+      } else if (name == "separate_pending_launch_blocks_pause") {
+        rtsp_stream::add_launch(74, rtsp_stream::fixture_now + 2s);
+      }
+      next_control_event = ENetEvent {ENET_EVENT_TYPE_CONNECT, &f.peer, 13, nullptr};
+      f.server.iterate(0ms);
+      require(session.control.peer == &f.peer && rtsp_stream::server.io_context.pending.size() == 1 && launch->runtime_hold,
+              "attachment must defer releasing runtime holds");
+      const bool cleanup_first = name == "disconnect_after_attachment_cleanup";
+      if (cleanup_first) rtsp_stream::server.iterate();
+      if (pause_attachment) {
+        const bool terminate_on_pause = name == "terminate_before_attachment_cleanup";
+        const bool pause = name != "separate_pending_launch_blocks_pause";
+        proc::proc._app.terminate_on_pause = terminate_on_pause;
+        next_control_event = ENetEvent {ENET_EVENT_TYPE_DISCONNECT, &f.peer, 0, nullptr};
+        f.server.iterate(0ms);
+        stream::session::join(session);
+        require(proc::proc.terminations == (pause && terminate_on_pause) &&
+                proc::proc.pause_continued == (pause && !terminate_on_pause),
+                "last-client pause must ignore its attached launch and respect unrelated pending launches");
+      } else {
+        rtsp_stream::server.arm_launch_timer();
+        const auto scheduled_expiry = rtsp_stream::server.raised_timer.deadline;
+        rtsp_stream::fixture_now += 3s;
+        if (name.ends_with("_admission")) {
+          auto candidate = std::make_shared<rtsp_stream::launch_session_t>();
+          candidate->id = 75;
+          require(rtsp_stream::server.session_raise(candidate), "another launch must be admitted");
+        } else {
+          rtsp_stream::server.raised_timer.fire();
+          require(!rtsp_stream::server.raised_timer.deadline, "attached entry must not rearm expiry timer");
+        }
+        require(nvhttp::remote_owner_generation("input", remote_session::role_e::input) == 9 &&
+                launch->runtime_hold, "expiry must preserve the live input owner and its deferred holds");
+        require(scheduled_expiry == rtsp_stream::fixture_now - 1s,
+                "timer must select the unattached launch deadline");
+        require(!nvhttp::remote_owner_generation("unattached", remote_session::role_e::input),
+                "expiry must retire the genuinely unattached owner");
+        nvhttp::replace_input();
+        require(rtsp_stream::input_retirements == 1 && !rtsp_stream::live_input,
+                "the retry must retire exactly the old live input generation");
+      }
+      if (!cleanup_first) rtsp_stream::server.iterate();
+      require(!launch->runtime_hold, "queued cleanup must release the matched launch holds");
+    } else if (name == "shutdown_with_attachment_cleanup_queued" ||
+               name == "attachment_cleanup_retries_after_terminal_abort") {
+      auto &server = rtsp_stream::server;
+      const auto launch = rtsp_stream::add_launch(73, rtsp_stream::fixture_now + 1s);
+      rtsp_stream::lifecycle_busy = true;
+      rtsp_stream::launch_session_clear(73);
+      rtsp_stream::lifecycle_busy = false;
+      require(server.io_context.pending.size() == 1 && launch->runtime_hold,
+              "attachment must queue cleanup without releasing its hold inline");
+      if (name == "shutdown_with_attachment_cleanup_queued") {
+        server.stop();
+        struct { bool peek() const { return true; } } shutdown;
+        const auto *shutdown_event = &shutdown;
+        unsigned iterations = 0;
+        while (/* PRODUCTION_RTSP_SHUTDOWN_CONDITION */) {
+          require(iterations++ < 4, "stopped I/O loop cannot retire the attachment response");
+          server.iterate();
+          server.clear(false);
+        }
+        server.clear();
+        require(server.io_context.pending.size() == 1,
+                "shutdown must be able to finish with attachment cleanup still queued");
+      } else {
+        unsigned checks = 0;
+        const auto terminated = host_stream_control::terminate([&] {
+          if (++checks == 1) return true;
+          // The callback runs while admission is closed, then the terminal
+          // action aborts when the authorization check fails.
+          server.iterate();
+          return false;
+        }, [] { require(false, "terminal action must not run after authorization changes"); });
+        require(!terminated && checks == 2 && launch->runtime_hold && launch->hold_releases == 0,
+                "cleanup must wait for admission to reopen");
+        server.iterate();
+      }
+      require(!launch->runtime_hold && launch->hold_releases == 1,
+              "shutdown or retry must release the attachment hold exactly once");
+    } else if (name == "attachment_cleanup_after_id_reuse") {
+      auto &server = rtsp_stream::server;
+      const auto old = rtsp_stream::add_launch(73, rtsp_stream::fixture_now + 1s);
+      rtsp_stream::launch_session_clear(73);
+      server.cancel_pending_launches("test");
+      const auto replacement = rtsp_stream::add_launch(73, rtsp_stream::fixture_now + 2s);
+      server.iterate();
+      require(old->hold_releases == 1 && replacement->runtime_hold && server._launch_sessions.size() == 1,
+              "a delayed clear cannot retire a new launch that reused its ID");
+    } else if (name == "announce_response_accounting") {
+      auto &server = rtsp_stream::server;
+      unsigned responses = 0;
+      server.post([&] { ++responses; });
+      require(server.total_startup_count() == 1 && responses == 0, "ANNOUNCE response must be counted");
+      server.iterate();
+      require(server.total_startup_count() == 0 && responses == 1, "response dispatch must retire its reservation");
+    } else if (name.starts_with("capacity_")) {
+      auto &server = rtsp_stream::server;
+      const auto admit = [&](uint32_t id) {
+        auto launch = std::make_shared<rtsp_stream::launch_session_t>();
+        launch->id = id;
+        launch->rtsp_cipher = true;
+        return server.session_raise(launch);
+      };
+      constexpr uint32_t pending_limit = remote_session::max_client_vdds * 2;
+      if (name == "capacity_deferred_holds_bounded") {
+        constexpr uint32_t total_limit = pending_limit * 2;
+        for (uint32_t id = 1; id <= total_limit; ++id) {
+          require(admit(id), "attached entries must leave pending capacity below the aggregate bound");
+          rtsp_stream::launch_session_clear(id);
+        }
+        require(!admit(total_limit + 1), "deferred runtime holds must have an aggregate bound");
+      } else {
+        for (uint32_t id = 1; id <= pending_limit; ++id) {
+          require(admit(id), "all pending slots must admit valid launches");
+        }
+        if (name == "capacity_full") {
+          require(!admit(pending_limit + 1), "genuinely full pending registry must reject another launch");
+        } else {
+          rtsp_stream::launch_session_clear(1);
+          require(!admit(1), "attached entries must keep their launch IDs reserved");
+          if (name == "capacity_drained") {
+            while (server.io_context.run_one()) {}
+          }
+          require(admit(pending_limit + 1), "attachment must free a pending slot before cleanup");
+          require(!admit(pending_limit + 2), "only one pending slot was freed");
+        }
+      }
+    } else if (name == "late_monitor_attach") {
+      stream::session_t monitor;
+      monitor.remote_role = remote_session::role_e::monitor;
+      monitor.config.mlFeatureFlags = ML_FF_SESSION_ID_V1;
+      monitor.launch_session_id = 73;
+      monitor.control.connect_data = 13;
+      peer_t monitor_peer;
+      f.server._sessions->push_back(&monitor);
+      f.server._host->peers.push_back(&monitor_peer);
+      rtsp_stream::add_launch(73, rtsp_stream::fixture_now + 1s);
+      rtsp_stream::add_launch(74, rtsp_stream::fixture_now + 2s);
+      rtsp_stream::sessions = {{&session, [](auto *) {}}, {&monitor, [](auto *) {}}};
+      const auto start = time_point {} + 1s;
+      rtsp_stream::lifecycle_busy = true;
+      rtsp_stream::publish_game_exit();
+      stream::drain_once(&f.server, start);
+      require(f.peer.wire.size() == 1 && !session.controlEnd.raised, "game must be draining");
+      next_control_event = ENetEvent {ENET_EVENT_TYPE_CONNECT, &monitor_peer, 13, nullptr};
+      f.server.iterate(0ms);
+      require(monitor.control.peer == &monitor_peer, "late Monitor must attach");
+      require(rtsp_stream::server._launch_sessions.size() == 2, "cleanup must wait for lifecycle ownership");
+      next_control_event = ENetEvent {ENET_EVENT_TYPE_RECEIVE, &monitor_peer, 0,
+                                      enet_packet_create("ping", 4, ENET_PACKET_FLAG_RELIABLE)};
+      f.server.iterate(0ms);
+      require(monitor.control_receives == 1, "connected Monitor traffic must reach dispatch");
+      stream::drain_once(&f.server, start + 1s);
+      f.completed(true);
+      require(monitor_peer.connected && !monitor.controlEnd.raised, "the Monitor must survive game teardown");
+
+      rtsp_stream::lifecycle_busy = false;
+      require(rtsp_stream::server.io_context.pending.size() == 1, "one matched launch cleanup must be queued");
+      rtsp_stream::server.iterate();
+      require(rtsp_stream::server._launch_sessions.size() == 1 &&
+              rtsp_stream::server._launch_sessions.entries().front().session->id == 74,
+              "attachment must retire exactly its own launch reservation");
     } else if (name == "other_client_survives") {
       stream::session_t other;
       peer_t other_peer;

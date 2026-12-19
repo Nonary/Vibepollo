@@ -157,6 +157,7 @@ namespace pyrowave::linux_gpu {
         error = "capture render device is not a DRM node: " + c.render_device;
         return false;
       }
+      const Vulkan::ContextCreationFlags flags = c.high_queue_priority ? Vulkan::CONTEXT_CREATION_ENABLE_COMPUTE_HIGH_GLOBAL_PRIORITY_BIT : 0;
       bool found = false;
       for (auto gpu : gpus) {
         VkPhysicalDeviceDrmPropertiesEXT drm {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT};
@@ -169,7 +170,7 @@ namespace pyrowave::linux_gpu {
           continue;
         }
         const char *extensions[] = {VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME};
-        if (context.init_device(gpu, VK_NULL_HANDLE, extensions, 1)) {
+        if (context.init_device(gpu, VK_NULL_HANDLE, extensions, 1, flags)) {
           diagnostic_device.configured_device = c.render_device;
           diagnostic_device.gpu_name.assign(properties.properties.deviceName, strnlen(properties.properties.deviceName, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE));
           diagnostic_device.vendor_id = properties.properties.vendorID;
@@ -380,6 +381,10 @@ namespace pyrowave::linux_gpu {
     // The lock must span member destruction, including Device and Context.
     auto lock = loader_gate.lock_shared();
     impl.reset();
+  }
+
+  bool core_t::using_high_queue_priority() const {
+    return impl->context.get_enabled_device_features().global_compute_priority == VK_QUEUE_GLOBAL_PRIORITY_HIGH;
   }
 
   bool core_t::using_truehdr_external_sync() const {

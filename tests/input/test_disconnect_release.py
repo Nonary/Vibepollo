@@ -2,6 +2,7 @@
 """Exercise production input handlers with recorded OS output and a deterministic worker.
 
 No live keyboard, mouse, touch, or gamepad devices are used.
+The shared packet permission policy requires the moonlight-common-c submodule.
 """
 import argparse
 import os
@@ -502,9 +503,11 @@ int main(int argc, char **argv) {
     } else if (test == "guide_back_timer_overlap") {
       connect(a, 0, 1, platf::BACK); key(a, 124); task_pool.fire();
       guide(a, true); assert(!(state(a).buttonFlags & platf::BACK));
-      key(a, 124, true); guide(a, false); expect({});
+      key(a, 124, true); guide(a, true); task_pool.fire(); guide(a, false); expect({});
     } else if (test == "guide_back_timer_unchanged") {
       connect(a, 0, 1, platf::BACK); auto first = platf::gamepad_events.size(); task_pool.fire();
+      assert(platf::gamepad_events.size() == first + 2);
+      task_pool.fire();
       assert(platf::gamepad_events.size() == first + 3);
       assert(platf::gamepad_events[first].second.buttonFlags == 0);
       assert(platf::gamepad_events[first + 1].second.buttonFlags == platf::HOME);
@@ -568,9 +571,11 @@ def main():
                               'template<class F, class... A> void push(F f, A... a) { tasks.push_back([=] { f(a...); }); }')
     prelude = prelude.replace('constexpr int KEY_UP_EVENT_MAGIC = 2;', 'constexpr int KEY_UP_EVENT_MAGIC = 0x04;')
     prelude = prelude.replace('constexpr int MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5 = 1;', 'constexpr int MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5 = 0x09;')
-    crypto_source = (ROOT / 'src/crypto.h').read_text()
-    permissions = crypto_source[crypto_source.index('  enum class PERM :'):crypto_source.index('  struct command_entry_t')]
-    prelude += '\nnamespace crypto {\n' + permissions + '\n}\n'
+    prelude += '''
+#include "src/crypto_perm.h"
+#include "src/input_validation_policy.h"
+namespace validation = input::validation;
+'''
     signatures = (
         'void send_gamepad_state(const gamepad_t &gamepad)',
         'short map_keycode(short keycode)',
@@ -598,14 +603,16 @@ def main():
     with tempfile.TemporaryDirectory(prefix='input-disconnect-') as temp:
         cpp, binary = Path(temp) / 'test.cpp', Path(temp) / ('test.exe' if os.name == 'nt' else 'test')
         cpp.write_text(prelude + EXTRA + handlers + TESTS)
+        sources = [str(cpp), str(ROOT / 'src/input_validation_policy.cpp')]
+        third_party = ROOT / 'third-party'
         if args.compiler == 'msvc':
-            command = ['cl', '/nologo', '/std:c++20', '/EHsc', f'/I{ROOT}',
-                       str(cpp), f'/Fe:{binary}', f'/Fo:{Path(temp) / "test.obj"}']
+            command = ['cl', '/nologo', '/std:c++20', '/EHsc', f'/I{ROOT}', f'/I{third_party}',
+                       *sources, f'/Fe:{binary}']
         else:
-            command = ['c++', '-I', str(ROOT), '-std=c++20', '-Wall', '-Wextra', '-Wno-sign-compare',
-                       '-Wno-unused-const-variable', '-Wno-missing-field-initializers',
-                       str(cpp), '-o', str(binary)]
-        subprocess.run(command, check=True)
+            command = ['c++', '-I', str(ROOT), '-I', str(third_party), '-std=c++20', '-Wall', '-Wextra',
+                       '-Wno-sign-compare', '-Wno-unused-const-variable', '-Wno-missing-field-initializers',
+                       *sources, '-o', str(binary)]
+        subprocess.run(command, check=True, cwd=temp)
         for case in cases:
             result = subprocess.run([str(binary), case], capture_output=True, text=True)
             print(f'{"PASS" if result.returncode == 0 else "FAIL"}: {case}')

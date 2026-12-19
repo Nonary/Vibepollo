@@ -395,7 +395,16 @@ namespace vk {
       }
 
       // Record and submit compute dispatch
-      return dispatch_compute(submission_slot, vk_frame);
+      const int result = dispatch_compute(submission_slot, vk_frame);
+      if (result == 0 && descriptor.borrowed_dmabuf) {
+        const auto waited = vkWaitForFences(vk_dev.dev, 1, &cmd.fences[submission_slot], VK_TRUE, UINT64_MAX);
+        if (waited != VK_SUCCESS) {
+          BOOST_LOG(error) << "Failed to finish reading the PipeWire DMA-BUF: " << waited;
+          return -1;
+        }
+        cmd.in_flight[submission_slot] = false;
+      }
+      return result;
     }
 
   private:

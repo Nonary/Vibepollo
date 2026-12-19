@@ -68,7 +68,8 @@ namespace pyrowave::d3d11 {
     // Optional RGB processing on a persistent private snapshot. Capture ownership
     // is released before this callback; its borrowed SRV must survive encode().
     std::function<bool(ID3D11Texture2D *, source_t &)> transform_rgb;
-    bool experimental_d3d12_conversion = false;  ///< Build-gated conversion-only prototype; D3D11 fallback.
+    bool d3d12_conversion = false;  ///< Convert on a D3D12 compute queue; falls back to D3D11 with a warning.
+    bool high_queue_priority = false;
   };
 
   /// Caller attestation, not a generic shared_ptr guarantee. Every writer of
@@ -134,6 +135,7 @@ namespace pyrowave::d3d11 {
     pyrowave::policy::framing_e framing = pyrowave::policy::framing_e::records;
     std::size_t shard_payload = 0;  ///< policy::shard_payload_bytes(packetsize); 0 disables alignment.
     std::size_t max_frame_bytes = 0;  ///< Transport capacity; zero for standalone callers.
+    std::size_t frame_header_bytes = pyrowave::protocol::FRAME_HEADER_BYTES;
   };
 
   struct frame_stats_t {

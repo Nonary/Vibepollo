@@ -5,6 +5,7 @@
 #include "vibepollo-touch-map-policy.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -31,10 +32,9 @@
 #include "vibepollo-display-borrow.h"
 
 static const char session_path[] = "/run/vibepollo/session.env";
-static const char command_manifest_path[] = "/etc/vibepollo/session-commands";
-static const char command_manifest_header[] = "# vibepollo-session-commands-v2";
 static const char service_name[] = "vibepollo";
 static const char fixed_path[] = "/usr/local/bin:/usr/bin:/bin";
+static const char elevated_path[] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 static const char application_supervisor_path[] =
   "/usr/libexec/vibeshine/vibepollo-app-supervisor";
 static const char steam_launch_path[] =
@@ -258,7 +258,19 @@ static bool hyprland_kms_identity(const struct session_identity *identity) {
 }
 
 static bool valid_backend_identity(const struct session_identity *identity) {
-  if (!strcmp(identity->backend, "kwin")) return !identity->compositor[0];
+  if (!strcmp(identity->backend, "kwin")) {
+    if (!identity->compositor[0]) return true;
+    if (strcmp(identity->role, "greeter") || strcmp(identity->user, "sddm") ||
+        strncmp(identity->compositor, "sddm-", 5)) return false;
+    char numbers[64] = {0};
+    if (!copy_field(numbers, sizeof(numbers), identity->compositor + 5, false)) return false;
+    char *separator = strchr(numbers, '-');
+    if (!separator) return false;
+    *separator++ = 0;
+    unsigned long pid = 0, start = 0;
+    return numbers[0] >= '1' && numbers[0] <= '9' && separator[0] >= '1' && separator[0] <= '9' &&
+           parse_number(numbers, 1, INT_MAX, &pid) && parse_number(separator, 1, ULONG_MAX, &start);
+  }
   const size_t length = strlen(identity->compositor);
   if (!hyprland_kms_identity(identity) || length < 36 || identity->compositor[32] != '-' ||
       !strncmp(identity->compositor, "00000000000000000000000000000000", 32)) return false;
@@ -523,65 +535,29 @@ static bool executable_parent_directory(const char *command, char *directory,
   return true;
 }
 
-static bool command_is_authorized(const char *role, const char *command, gid_t service_gid,
-                                  char *directory, size_t directory_size) {
-  if (!safe_text(role, 15, false) || !safe_text(command, 65535, false) ||
-      !directory || directory_size < 2) {
-    errno = EINVAL;
-    return false;
+static bool application_request_is_safe(int argc, char **argv) {
+  // <operation> <working-directory> <command>. The working directory comes
+  // from the application's configuration and may be empty; when set it must
+  // be absolute. The command is the exact string the host would have run.
+  if (argc < 4) return false;
+  if (!strcmp(argv[1], "app-elevated")) {
+    if (argc != 4) return false;
+  } else {
+    if (strcmp(argv[1], "app") && strcmp(argv[1], "app-wayland-hdr")) return false;
+    if (!vibepollo_stream_environment_is_safe((size_t) (argc - 4), &argv[4])) return false;
   }
-  const int fd = open(command_manifest_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-  if (fd < 0) return false;
-  struct stat attributes;
-  if (fstat(fd, &attributes) || !S_ISREG(attributes.st_mode) || attributes.st_uid != 0 ||
-      attributes.st_gid != service_gid || (attributes.st_mode & 0777) != 0640 || attributes.st_size > 1048576) {
-    close(fd);
-    errno = EPERM;
-    return false;
+  return safe_text(argv[2], PATH_MAX - 1, true) &&
+         (!argv[2][0] || argv[2][0] == '/') && safe_text(argv[3], 65535, false);
+}
+
+static void resolve_application_directory(const char *requested, const char *command,
+                                          char *directory, size_t directory_size) {
+  directory[0] = 0;
+  if (requested && requested[0]) {
+    (void) copy_field(directory, directory_size, requested, false);
+    return;
   }
-  FILE *input = fdopen(fd, "r");
-  if (!input) {
-    close(fd);
-    return false;
-  }
-  bool authorized = false;
-  char *line = NULL;
-  size_t capacity = 0;
-  if (getline(&line, &capacity, input) < 0) goto complete;
-  line[strcspn(line, "\r\n")] = 0;
-  if (strcmp(line, command_manifest_header)) {
-    errno = EPERM;
-    goto complete;
-  }
-  while (getline(&line, &capacity, input) >= 0) {
-    line[strcspn(line, "\r\n")] = 0;
-    char *first = strchr(line, '\t');
-    char *second = first ? strchr(first + 1, '\t') : NULL;
-    if (!first || !second) continue;
-    *first++ = 0;
-    *second++ = 0;
-    if (!safe_text(first, PATH_MAX - 1, true) || (first[0] && first[0] != '/')) {
-      errno = EPERM;
-      authorized = false;
-      break;
-    }
-    if (!strcmp(line, role) && !strcmp(second, command)) {
-      if (authorized || !copy_field(directory, directory_size, first, true)) {
-        errno = EPERM;
-        authorized = false;
-        break;
-      }
-      authorized = true;
-    }
-  }
-complete:
-  free(line);
-  fclose(input);
-  if (authorized && !directory[0]) {
-    (void) executable_parent_directory(command, directory, directory_size);
-  }
-  if (!authorized) errno = EPERM;
-  return authorized;
+  (void) executable_parent_directory(command, directory, directory_size);
 }
 
 static bool install_session_environment(const struct session_identity *identity) {
@@ -622,11 +598,12 @@ static bool drop_to_session(const struct session_identity *identity) {
 
 static bool display_argument_is_safe(const char *argument) {
   static const char pattern[] =
-    "^output\\.[A-Za-z0-9_-]+\\.(enable|disable|"
+    "^(output\\.Virtual-[1-9][0-9]*\\.wcg\\.(enable|disable)|"
+    "output\\.[A-Za-z0-9_-]+\\.(enable|disable|"
     "rotation\\.(none|left|inverted|right|flipped|flipped90|flipped180|flipped270)|"
     "vrrpolicy\\.always|hdr\\.(enable|disable)|"
     "mode\\.[A-Za-z0-9_-]+|scale\\.[0-9]+(\\.[0-9]+)?|position\\.-?[0-9]+,-?[0-9]+|"
-    "priority\\.[0-9]+|addCustomMode\\.[1-9][0-9]*\\.[1-9][0-9]*\\.[1-9][0-9]*\\.reduced)$";
+    "priority\\.[0-9]+|addCustomMode\\.[1-9][0-9]*\\.[1-9][0-9]*\\.[1-9][0-9]*\\.reduced))$";
   regex_t expression;
   if (!safe_text(argument, 512, false) || regcomp(&expression, pattern, REG_EXTENDED | REG_NOSUB)) return false;
   const bool matches = regexec(&expression, argument, 0, NULL, 0) == 0;
@@ -1002,12 +979,16 @@ static bool unit_state_is_quiescent(const char *state,
          cgroup_is_unpopulated_using(cgroup_root, control_group);
 }
 
-static bool user_service_is_quiescent_using(
-    const char *systemctl_path, const char *cgroup_root, const char *unit,
-    unsigned int command_timeout_milliseconds) {
+static bool service_manager_is_valid(const char *manager) {
+  return manager && (!strcmp(manager, "--user") || !strcmp(manager, "--system"));
+}
+
+static bool service_is_quiescent_using(
+    const char *systemctl_path, const char *manager, const char *cgroup_root,
+    const char *unit, unsigned int command_timeout_milliseconds) {
   char state[4096] = {0};
   char *const show_arguments[] = {
-    "systemctl", "--user", "--quiet", "show",
+    "systemctl", (char *) manager, "--quiet", "show",
     "--property=LoadState", "--property=MainPID", "--property=ControlGroup",
     (char *) unit, NULL
   };
@@ -1020,26 +1001,26 @@ static bool user_service_is_quiescent_using(
   // A collected transient unit has no object left for Show().  systemctl's
   // exact-unit status 4 is its explicit "unknown/not found" proof.
   char *const missing_arguments[] = {
-    "systemctl", "--user", "--quiet", "is-active", (char *) unit, NULL
+    "systemctl", (char *) manager, "--quiet", "is-active", (char *) unit, NULL
   };
   return run_command_bounded(systemctl_path, missing_arguments,
                              command_timeout_milliseconds, NULL, 0) == 4;
 }
 
-static bool stop_user_service_using(const char *systemctl_path, const char *unit,
-                                    unsigned int command_timeout_milliseconds) {
-  if (!systemctl_path || systemctl_path[0] != '/' ||
+static bool stop_service_using(const char *systemctl_path, const char *manager,
+                               const char *unit, unsigned int command_timeout_milliseconds) {
+  if (!systemctl_path || systemctl_path[0] != '/' || !service_manager_is_valid(manager) ||
       !application_unit_name_is_safe(unit) || !command_timeout_milliseconds) return false;
   char *const stop_arguments[] = {
-    "systemctl", "--user", "--quiet", "--no-block", "stop", (char *) unit, NULL
+    "systemctl", (char *) manager, "--quiet", "--no-block", "stop", (char *) unit, NULL
   };
   (void) run_command_bounded(systemctl_path, stop_arguments,
                              command_timeout_milliseconds, NULL, 0);
   const struct timespec retry_delay = {.tv_sec = 0, .tv_nsec = 50000000};
   unsigned int consecutive_clean_checks = 0;
   for (unsigned int attempt = 0; attempt < 100; ++attempt) {
-    if (user_service_is_quiescent_using(systemctl_path, "/sys/fs/cgroup", unit,
-                                        command_timeout_milliseconds)) {
+    if (service_is_quiescent_using(systemctl_path, manager, "/sys/fs/cgroup", unit,
+                                   command_timeout_milliseconds)) {
       if (++consecutive_clean_checks == 10) return true;
     } else {
       consecutive_clean_checks = 0;
@@ -1053,8 +1034,8 @@ static bool stop_user_service_using(const char *systemctl_path, const char *unit
   return false;
 }
 
-static bool stop_user_service(const char *unit) {
-  return stop_user_service_using("/usr/bin/systemctl", unit, 250);
+static bool stop_service(const char *manager, const char *unit) {
+  return stop_service_using("/usr/bin/systemctl", manager, unit, 250);
 }
 
 static bool make_watchdog_pipe(int descriptors[2]) {
@@ -1078,8 +1059,14 @@ static bool steam_launch_retry_is_safe(int result, bool cleanup_verified,
   return result == 126 && cleanup_verified && !termination_signal && attempt + 1 < attempts;
 }
 
-static int supervise_user_service(const char *unit, char *const arguments[], bool *cleanup_verified) {
+// Desktop launches run under the user's manager through vibepollo-app-supervisor,
+// which reads cancellation from the watchdog on stdin. Elevated launches run
+// under the system manager without that supervisor (it drops every
+// capability), so they get /dev/null on stdin and rely on the exact unit stop.
+static int supervise_service(const char *manager, const char *unit, char *const arguments[], bool *cleanup_verified) {
   *cleanup_verified = false;
+  if (!service_manager_is_valid(manager)) return 126;
+  const bool watchdog_stdin = !strcmp(manager, "--user");
   if (termination_signal) return 128 + termination_signal;
   if (!set_termination_handlers(request_user_service_stop)) return 126;
   if (termination_signal) return 128 + termination_signal;
@@ -1091,13 +1078,15 @@ static int supervise_user_service(const char *unit, char *const arguments[], boo
   if (runner < 0) {
     close(watchdog[0]);
     close(watchdog[1]);
-    (void) stop_user_service(unit);
+    (void) stop_service(manager, unit);
     return 126;
   }
   if (!runner) {
     close(watchdog[1]);
-    if (dup2(watchdog[0], STDIN_FILENO) < 0) _exit(126);
+    const int runner_input = watchdog_stdin ? watchdog[0] : open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (runner_input < 0 || dup2(runner_input, STDIN_FILENO) < 0) _exit(126);
     if (watchdog[0] != STDIN_FILENO) close(watchdog[0]);
+    if (runner_input != watchdog[0] && runner_input != STDIN_FILENO) close(runner_input);
     if (!reset_termination_handlers()) _exit(126);
     execv("/usr/bin/systemd-run", arguments);
     _exit(errno == ENOENT ? 127 : 126);
@@ -1137,15 +1126,15 @@ static int supervise_user_service(const char *unit, char *const arguments[], boo
     // This first stop may race registration.  It is only an acceleration: the
     // authoritative proof is repeated after the runner can no longer create
     // the exact generated unit.
-    (void) stop_user_service(unit);
+    (void) stop_service(manager, unit);
     runner_exited = terminate_and_reap_child(runner, SIGTERM, 500, &status);
   }
-  const bool unit_stopped = runner_exited && stop_user_service(unit);
+  const bool unit_stopped = runner_exited && stop_service(manager, unit);
   if (!runner_exited || !unit_stopped || worker_error) {
     fprintf(stderr,
-            "vibepollo-session-broker: user service %s cleanup failed "
+            "vibepollo-session-broker: %s service %s cleanup failed "
             "(runner=%s, unit=%s, worker=%s)\n",
-            unit, runner_exited ? "exited" : "running",
+            watchdog_stdin ? "user" : "system", unit, runner_exited ? "exited" : "running",
             unit_stopped ? "stopped" : "not-stopped",
             worker_error ? "error" : "ok");
     return 126;
@@ -1263,7 +1252,7 @@ static int exec_user_service(const struct session_identity *identity, const char
     arguments[index] = NULL;
 
     bool cleanup_verified = false;
-    const int result = supervise_user_service(unit, arguments, &cleanup_verified);
+    const int result = supervise_service("--user", unit, arguments, &cleanup_verified);
     if (termination_signal) return 128 + termination_signal;
     if (!steam_launch_retry_is_safe(result, cleanup_verified, attempt, attempts)) return result;
     fprintf(stderr,
@@ -1273,6 +1262,74 @@ static int exec_user_service(const struct session_identity *identity, const char
     (void) nanosleep(&retry_delay, NULL);
   }
   return 126;
+}
+
+// "Run elevated": the command runs as root under the system manager,
+// like `sudo` from the desktop user's terminal. It does not get the desktop
+// session's display, audio or D-Bus environment; SUDO_USER/SUDO_UID/SUDO_GID
+// identify the streaming user so scripts can hand work back to that account.
+static int exec_elevated_service(const struct session_identity *identity, const char *directory,
+                                 const char *command) {
+  char unit[192], environment_sudo_user[80], environment_sudo_uid[48], environment_sudo_gid[48];
+  char environment_path[sizeof(elevated_path) + sizeof("PATH=")];
+  const int unit_length = snprintf(unit, sizeof(unit), "vibepollo-app-%lu-%ld.service",
+                                   identity->generation, (long) getpid());
+  if (unit_length < 0 || unit_length >= (int) sizeof(unit) ||
+      snprintf(environment_sudo_user, sizeof(environment_sudo_user), "SUDO_USER=%s", identity->user) >= (int) sizeof(environment_sudo_user) ||
+      snprintf(environment_sudo_uid, sizeof(environment_sudo_uid), "SUDO_UID=%lu", (unsigned long) identity->uid) >= (int) sizeof(environment_sudo_uid) ||
+      snprintf(environment_sudo_gid, sizeof(environment_sudo_gid), "SUDO_GID=%lu", (unsigned long) identity->gid) >= (int) sizeof(environment_sudo_gid) ||
+      snprintf(environment_path, sizeof(environment_path), "PATH=%s", elevated_path) >= (int) sizeof(environment_path)) return 126;
+  // systemd-run reaches PID 1 over its root-only private socket. Give it a
+  // fixed environment rather than whatever the broker unit inherited.
+  if (clearenv() || setenv("PATH", fixed_path, 1) || setenv("LANG", "C.UTF-8", 1)) return 126;
+
+  char *arguments[48];
+  size_t index = 0;
+  arguments[index++] = "systemd-run";
+  arguments[index++] = "--system";
+  arguments[index++] = "--quiet";
+  arguments[index++] = "--wait";
+  arguments[index++] = "--pipe";
+  arguments[index++] = "--collect";
+  arguments[index++] = "--service-type=exec";
+  arguments[index++] = "--expand-environment=no";
+  arguments[index++] = "--property=ExitType=main";
+  arguments[index++] = "--property=KillMode=control-group";
+  arguments[index++] = "--property=TimeoutStopSec=5s";
+  arguments[index++] = "--property=Restart=no";
+  arguments[index++] = "--property=RemainAfterExit=no";
+  arguments[index++] = "--unit";
+  arguments[index++] = unit;
+  arguments[index++] = "--setenv";
+  arguments[index++] = "HOME=/root";
+  arguments[index++] = "--setenv";
+  arguments[index++] = "USER=root";
+  arguments[index++] = "--setenv";
+  arguments[index++] = "LOGNAME=root";
+  arguments[index++] = "--setenv";
+  arguments[index++] = "SHELL=/bin/sh";
+  arguments[index++] = "--setenv";
+  arguments[index++] = "LANG=C.UTF-8";
+  arguments[index++] = "--setenv";
+  arguments[index++] = environment_path;
+  arguments[index++] = "--setenv";
+  arguments[index++] = environment_sudo_user;
+  arguments[index++] = "--setenv";
+  arguments[index++] = environment_sudo_uid;
+  arguments[index++] = "--setenv";
+  arguments[index++] = environment_sudo_gid;
+  if (directory && directory[0]) {
+    arguments[index++] = "--working-directory";
+    arguments[index++] = (char *) directory;
+  }
+  arguments[index++] = "--";
+  arguments[index++] = "/bin/sh";
+  arguments[index++] = "-c";
+  arguments[index++] = (char *) command;
+  arguments[index++] = "--";
+  arguments[index] = NULL;
+  bool cleanup_verified = false;
+  return supervise_service("--system", unit, arguments, &cleanup_verified);
 }
 
 static bool managed_focus_arguments_are_safe(int argc, char **argv) {
@@ -1311,9 +1368,9 @@ static bool display_request_is_mutating(const char *operation) {
 
 static const char *steam_big_picture_uri(const char *command) {
   // These are the two commands shipped in the default Linux apps.json. Treat
-  // them as fixed Steam actions: a fresh install creates its command manifest
-  // before the host creates that catalog, and upgrades preserve the manifest.
-  // Never interpret shell syntax or pass the original command to an executor.
+  // them as fixed Steam actions so they reach Steam through the managed
+  // launcher instead of a shell. Never interpret shell syntax or pass the
+  // original command to an executor.
   if (!command) return NULL;
   if (!strcmp(command, "setsid steam steam://open/bigpicture")) return "steam://open/bigpicture";
   if (!strcmp(command, "setsid steam steam://close/bigpicture")) return "steam://close/bigpicture";
@@ -1330,36 +1387,108 @@ static bool steam_big_picture_request(const char *operation, const char *command
 static bool hyprland_request_supported(const struct session_identity *identity, const char *operation) {
   return !strcmp(operation, "display-observe") || !strcmp(operation, "display-observe-events") ||
          !strncmp(operation, "audio-", 6) || !strncmp(operation, "provider-", 9) ||
-         !strcmp(operation, "app") ||
+         !strcmp(operation, "app") || !strcmp(operation, "app-elevated") ||
          // X11/Proton launches need the bound Xwayland display.
          (identity->x_display[0] && (!strcmp(operation, "steam") || !strcmp(operation, "steam-direct") ||
                                      !strcmp(operation, "lutris")));
 }
 
+static bool capture_connector_name(const char *name) {
+  unsigned long number;
+  return !strncmp(name, "Virtual-", 8) && name[8] >= '1' && name[8] <= '9' &&
+         parse_number(name + 8, 1, INT_MAX, &number);
+}
+
+static bool kwin_capture_request(int argc, char **argv, const struct session_identity *identity) {
+  unsigned long width, height, fps;
+  return argc == 6 && !strcmp(argv[1], "kwin-capture") &&
+         !strcmp(identity->role, "desktop") && !strcmp(identity->backend, "kwin") &&
+         capture_connector_name(argv[2]) && parse_number(argv[3], 1, UINT32_MAX, &width) &&
+         parse_number(argv[4], 1, UINT32_MAX, &height) && parse_number(argv[5], 1, UINT32_MAX, &fps) &&
+         vibepollo_session_capture_mode_valid(width, height, fps);
+}
+
+/* The public DRM name can differ from the configfs slot after hotplug. The
+ * VKMS control service keys its owner files by slot, not by public name. */
+static bool resolve_capture_slot(const char *pool, const char *connector, char slot[24]) {
+  DIR *entries = opendir(pool);
+  if (!entries) return false;
+  slot[0] = '\0';
+  bool valid = true;
+  for (;;) {
+    errno = 0;
+    struct dirent *entry = readdir(entries);
+    if (!entry) { valid = !errno; break; }
+    if (!capture_connector_name(entry->d_name)) continue;
+    int directory = openat(dirfd(entries), entry->d_name, O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (directory < 0) { valid = false; break; }
+    int name_fd = openat(directory, "drm_name", O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    close(directory);
+    if (name_fd < 0) { valid = false; break; }
+    char name[24];
+    ssize_t count = read(name_fd, name, sizeof(name));
+    close(name_fd);
+    if (count <= 0 || count >= (ssize_t)sizeof(name)) { valid = false; break; }
+    if (name[count - 1] == '\n') --count;
+    if (count != (ssize_t)strlen(connector) || memcmp(name, connector, (size_t)count)) continue;
+    if (slot[0]) { valid = false; break; }
+    memcpy(slot, entry->d_name, strlen(entry->d_name) + 1);
+  }
+  closedir(entries);
+  return valid && slot[0];
+}
+
+/* The control helper publishes an owner file by rename each time a connector is
+ * leased. Hold its inode so release or reassignment revokes this worker even
+ * when the same service UID later acquires the same connector name. */
+static int open_capture_lease(const char *pool, const char *lease_root, const char *connector, uid_t service_uid) {
+  char slot[24], path[PATH_MAX], expected[24], contents[24];
+  struct stat info;
+  if (!resolve_capture_slot(pool, connector, slot)) return -1;
+  const int path_len = snprintf(path, sizeof(path), "%s/%s.owner", lease_root, slot);
+  const int length = snprintf(expected, sizeof(expected), "%lu\n", (unsigned long)service_uid);
+  if (path_len <= 0 || path_len >= (int)sizeof(path) || length <= 0 || length >= (int)sizeof(expected)) return -1;
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+  if (fd < 0) return -1;
+  if (!fstat(fd, &info) && S_ISREG(info.st_mode) && info.st_uid == 0 &&
+      !(info.st_mode & 0077) && info.st_nlink == 1 && info.st_size == length &&
+      read(fd, contents, sizeof(contents)) == length && !memcmp(contents, expected, length)) return fd;
+  close(fd);
+  return -1;
+}
+
+static bool capture_lease_current(int lease_fd) {
+  struct stat lease;
+  return !fstat(lease_fd, &lease) && lease.st_nlink == 1;
+}
+
 static int execute_request(int argc, char **argv,
                            const struct session_identity *identity,
                            gid_t service_gid) {
+  (void) service_gid;
   if (argc < 2) return 2;
   enum operation {
     DISPLAY_QUERY, DISPLAY_APPLY, DISPLAY_OBSERVE, DISPLAY_POWER, DISPLAY_WAKE, DISPLAY_INHIBIT, DISPLAY_RETAIN, TOUCH_MAP, AUDIO_GET_DEFAULT, AUDIO_LIST_SINKS, AUDIO_SET_DEFAULT,
     AUDIO_CREATE_NULL, AUDIO_REMOVE_NULL, AUDIO_CAPTURE, STEAM, STEAM_BIG_PICTURE, STEAM_DIRECT, GLOBAL_LIMITER, LUTRIS, LUTRIS_WAYLAND_HDR, MANAGED_FOCUS,
-    PROVIDER_STEAM_SCAN, PROVIDER_LUTRIS_SCAN, PROVIDER_STEAM_ARTWORK, PROVIDER_LUTRIS_ARTWORK, RTX_HDR_FOREGROUND, APP, APP_WAYLAND_HDR
+    PROVIDER_STEAM_SCAN, PROVIDER_LUTRIS_SCAN, PROVIDER_STEAM_ARTWORK, PROVIDER_LUTRIS_ARTWORK, RTX_HDR_FOREGROUND, APP, APP_WAYLAND_HDR,
+    APP_ELEVATED, KWIN_CAPTURE
   } operation;
   unsigned long first_number = 0, second_number = 0, third_number = 0;
   unsigned char channel_mapping[8] = {0};
   size_t audio_channel_count = 0;
-  char authorized_directory[PATH_MAX] = {0};
+  char application_directory[PATH_MAX] = {0};
   const char *big_picture_uri = NULL;
   size_t stream_environment_count = 0;
   char **stream_environment = NULL;
-  if (argc >= 3 && (!strcmp(argv[1], "app") || !strcmp(argv[1], "app-wayland-hdr"))) {
-    stream_environment_count = (size_t) (argc - 3);
-    stream_environment = &argv[3];
+  if (argc >= 4 && (!strcmp(argv[1], "app") || !strcmp(argv[1], "app-wayland-hdr"))) {
+    stream_environment_count = (size_t) (argc - 4);
+    stream_environment = &argv[4];
     // Reject the entire metadata list before any identity/capability change.
     // No assignment is ever installed in the privileged broker environment.
     if (!vibepollo_stream_environment_is_safe(stream_environment_count, stream_environment)) return 126;
   }
   if (!strcmp(argv[1], "display-query") && argc == 2) operation = DISPLAY_QUERY;
+  else if (kwin_capture_request(argc, argv, identity)) operation = KWIN_CAPTURE;
 #ifdef VIBEPOLLO_HAVE_WAYLAND_OBSERVER
   else if (display_observe_arguments_are_safe(argc, argv)) operation = DISPLAY_OBSERVE;
 #endif
@@ -1406,15 +1535,15 @@ static int execute_request(int argc, char **argv,
            artwork_request_is_safe(argv[1], "provider-steam-artwork:", UINT32_MAX)) operation = PROVIDER_STEAM_ARTWORK;
   else if (argc == 2 && !strcmp(identity->role, "desktop") &&
            artwork_request_is_safe(argv[1], "provider-lutris-artwork:", INT64_MAX)) operation = PROVIDER_LUTRIS_ARTWORK;
-  else if (argc >= 3 && !strcmp(identity->role, "desktop") &&
-           steam_big_picture_request(argv[1], argv[2]) &&
-           (big_picture_uri = steam_big_picture_uri(argv[2]))) operation = STEAM_BIG_PICTURE;
-  else if (!strcmp(argv[1], "app") && argc >= 3 && !strcmp(identity->role, "desktop") &&
-           command_is_authorized(identity->role, argv[2], service_gid,
-                                 authorized_directory, sizeof(authorized_directory))) operation = APP;
-  else if (!strcmp(argv[1], "app-wayland-hdr") && argc >= 3 && !strcmp(identity->role, "desktop") &&
-           command_is_authorized(identity->role, argv[2], service_gid,
-                                 authorized_directory, sizeof(authorized_directory))) operation = APP_WAYLAND_HDR;
+  else if (application_request_is_safe(argc, argv) && !strcmp(identity->role, "desktop") &&
+           steam_big_picture_request(argv[1], argv[3]) &&
+           (big_picture_uri = steam_big_picture_uri(argv[3]))) operation = STEAM_BIG_PICTURE;
+  else if (!strcmp(argv[1], "app") && application_request_is_safe(argc, argv) &&
+           !strcmp(identity->role, "desktop")) operation = APP;
+  else if (!strcmp(argv[1], "app-wayland-hdr") && application_request_is_safe(argc, argv) &&
+           !strcmp(identity->role, "desktop")) operation = APP_WAYLAND_HDR;
+  else if (!strcmp(argv[1], "app-elevated") && application_request_is_safe(argc, argv) &&
+           !strcmp(identity->role, "desktop")) operation = APP_ELEVATED;
   else {
     fprintf(stderr, "vibepollo-session-broker: rejected request '%s' (argc=%d, role=%s)\n",
             argv[1], argc, identity->role);
@@ -1428,6 +1557,16 @@ static int execute_request(int argc, char **argv,
     return 126;
   }
 
+  if (operation == APP || operation == APP_WAYLAND_HDR || operation == APP_ELEVATED) {
+    // Resolve before dropping privileges: ProtectHome=read-only still lets
+    // the broker find the executable for a command with no working directory.
+    resolve_application_directory(argv[2], argv[3], application_directory,
+                                  sizeof(application_directory));
+  }
+  if (operation == APP_ELEVATED) {
+    return exec_elevated_service(identity, application_directory, argv[3]);
+  }
+
   if (!drop_to_session(identity) || !validate_session_endpoints(identity) ||
       !validate_xauthority(identity)) {
     perror("vibepollo-session-broker");
@@ -1435,6 +1574,12 @@ static int execute_request(int argc, char **argv,
   }
 
   switch (operation) {
+    case KWIN_CAPTURE: {
+      char *const arguments[] = {"/usr/bin/vibepollo", "--session-kwin-capture",
+                                 argv[2], argv[3], argv[4], argv[5], NULL};
+      execv(arguments[0], arguments);
+      break;
+    }
     case TOUCH_MAP: {
       char *const arguments[] = {"vibepollo-touch-map", argv[2], argv[3], NULL};
       execv("/usr/libexec/vibeshine/vibepollo-touch-map", arguments);
@@ -1601,11 +1746,13 @@ static int execute_request(int argc, char **argv,
     }
     case APP:
     case APP_WAYLAND_HDR: {
-      char *const arguments[] = {"/bin/sh", "-c", argv[2], "--", NULL};
-      return exec_user_service(identity, authorized_directory, arguments, false,
+      char *const arguments[] = {"/bin/sh", "-c", argv[3], "--", NULL};
+      return exec_user_service(identity, application_directory, arguments, false,
                                operation == APP_WAYLAND_HDR,
                                stream_environment_count, stream_environment);
     }
+    case APP_ELEVATED:
+      break;
   }
   perror("vibepollo-session-broker");
   return errno == ENOENT ? 127 : 126;
@@ -1781,7 +1928,9 @@ static pid_t spawn_worker(struct decoded_request *request,
                           gid_t service_gid, int output_fd[2]) {
   int output[2] = {-1, -1}, error_output[2] = {-1, -1};
   const bool borrow=display_borrow_request(request->argc,request->argv);
-  const bool output_ready=borrow?socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC|SOCK_NONBLOCK,0,output)==0:make_output_pipe(output);
+  const bool packet_channel = borrow || kwin_capture_request(request->argc, request->argv, identity);
+  const bool output_ready = packet_channel ?
+    socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, output) == 0 : make_output_pipe(output);
   if (!output_ready || !make_output_pipe(error_output)) {
     if (output[0] >= 0) close(output[0]);
     if (output[1] >= 0) close(output[1]);
@@ -1890,7 +2039,7 @@ static int display_worker_completion_status(int status, bool cancelled, bool dis
 static int relay_worker(int socket_fd, pid_t worker, int output_fd[2],
                         const struct session_identity *identity,
                         gid_t service_gid, bool display_request, bool display_mutating,
-                        int mutation_lock, bool native_mutation) {
+                        int mutation_lock, bool native_mutation, int capture_lease_fd) {
   bool worker_exited = false;
   int status = 126 << 8;
   const char *cancellation_reason = NULL;
@@ -1905,6 +2054,10 @@ static int relay_worker(int socket_fd, pid_t worker, int output_fd[2],
       break;
     }
     if (!now || !last_identity_check || now - last_identity_check >= 250) {
+      if (capture_lease_fd >= 0 && !capture_lease_current(capture_lease_fd)) {
+        cancellation_reason = "Managed capture connector lease ended.\n";
+        break;
+      }
       if (!identity_is_current(identity, service_gid)) {
         cancellation_reason = "Vibepollo session changed; request cancelled.\n";
         break;
@@ -1966,7 +2119,7 @@ static int relay_worker(int socket_fd, pid_t worker, int output_fd[2],
     }
   }
 
-  if (!worker_exited) (void) terminate_worker(worker, &worker_exited, &status, display_request);
+  if (!worker_exited) (void) terminate_worker(worker, &worker_exited, &status, display_request || capture_lease_fd >= 0);
   if (output_fd[0] >= 0) close(output_fd[0]);
   if (output_fd[1] >= 0) close(output_fd[1]);
   if (!client_connected) return 126;
@@ -1995,6 +2148,23 @@ static int relay_worker(int socket_fd, pid_t worker, int output_fd[2],
 }
 
 #include "vibepollo-display-borrow-relay.h"
+
+static bool send_capture_channel(int control_fd, int channel_fd, uint64_t generation) {
+  const struct vibepollo_session_message header = {
+    .magic = VIBEPOLLO_SESSION_PROTOCOL_MAGIC, .version = VIBEPOLLO_SESSION_PROTOCOL_VERSION,
+    .type = VIBEPOLLO_SESSION_CAPTURE_CHANNEL, .generation = generation,
+  };
+  union { struct cmsghdr align; unsigned char bytes[CMSG_SPACE(sizeof(int))]; } rights = {0};
+  struct iovec iov = {.iov_base = (void *)&header, .iov_len = sizeof(header)};
+  struct msghdr message = {.msg_iov = &iov, .msg_iovlen = 1,
+                           .msg_control = rights.bytes, .msg_controllen = sizeof(rights.bytes)};
+  struct cmsghdr *cmsg = CMSG_FIRSTHDR(&message);
+  cmsg->cmsg_level = SOL_SOCKET;
+  cmsg->cmsg_type = SCM_RIGHTS;
+  cmsg->cmsg_len = CMSG_LEN(sizeof(channel_fd));
+  memcpy(CMSG_DATA(cmsg), &channel_fd, sizeof(channel_fd));
+  return sendmsg(control_fd, &message, MSG_NOSIGNAL | MSG_DONTWAIT) == sizeof(header);
+}
 
 int main(int argc, char **argv) {
   if (!sanitize_startup_capabilities()) return 126;
@@ -2057,8 +2227,19 @@ int main(int argc, char **argv) {
     const int result=relay_display_borrow(STDIN_FILENO,0,output_fd,&identity,service_gid,request.argv[2],mutation_lock);
     close(mutation_lock);close(DISPLAY_BORROW_LOCK_FD);free(packet);return result;
   }
+  int capture_lease_fd = -1;
+  if (request.argc >= 2 && !strcmp(request.argv[1], "kwin-capture")) {
+    if (!kwin_capture_request(request.argc, request.argv, &identity) ||
+        (capture_lease_fd = open_capture_lease("/sys/kernel/config/vibeshine-drm/vibeshine/connectors",
+                                             "/run/vibeshine/vkms-leases", request.argv[2], service_uid)) < 0) {
+      send_rejection(STDIN_FILENO, identity.generation, "Managed KWin capture request or connector lease is unavailable.\n");
+      free(packet);
+      return 126;
+    }
+  }
   const pid_t worker = spawn_worker(&request, &identity, service_gid, output_fd);
   if (worker < 0) {
+    if (capture_lease_fd >= 0) close(capture_lease_fd);
     if(borrow || native_mutation)(void)display_borrow_clear_uncertainty(mutation_lock);
     if(mutation_lock>=0) {close(mutation_lock);close(DISPLAY_BORROW_LOCK_FD);}
     send_rejection(STDIN_FILENO, request.header.generation,
@@ -2072,8 +2253,26 @@ int main(int argc, char **argv) {
   }
   const bool display_request = display_request_uses_bounded_reply(request.argc, request.argv);
   const bool display_mutating = request.argc >= 2 && display_request_is_mutating(request.argv[1]);
+  if (capture_lease_fd >= 0) {
+    const int flags = fcntl(STDIN_FILENO, F_GETFL);
+    /* Send only the channel created before fork. The capture worker retains
+     * its own Wayland and PipeWire connections. A stalled reader must never
+     * block the supervisor's generation and disconnect checks. */
+    if (flags < 0 || fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK) ||
+        !send_capture_channel(STDIN_FILENO, output_fd[0], identity.generation)) {
+      bool exited = false;
+      int status = 0;
+      (void)terminate_worker(worker, &exited, &status, true);
+      close(output_fd[0]); close(output_fd[1]); close(capture_lease_fd);
+      free(packet);
+      return 126;
+    }
+    close(output_fd[0]);
+    output_fd[0] = -1;
+  }
   const int result = relay_worker(STDIN_FILENO, worker, output_fd, &identity, service_gid,
-                                 display_request, display_mutating, mutation_lock, native_mutation);
+                                 display_request, display_mutating, mutation_lock, native_mutation, capture_lease_fd);
+  if (capture_lease_fd >= 0) close(capture_lease_fd);
   if(mutation_lock>=0) {
     close(mutation_lock);close(DISPLAY_BORROW_LOCK_FD);
   }
