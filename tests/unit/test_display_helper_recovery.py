@@ -95,6 +95,7 @@ has_disabled_recovery_parameter = "allow_disabled_recovery" in integration[:inte
 has_recovery_ticket_parameter = "RecoveryTicket" in integration[:integration.index("{")]
 has_ownership_policy_parameter = "RevertOwnershipPolicy" in integration[:integration.index("{")]
 has_final_restore_policy_parameter = "FinalRestoreDisplayPolicy" in integration[:integration.index("{")]
+has_failed_revert = "failed_revert_policy" in integration
 integration_wrapper = "" if has_disabled_recovery_parameter else "\n  bool revert(bool prefer, bool override_owner, bool) { return revert(prefer, override_owner); }\n"
 ticket_declaration = "" if not has_recovery_ticket_parameter else r'''
   struct RecoveryTicket {
@@ -141,6 +142,9 @@ program = r'''
 #include <thread>
 #include <vector>
 #include "src/platform/windows/display_helper_borrow_gate.h"
+#if HAS_FAILED_REVERT
+#include "src/platform/windows/failed_revert_policy.h"
+#endif
 
 using namespace std::chrono_literals;
 namespace display_helper::borrow {
@@ -172,6 +176,11 @@ namespace integration_fake {
   std::atomic<long long> last_revert {0};
   std::atomic<unsigned long long> restore_generation {0};
   std::atomic<std::uint64_t> cleanup_generation {0}, control_generation {0};
+#if HAS_FAILED_REVERT
+  display_helper::failed_revert_policy::slot_t failed_revert;
+  bool dd_enabled = true;
+  int watchdog_starts = 0, current_app_id = 0;
+#endif
   void reset() {
     ownership_checks = cancels = verification_invalidations = queue_clears = 0;
     helper_calls = helper_starts = revert_sends = active_clears = 0;
@@ -180,6 +189,11 @@ namespace integration_fake {
     helper_automation_enabled = true;
     restore_expected.store(false); last_revert.store(0); restore_generation.store(0);
     cleanup_generation.store(0); control_generation.store(0);
+#if HAS_FAILED_REVERT
+    failed_revert.clear();
+    dd_enabled = true;
+    watchdog_starts = current_app_id = 0;
+#endif
   }
 }
 namespace config {
@@ -260,7 +274,13 @@ namespace remote_display_topology {
   };
   Topology &instance() { static Topology topology; return topology; }
 }
-namespace proc { void defer_display_revert() {} }
+namespace proc {
+  void defer_display_revert() {}
+#if HAS_FAILED_REVERT
+  struct proc_t { int current_app_id() const { return integration_fake::current_app_id; } };
+  proc_t proc;
+#endif
+}
 namespace VDISPLAY {
   enum class ensure_display_backend_e { none, sunshine, sudovda };
   struct TrackedDisplayCleanupTarget {
@@ -305,6 +325,12 @@ namespace {
   [[maybe_unused]] auto &g_final_restore_cleanup_generation = integration_fake::cleanup_generation;
   [[maybe_unused]] auto &g_last_apply_generation = integration_fake::control_generation;
   void clear_active_session() { ++integration_fake::active_clears; }
+#if HAS_FAILED_REVERT
+  auto &g_failed_revert = integration_fake::failed_revert;
+  bool dd_feature_enabled() { return integration_fake::dd_enabled; }
+  bool shutdown_requested() { return false; }
+  void start_watchdog() { ++integration_fake::watchdog_starts; }
+#endif
 }
 namespace display_helper_integration {
 ''' + ticket_declaration + integration + r'''
@@ -380,6 +406,28 @@ static void test_failed_helper_start_and_failed_send_never_report_success() {
   assert(restore_generation.load() == 0);
 #endif
 }
+
+#if HAS_FAILED_REVERT
+static void test_missed_revert_is_kept_for_the_watchdog() {
+  using namespace integration_fake;
+  // The helper could not be started: the REVERT waits and the watchdog starts.
+  reset(); helper_start_result = false; current_app_id = 5;
+  assert(!display_helper_integration::revert(false, true, false));
+  assert(failed_revert.pending() && watchdog_starts == 1);
+  // The helper started but the REVERT was not delivered.
+  reset(); send_result = false;
+  assert(!display_helper_integration::revert(false, true, false));
+  assert(failed_revert.pending() && watchdog_starts == 1);
+  // A delivered REVERT supersedes the one that was waiting.
+  send_result = true;
+  assert(display_helper_integration::revert(false, true, false));
+  assert(!failed_revert.pending() && watchdog_starts == 1);
+  // With display automation disabled nothing is kept for a replay.
+  reset(); dd_enabled = false; send_result = false;
+  assert(!display_helper_integration::revert(false, true, false));
+  assert(!failed_revert.pending() && watchdog_starts == 0);
+}
+#endif
 
 #if HAS_RECOVERY_TICKET
 static void test_incident_captures_targets_before_dispatch_and_rejects_failed_or_override_dispatch() {
@@ -749,6 +797,9 @@ int main() {
   test_ordinary_disabled_revert_does_not_start_or_send();
   test_foreign_owner_defers_without_touching_recovery();
   test_failed_helper_start_and_failed_send_never_report_success();
+#if HAS_FAILED_REVERT
+  test_missed_revert_is_kept_for_the_watchdog();
+#endif
 #if HAS_RECOVERY_TICKET
   test_incident_captures_targets_before_dispatch_and_rejects_failed_or_override_dispatch();
 #endif
@@ -776,5 +827,5 @@ with tempfile.TemporaryDirectory(prefix="display-helper-recovery-") as temporary
         retained_source.parent.mkdir(parents=True, exist_ok=True)
         retained_source.write_text(program)
     binary = directory / "test"
-    subprocess.run([compiler, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", f"-DHAS_SETTLEMENT={int(has_settlement)}", f"-DHAS_OWNERSHIP_POLICY={int(has_ownership_policy_parameter)}", f"-DHAS_FINAL_RESTORE_POLICY={int(has_final_restore_policy_parameter)}", f"-DHAS_DISABLED_RECOVERY={int(has_disabled_recovery_parameter)}", f"-DHAS_RECOVERY_TICKET={int(has_recovery_ticket_parameter)}", f"-DHAS_PRESERVE={int(has_preserve)}", "-I", str(root), str(source), "-o", str(binary)], check=True)
+    subprocess.run([compiler, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", f"-DHAS_SETTLEMENT={int(has_settlement)}", f"-DHAS_OWNERSHIP_POLICY={int(has_ownership_policy_parameter)}", f"-DHAS_FINAL_RESTORE_POLICY={int(has_final_restore_policy_parameter)}", f"-DHAS_DISABLED_RECOVERY={int(has_disabled_recovery_parameter)}", f"-DHAS_RECOVERY_TICKET={int(has_recovery_ticket_parameter)}", f"-DHAS_PRESERVE={int(has_preserve)}", f"-DHAS_FAILED_REVERT={int(has_failed_revert)}", "-I", str(root), str(source), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
