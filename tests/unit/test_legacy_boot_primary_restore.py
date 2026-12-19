@@ -69,7 +69,7 @@ controller_methods = "\n".join(extract(signature) for signature in (
 ))
 # Keep the loader's real availability and exclusion filtering after the fake file read.
 loader = function(legacy, "std::optional<LoadedSnapshot> load_display_settings_snapshot_with_metadata(")
-loader_signature = loader[:loader.index("{") + 1]
+loader_signature = loader[:loader.index("      std::error_code ec;")]
 loader_filter = loader[loader.index("      if (raw_topology)"):]
 if "static bool is_required_physical_id(" in legacy:
     controller_methods += extract("static bool is_required_physical_id(")
@@ -108,12 +108,23 @@ if has_restore_completion:
     assert len(statements) == 6
     initial_attempt = "\n".join(statements[:3]).replace("initial_success =", "success =")
     retry_attempt = "\n".join(statements[3:])
-    completion = re.search(r"self->confirm_restore_attempt\([^()\n]+\)", poller).group()
+    completion = re.search(r"self->confirm_restore_attempt\([^()\n]+restored_snapshot\)", poller).group()
     restore_methods = "\n".join(extract(signature) for signature in (
         "bool begin_restore_stage_reconciliation(", "RestoreAttempt restore_attempt_locked(",
         "RestoreAttempt current_restore_attempt(", "bool confirm_restore_attempt(",
         "static bool path_exists(", "bool capture_current_snapshot(", "bool save_snapshot_with_retry(",
     ))
+    # Drive the production polling loop with the same clock and snapshot store.
+    publish = "void publish_restore_exit(" if "void publish_restore_exit(" in legacy else "void publish_restored_status("
+    restore_methods += "\n" + "\n".join(extract(signature) for signature in (
+        "void reset_restore_backoff(", "void register_restore_failure(", "bool await_restore_backoff(",
+        "bool finish_restore_stage_reconciliation(", "void clear_restore_origin(",
+        "void finish_cancelled_restore(", publish, "static void restore_poll_proc(",
+    ))
+    restore_types += legacy[legacy.index("    static constexpr auto kRestoreWindowPrimary"):
+                            legacy.index("    static constexpr auto kReconnectExitGrace")]
+    restore_types += legacy[legacy.index("    std::atomic<size_t> restore_backoff_index"):
+                            legacy.index("    // IPC command queue")]
     capture_at_apply = extract("if (!ServiceState::path_exists(state.session_current_path))")
     disarm_begin = legacy.index("    } else if (type == MsgType::Disarm) {")
     disarm_end = legacy.index("    } else if (type == MsgType::SnapshotCurrent) {", disarm_begin)
@@ -150,6 +161,8 @@ program = ("#define TEST_RESTORE_OPTION_CHANGES\n" if has_restore_completion els
 #include "src/platform/windows/recovery_status.h"
 #include <mutex>
 #include <algorithm>
+#include <array>
+#include <condition_variable>
 #include <atomic>
 #include <cassert>
 #include <cctype>
@@ -285,7 +298,11 @@ struct DisplayController {
     if (!loaded) return std::nullopt;
     return loaded->snapshot;
   }
-  bool validate_topology_with_os(const auto &) const { return true; }
+  std::function<void(const display_device::ActiveTopology &)> on_validate;
+  bool validate_topology_with_os(const auto &topology) const {
+    if (on_validate) on_validate(topology);
+    return true;
+  }
   std::string signature(const Snapshot &) const { return "recorded"; }
   bool current_layout_matches(const layout_rotation_map_t &expected) const { return live_rotations == expected; }
   bool apply_snapshot(const Snapshot &s, const layout_rotation_map_t *rotations = nullptr) {
@@ -314,6 +331,31 @@ struct ServiceState {
 ''' + flag_declaration + r'''
 #ifdef TEST_RESTORE_OPTION_CHANGES
 ''' + restore_types + r'''
+  enum class RestoreWindow { Primary, Event };
+  std::atomic<RestoreWindow> restore_active_window {RestoreWindow::Primary};
+  std::atomic<long long> restore_active_until_ms {0}, last_restore_event_ms {0};
+  std::atomic<bool> restore_poll_active {true}, event_pump_running {true}, retry_revert_on_topology {false};
+  std::atomic<bool> running {true};
+  std::atomic<bool> *running_flag = &running;
+  std::condition_variable restore_event_cv;
+  unsigned restore_publications_pending = 0;
+  struct Pump { void stop() {} } event_pump;
+  struct Refresh { void request() {} } shell_refresh;
+  static void delete_restore_scheduled_task() {}
+  bool reconcile_deferred_physical_return(uint64_t) { return false; }
+  bool deferred_physical_return_waiting_for_quiet_period() { return false; }
+  std::function<void()> on_wait;
+  bool wait_for_restore_event(std::stop_token, std::chrono::milliseconds timeout) {
+    fixture_sleep(timeout);
+    assert(FixtureClock::now().time_since_epoch() < 4min);
+    if (on_wait) on_wait();
+    return false;
+  }
+  void publish_recovery_status(display_helper::recovery_status::status value, uint64_t ticket,
+                               uint64_t generation, uint64_t epoch) {
+    assert(!restore_requested && !restore_poll_active);
+    assert(recovery_status.publish(value, ticket, generation, epoch));
+  }
   std::mutex restore_event_mutex, recovery_status_mutex;
   display_helper::recovery_status::policy recovery_status;
   display_helper::legacy_restore_event_policy::deferred_physical_return_t deferred_physical_return;
@@ -699,6 +741,144 @@ void golden_after_rejection(const fs::path &root, const std::string &name) {
   if (name == "rejected_changed_rotation") assert(display.live_rotations.at("A") == 90);
 }
 
+void golden_verification(const fs::path &root, const std::string &name) {
+  Fixture f(root, name);
+  auto &state = f.state;
+  auto &display = state.controller;
+  const auto session = snapshot({"B"});
+  const auto golden = snapshot({"A", "C"});
+  const auto devices = display.devices;
+  auto unplug = [&] { std::erase_if(display.devices, [](const auto &d) { return d.m_device_id == "C"; }); };
+  unplug();
+  f.save(state.session_previous_path, session, "session");
+  f.save(state.golden_path, golden, "golden");
+  state.recovery_status.begin(7, 7, 1);
+
+  if (name.starts_with("validation_")) {
+    bool probed = false;
+    display.on_validate = [&](const auto &topology) {
+      if (topology != snapshot({"A"}).m_topology) return;
+      probed = true;
+      if (name == "validation_return") display.devices = devices;
+      if (name == "validation_excluded") display.exclusions = {" c "};
+    };
+    assert(state.run_attempt(false) && probed);
+    const bool incomplete = name == "validation_missing";
+    const auto expected = incomplete ? session : (name == "validation_return" ? golden : snapshot({"A"}));
+    assert(display.applied == std::vector<Snapshot> {expected});
+    assert(fs::exists(state.session_previous_path) == incomplete);
+    return;
+  }
+
+  std::erase_if(display.devices, [](const auto &d) { return d.m_device_id == "A"; });
+  state.always_restore_from_golden = true;
+  display.files.at("golden").layout_rotations = {{"C", 90}};
+  display.on_apply = [&] { display.devices = devices; };
+  assert(!state.run_attempt(false) && display.live == session);
+  display.applied.clear();
+  int samples = 0;
+  display.on_apply = [&] {
+    samples = 0;
+    if ((name == "quiet_retry" || name == "quiet_cancel") && display.applied.size() == 1) {
+      display.live.m_modes["A"] = 50;
+    }
+  };
+  if (name == "quiet_existing") {
+    display.live = golden;
+    display.live_rotations = {{"C", 90}};
+  }
+  display.on_capture = [&](int) {
+    if (name == "quiet_cancel") {
+      // Cancel during the pre-retry check after two clamped samples.
+      if (!display.applied.empty() && ++samples == 3) state.stop_restore_polling();
+      return;
+    }
+    // The existing-layout path also samples presence and the pre-apply signature.
+    if (display.live != golden || ++samples != (name == "quiet_existing" ? 5 : 3)) return;
+    if (name == "quiet_stable") return;
+    if (name == "quiet_rotation") {
+      display.live_rotations["C"] = 0;
+    } else {
+      unplug();
+      display.live = snapshot({"A"});
+    }
+  };
+  const bool success = state.run_attempt(true);
+  if (name == "quiet_stable") {
+    assert(success && display.live == golden && !fs::exists(state.session_previous_path));
+  } else {
+    assert(!success && !state.pending_restore_exit && contents(state.session_previous_path) == "session");
+    if (name == "quiet_cancel") assert(display.applied.size() == 1);
+    else {
+      assert(state.restore_requested && display.live == session);
+      assert(std::count(display.applied.begin(), display.applied.end(), golden) ==
+             (name == "quiet_existing" ? 0 : name == "quiet_drop" ? 1 : 2));
+    }
+  }
+}
+
+void missing_golden_poll(const fs::path &root, const std::string &name) {
+  using display_helper::recovery_status::status;
+  Fixture f(root, name);
+  auto &state = f.state;
+  auto &display = state.controller;
+  const auto session = snapshot({"B"});
+  const auto golden = snapshot({"A", "C"});
+  const auto devices = display.devices;
+  std::erase_if(display.devices, [](const auto &d) { return d.m_device_id != "B"; });
+  f.save(state.session_current_path, session, "session");
+  if (name != "poll_no_file") f.save(state.golden_path, golden, "golden");
+  state.always_restore_from_golden = true;
+  state.recovery_status.begin(7, 7, 1);
+  state.restore_active_until_ms = std::chrono::milliseconds(ServiceState::kRestoreWindowPrimary).count();
+  int waits = 0, probes = 0;
+  state.on_wait = [&] {
+    ++waits;
+    if (name == "poll_manual" && waits > 1) assert(display.live.m_modes.at("B") == 75);
+    if (name == "poll_extended" && waits == 3) display.devices = devices;
+    if (waits != 1) return;
+    assert(display.live == session && contents(state.session_previous_path) == "session");
+    if (name == "poll_lost") display.live = snapshot({"DUMMY"});
+    if (name == "poll_manual") display.live.m_modes["B"] = 75;
+    if (name == "poll_reconnect") {
+      display.live.m_modes["B"] = 75;
+      state.restore_origin_epoch = 2;
+      state.recovery_status.begin(8, 7, 2);
+    }
+    if (name == "poll_extended") {
+      // The second attempt crosses the original deadline as a new window opens.
+      state.restore_active_until_ms = state.steady_now_ms() + 100;
+      display.on_restore_enumeration = [&] {
+        if (waits == 1) state.restore_active_until_ms = state.steady_now_ms() + 30000;
+      };
+    }
+    if (name == "poll_return") display.devices = devices;
+    if (name == "poll_second_probe") {
+      display.on_snapshot_load = [&](const fs::path &path) {
+        if (path == state.golden_path && ++probes == 2) display.devices = devices;
+      };
+    }
+  };
+  ServiceState::restore_poll_proc({}, &state);
+  assert(!state.restore_requested && !state.restore_poll_active);
+  if (name == "poll_no_file" || name == "poll_return" || name == "poll_second_probe" || name == "poll_extended") {
+    assert(state.recovery_status.value() == status::restored);
+    assert(display.live == (name == "poll_no_file" ? session : golden));
+    assert(waits == (name == "poll_no_file" ? 0 : name == "poll_extended" ? 3 : 1));
+    return;
+  }
+  assert(state.recovery_status.value() == status::failed && state.event_pump_running);
+  const bool reconnected = name == "poll_reconnect";
+  const auto epoch = reconnected ? 2 : 1;
+  assert(state.recovery_status.query(reconnected ? 8 : 7, 7, epoch, 7, epoch,
+                                     state.restore_poll_active, false, true) == status::failed);
+  assert(state.recovery_status.parked());
+  assert(state.steady_now_ms() >= 120000 && !state.pending_restore_exit);
+  assert(contents(state.session_previous_path) == "session");
+  assert(display.live.m_modes.at("B") == (name == "poll_manual" ? 75 : 60));
+  assert(display.applied.size() == (name == "poll_lost" || reconnected ? 2u : 1u));
+}
+
 void retry_after_fallback(const fs::path &root, const std::string &name) {
   Fixture f(root, name);
   FixtureClock::value += 100s;
@@ -788,6 +968,8 @@ int main(int argc, char **argv) {
   else if (name.starts_with("options_")) restore_option_change(root, name);
   else if (name.starts_with("fallback_")) interim_session_fallback(root, name);
   else if (name.starts_with("rejected_")) golden_after_rejection(root, name);
+  else if (name.starts_with("poll_")) missing_golden_poll(root, name);
+  else if (name.starts_with("quiet_") || name.starts_with("validation_")) golden_verification(root, name);
   else if (name.starts_with("retry_")) retry_after_fallback(root, name);
 #endif
   else exact_restore_control(root, name);
@@ -811,6 +993,10 @@ if has_restore_completion:
               "rejected_changed_mode", "rejected_changed_rotation", "rejected_changed_origin", "rejected_converged"]
     cases += ["retry_session_current", "retry_session_reconnected", "retry_session_previous",
               "retry_session_expired", "retry_clamped", "retry_return_during_poll"]
+    cases += ["validation_return", "validation_missing", "validation_excluded",
+              "quiet_existing", "quiet_drop", "quiet_retry", "quiet_stable", "quiet_cancel", "quiet_rotation",
+              "poll_timeout", "poll_manual", "poll_lost", "poll_return", "poll_second_probe", "poll_no_file",
+              "poll_extended", "poll_reconnect"]
 if args.cases:
     selected = args.cases.split(",")
     if any(name not in cases for name in selected):

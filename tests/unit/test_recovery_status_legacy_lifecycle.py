@@ -71,7 +71,7 @@ success_sequences = []
 for attempt in ("initial attempt", "polling attempt"):
     cleanup = legacy.index(f'run_restore_cleanup("{attempt}");')
     begin = legacy.rindex("self->confirm_restore_attempt(", 0, cleanup)
-    publish = legacy.index("self->publish_restored_status(", cleanup)
+    publish = legacy.index("self->publish_restore_exit(", cleanup)
     end = legacy.index("return;", publish) + len("return;")
     after_confirmation = legacy.index("\n", begin)
     success_sequences.append(legacy[after_confirmation:end])
@@ -80,7 +80,7 @@ capture_attempt = legacy[legacy.index("    struct RestoreAttempt {"):legacy.inde
 confirm_attempt = function(legacy, "bool confirm_restore_attempt(")
 cancel_restore = function(legacy, "void finish_cancelled_restore()")
 poll_exit = function(legacy, "void poll_restore_exit()")
-publish_restored = function(legacy, "void publish_restored_status(uint64_t ticket, uint64_t generation, uint64_t epoch)")
+publish_restored = function(legacy, "void publish_restore_exit(")
 
 
 program = r'''

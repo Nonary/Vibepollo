@@ -3714,10 +3714,16 @@ namespace {
       return result;
     }
 
-    // Keep the rejection and its deadline local to one restore poller.
+    // Keep retry state local to one restore poller.
     struct GoldenRetry {
       std::optional<DisplayController::LoadedSnapshot> rejected;
       long long retry_at_ms = 0;
+      struct Fallback {
+        uint64_t generation;
+        uint64_t epoch;
+        display_device::ActiveTopology topology;
+      };
+      std::optional<Fallback> fallback;
     };
 
     // Golden cooldown and device presence pre-checks
@@ -3802,14 +3808,29 @@ namespace {
         return st.stop_possible() && st.stop_requested();
       };
 
+      // Require the saved layout throughout the quiet period, including
+      // rotation, and sample once more after the last sleep before cleanup.
+      const auto matches_golden = [&](const display_device::DisplaySettingsSnapshot &current) {
+        const auto interrupted = [&] {
+          return should_cancel() || (require_layout_match && !controller.current_layout_matches(golden_layouts));
+        };
+        return equal_snapshots_strict(current, golden) &&
+               quiet_period(750ms, 150ms, st, &golden, interrupted) &&
+               equal_snapshots_strict(controller.snapshot(), golden) &&
+               controller.missing_devices_for_topology(golden.m_topology).empty() && !interrupted();
+      };
+      const auto can_apply = [&] {
+        return !should_cancel() && controller.validate_topology_with_os(golden.m_topology) &&
+               controller.missing_devices_for_topology(golden.m_topology).empty() && !should_cancel();
+      };
+
       auto confirm_current_matches_golden = [&]() -> bool {
         display_device::DisplaySettingsSnapshot cur;
         const bool got_stable = read_stable_snapshot(cur, 2000ms, 150ms, st);
         if (should_cancel()) {
           return false;
         }
-        const bool layout_ok = !require_layout_match || controller.current_layout_matches(golden_layouts);
-        const bool ok = got_stable && equal_snapshots_strict(cur, golden) && layout_ok && quiet_period(750ms, 150ms, st);
+        const bool ok = got_stable && matches_golden(cur);
         if (ok) {
           BOOST_LOG(info) << "Golden restore: current state already matches golden snapshot; skipping apply.";
         }
@@ -3822,16 +3843,15 @@ namespace {
       if (confirm_current_matches_golden()) {
         return true;
       }
-      // Attempt 1
-      if (should_cancel()) {
-        return false;
-      }
       // Allow confirmation without writing. Unlike live verification, a change
       // from unspecified to explicit origins also makes this a new saved target.
       if (retry.rejected && steady_now_ms() < retry.retry_at_ms &&
           equal_snapshots_strict(retry.rejected->snapshot, golden) &&
           retry.rejected->snapshot.m_origins == golden.m_origins &&
           retry.rejected->layout_rotations == golden_layouts) {
+        return false;
+      }
+      if (!can_apply()) {
         return false;
       }
       written = loaded;
@@ -3842,7 +3862,7 @@ namespace {
         return false;
       }
       const bool layout_ok_1 = !require_layout_match || controller.current_layout_matches(golden_layouts);
-      bool ok = got_stable && equal_snapshots_strict(cur, golden) && layout_ok_1 && quiet_period(750ms, 150ms, st);
+      bool ok = got_stable && layout_ok_1 && matches_golden(cur);
       BOOST_LOG(info) << "Golden restore attempt #1: before_sig=" << before_sig
                       << ", current_sig=" << controller.signature(cur)
                       << ", golden_sig=" << controller.signature(golden)
@@ -3865,6 +3885,9 @@ namespace {
       if (confirm_current_matches_golden()) {
         return true;
       }
+      if (!can_apply()) {
+        return false;
+      }
       (void) controller.apply_snapshot(golden, require_layout_match ? &golden_layouts : nullptr);
       display_device::DisplaySettingsSnapshot cur2;
       const bool got_stable2 = read_stable_snapshot(cur2, 2000ms, 150ms, st);
@@ -3872,7 +3895,7 @@ namespace {
         return false;
       }
       const bool layout_ok_2 = !require_layout_match || controller.current_layout_matches(golden_layouts);
-      ok = got_stable2 && equal_snapshots_strict(cur2, golden) && layout_ok_2 && quiet_period(750ms, 150ms, st);
+      ok = got_stable2 && layout_ok_2 && matches_golden(cur2);
       BOOST_LOG(info) << "Golden restore attempt #2: current_sig=" << controller.signature(cur2)
                       << ", golden_sig=" << controller.signature(golden)
                       << ", layout_match=" << (layout_ok_2 ? "true" : "false")
@@ -3887,7 +3910,8 @@ namespace {
       std::stop_token st,
       uint64_t guard_generation,
       bool &attempted,
-      bool &preserved_live_desktop
+      bool &preserved_live_desktop,
+      display_device::ActiveTopology &session_topology
     ) {
       attempted = false;
       preserved_live_desktop = false;
@@ -3915,6 +3939,7 @@ namespace {
         return false;
       }
 
+      session_topology = base.m_topology;
       bool preserve_live = false;
       std::optional<display_device::DisplaySettingsSnapshot> preserved_session_baseline;
       if (preserve_active_physical_primary.load(std::memory_order_acquire) &&
@@ -4081,18 +4106,27 @@ namespace {
 
       // A missing monitor can return before we try previous. Allow a second
       // probe only if we haven't already attempted a golden write this pass.
+      const auto epoch = current_connection_epoch();
+      bool all_golden_missing = false;
       std::optional<DisplayController::LoadedSnapshot> written_golden;
       auto try_golden = [&]() -> bool {
         if (cancelled()) {
           return false;
         }
         bool missing_physical = false;
-        const auto golden = controller.load_display_settings_snapshot_with_metadata(golden_path, nullptr, &missing_physical);
+        auto golden = controller.load_display_settings_snapshot_with_metadata(golden_path, nullptr, &missing_physical);
+        if (golden && missing_physical && !golden_first && !cancelled()) {
+          // OS validation can coincide with a display returning. A filtered
+          // candidate is only a probe. Reload and validate the full target.
+          (void) controller.validate_topology_with_os(golden->snapshot.m_topology);
+          golden = controller.load_display_settings_snapshot_with_metadata(golden_path, nullptr, &missing_physical);
+        }
         if (cancelled()) {
           return false;
         }
-        if (golden_first && missing_physical) {
-          golden_retry = {};
+        all_golden_missing = missing_physical && !golden;
+        if (missing_physical) {
+          golden_retry.rejected.reset();
           note_golden_restore_issue("missing_devices");
           return false;
         }
@@ -4126,6 +4160,7 @@ namespace {
       };
 
       // Lambda to try session snapshots (current then previous)
+      display_device::ActiveTopology session_topology;
       bool tried_golden_before_previous = false;
       auto try_session_snapshots = [&]() -> bool {
         bool attempted_current = false;
@@ -4136,7 +4171,8 @@ namespace {
           st,
           guard_generation,
           attempted_current,
-          preserved_live_desktop
+          preserved_live_desktop,
+          session_topology
         );
         if (restored_current) {
           restored_snapshot = preserved_live_desktop ? RestoredSnapshot::Session : RestoredSnapshot::CurrentSession;
@@ -4145,7 +4181,7 @@ namespace {
 
         const bool current_snapshot_unavailable = !attempted_current;
         const bool prefer_golden_before_previous =
-          prefer_golden_if_missing && current_snapshot_unavailable && !written_golden;
+          prefer_golden_if_missing && current_snapshot_unavailable && !written_golden && !tried_golden_before_previous;
         if (prefer_golden_before_previous) {
           std::error_code ec_prev, ec_golden;
           const bool has_previous = std::filesystem::exists(session_previous_path, ec_prev) && !ec_prev;
@@ -4166,7 +4202,8 @@ namespace {
           st,
           guard_generation,
           attempted_previous,
-          preserved_live_desktop
+          preserved_live_desktop,
+          session_topology
         );
         if (restored_previous) {
           restored_snapshot = RestoredSnapshot::Session;
@@ -4185,6 +4222,25 @@ namespace {
         if (try_golden()) {
           reset_pending_golden_session_fallbacks();
           return true;
+        }
+        // Once a physical fallback has verified, polling for absent outputs
+        // must not undo the user's mode changes on that same desktop.
+        const auto &fallback = golden_retry.fallback;
+        if (all_golden_missing && fallback && fallback->generation == guard_generation && fallback->epoch == epoch) {
+          if (prefer_golden_if_missing) {
+            tried_golden_before_previous = true;
+            if (try_golden()) {
+              reset_pending_golden_session_fallbacks();
+              return true;
+            }
+          }
+          if (all_golden_missing) {
+            const auto live = controller.snapshot();
+            if (canonical_topology(live.m_topology) == fallback->topology && controller.is_topology_valid(live) &&
+                controller.missing_devices_for_topology(live.m_topology).empty()) {
+              return false;
+            }
+          }
         }
         // Golden failed. Session snapshots can keep the machine usable, but
         // they cannot complete a request whose configured authoritative
@@ -4214,8 +4270,12 @@ namespace {
               if (missing_physical) {
                 golden_retry = {};
               } else if (written_golden) {
-                golden_retry = {std::move(written_golden), steady_now_ms() + 60'000};
+                golden_retry.rejected = std::move(written_golden);
+                golden_retry.retry_at_ms = steady_now_ms() + 60'000;
               }
+              golden_retry.fallback = GoldenRetry::Fallback {
+                guard_generation, epoch, canonical_topology(std::move(session_topology))
+              };
             }
           }
           const auto fallback_count = note_pending_golden_session_fallback();
@@ -4546,15 +4606,17 @@ namespace {
       reset_pending_golden_session_fallbacks();
     }
 
-    bool confirm_restore_attempt(uint64_t generation, RestoreAttempt &attempt, RestoredSnapshot snapshot) {
+    // No saved snapshot is also terminal, but never commits a restore or
+    // reports success. It still needs the same exit and publication barriers.
+    bool confirm_restore_attempt(uint64_t generation, RestoreAttempt &attempt, std::optional<RestoredSnapshot> snapshot) {
       std::lock_guard lock(restore_event_mutex);
       if (generation != restore_cancel_generation.load(std::memory_order_acquire) ||
           !restore_requested.load(std::memory_order_acquire)) {
         return false;
       }
       const auto accepted = restore_attempt_locked(generation, attempt.epoch);
-      if (accepted.golden_first != attempt.golden_first ||
-          accepted.prefer_golden_if_missing != attempt.prefer_golden_if_missing) {
+      if (snapshot && (accepted.golden_first != attempt.golden_first ||
+                       accepted.prefer_golden_if_missing != attempt.prefer_golden_if_missing)) {
         // A REVERT with different options still needs an attempt of its own.
         return false;
       }
@@ -4567,7 +4629,9 @@ namespace {
       const auto exit_epoch = restore_exit_origin_epoch == origin ? origin : accepted.epoch;
       // Keep the saved baselines and cooldown available to a superseding
       // request until the successful attempt owns completion under this lock.
-      commit_restored_snapshot(snapshot);
+      if (snapshot) {
+        commit_restored_snapshot(*snapshot);
+      }
       pending_restore_exit = RestoreExit {generation, exit_epoch};
       const auto connected_epoch = current_connection_epoch();
       if (connected_epoch != exit_epoch && connected_epoch != origin) {
@@ -4646,7 +4710,7 @@ namespace {
         return;
       }
       if (refresh_drained && running_flag->exchange(false, std::memory_order_acq_rel)) {
-        BOOST_LOG(info) << "Restore confirmed and shell refresh completed; exiting helper.";
+        BOOST_LOG(info) << "Restore processing and shell refresh completed; exiting helper.";
       }
     }
 
@@ -4667,9 +4731,9 @@ namespace {
       restore_event_cv.notify_all();
     }
 
-    void publish_restored_status(uint64_t ticket, uint64_t generation, uint64_t epoch) {
+    void publish_restore_exit(display_helper::recovery_status::status value, const RestoreAttempt &attempt, uint64_t generation) {
       // A new poller may start once cleanup is done. Keep the pipe open
-      // independently until all terminal success publications return.
+      // independently until all terminal publications return.
       {
         std::lock_guard lock(restore_event_mutex);
         clear_restore_origin();
@@ -4682,7 +4746,7 @@ namespace {
         restore_poll_active.store(false, std::memory_order_release);
       }
       restore_event_cv.notify_all();
-      publish_recovery_status(display_helper::recovery_status::status::restored, ticket, generation, epoch);
+      publish_recovery_status(value, attempt.ticket, generation, attempt.epoch);
       {
         std::lock_guard lock(restore_event_mutex);
         --restore_publications_pending;
@@ -4732,23 +4796,17 @@ namespace {
         const bool has_previous = std::filesystem::exists(self->session_previous_path, ec_prev);
         const bool has_golden = std::filesystem::exists(self->golden_path, ec2);
         if (!has_session && !has_previous && !has_golden) {
-          BOOST_LOG(info) << "Restore polling: no session/previous or golden snapshot present; exiting helper.";
+          BOOST_LOG(info) << "Restore polling: no session/previous or golden snapshot present.";
           if (!cancelled() && !ec1 && !ec_prev && !ec2) {
             delete_restore_scheduled_task();
           }
-          if (self->running_flag) {
-            self->running_flag->store(false, std::memory_order_release);
+          if (cancelled() || !self->confirm_restore_attempt(guard_generation, attempt, std::nullopt)) {
+            self->finish_cancelled_restore();
+            return;
           }
           self->event_pump.stop();
           self->event_pump_running.store(false, std::memory_order_release);
-          self->restore_poll_active.store(false, std::memory_order_release);
-          self->restore_requested.store(false, std::memory_order_release);
-          self->clear_restore_origin();
-          self->publish_recovery_status(
-            display_helper::recovery_status::status::unknown,
-            attempt.ticket,
-            guard_generation,
-            attempt.epoch);
+          self->publish_restore_exit(display_helper::recovery_status::status::unknown, attempt, guard_generation);
           return;
         }
       } catch (...) {
@@ -4802,7 +4860,7 @@ namespace {
         self->restore_active_until_ms.store(0, std::memory_order_release);
         self->restore_active_window.store(RestoreWindow::Event, std::memory_order_release);
         self->last_restore_event_ms.store(0, std::memory_order_release);
-        self->publish_restored_status(attempt.ticket, guard_generation, attempt.epoch);
+        self->publish_restore_exit(display_helper::recovery_status::status::restored, attempt, guard_generation);
         return;
       }
 
@@ -4816,15 +4874,12 @@ namespace {
       while (!cancelled()) {
         const auto now = std::chrono::steady_clock::now();
         const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
-        auto active_until_ms = self->restore_active_until_ms.load(std::memory_order_acquire);
+        // Keep the deadline until terminal handling. Backoff or verification
+        // may cross it, and a newer event can extend it during either step.
+        const auto active_until_ms = self->restore_active_until_ms.load(std::memory_order_acquire);
         const auto active_window_kind = self->restore_active_window.load(std::memory_order_acquire);
-        bool active_window = (active_until_ms != 0 && now_ms <= active_until_ms);
-        bool window_expired = false;
-        if (!active_window && active_until_ms != 0 && now_ms > active_until_ms) {
-          window_expired = true;
-          self->restore_active_until_ms.store(0, std::memory_order_release);
-          self->restore_active_window.store(RestoreWindow::Event, std::memory_order_release);
-        }
+        const bool active_window = active_until_ms != 0 && now_ms <= active_until_ms;
+        const bool window_expired = active_until_ms != 0 && !active_window;
 
         const auto wait_timeout = active_window ? 500ms : kPoll;
 
@@ -4862,6 +4917,9 @@ namespace {
         }
         if (!triggered) {
           if (window_expired) {
+            if (self->restore_active_until_ms.load(std::memory_order_acquire) != active_until_ms) {
+              continue;
+            }
             const char *window_label = (active_window_kind == RestoreWindow::Primary) ? "primary" : "event";
             BOOST_LOG(info) << "Restore polling: " << window_label
                             << " window exhausted; pausing attempts until next event.";
@@ -4892,7 +4950,6 @@ namespace {
           continue;
         }
 
-        const auto window_deadline_ms = self->restore_active_until_ms.load(std::memory_order_acquire);
         self->begin_restore_stage_reconciliation(guard_generation);
         attempt = self->current_restore_attempt(guard_generation, attempt.epoch);
         bool success = false;
@@ -4926,7 +4983,7 @@ namespace {
           self->restore_active_until_ms.store(0, std::memory_order_release);
           self->restore_active_window.store(RestoreWindow::Event, std::memory_order_release);
           self->last_restore_event_ms.store(0, std::memory_order_release);
-          self->publish_restored_status(attempt.ticket, guard_generation, attempt.epoch);
+          self->publish_restore_exit(display_helper::recovery_status::status::restored, attempt, guard_generation);
           return;
         }
 
@@ -4935,15 +4992,6 @@ namespace {
           continue;
         }
         self->register_restore_failure();
-
-        const auto post_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                               std::chrono::steady_clock::now().time_since_epoch()
-        )
-                               .count();
-        if (window_deadline_ms != 0 && post_ms > window_deadline_ms) {
-          self->restore_active_until_ms.store(0, std::memory_order_release);
-          self->restore_active_window.store(RestoreWindow::Event, std::memory_order_release);
-        }
       }
       self->restore_stage_running.store(false, std::memory_order_release);
       self->restore_poll_active.store(false, std::memory_order_release);

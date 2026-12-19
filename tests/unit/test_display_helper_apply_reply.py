@@ -586,6 +586,28 @@ int main(int argc, char **argv) {
     return 0;
   }
 
+  if (scenario.starts_with("empty-")) {
+    // APPLY returned despite a failed baseline capture. Its broadcast is
+    // still in progress when REVERT finds no usable snapshot files.
+    state.session_current_path.clear();
+    state.shell_refresh.request();
+    refresh_started.wait();
+    ServiceState::restore_poll_proc({}, &state);
+    state.poll_restore_exit();
+    assert(state.running && !state.restore_requested && !state.restore_poll_active);
+    assert(state.recovery_status.value() == status::unknown && state.restore_attempts == 0);
+    if (scenario == "empty-relaunch") {
+      assert(supersede_restore_for_virtual_display(
+        [&] { if (state.running) state.disarm_restore_requests(); },
+        [&] { return state.restore_cancel_generation == 1; }));
+    }
+    if (scenario == "empty-reconnect") assert(state.begin_connection_epoch() == 2);
+    state.drain_refresh();
+    state.poll_restore_exit();
+    assert(state.running == (scenario != "empty-exit"));
+    return 0;
+  }
+
   if (scenario == "disconnect-unconfirmed") {
     state.restore_poll_active = false;
     state.restore_requested = false;
@@ -1002,6 +1024,11 @@ class ApplyReplyTests(unittest.TestCase):
         for path in ("initial", "retry"):
             with self.subTest(path=path):
                 self.run_case("restore", f"relaunch-{path}")
+
+    def test_empty_revert_waits_for_apply_refresh_without_reporting_success(self):
+        for outcome in ("exit", "relaunch", "reconnect"):
+            with self.subTest(outcome=outcome):
+                self.run_case("restore", f"empty-{outcome}")
 
     def test_terminal_restore_exits_after_refresh(self):
         self.run_case("restore", "exit")
