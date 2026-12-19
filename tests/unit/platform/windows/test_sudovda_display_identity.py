@@ -390,7 +390,7 @@ int main(int argc, char **argv) {
       after = {{idd, added.TargetId, L"active-interface", "active-exact", true}, peer.front()};
       expected = "active-exact";
       expected_path = L"active-interface";
-      expected_result_time = 200ms;
+      expected_result_time = 100ms;
     } else {
       before.front().target_name_needs_user = true;
       if (test == "denied_source_changed") {
@@ -405,6 +405,63 @@ int main(int argc, char **argv) {
         expected = "active-remap";
         expected_result_time = 100ms;
       }
+    }
+  } else if (test == "both_denied" || test == "partial_panel" || test == "partial_persistence" ||
+             test == "partial_reuse" || test == "partial_missing_user" || test == "partial_vanishes" ||
+             test == "partial_ambiguous") {
+    Target panel = peer.front();
+    panel.sudo = false;
+    panel.device_id = "panel";
+    before.push_back(panel);
+    after.push_back(panel);
+    after.front().target_name_needs_user = test != "partial_persistence";
+    if (test == "both_denied") {
+      activation = after;
+      activation.push_back({idd, added.TargetId, L"replacement-interface", "replacement", true});
+      activation.back().target_name_needs_user = true;
+      activation.back().has_source_name = false;
+      after.push_back({render, remapped_target + 1, L"replacement-interface", "replacement", true});
+    }
+    if (test == "partial_reuse") {
+      before = after;
+    }
+    user_available = test != "partial_missing_user";
+    disappears = test == "partial_vanishes";
+    if (test == "partial_ambiguous") {
+      after.push_back({render, remapped_target + 1, monitor, "second-id", true});
+      after.back().target_name_needs_user = true;
+      expected_result_time = 100ms;
+    } else if (user_available) {
+      expected = "active-remap";
+      expected_result_time = test == "partial_reuse" ? 0ms : 100ms;
+    }
+  } else if (test == "reordered_inactive" || test == "other_listed_source" ||
+             test == "alternate_remap" || test == "active_source_cannot_switch") {
+    before.front().target_name_needs_user = true;
+    before.front().source_id = 0;
+    before.push_back(before.front());
+    before.back().source_id = 1;
+    impersonated_initial = before;
+    std::reverse(impersonated_initial.begin(), impersonated_initial.end());
+    for (auto &candidate : impersonated_initial) {
+      candidate.target_name_needs_user = false;
+    }
+    if (test == "other_listed_source" || test == "active_source_cannot_switch") {
+      impersonated_initial.front().active = true;
+    }
+    if (test == "active_source_cannot_switch") {
+      before.front().active = true;
+      expected_result_time = 0ms;
+    } else {
+      if (test == "alternate_remap") {
+        expected = "active-remap";
+      } else {
+        after = {{idd, added.TargetId, monitor, "active-exact", true}};
+        after.front().source_id = 1;
+        expected = "active-exact";
+        expected_path = monitor;
+      }
+      expected_result_time = 100ms;
     }
   } else if (test == "inactive_meta_blank" || test == "inactive_meta_failed" ||
              test == "filtered_inactive_reproof" || test == "inactive_meta_removed" ||
@@ -460,7 +517,7 @@ int main(int argc, char **argv) {
     return 2;
   }
 
-  const auto result = test == "service_reuse" ?
+  const auto result = test == "service_reuse" || test == "partial_reuse" ?
     wait_for_exact_active_device_id(expected, 2560, 1440, {}) :
     wait_for_added_display_identity(added, 2560, 1440, {});
   const auto actual = result ? result->device_id : std::string {};
@@ -478,8 +535,12 @@ int main(int argc, char **argv) {
     if (test == "service_user_lost") {
       user_available = false;
     }
+    if (test == "partial_persistence") {
+      after.front().target_name_needs_user = true;
+    }
     const bool persisted = confirm_virtual_display_persistence({result->display_name, result->device_id}, 2560, 1440);
-    const bool expected_persistence = test != "service_vanished" && test != "service_user_lost";
+    const bool expected_persistence = test != "service_vanished" && test != "service_user_lost" &&
+      test != "partial_vanishes";
     const auto check_delay = test == "service_user_lost" ? 0ms : 125ms;
     if (persisted != expected_persistence || elapsed != resolved_at + check_delay ||
         (test == "exact" && impersonation_count != 0)) {
@@ -501,17 +562,22 @@ class SudoVdaDisplayIdentity(unittest.TestCase):
             "normalize_display_name",
             "is_virtual_display_device",
         )]
+        if "struct added_monitor_source_t" in source:
+            functions.append(block(source, "added_monitor_source_t"))
         functions.append(block(source, "added_monitor_path_t"))
         functions.append(block(source, "added_monitor_query_t"))
-        if "bool same_added_monitor_source(" in source:
-            functions.append(block(source, "same_added_monitor_source"))
+        source_check = ("shares_added_monitor_source" if "bool shares_added_monitor_source(" in source
+                        else "same_added_monitor_source")
+        functions.append(block(source, source_check))
         functions.append("template<class Read>\n" + block(source, "read_display_state_as_user"))
         functions.extend(block(source, name) for name in (
             "query_added_monitor_path_inner",
             "query_added_monitor_path",
         ))
-        if "enumerate_creation_devices()" in source:
-            functions.append(block(source, "enumerate_creation_devices"))
+        enumeration = block(source, "enumerate_creation_devices")
+        if "enumerate_creation_devices(Matches matches)" in source:
+            enumeration = "template<class Matches>\n" + enumeration
+        functions.append(enumeration)
         functions.append(block(source, "exact_virtual_display_identity_t"))
         functions.extend(block(source, name).replace("std::chrono::steady_clock::now()", "clock_now()")
                          for name in ("wait_for_exact_active_device_id", "wait_for_added_display_identity"))
@@ -667,6 +733,39 @@ class SudoVdaDisplayIdentity(unittest.TestCase):
 
     def test_inactive_meta_no_reproof(self):
         self.check_case("inactive_meta_no_reproof")
+
+    def test_both_denied(self):
+        self.check_case("both_denied")
+
+    def test_partial_panel(self):
+        self.check_case("partial_panel")
+
+    def test_partial_persistence(self):
+        self.check_case("partial_persistence")
+
+    def test_partial_reuse(self):
+        self.check_case("partial_reuse")
+
+    def test_partial_missing_user(self):
+        self.check_case("partial_missing_user")
+
+    def test_partial_vanishes(self):
+        self.check_case("partial_vanishes")
+
+    def test_partial_ambiguous(self):
+        self.check_case("partial_ambiguous")
+
+    def test_reordered_inactive(self):
+        self.check_case("reordered_inactive")
+
+    def test_other_listed_source(self):
+        self.check_case("other_listed_source")
+
+    def test_alternate_remap(self):
+        self.check_case("alternate_remap")
+
+    def test_active_source_cannot_switch(self):
+        self.check_case("active_source_cannot_switch")
 
     def test_service_without_a_user_fails_closed(self):
         self.check_case("missing_user")
