@@ -28,12 +28,13 @@ FAKES = r"""
 #include <vector>
 
 using UINT = unsigned int;
+using LONG = std::int32_t;
 using HANDLE = void *;
-constexpr UINT ERROR_SUCCESS = 0, ERROR_ACCESS_DENIED = 5;
-constexpr UINT QDC_ALL_PATHS = 1, QDC_ONLY_ACTIVE_PATHS = 2, QDC_DATABASE_CURRENT = 4;
+constexpr LONG ERROR_SUCCESS = 0, ERROR_ACCESS_DENIED = 5;
+constexpr LONG ERROR_NOT_SUPPORTED = 50, ERROR_INVALID_PARAMETER = 87;
+constexpr UINT QDC_ALL_PATHS = 1, QDC_ONLY_ACTIVE_PATHS = 2;
 constexpr UINT QDC_VIRTUAL_MODE_AWARE = 16, DISPLAYCONFIG_PATH_ACTIVE = 1;
-constexpr UINT DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME = 1, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME = 2;
-constexpr UINT CCHDEVICENAME = 32;
+constexpr UINT DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME = 2;
 
 struct LUID { UINT LowPart; int HighPart; };
 bool operator==(const LUID &lhs, const LUID &rhs) {
@@ -47,15 +48,10 @@ struct DISPLAYCONFIG_PATH_INFO {
 };
 struct DISPLAYCONFIG_MODE_INFO {};
 struct DISPLAYCONFIG_DEVICE_INFO_HEADER { UINT type, size; LUID adapterId; UINT id; };
-struct DISPLAYCONFIG_SOURCE_DEVICE_NAME {
-  DISPLAYCONFIG_DEVICE_INFO_HEADER header;
-  wchar_t viewGdiDeviceName[CCHDEVICENAME];
-};
 struct DISPLAYCONFIG_TARGET_DEVICE_NAME {
   DISPLAYCONFIG_DEVICE_INFO_HEADER header;
-  wchar_t monitorDevicePath[128], monitorFriendlyDeviceName[64];
+  wchar_t monitorDevicePath[128];
 };
-void wcscpy_s(wchar_t *out, UINT, const wchar_t *in) { std::wcscpy(out, in); }
 
 constexpr LUID idd {0x245B2, 0}, render {0x11709, 0};
 constexpr VIRTUAL_DISPLAY_ADD_OUT added {idd, 262};
@@ -71,7 +67,7 @@ struct Target {
   UINT width = 2560;
   bool sudo = true;
 };
-std::vector<Target> before, after;
+std::vector<Target> before, intermediate, after;
 using namespace std::chrono_literals;
 std::chrono::milliseconds elapsed {};
 auto clock_now() { return std::chrono::steady_clock::time_point {elapsed}; }
@@ -79,18 +75,27 @@ bool wait_for_monitor_stop(std::stop_token stop, std::chrono::milliseconds inter
   elapsed += interval;
   return stop.stop_requested();
 }
-const auto &targets() { return elapsed < 100ms ? before : after; }
+bool transient_gap = false, disappears = false;
+const std::vector<Target> empty, peer {{render, 84, L"monitor-instance-2", "peer", true}};
+const auto &targets() {
+  if (elapsed < 100ms) {
+    return elapsed >= 50ms && !intermediate.empty() ? intermediate : before;
+  }
+  if (transient_gap && elapsed < 150ms) {
+    return empty;
+  }
+  return disappears && elapsed >= 225ms ? peer : after;
+}
 
-bool service_session = false, impersonating = false;
+bool service_session = false, impersonating = false, user_available = true;
+unsigned impersonation_count = 0;
+bool reject_virtual_sizing = false, reject_virtual_query = false;
 std::ostringstream logs;
 #define BOOST_LOG(level) logs
 
 bool query_allowed() { return !service_session || impersonating; }
 std::vector<DISPLAYCONFIG_PATH_INFO> ccd_paths(UINT flags) {
   std::vector<DISPLAYCONFIG_PATH_INFO> paths;
-  if ((flags & QDC_DATABASE_CURRENT) && !before.front().active) {
-    return paths; // The saved topology has no entry for this new display.
-  }
   for (const auto &target : targets()) {
     if ((flags & QDC_ALL_PATHS) || target.active) {
       paths.push_back({{target.adapter, target.id}, {target.adapter, target.id, true},
@@ -99,13 +104,19 @@ std::vector<DISPLAYCONFIG_PATH_INFO> ccd_paths(UINT flags) {
   }
   return paths;
 }
-UINT GetDisplayConfigBufferSizes(UINT flags, UINT *paths, UINT *modes) {
+LONG GetDisplayConfigBufferSizes(UINT flags, UINT *paths, UINT *modes) {
+  if (reject_virtual_sizing && (flags & QDC_VIRTUAL_MODE_AWARE)) {
+    return ERROR_INVALID_PARAMETER;
+  }
   *paths = ccd_paths(flags).size();
   *modes = 1;
   return query_allowed() ? ERROR_SUCCESS : ERROR_ACCESS_DENIED;
 }
-UINT QueryDisplayConfig(UINT flags, UINT *count, DISPLAYCONFIG_PATH_INFO *paths,
+LONG QueryDisplayConfig(UINT flags, UINT *count, DISPLAYCONFIG_PATH_INFO *paths,
                         UINT *, DISPLAYCONFIG_MODE_INFO *, void *) {
+  if (reject_virtual_query && (flags & QDC_VIRTUAL_MODE_AWARE)) {
+    return ERROR_NOT_SUPPORTED;
+  }
   if (!query_allowed()) {
     return ERROR_ACCESS_DENIED;
   }
@@ -116,18 +127,16 @@ UINT QueryDisplayConfig(UINT flags, UINT *count, DISPLAYCONFIG_PATH_INFO *paths,
   *count = snapshot.size();
   return ERROR_SUCCESS;
 }
-UINT DisplayConfigGetDeviceInfo(DISPLAYCONFIG_DEVICE_INFO_HEADER *header) {
+LONG DisplayConfigGetDeviceInfo(DISPLAYCONFIG_DEVICE_INFO_HEADER *header) {
+  if (!query_allowed() || header->type != DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME) {
+    return ERROR_ACCESS_DENIED;
+  }
   for (const auto &target : targets()) {
     if (target.adapter != header->adapterId || target.id != header->id) {
       continue;
     }
-    if (header->type == DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME) {
-      auto *name = reinterpret_cast<DISPLAYCONFIG_TARGET_DEVICE_NAME *>(header);
-      std::wcscpy(name->monitorDevicePath, target.path.c_str());
-    } else {
-      auto *name = reinterpret_cast<DISPLAYCONFIG_SOURCE_DEVICE_NAME *>(header);
-      std::wcscpy(name->viewGdiDeviceName, L"Display");
-    }
+    auto *name = reinterpret_cast<DISPLAYCONFIG_TARGET_DEVICE_NAME *>(header);
+    std::wcscpy(name->monitorDevicePath, target.path.c_str());
     return ERROR_SUCCESS;
   }
   return ERROR_ACCESS_DENIED;
@@ -141,13 +150,19 @@ namespace display_device {
     std::optional<Edid> m_edid;
     std::optional<Info> m_info;
   };
+  using EnumeratedDeviceList = std::vector<EnumeratedDevice>;
 }
+struct VirtualDisplayCreationResult {
+  std::optional<std::wstring> display_name;
+  std::optional<std::string> device_id;
+};
 namespace platf {
   std::wstring from_utf8(const std::string &text) { return {text.begin(), text.end()}; }
   std::string to_utf8(const std::wstring &text) { return {text.begin(), text.end()}; }
-  HANDLE retrieve_users_token(bool) { return &service_session; }
+  HANDLE retrieve_users_token(bool) { return user_available ? &service_session : nullptr; }
   template<class Action>
   bool impersonate_current_user(HANDLE, Action action) {
+    ++impersonation_count;
     impersonating = true;
     action();
     impersonating = false;
@@ -157,9 +172,12 @@ namespace platf {
     struct Coordinator {
       static Coordinator instance() { return {}; }
 
-      std::optional<std::vector<display_device::EnumeratedDevice>>
+      std::optional<display_device::EnumeratedDeviceList>
       enumerate_devices(display_device::DeviceEnumerationDetail) const {
-        std::vector<display_device::EnumeratedDevice> devices;
+        display_device::EnumeratedDeviceList devices;
+        if (!query_allowed()) {
+          return devices; // libdisplaydevice returns an empty list when CCD fails.
+        }
         for (const auto &target : targets()) {
           display_device::EnumeratedDevice device {};
           device.m_device_id = target.device_id;
@@ -190,13 +208,40 @@ int main(int argc, char **argv) {
   before = {{idd, added.TargetId, monitor, "inactive", false}};
   after = {{render, remapped_target, L"MONITOR-INSTANCE-1", "active-remap", true}};
   std::string expected;
-  if (test == "remapped" || test == "service") {
-    service_session = test == "service";
+  std::wstring expected_path = L"MONITOR-INSTANCE-1";
+  if (test == "remapped" || test == "service" || test == "service_vanished" ||
+      test == "service_user_lost" || test == "empty_snapshot") {
+    service_session = test.starts_with("service");
+    transient_gap = test == "empty_snapshot";
+    disappears = test == "service_vanished";
     after.insert(after.begin(), {render, 84, L"monitor-instance-2", "peer", true});
     expected = "active-remap";
-  } else if (test == "exact") {
-    before = {{idd, added.TargetId, monitor, "active-exact", true}};
+  } else if (test == "exact" || test == "compat_sizes" || test == "compat_query" ||
+             test == "service_reuse") {
+    service_session = test == "service_reuse";
+    reject_virtual_sizing = test == "compat_sizes";
+    reject_virtual_query = test == "compat_query";
+    before = {{render, added.TargetId, L"foreign-monitor", "foreign", true},
+              {idd, added.TargetId, monitor, "active-exact", true}};
+    after = before;
     expected = "active-exact";
+    expected_path = monitor;
+  } else if (test == "compat_foreign") {
+    reject_virtual_query = true;
+    before = after = {{render, added.TargetId, L"foreign-monitor", "foreign", true}};
+  } else if (test == "changed_path" || test == "reused_number") {
+    transient_gap = test == "reused_number";
+    after = {{idd, added.TargetId, L"active-interface", "active-exact", true}};
+    if (!transient_gap) {
+      expected = "active-exact";
+      expected_path = L"active-interface";
+    }
+  } else if (test == "active_path_removed") {
+    intermediate = {{idd, added.TargetId, monitor, "original-active", true, 1920}};
+    after = {{idd, added.TargetId, L"unrelated-interface", "unrelated", true}};
+  } else if (test == "missing_user") {
+    service_session = true;
+    user_available = false;
   } else if (test == "ambiguous") {
     after.push_back({render, remapped_target + 1, monitor, "second-id", true, 1920});
   } else if (test == "unrelated_path") {
@@ -212,14 +257,29 @@ int main(int argc, char **argv) {
     return 2;
   }
 
-  const auto result = wait_for_added_display_identity(added, 2560, 1440, {});
+  const auto result = test == "service_reuse" ?
+    wait_for_exact_active_device_id(expected, 2560, 1440, {}) :
+    wait_for_added_display_identity(added, 2560, 1440, {});
   const auto actual = result ? result->device_id : std::string {};
-  const auto expected_path = test == "exact" ? monitor : L"MONITOR-INSTANCE-1";
   if (actual != expected ||
       (result && (result->display_name != L"Display" || result->monitor_device_path != expected_path)) ||
       (test == "ambiguous" && elapsed != 100ms)) {
     std::cerr << "Expected '" << expected << "', got '" << actual << "'.\n" << logs.str();
     return 1;
+  }
+  if (result) {
+    const auto resolved_at = elapsed;
+    if (test == "service_user_lost") {
+      user_available = false;
+    }
+    const bool persisted = confirm_virtual_display_persistence({result->display_name, result->device_id}, 2560, 1440);
+    const bool expected_persistence = test != "service_vanished" && test != "service_user_lost";
+    const auto check_delay = test == "service_user_lost" ? 0ms : 125ms;
+    if (persisted != expected_persistence || elapsed != resolved_at + check_delay ||
+        (test == "exact" && impersonation_count != 0)) {
+      std::cerr << "Unexpected persistence outcome or check time.\n" << logs.str();
+      return 1;
+    }
   }
 }
 """
@@ -229,33 +289,37 @@ class SudoVdaDisplayIdentity(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         source = (ROOT / "src/platform/windows/virtual_display_sudovda.cpp").read_text()
-        legacy = (ROOT / "third-party/sudovda/sudovda.h").read_text()
         functions = [block(source, name) for name in (
             "luid_equal",
             "equals_ci(const std::string",
+            "normalize_display_name",
             "is_virtual_display_device",
-            "exact_virtual_display_identity_t",
-            "wait_for_added_display_identity",
         )]
-        # Include the original queries when running these cases against the pinned source.
-        if "query_added_monitor_path_inner(" in source:
-            queries = [block(source, name) for name in ("query_added_monitor_path_inner", "query_added_monitor_path")]
-        else:
-            queries = [block(source, name) for name in (
-                "luid_equals",
-                "DisplayConfigIdentity",
-                "query_display_config_identity_inner",
-                "query_display_config_identity",
-                "normalize_display_name",
-            )] + [block(legacy, "GetAddedDisplayName")]
-        functions.insert(3, "\n".join(queries))
-        functions[-1] = functions[-1].replace("std::chrono::steady_clock::now()", "clock_now()")
+        # The PR head has the original resolver and no session-aware enumeration helper.
+        if "struct added_monitor_path_t" in source:
+            functions.append(block(source, "added_monitor_path_t"))
+            functions.append("template<class Read>\n" + block(source, "read_display_state_as_user"))
+        functions.extend(block(source, name) for name in (
+            "query_added_monitor_path_inner",
+            "query_added_monitor_path",
+        ))
+        if "enumerate_creation_devices()" in source:
+            functions.append(block(source, "enumerate_creation_devices"))
+        functions.append(block(source, "exact_virtual_display_identity_t"))
+        functions.extend(block(source, name).replace("std::chrono::steady_clock::now()", "clock_now()")
+                         for name in ("wait_for_exact_active_device_id", "wait_for_added_display_identity"))
+        functions.append(next(line for line in source.splitlines()
+                              if "constexpr auto VIRTUAL_DISPLAY_STABILITY_RECHECK_DELAY =" in line))
+        functions.extend(block(source, name) for name in (
+            "is_virtual_display_present",
+            "confirm_virtual_display_persistence",
+        ))
         temporary = tempfile.TemporaryDirectory(prefix="sudovda-display-identity-")
         cls.addClassCleanup(temporary.cleanup)
         cpp = pathlib.Path(temporary.name) / "test.cpp"
         cls.binary = cpp.with_suffix(".exe")
         cpp.write_text(FAKES + "\n".join(functions) + CASES)
-        subprocess.run(["g++", "-std=c++20", "-Wall", "-Wextra", "-Werror", "-Wno-ignored-qualifiers",
+        subprocess.run(["g++", "-std=c++20", "-Wall", "-Wextra", "-Werror",
                         str(cpp), "-o", str(cls.binary)], check=True)
 
     def check_case(self, name):
@@ -270,6 +334,39 @@ class SudoVdaDisplayIdentity(unittest.TestCase):
 
     def test_exact_active_target(self):
         self.check_case("exact")
+
+    def test_compat_sizes(self):
+        self.check_case("compat_sizes")
+
+    def test_compat_query(self):
+        self.check_case("compat_query")
+
+    def test_compat_query_rejects_foreign_adapter(self):
+        self.check_case("compat_foreign")
+
+    def test_changed_path_exact_target(self):
+        self.check_case("changed_path")
+
+    def test_remap_survives_empty_snapshot(self):
+        self.check_case("empty_snapshot")
+
+    def test_same_number_after_removal_alone_does_not_rebind(self):
+        self.check_case("reused_number")
+
+    def test_activated_path_cannot_be_rebound(self):
+        self.check_case("active_path_removed")
+
+    def test_service_without_a_user_fails_closed(self):
+        self.check_case("missing_user")
+
+    def test_service_user_lost_before_persistence(self):
+        self.check_case("service_user_lost")
+
+    def test_service_display_vanishes_before_recheck(self):
+        self.check_case("service_vanished")
+
+    def test_service_reuse(self):
+        self.check_case("service_reuse")
 
     def test_ambiguous_monitor_path(self):
         self.check_case("ambiguous")
