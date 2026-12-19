@@ -435,6 +435,42 @@ int main(int argc, char **argv) {
       expected = "active-remap";
       expected_result_time = test == "partial_reuse" ? 0ms : 100ms;
     }
+  } else if (test == "filtered_original" || test == "filtered_service" || test == "filtered_pending" ||
+             test == "filtered_never" || test == "filtered_user_view" || test == "filtered_interread" ||
+             test == "filtered_inactive_original") {
+    service_session = test == "filtered_service";
+    Target panel = peer.front();
+    panel.sudo = false;
+    panel.device_id = "panel";
+    before.push_back(panel);
+
+    Target original = after.front();
+    original.has_source_name = false;
+    original.target_name_needs_user = test == "filtered_user_view";
+    original.active = test != "filtered_inactive_original";
+    Target replacement {idd, added.TargetId, L"replacement-interface", "replacement", true};
+    replacement.target_name_needs_user = true;
+    activation = {original, replacement, panel};
+    after = activation;
+    after.front().has_source_name = test != "filtered_never" && test != "filtered_inactive_original";
+    if (test == "filtered_pending") {
+      replacement.path.clear();
+      activation = {replacement, panel};
+      follow_up = {original, after[1], panel};
+    }
+    if (test == "filtered_interread") {
+      impersonated_activation = {replacement, panel};
+    }
+    if (test == "filtered_inactive_original") {
+      expected = "replacement";
+      expected_path = L"replacement-interface";
+      expected_result_time = 100ms;
+    } else if (test == "filtered_never") {
+      expected_result_time = 2000ms;
+    } else {
+      expected = "active-remap";
+      expected_result_time = test == "filtered_pending" ? 200ms : 150ms;
+    }
   } else if (test == "reordered_inactive" || test == "other_listed_source" ||
              test == "alternate_remap" || test == "active_source_cannot_switch") {
     before.front().target_name_needs_user = true;
@@ -766,6 +802,27 @@ class SudoVdaDisplayIdentity(unittest.TestCase):
 
     def test_active_source_cannot_switch(self):
         self.check_case("active_source_cannot_switch")
+
+    def test_filtered_original(self):
+        self.check_case("filtered_original")
+
+    def test_filtered_service(self):
+        self.check_case("filtered_service")
+
+    def test_filtered_pending(self):
+        self.check_case("filtered_pending")
+
+    def test_filtered_never(self):
+        self.check_case("filtered_never")
+
+    def test_filtered_user_view(self):
+        self.check_case("filtered_user_view")
+
+    def test_filtered_interread(self):
+        self.check_case("filtered_interread")
+
+    def test_filtered_inactive_original(self):
+        self.check_case("filtered_inactive_original")
 
     def test_service_without_a_user_fails_closed(self):
         self.check_case("missing_user")

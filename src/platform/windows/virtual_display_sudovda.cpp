@@ -2067,9 +2067,13 @@ namespace VDISPLAY_SUDOVDA {
       bool topology_read = false;
       std::optional<added_monitor_path_t> target;
       bool continuity_lost = false;
+      bool proven_monitor_active = false;
     };
 
-    added_monitor_query_t query_added_monitor_path_inner(const VIRTUAL_DISPLAY_ADD_OUT &output) {
+    added_monitor_query_t query_added_monitor_path_inner(
+      const VIRTUAL_DISPLAY_ADD_OUT &output,
+      const std::string &proven_path
+    ) {
       // The driver target may be available only before Windows activates it on
       // another adapter. Read its monitor interface path from the live topology.
       std::vector<DISPLAYCONFIG_PATH_INFO> paths;
@@ -2125,19 +2129,34 @@ namespace VDISPLAY_SUDOVDA {
         return {true, std::nullopt};
       }
 
-      DISPLAYCONFIG_TARGET_DEVICE_NAME target_name {};
-      target_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
-      target_name.header.size = sizeof(target_name);
-      target_name.header.adapterId = output.AdapterLuid;
-      target_name.header.id = output.TargetId;
-      const LONG name_result = DisplayConfigGetDeviceInfo(&target_name.header);
-      std::string monitor_path;
-      if (name_result == ERROR_SUCCESS && target_name.monitorDevicePath[0] != L'\0') {
-        monitor_path = platf::to_utf8(target_name.monitorDevicePath);
+      const auto read_target_name = [](const LUID &adapter, UINT id) {
+        DISPLAYCONFIG_TARGET_DEVICE_NAME target_name {};
+        target_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+        target_name.header.size = sizeof(target_name);
+        target_name.header.adapterId = adapter;
+        target_name.header.id = id;
+        const LONG name_result = DisplayConfigGetDeviceInfo(&target_name.header);
+        std::string monitor_path;
+        if (name_result == ERROR_SUCCESS && target_name.monitorDevicePath[0] != L'\0') {
+          monitor_path = platf::to_utf8(target_name.monitorDevicePath);
+        }
+        return std::pair {name_result, std::move(monitor_path)};
+      };
+
+      auto [name_result, monitor_path] = read_target_name(output.AdapterLuid, output.TargetId);
+      bool proven_monitor_active = false;
+      if (active && !proven_path.empty() && !equals_ci(monitor_path, proven_path)) {
+        // CCD can still expose the original monitor when enumeration lacks its GDI source name.
+        proven_monitor_active = std::any_of(paths.begin(), paths.end(), [&](const auto &path) {
+          const auto &target = path.targetInfo;
+          return (path.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0 && target.targetAvailable &&
+                 (!luid_equal(target.adapterId, output.AdapterLuid) || target.id != output.TargetId) &&
+                 equals_ci(read_target_name(target.adapterId, target.id).second, proven_path);
+        });
       }
       return {true, added_monitor_path_t {
         std::move(monitor_path), active, std::move(sources), name_result == ERROR_ACCESS_DENIED,
-      }};
+      }, false, proven_monitor_active};
     }
 
     template<class Read>
@@ -2161,17 +2180,23 @@ namespace VDISPLAY_SUDOVDA {
       return result;
     }
 
-    added_monitor_query_t query_added_monitor_path(const VIRTUAL_DISPLAY_ADD_OUT &output) {
+    added_monitor_query_t query_added_monitor_path(
+      const VIRTUAL_DISPLAY_ADD_OUT &output,
+      const std::string &proven_path = {}
+    ) {
       const auto read = [&]() {
-        return query_added_monitor_path_inner(output);
+        return query_added_monitor_path_inner(output, proven_path);
       };
       auto result = read();
       if (!result.topology_read) {
         return read_display_state_as_user(read);
       }
-      if (result.target && result.target->name_access_denied) {
+      if (!result.proven_monitor_active && result.target && result.target->name_access_denied) {
         // Inactive targets can expose alternate sources in either session.
         auto user_result = read_display_state_as_user(read);
+        if (user_result.proven_monitor_active) {
+          return user_result;
+        }
         if (user_result.topology_read) {
           if (!user_result.target || !shares_added_monitor_source(*result.target, *user_result.target) ||
               (result.target->active && !user_result.target->active)) {
@@ -4047,9 +4072,9 @@ namespace VDISPLAY_SUDOVDA {
               } else if (!path_seen || pending) {
                 // Enumeration can omit an inactive target when its source name is unavailable.
                 // Once the tuple disappears, keep the proven path for a possible adapter remap.
-                auto query = query_added_monitor_path(output);
+                auto query = query_added_monitor_path(output, monitor->path);
                 may_refresh_path = false;
-                if (auto &current = query.target; current) {
+                if (auto &current = query.target; current && !query.proven_monitor_active) {
                   if (pending) {
                     if (pending->active) {
                       if (current->active && !current->path.empty() && shares_added_monitor_source(*current, *pending)) {
