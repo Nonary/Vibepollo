@@ -71,6 +71,12 @@ namespace display_helper_integration {
   // Returns true if a deferred APPLY request is currently queued.
   bool has_pending_apply();
 
+  // Returns true if a queued APPLY targets this launch session's virtual display.
+  bool has_pending_apply_for_session_display(const rtsp_stream::launch_session_t &session);
+
+  // Cancel this session's queued APPLY and serialize with any in-flight APPLY.
+  void cancel_pending_apply_for_session(const rtsp_stream::launch_session_t &session);
+
   // Retry a deferred APPLY request once a user session is available. The
   // optional predicate lets an owned shutdown worker abandon a long helper
   // operation before teardown begins.
@@ -180,6 +186,8 @@ namespace display_helper_integration {
   // discovery can retain a temporary virtual display that stream creation
   // replaces, so its identity must never enter a session topology snapshot.
   std::optional<std::vector<std::vector<std::string>>> capture_physical_topology();
+
+  void restore_physical_topology(const std::vector<std::vector<std::string>> &topology);
 
   // Apply a remote-monitor coordinator composition directly. This is not a
   // stream APPLY/REVERT and deliberately never creates or restores snapshots.

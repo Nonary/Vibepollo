@@ -138,7 +138,8 @@ namespace VDISPLAY_SUNSHINE {
     bool allow_pending_enumeration = false,
     bool replace_existing = true,
     bool preserve_peer_displays = false,
-    bool requested_resolution_only = false
+    bool requested_resolution_only = false,
+    std::stop_token stop_token = {}
   );
   bool removeVirtualDisplay(const GUID &guid);
   static bool remove_virtual_display_impl(
@@ -8202,12 +8203,13 @@ namespace VDISPLAY_SUNSHINE {
     bool allow_pending_enumeration,
     bool replace_existing,
     bool preserve_peer_displays,
-    bool requested_resolution_only
+    bool requested_resolution_only,
+    std::stop_token stop_token
   ) {
     auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
     if (!borrowed_output_mutation) return {};
     if (requested_resolution_only && !supportsRequestedResolutionCatalog()) return std::nullopt;
-    if (!release_retained_ensure_display_for_stream(guid, s_client_uid)) {
+    if (!release_retained_ensure_display_for_stream(guid, s_client_uid, stop_token)) {
       return std::nullopt;
     }
     return create_virtual_display_with_stop(
@@ -8226,7 +8228,7 @@ namespace VDISPLAY_SUNSHINE {
       replace_existing,
       preserve_peer_displays,
       requested_resolution_only,
-      {}
+      stop_token
     );
   }
 
