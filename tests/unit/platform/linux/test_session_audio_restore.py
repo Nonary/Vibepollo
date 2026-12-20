@@ -76,6 +76,17 @@ class SessionAudioRestore(unittest.TestCase):
     def test_persistently_unavailable_ownership_is_bounded(self):
         self.scenario("retry-unavailable")
 
+    def test_slow_ownership_read_restores_only_the_owned_route(self):
+        self.scenario("restore-delay")
+        self.scenario("persistent-restore-delay")
+        self.scenario("persistent-restore-delay-new")
+
+    def test_clear_default_uses_the_configured_preference_for_ownership(self):
+        self.scenario("wire-clear")
+        self.scenario("wire-clear-new")
+        self.scenario("wire-clear-immediate")
+        self.scenario("pulse-clear-immediate")
+
     def test_numeric_sink_is_restored_by_resolved_name(self):
         self.scenario("numeric-owned")
         self.scenario("numeric-owned-pulse")
@@ -86,6 +97,10 @@ class SessionAudioRestore(unittest.TestCase):
     def test_numeric_resolution_retries_transient_inventory_failure(self):
         self.scenario("numeric-inventory-transient")
         self.scenario("numeric-inventory-timeout")
+
+    def test_slow_numeric_inventory_does_not_prevent_assignment(self):
+        self.scenario("numeric-delay")
+        self.scenario("numeric-noinfo")
 
     def test_numeric_sink_preserves_newer_output(self):
         self.scenario("numeric-new-output")
@@ -99,6 +114,11 @@ class SessionAudioRestore(unittest.TestCase):
         self.scenario("lost-ack-unapplied")
         self.scenario("lost-ack-new-preference")
         self.scenario("lost-ack-applied-then-new-preference")
+
+    def test_lost_ack_rechecks_an_initially_unchanged_preference(self):
+        self.scenario("persistent-late-ack-visible")
+        self.scenario("persistent-late-ack-visible-new")
+        self.scenario("persistent-late-ack-unapplied")
 
     def test_lost_ack_reconciles_at_terminal_after_immediate_reads_fail(self):
         self.scenario("lost-ack-deferred-applied")
@@ -128,9 +148,14 @@ class SessionAudioRestore(unittest.TestCase):
         self.scenario("fallback-persistent-virtual")
         self.scenario("fallback-persistent-headset")
 
-    def test_available_preference_and_owned_module_restore_in_one_write(self):
+    def test_available_preference_restores_in_one_write(self):
         self.scenario("fallback-preferred-available")
+
+    def test_owned_module_restores_fallback_and_preference(self):
         self.scenario("fallback-temporary")
+        self.scenario("fallback-temporary-replug")
+        self.scenario("fallback-temporary-unload")
+        self.scenario("fallback-temporary-newer")
 
     def test_restore_promotes_only_an_observed_host_fallback(self):
         self.scenario("fallback-host-absent")
@@ -141,6 +166,14 @@ class SessionAudioRestore(unittest.TestCase):
         self.scenario("fallback-inventory-retry-virtual")
         self.scenario("fallback-inventory-timeout-headset")
         self.scenario("fallback-inventory-timeout-virtual")
+        self.scenario("fallback-persistent-noinfo")
+        self.scenario("fallback-persistent-slow")
+
+    def test_rejected_final_metadata_write_requires_ownership_for_fallback(self):
+        self.scenario("persistent-restore-write-rejected")
+        self.scenario("persistent-restore-write-rejected-changed")
+        self.scenario("persistent-restore-write-rejected-disconnected")
+        self.scenario("persistent-restore-write-unknown")
 
     def test_listed_preference_with_unavailable_active_port_uses_host(self):
         self.scenario("fallback-route-unavailable-headset")
