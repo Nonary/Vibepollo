@@ -471,6 +471,47 @@ int main(int argc, char **argv) {
       expected = "active-remap";
       expected_result_time = test == "filtered_pending" ? 200ms : 150ms;
     }
+  } else if (test == "denied_original" || test == "denied_original_pending" ||
+             test == "denied_original_never" || test == "denied_unrelated_panel" ||
+             test == "denied_unrelated_no_user") {
+    Target panel = peer.front();
+    panel.sudo = false;
+    panel.device_id = "panel";
+    before.push_back(panel);
+    if (test.starts_with("denied_unrelated_")) {
+      panel.target_name_needs_user = true;
+      user_available = test != "denied_unrelated_no_user";
+      activation = after = {{idd, added.TargetId, L"active-interface", "active-exact", true}, panel};
+      // A peer name retry must preserve the readable exact target from the direct snapshot.
+      impersonated_activation = {{idd, added.TargetId, L"other-interface", "other", true}, panel};
+      expected = "active-exact";
+      expected_path = L"active-interface";
+      expected_result_time = 100ms;
+    } else {
+      Target original = after.front();
+      original.has_source_name = false;
+      original.target_name_needs_user = true;
+      Target replacement {idd, added.TargetId, L"replacement-interface", "replacement", true};
+      replacement.has_source_name = false;
+      activation = {original, replacement, panel};
+
+      after = activation;
+      after.front().has_source_name = test != "denied_original_never";
+      after[1].adapter = render;
+      after[1].id = remapped_target + 1;
+      after[1].has_source_name = true;
+      if (test == "denied_original_pending") {
+        follow_up = activation;
+        replacement.path.clear();
+        activation = {replacement, panel};
+      }
+      if (test == "denied_original_never") {
+        expected_result_time = 2000ms;
+      } else {
+        expected = "active-remap";
+        expected_result_time = test == "denied_original_pending" ? 200ms : 150ms;
+      }
+    }
   } else if (test == "reordered_inactive" || test == "other_listed_source" ||
              test == "alternate_remap" || test == "active_source_cannot_switch") {
     before.front().target_name_needs_user = true;
@@ -602,6 +643,8 @@ class SudoVdaDisplayIdentity(unittest.TestCase):
             functions.append(block(source, "added_monitor_source_t"))
         functions.append(block(source, "added_monitor_path_t"))
         functions.append(block(source, "added_monitor_query_t"))
+        if "read_monitor_target_name(const LUID" in source:
+            functions.append(block(source, "read_monitor_target_name"))
         source_check = ("shares_added_monitor_source" if "bool shares_added_monitor_source(" in source
                         else "same_added_monitor_source")
         functions.append(block(source, source_check))
@@ -823,6 +866,21 @@ class SudoVdaDisplayIdentity(unittest.TestCase):
 
     def test_filtered_inactive_original(self):
         self.check_case("filtered_inactive_original")
+
+    def test_denied_original(self):
+        self.check_case("denied_original")
+
+    def test_denied_original_pending(self):
+        self.check_case("denied_original_pending")
+
+    def test_denied_original_never(self):
+        self.check_case("denied_original_never")
+
+    def test_denied_unrelated_panel(self):
+        self.check_case("denied_unrelated_panel")
+
+    def test_denied_unrelated_no_user(self):
+        self.check_case("denied_unrelated_no_user")
 
     def test_service_without_a_user_fails_closed(self):
         self.check_case("missing_user")
