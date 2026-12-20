@@ -74,11 +74,12 @@ struct Target {
   LUID source_adapter = adapter;
   UINT source_id = id;
   std::chrono::milliseconds source_name_ready_at {};
+  bool source_name_needs_user = false;
 };
 std::vector<Target> before, intermediate, activation, follow_up, after;
 std::vector<Target> impersonated_initial, impersonated_activation;
 using namespace std::chrono_literals;
-std::chrono::milliseconds elapsed {};
+std::chrono::milliseconds elapsed {}, follow_up_until = 200ms;
 auto clock_now() { return std::chrono::steady_clock::time_point {elapsed}; }
 bool wait_for_monitor_stop(std::stop_token stop, std::chrono::milliseconds interval) {
   elapsed += interval;
@@ -99,7 +100,7 @@ const auto &targets() {
       return empty;
     }
   }
-  if (elapsed < 200ms && !follow_up.empty()) {
+  if (elapsed < follow_up_until && !follow_up.empty()) {
     return follow_up;
   }
   return disappears && elapsed >= 225ms ? peer : after;
@@ -228,8 +229,15 @@ namespace platf {
         }
         for (const auto &target : targets()) {
           if (!target.has_source_name || elapsed < target.source_name_ready_at ||
+              (target.source_name_needs_user && !impersonating) ||
               target.path.empty() || target.target_name_fails ||
               (target.target_name_needs_user && !impersonating)) {
+            continue;
+          }
+          // libdisplaydevice picks the active source if visible, otherwise an inactive alternative.
+          if (!target.active && std::any_of(devices.begin(), devices.end(), [&](const auto &device) {
+                return device.m_device_id == target.device_id && !device.m_display_name.empty();
+              })) {
             continue;
           }
           display_device::EnumeratedDevice device {};
@@ -327,6 +335,88 @@ int main(int argc, char **argv) {
     if (!expected.empty()) {
       expected_result_time = 150ms;
     }
+  } else if (test == "gap_missing_enum_service" || test == "gap_missing_enum_no_return" ||
+             test == "gap_inactive_original") {
+    service_session = test == "gap_missing_enum_service";
+    activation = peer;
+    activation.front().sudo = false;
+    if (test == "gap_inactive_original") {
+      activation.push_back(after.front());
+      activation.back().active = false;
+    } else {
+      enumeration_failure_at = 100ms;
+    }
+    follow_up = {{idd, added.TargetId, L"replacement-interface", "replacement", true}};
+    if (test == "gap_missing_enum_no_return") {
+      after.clear();
+      expected_result_time = 2000ms;
+    } else {
+      expected = "active-remap";
+      expected_result_time = 200ms;
+    }
+    after.push_back(follow_up.front());
+  } else if (test == "visible_inactive_original") {
+    after.front().active = false;
+    after.push_back({idd, added.TargetId, L"active-interface", "active-exact", true});
+    expected = "active-exact";
+    expected_path = L"active-interface";
+    expected_result_time = 100ms;
+  } else if (test == "user_active_creation" || test == "user_active_reuse" ||
+             test == "user_active_refresh" || test == "inactive_without_user") {
+    user_available = test != "inactive_without_user";
+    Target active {idd, added.TargetId, L"active-interface", "active-exact", true};
+    Target alternate = active;
+    alternate.active = false;
+    ++alternate.source_id;
+    active.source_name_needs_user = true;
+    after = {active, alternate};
+    if (test != "user_active_refresh") {
+      before = after;
+    }
+    if (user_available) {
+      expected = active.device_id;
+      expected_path = active.path;
+      expected_result_time = test == "user_active_refresh" ? 100ms : 0ms;
+    } else {
+      expected_result_time = 2000ms;
+    }
+  } else if (test == "metadata_late_blank" || test == "metadata_late_failed" ||
+             test == "metadata_late_switch" || test == "metadata_late_missing_enum" ||
+             test == "metadata_last_poll") {
+    service_session = test == "metadata_last_poll";
+    user_available = service_session;
+    after = {{idd, added.TargetId, L"active-interface", "active-exact", true}};
+    activation = {{idd, added.TargetId, L"", "pending", true}};
+    if (test == "metadata_late_failed") {
+      activation.front().path = after.front().path;
+      activation.front().target_name_fails = true;
+    }
+    follow_up = activation;
+    if (test == "metadata_late_switch") {
+      // The source changes during the gap and switches back before the name appears.
+      ++follow_up.front().source_id;
+      expected_result_time = 2000ms;
+    } else {
+      if (test == "metadata_late_missing_enum") {
+        enumeration_failure_at = 150ms;
+      } else if (test == "metadata_last_poll") {
+        follow_up_until = 1950ms;
+      }
+      expected = "active-exact";
+      expected_path = L"active-interface";
+      expected_result_time = follow_up_until;
+    }
+  } else if (test == "unknown_topology_no_enum" || test == "unknown_topology_inactive") {
+    temporarily_deny_ccd = true;
+    user_available = false;
+    activation = before;
+    if (test == "unknown_topology_no_enum") {
+      enumeration_failure_at = 100ms;
+    }
+    after = {{idd, added.TargetId, L"active-interface", "active-exact", true}};
+    expected = "active-exact";
+    expected_path = L"active-interface";
+    expected_result_time = 150ms;
   } else if (test == "delayed_name" || test == "metadata_failure" || test == "service_name_late" ||
              test == "new_source" || test == "changed_adapter" || test == "late_removed" ||
              test == "metadata_still_pending" || test == "pending_before_remap") {
@@ -349,6 +439,8 @@ int main(int argc, char **argv) {
         follow_up = peer;
       } else if (test == "metadata_still_pending") {
         follow_up = activation;
+        after = activation;
+        expected_result_time = 2000ms;
       } else {
         expected = "active-exact";
         expected_path = L"active-interface";
@@ -726,10 +818,15 @@ int main(int argc, char **argv) {
     return 2;
   }
 
-  const auto result = test == "service_reuse" || test == "partial_reuse" ?
+  const auto result = test == "service_reuse" || test == "partial_reuse" || test == "user_active_reuse" ?
     wait_for_exact_active_device_id(expected, 2560, 1440, {}) :
     wait_for_added_display_identity(added, 2560, 1440, {});
   const auto actual = result ? result->device_id : std::string {};
+  if ((test == "user_active_creation" || test == "user_active_reuse") && impersonation_count != 1) {
+    std::cerr << "Expected one user enumeration, got " << impersonation_count
+              << " after " << elapsed.count() << " ms.\n";
+    return 1;
+  }
   if (actual != expected || size_races_observed != expected_size_races ||
       (result && (result->display_name != L"Display" || result->monitor_device_path != expected_path)) ||
       ((test == "ambiguous" || test == "mode_settles") && elapsed != 100ms) ||
@@ -875,6 +972,51 @@ class SudoVdaDisplayIdentity(unittest.TestCase):
 
     def test_temporary_deny(self):
         self.check_case("temporary_deny")
+
+    def test_gap_missing_enum_service(self):
+        self.check_case("gap_missing_enum_service")
+
+    def test_gap_missing_enum_no_return(self):
+        self.check_case("gap_missing_enum_no_return")
+
+    def test_gap_inactive_original(self):
+        self.check_case("gap_inactive_original")
+
+    def test_visible_inactive_original(self):
+        self.check_case("visible_inactive_original")
+
+    def test_user_active_creation(self):
+        self.check_case("user_active_creation")
+
+    def test_user_active_reuse(self):
+        self.check_case("user_active_reuse")
+
+    def test_user_active_refresh(self):
+        self.check_case("user_active_refresh")
+
+    def test_inactive_without_user(self):
+        self.check_case("inactive_without_user")
+
+    def test_metadata_late_blank(self):
+        self.check_case("metadata_late_blank")
+
+    def test_metadata_late_failed(self):
+        self.check_case("metadata_late_failed")
+
+    def test_metadata_late_switch(self):
+        self.check_case("metadata_late_switch")
+
+    def test_metadata_late_missing_enum(self):
+        self.check_case("metadata_late_missing_enum")
+
+    def test_metadata_last_poll(self):
+        self.check_case("metadata_last_poll")
+
+    def test_unknown_topology_no_enum(self):
+        self.check_case("unknown_topology_no_enum")
+
+    def test_unknown_topology_inactive(self):
+        self.check_case("unknown_topology_inactive")
 
     def test_delayed_name(self):
         self.check_case("delayed_name")

@@ -2244,7 +2244,7 @@ namespace VDISPLAY_SUDOVDA {
       };
 
       auto devices = read();
-      // A failed target-name query can omit the requested monitor while leaving peers visible.
+      // Direct enumeration can omit the requested monitor or expose only an inactive source.
       if (!contains_expected(devices)) {
         if (auto user_devices = read_display_state_as_user(read); contains_expected(user_devices)) {
           return user_devices;
@@ -3995,7 +3995,9 @@ namespace VDISPLAY_SUDOVDA {
       constexpr auto kPollInterval = std::chrono::milliseconds(50);
       const auto deadline = std::chrono::steady_clock::now() + kIdentityTimeout;
       while (!stop_token.stop_requested() && std::chrono::steady_clock::now() < deadline) {
-        const auto devices = enumerate_creation_devices(matches_device_id);
+        const auto devices = enumerate_creation_devices([&](const auto &device) {
+          return matches_device_id(device) && (device.m_info || !device.m_display_name.empty());
+        });
         if (devices) {
           const display_device::EnumeratedDevice *exact_match = nullptr;
           for (const auto &device : *devices) {
@@ -4070,76 +4072,69 @@ namespace VDISPLAY_SUDOVDA {
         }
 
         if (monitor) {
-          const auto matches_monitor = [&](const auto &device) {
-            return equals_ci(device.m_monitor_device_path, monitor->path);
+          const auto active_path = [](const auto &device, const std::string &path) {
+            // An active path can have a GDI name before its source mode or EDID is ready.
+            return equals_ci(device.m_monitor_device_path, path) && (device.m_info || !device.m_display_name.empty());
           };
           const auto active_monitor = [&](const auto &device) {
-            // An active path can have a GDI name before its source mode or EDID is ready.
-            return matches_monitor(device) && (device.m_info || !device.m_display_name.empty());
+            return active_path(device, monitor->path);
           };
-          const auto proven_monitor_active_in_ccd = [&]() {
-            const bool path_changed = refreshed_path && !equals_ci(*refreshed_path, monitor->path);
-            return (may_refresh_path || path_changed) &&
-                   query_added_monitor_path(output, monitor->path).proven_monitor_active;
+          auto devices = enumerate_creation_devices(active_monitor);
+          const auto original_is_active = [&]() {
+            return devices && std::any_of(devices->begin(), devices->end(), active_monitor);
           };
-          // An exact target with missing metadata gets one follow-up poll.
-          const auto pending = std::exchange(pending_refresh, std::nullopt);
-          auto devices = enumerate_creation_devices([&](const auto &device) {
-            return refreshed_path || pending ? active_monitor(device) : matches_monitor(device);
-          });
-          if (devices) {
-            if (may_refresh_path || pending) {
-              if (std::any_of(devices->begin(), devices->end(), active_monitor)) {
-                may_refresh_path = false;
-              } else if (!pending && std::any_of(devices->begin(), devices->end(), matches_monitor)) {
-                // If the active source lacks a GDI name, only an inactive alternative may be listed.
-                may_refresh_path = !proven_monitor_active_in_ccd();
-              } else {
-                // Enumeration can omit an inactive target when its source name is unavailable.
-                // Once the tuple disappears, keep the proven path for a possible adapter remap.
-                auto query = query_added_monitor_path(output, monitor->path);
-                may_refresh_path = false;
-                if (auto &current = query.target; current && !query.proven_monitor_active) {
-                  if (pending) {
-                    if (pending->active) {
-                      if (current->active && !current->path.empty() && shares_added_monitor_source(*current, *pending)) {
-                        refreshed_path = std::move(current->path);
-                      }
-                    } else {
-                      // An inactive gap must end with the proven interface before activation can refresh it.
-                      may_refresh_path = !current->active && equals_ci(current->path, monitor->path);
-                    }
-                  } else if (current->path.empty()) {
-                    pending_refresh = std::move(current);
-                  } else if (current->active) {
-                    refreshed_path = std::move(current->path);
-                  } else {
-                    may_refresh_path = equals_ci(current->path, monitor->path);
-                  }
-                }
-              }
-            }
 
-            if (refreshed_path) {
-              const auto original_is_active = [&]() {
-                return std::any_of(devices->begin(), devices->end(), active_monitor);
+          if (original_is_active()) {
+            may_refresh_path = false;
+            refreshed_path.reset();
+          } else if (may_refresh_path) {
+            // Even a failed enumeration or an inactive alternate can coincide with
+            // the driver target disappearing. Only the proven path survives that gap.
+            auto query = query_added_monitor_path(output, monitor->path);
+            auto &current = query.target;
+            if (!query.topology_read) {
+              // A failed read alone does not establish removal. Keep waiting unless
+              // enumeration lost the interface or a pending source needed rechecking.
+              const auto matches_monitor = [&](const auto &device) {
+                return equals_ci(device.m_monitor_device_path, monitor->path);
               };
-              if (!original_is_active()) {
-                const auto matches_refresh = [&](const auto &device) {
-                  return equals_ci(device.m_monitor_device_path, *refreshed_path);
-                };
-                if (std::none_of(devices->begin(), devices->end(), matches_refresh)) {
-                  if (auto refreshed_devices = enumerate_creation_devices(matches_refresh)) {
-                    devices = std::move(refreshed_devices);
-                  }
-                }
-              }
-              // CCD can still see the proven path before its GDI name returns.
-              if (original_is_active() || proven_monitor_active_in_ccd()) {
-                refreshed_path.reset();
+              may_refresh_path = !pending_refresh && (!devices || std::any_of(devices->begin(), devices->end(), matches_monitor));
+            } else if (!current || query.continuity_lost || query.proven_monitor_active) {
+              may_refresh_path = false;
+            } else if (pending_refresh && !pending_refresh->active) {
+              // An inactive gap must end with the proven interface before activation can refresh it.
+              may_refresh_path = !current->active && equals_ci(current->path, monitor->path);
+              pending_refresh.reset();
+            } else if (pending_refresh &&
+                       (!current->active || !shares_added_monitor_source(*current, *pending_refresh))) {
+              may_refresh_path = false;
+            } else if (current->path.empty()) {
+              // Recheck the source on every poll until Windows supplies the active path.
+              pending_refresh = std::move(current);
+            } else if (current->active) {
+              refreshed_path = std::move(current->path);
+              may_refresh_path = false;
+            } else {
+              may_refresh_path = equals_ci(current->path, monitor->path);
+            }
+          }
+
+          if (refreshed_path) {
+            const auto active_refresh = [&](const auto &device) {
+              return active_path(device, *refreshed_path);
+            };
+            if (!devices || std::none_of(devices->begin(), devices->end(), active_refresh)) {
+              if (auto refreshed_devices = enumerate_creation_devices(active_refresh)) {
+                devices = std::move(refreshed_devices);
               }
             }
+            // CCD can still see the proven path before its GDI name returns.
+            if (original_is_active() || query_added_monitor_path(output, monitor->path).proven_monitor_active) {
+              refreshed_path.reset();
+            }
+          }
 
+          if (devices) {
             const auto &selected_path = refreshed_path ? *refreshed_path : monitor->path;
             const display_device::EnumeratedDevice *exact_match = nullptr;
             for (const auto &device : *devices) {
@@ -4170,9 +4165,6 @@ namespace VDISPLAY_SUDOVDA {
                 .monitor_device_path = platf::from_utf8(exact_match->m_monitor_device_path),
               };
             }
-          } else if (proven_monitor_active_in_ccd()) {
-            may_refresh_path = false;
-            refreshed_path.reset();
           }
         }
 
