@@ -4078,7 +4078,8 @@ namespace VDISPLAY_SUDOVDA {
             return matches_monitor(device) && (device.m_info || !device.m_display_name.empty());
           };
           const auto proven_monitor_active_in_ccd = [&]() {
-            return refreshed_path && !equals_ci(*refreshed_path, monitor->path) &&
+            const bool path_changed = refreshed_path && !equals_ci(*refreshed_path, monitor->path);
+            return (may_refresh_path || path_changed) &&
                    query_added_monitor_path(output, monitor->path).proven_monitor_active;
           };
           // An exact target with missing metadata gets one follow-up poll.
@@ -4090,7 +4091,10 @@ namespace VDISPLAY_SUDOVDA {
             if (may_refresh_path || pending) {
               if (std::any_of(devices->begin(), devices->end(), active_monitor)) {
                 may_refresh_path = false;
-              } else if (pending || std::none_of(devices->begin(), devices->end(), matches_monitor)) {
+              } else if (!pending && std::any_of(devices->begin(), devices->end(), matches_monitor)) {
+                // If the active source lacks a GDI name, only an inactive alternative may be listed.
+                may_refresh_path = !proven_monitor_active_in_ccd();
+              } else {
                 // Enumeration can omit an inactive target when its source name is unavailable.
                 // Once the tuple disappears, keep the proven path for a possible adapter remap.
                 auto query = query_added_monitor_path(output, monitor->path);
@@ -4167,6 +4171,7 @@ namespace VDISPLAY_SUDOVDA {
               };
             }
           } else if (proven_monitor_active_in_ccd()) {
+            may_refresh_path = false;
             refreshed_path.reset();
           }
         }

@@ -85,7 +85,7 @@ bool wait_for_monitor_stop(std::stop_token stop, std::chrono::milliseconds inter
   return stop.stop_requested();
 }
 bool transient_gap = false, disappears = false;
-bool enumeration_fails_at_150ms = false;
+std::optional<std::chrono::milliseconds> enumeration_failure_at;
 const std::vector<Target> empty, peer {{render, 84, L"monitor-instance-2", "peer", true}};
 const auto &targets() {
   if (elapsed < 100ms) {
@@ -220,7 +220,7 @@ namespace platf {
       std::optional<display_device::EnumeratedDeviceList>
       enumerate_devices(display_device::DeviceEnumerationDetail) const {
         display_device::EnumeratedDeviceList devices;
-        if (enumeration_fails_at_150ms && elapsed == 150ms) {
+        if (elapsed == enumeration_failure_at) {
           return std::nullopt;
         }
         if (!query_allowed()) {
@@ -569,6 +569,35 @@ int main(int argc, char **argv) {
         follow_up.front().has_source_mode = test != "late_original_no_mode";
       }
     }
+  } else if (test == "early_exact" || test == "early_remap" || test == "early_user" ||
+             test == "early_missing_enum" || test == "early_returns" ||
+             test == "early_still_inactive" || test == "early_missing_enum_inactive") {
+    const bool inactive = test.ends_with("_inactive");
+    if (test.starts_with("early_missing_enum")) {
+      enumeration_failure_at = 100ms;
+    }
+
+    // Only the inactive alternate source has a readable GDI name at 100 ms.
+    Target original = test == "early_exact" || inactive ? before.front() : after.front();
+    original.active = !inactive;
+    original.target_name_needs_user = test == "early_user";
+    activation = {original, original};
+    activation.front().has_source_name = false;
+    activation.back().active = false;
+    ++activation.back().source_id;
+
+    follow_up = after = {{idd, added.TargetId, L"new-interface", "new-device", true}};
+    if (inactive) {
+      expected = "new-device";
+      expected_path = L"new-interface";
+      expected_result_time = 150ms;
+    } else if (test == "early_returns") {
+      after.push_back(original);
+      expected = original.device_id;
+      expected_result_time = 200ms;
+    } else {
+      expected_result_time = 2000ms;
+    }
   } else if (test == "ccd_late_service" || test == "ccd_late_pending" || test == "ccd_late_user" ||
              test == "ccd_late_never" || test == "ccd_late_inactive" || test == "ccd_late_exact" ||
              test == "ccd_late_lost") {
@@ -602,7 +631,7 @@ int main(int argc, char **argv) {
       after.front().has_source_name = false;
       expected_result_time = 2000ms;
     } else if (test == "ccd_late_lost") {
-      enumeration_fails_at_150ms = true;
+      enumeration_failure_at = 150ms;
       follow_up = after;
       after.erase(after.begin());
       expected_result_time = 2000ms;
@@ -1005,6 +1034,27 @@ class SudoVdaDisplayIdentity(unittest.TestCase):
 
     def test_late_original_inactive(self):
         self.check_case("late_original_inactive")
+
+    def test_early_exact(self):
+        self.check_case("early_exact")
+
+    def test_early_remap(self):
+        self.check_case("early_remap")
+
+    def test_early_user(self):
+        self.check_case("early_user")
+
+    def test_early_missing_enum(self):
+        self.check_case("early_missing_enum")
+
+    def test_early_returns(self):
+        self.check_case("early_returns")
+
+    def test_early_still_inactive(self):
+        self.check_case("early_still_inactive")
+
+    def test_early_missing_enum_inactive(self):
+        self.check_case("early_missing_enum_inactive")
 
     def test_ccd_late_service(self):
         self.check_case("ccd_late_service")
