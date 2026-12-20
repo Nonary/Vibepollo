@@ -73,6 +73,7 @@ struct Target {
   bool target_name_needs_user = false;
   LUID source_adapter = adapter;
   UINT source_id = id;
+  std::chrono::milliseconds source_name_ready_at {};
 };
 std::vector<Target> before, intermediate, activation, follow_up, after;
 std::vector<Target> impersonated_initial, impersonated_activation;
@@ -84,6 +85,7 @@ bool wait_for_monitor_stop(std::stop_token stop, std::chrono::milliseconds inter
   return stop.stop_requested();
 }
 bool transient_gap = false, disappears = false;
+bool enumeration_fails_at_150ms = false;
 const std::vector<Target> empty, peer {{render, 84, L"monitor-instance-2", "peer", true}};
 const auto &targets() {
   if (elapsed < 100ms) {
@@ -218,11 +220,15 @@ namespace platf {
       std::optional<display_device::EnumeratedDeviceList>
       enumerate_devices(display_device::DeviceEnumerationDetail) const {
         display_device::EnumeratedDeviceList devices;
+        if (enumeration_fails_at_150ms && elapsed == 150ms) {
+          return std::nullopt;
+        }
         if (!query_allowed()) {
           return devices; // libdisplaydevice returns an empty list when CCD fails.
         }
         for (const auto &target : targets()) {
-          if (!target.has_source_name || target.path.empty() || target.target_name_fails ||
+          if (!target.has_source_name || elapsed < target.source_name_ready_at ||
+              target.path.empty() || target.target_name_fails ||
               (target.target_name_needs_user && !impersonating)) {
             continue;
           }
@@ -562,6 +568,52 @@ int main(int argc, char **argv) {
         follow_up.front().width = 1920;
         follow_up.front().has_source_mode = test != "late_original_no_mode";
       }
+    }
+  } else if (test == "ccd_late_service" || test == "ccd_late_pending" || test == "ccd_late_user" ||
+             test == "ccd_late_never" || test == "ccd_late_inactive" || test == "ccd_late_exact" ||
+             test == "ccd_late_lost") {
+    service_session = test == "ccd_late_service" || test == "ccd_late_pending";
+    Target panel = peer.front();
+    panel.sudo = false;
+    panel.device_id = "panel";
+    before.push_back(panel);
+
+    Target original = after.front();
+    original.path.clear();
+    Target replacement {idd, added.TargetId, L"replacement-interface", "replacement", true};
+    replacement.has_source_name = false;
+    activation = {original, replacement, panel};
+    if (test == "ccd_late_pending") {
+      follow_up = activation;
+      activation[1].path.clear();
+    }
+
+    after = activation;
+    after.front().path = monitor;
+    after.front().target_name_needs_user = test == "ccd_late_user";
+    after.front().source_name_ready_at = test == "ccd_late_pending" ? 250ms : 200ms;
+    after[1] = {render, remapped_target + 1, L"replacement-interface", "replacement", true};
+    if (test == "ccd_late_inactive") {
+      after.front().active = false;
+      expected = "replacement";
+      expected_path = L"replacement-interface";
+      expected_result_time = 150ms;
+    } else if (test == "ccd_late_never") {
+      after.front().has_source_name = false;
+      expected_result_time = 2000ms;
+    } else if (test == "ccd_late_lost") {
+      enumeration_fails_at_150ms = true;
+      follow_up = after;
+      after.erase(after.begin());
+      expected_result_time = 2000ms;
+    } else {
+      if (test == "ccd_late_exact") {
+        after.front().adapter = idd;
+        after.front().id = added.TargetId;
+      }
+      expected = "active-remap";
+      expected_path = monitor;
+      expected_result_time = after.front().source_name_ready_at;
     }
   } else if (test == "reordered_inactive" || test == "other_listed_source" ||
              test == "alternate_remap" || test == "active_source_cannot_switch") {
@@ -953,6 +1005,27 @@ class SudoVdaDisplayIdentity(unittest.TestCase):
 
     def test_late_original_inactive(self):
         self.check_case("late_original_inactive")
+
+    def test_ccd_late_service(self):
+        self.check_case("ccd_late_service")
+
+    def test_ccd_late_pending(self):
+        self.check_case("ccd_late_pending")
+
+    def test_ccd_late_user(self):
+        self.check_case("ccd_late_user")
+
+    def test_ccd_late_never(self):
+        self.check_case("ccd_late_never")
+
+    def test_ccd_late_inactive(self):
+        self.check_case("ccd_late_inactive")
+
+    def test_ccd_late_exact(self):
+        self.check_case("ccd_late_exact")
+
+    def test_ccd_late_lost(self):
+        self.check_case("ccd_late_lost")
 
     def test_service_without_a_user_fails_closed(self):
         self.check_case("missing_user")

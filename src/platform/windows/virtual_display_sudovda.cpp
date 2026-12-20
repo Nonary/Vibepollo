@@ -2140,14 +2140,18 @@ namespace VDISPLAY_SUDOVDA {
         }
         sources.push_back(source);
       }
-      if (sources.empty()) {
-        return {true, std::nullopt};
+      std::optional<added_monitor_path_t> added_target;
+      if (!sources.empty()) {
+        auto [name_result, monitor_path] = read_monitor_target_name(output.AdapterLuid, output.TargetId);
+        added_target = added_monitor_path_t {
+          std::move(monitor_path), active, std::move(sources), name_result == ERROR_ACCESS_DENIED,
+        };
       }
 
-      auto [name_result, monitor_path] = read_monitor_target_name(output.AdapterLuid, output.TargetId);
-      bool proven_monitor_active = false;
+      bool proven_monitor_active = !proven_path.empty() && added_target && added_target->active &&
+                                   equals_ci(added_target->path, proven_path);
       std::vector<std::pair<LUID, UINT>> denied_peers;
-      if (active && !proven_path.empty() && !equals_ci(monitor_path, proven_path)) {
+      if (!proven_path.empty() && !proven_monitor_active) {
         // CCD can still expose the original monitor when enumeration lacks its GDI source name.
         proven_monitor_active = std::any_of(paths.begin(), paths.end(), [&](const auto &path) {
           const auto &target = path.targetInfo;
@@ -2163,9 +2167,7 @@ namespace VDISPLAY_SUDOVDA {
           return equals_ci(peer_path, proven_path);
         });
       }
-      return {true, added_monitor_path_t {
-        std::move(monitor_path), active, std::move(sources), name_result == ERROR_ACCESS_DENIED,
-      }, false, proven_monitor_active, std::move(denied_peers)};
+      return {true, std::move(added_target), false, proven_monitor_active, std::move(denied_peers)};
     }
 
     template<class Read>
@@ -2200,8 +2202,8 @@ namespace VDISPLAY_SUDOVDA {
       if (!result.topology_read) {
         return read_display_state_as_user(read);
       }
-      if (result.proven_monitor_active || !result.target ||
-          (!result.target->name_access_denied && result.denied_peer_targets.empty())) {
+      const bool added_name_denied = result.target && result.target->name_access_denied;
+      if (result.proven_monitor_active || (!added_name_denied && result.denied_peer_targets.empty())) {
         return result;
       }
 
@@ -2213,7 +2215,7 @@ namespace VDISPLAY_SUDOVDA {
             return {false, std::nullopt, false, true};
           }
         }
-        return result.target->name_access_denied ? read() : added_monitor_query_t {};
+        return added_name_denied ? read() : added_monitor_query_t {};
       });
       if (user_result.proven_monitor_active) {
         result.proven_monitor_active = true;
@@ -4075,6 +4077,10 @@ namespace VDISPLAY_SUDOVDA {
             // An active path can have a GDI name before its source mode or EDID is ready.
             return matches_monitor(device) && (device.m_info || !device.m_display_name.empty());
           };
+          const auto proven_monitor_active_in_ccd = [&]() {
+            return refreshed_path && !equals_ci(*refreshed_path, monitor->path) &&
+                   query_added_monitor_path(output, monitor->path).proven_monitor_active;
+          };
           // An exact target with missing metadata gets one follow-up poll.
           const auto pending = std::exchange(pending_refresh, std::nullopt);
           auto devices = enumerate_creation_devices([&](const auto &device) {
@@ -4124,8 +4130,8 @@ namespace VDISPLAY_SUDOVDA {
                   }
                 }
               }
-              // Once the proven interface is active again, wait for its mode.
-              if (original_is_active()) {
+              // CCD can still see the proven path before its GDI name returns.
+              if (original_is_active() || proven_monitor_active_in_ccd()) {
                 refreshed_path.reset();
               }
             }
@@ -4160,6 +4166,8 @@ namespace VDISPLAY_SUDOVDA {
                 .monitor_device_path = platf::from_utf8(exact_match->m_monitor_device_path),
               };
             }
+          } else if (proven_monitor_active_in_ccd()) {
+            refreshed_path.reset();
           }
         }
 
