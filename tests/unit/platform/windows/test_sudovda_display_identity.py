@@ -512,6 +512,57 @@ int main(int argc, char **argv) {
         expected_result_time = test == "denied_original_pending" ? 200ms : 150ms;
       }
     }
+  } else if (test == "late_original_service" || test == "late_original_pending" ||
+             test == "late_original_settles" || test == "late_original_mismatch" ||
+             test == "late_original_no_mode" || test == "late_original_lost" ||
+             test == "late_original_inactive") {
+    service_session = test == "late_original_service" || test == "late_original_pending";
+    Target panel = peer.front();
+    panel.sudo = false;
+    panel.device_id = "panel";
+    before.push_back(panel);
+
+    Target original = after.front();
+    original.path.clear();
+    Target replacement {idd, added.TargetId, L"replacement-interface", "replacement", true};
+    replacement.has_source_name = false;
+    activation = {original, replacement, panel};
+    if (test == "late_original_pending") {
+      follow_up = activation;
+      activation[1].path.clear();
+    }
+
+    after = activation;
+    after.front().path = monitor;
+    after.front().target_name_needs_user = !service_session;
+    after[1] = {render, remapped_target + 1, L"replacement-interface", "replacement", true};
+    if (test == "late_original_inactive") {
+      after.front().active = false;
+      expected = "replacement";
+      expected_path = L"replacement-interface";
+      expected_result_time = 150ms;
+    } else if (test == "late_original_mismatch") {
+      after.front().width = 1920;
+      expected_result_time = 2000ms;
+    } else if (test == "late_original_lost") {
+      follow_up = after;
+      follow_up.front().has_source_mode = false;
+      after.erase(after.begin());
+      expected_result_time = 2000ms;
+    } else {
+      expected = "active-remap";
+      expected_path = monitor;
+      expected_result_time = 150ms;
+      if (test == "late_original_pending" || test == "late_original_settles" ||
+          test == "late_original_no_mode") {
+        expected_result_time = 200ms;
+      }
+      if (test == "late_original_settles" || test == "late_original_no_mode") {
+        follow_up = after;
+        follow_up.front().width = 1920;
+        follow_up.front().has_source_mode = test != "late_original_no_mode";
+      }
+    }
   } else if (test == "reordered_inactive" || test == "other_listed_source" ||
              test == "alternate_remap" || test == "active_source_cannot_switch") {
     before.front().target_name_needs_user = true;
@@ -881,6 +932,27 @@ class SudoVdaDisplayIdentity(unittest.TestCase):
 
     def test_denied_unrelated_no_user(self):
         self.check_case("denied_unrelated_no_user")
+
+    def test_late_original_service(self):
+        self.check_case("late_original_service")
+
+    def test_late_original_pending(self):
+        self.check_case("late_original_pending")
+
+    def test_late_original_settles(self):
+        self.check_case("late_original_settles")
+
+    def test_late_original_mismatch(self):
+        self.check_case("late_original_mismatch")
+
+    def test_late_original_no_mode(self):
+        self.check_case("late_original_no_mode")
+
+    def test_late_original_lost(self):
+        self.check_case("late_original_lost")
+
+    def test_late_original_inactive(self):
+        self.check_case("late_original_inactive")
 
     def test_service_without_a_user_fails_closed(self):
         self.check_case("missing_user")
