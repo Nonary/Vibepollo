@@ -675,7 +675,7 @@ namespace stream {
       std::string ping_payload;
 
       std::uint32_t lowseq;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
       // The UDP sender owns this unwrapped clock for the lifetime of the session.
       std::optional<std::int64_t> last_sent_rtp_tick;
 #endif
@@ -2732,12 +2732,12 @@ namespace stream {
       BOOST_LOG(verbose) << "Generating "sv << fec_blocks_needed << " FEC blocks"sv;
 
       std::size_t frame_packets_accepted = 0;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
       std::int64_t frame_rtp_tick = 0;
 #endif
       const auto bytes_per_packet = blocksize + (session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0);
       auto account_accepted_packets = util::fail_guard([&] {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
         if (frame_packets_accepted != 0) {
           session->video.last_sent_rtp_tick = frame_rtp_tick;
         }
@@ -2979,6 +2979,8 @@ namespace stream {
           // had the encode time to deliver those presents.
           packet->frame_timestamp = platf::dxgi::present_timing::refine_send_timestamp(*packet->frame_timestamp);
         }
+#endif
+#if defined(_WIN32) || defined(__linux__)
         // A repeat sent during a capture stall can have a newer stamp than
         // the recovered image's source time. Advance only the RTP wire clock
         // in that case and keep the source stamp for timing diagnostics.

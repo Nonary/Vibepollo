@@ -31,7 +31,8 @@ HARNESS = r"""
 
 using namespace std::literals;
 using video::frame_qualification_t;
-using Stamp = std::optional<std::chrono::steady_clock::time_point>;
+using Clock = std::chrono::steady_clock;
+using Stamp = std::optional<Clock::time_point>;
 using Step = std::string_view;
 #define BOOST_LOG(level) std::clog
 #define AVERROR(error) (-(error))
@@ -40,7 +41,7 @@ constexpr int64_t AV_NOPTS_VALUE = INT64_MIN;
 
 namespace platf {
   enum class mem_type_e { vaapi, other };
-  struct img_t { std::uint64_t sequence = 0; int sd = 0; };
+  struct img_t { std::uint64_t sequence = 0; int sd = 0; Stamp frame_timestamp {}; };
 }
 #define KITTY_WHILE_LOOP(init, condition, body) for (init; condition;) body
 namespace logging {
@@ -208,13 +209,13 @@ struct KmsSource {
   @KMS_REFRESH@
 
   struct Context { capture_images_t *images; };
+  std::vector<Context> capture_ctxs {{&images}};
   struct ContextQueue {
     std::optional<Context> pop(std::chrono::milliseconds) { return {}; }
     bool running() const { return true; }
   };
 
   void discard_replaced_images(std::weak_ptr<int> *display_wp) {
-    std::vector<Context> capture_ctxs {{&images}};
     ContextQueue contexts;
     auto *capture_ctx_queue = &contexts;
     @DRAIN_OLD_IMAGES@
@@ -222,7 +223,6 @@ struct KmsSource {
 
   void tick(std::shared_ptr<platf::img_t> img, bool frame_captured) {
     const bool event_driven_capture = presentation_mode.event_capture_enabled();
-    std::vector<Context> capture_ctxs {{&images}};
     ContextQueue contexts;
     auto *capture_ctx_queue = &contexts;
     auto *disp = this;
@@ -251,8 +251,8 @@ struct KmsSource {
     return bool(images.pop(0ms));
   }
 
-  void publish_frame(int sequence) {
-    tick(std::make_shared<platf::img_t>(platf::img_t{static_cast<unsigned>(sequence), sequence}), true);
+  void publish_frame(int sequence, Stamp timestamp = {}) {
+    tick(std::make_shared<platf::img_t>(platf::img_t{static_cast<unsigned>(sequence), sequence, timestamp}), true);
   }
 };
 
@@ -260,6 +260,80 @@ void request_retry_image(KmsSource &kms, bool vaapi_session) {
   [[maybe_unused]] auto *disp = &kms;
   auto *images = &kms.images;
   @REQUEST_AFTER_REBUILD@
+}
+
+namespace util {
+  template<class F> struct fail_guard {
+    F action;
+    ~fail_guard() { action(); }
+  };
+}
+
+struct RtpSession {
+  struct {
+    @RTP_SESSION@
+    std::optional<int> cipher;
+  } video {};
+  struct {
+    std::atomic<std::size_t> packets_sent {0}, bytes_sent {0};
+  } stats;
+};
+
+struct RtpFrame { std::uint32_t tick; Stamp source_stamp; bool repeated; };
+
+RtpFrame send_frame(RtpSession *session, Stamp source_stamp, Clock::time_point ratecontrol_next_frame_start = {}) {
+  packet_raw_avcodec data;
+  data.frame_timestamp = source_stamp;
+  auto *packet = &data;
+  const Clock::time_point video_epoch {};
+  const std::size_t blocksize = 1400;
+  struct video_packet_enc_prefix_t { char bytes[32]; };
+  @RTP_ACCOUNT@
+  @RTP_STAMP@
+  frame_packets_accepted = 1;  // The fake socket accepts the frame.
+  return {timestamp, packet->frame_timestamp, frame_is_dupe};
+}
+
+int idle_vaapi_retry_after_synthetic_repeat(bool fresh_presentation) {
+  KmsSource::capture_images_t healthy_images;
+  KmsSource kms;
+  kms.presentation_mode.activate();
+  kms.capture_ctxs.push_back({&healthy_images});
+  RtpSession recovering, healthy;
+  kms.publish_frame(1, Clock::time_point {1000ms});
+  send_frame(&recovering, kms.images.pop(0ms)->frame_timestamp);
+  const auto first = send_frame(&healthy, healthy_images.pop(0ms)->frame_timestamp);
+
+  const Clock::time_point retained_stamp {1040ms};
+  kms.publish_frame(2, retained_stamp);
+  kms.images.pop(0ms);  // This consumer's VAAPI import fails.
+  const auto last_capture = send_frame(&healthy, healthy_images.pop(0ms)->frame_timestamp);
+  const auto repeat = send_frame(&healthy, {}, Clock::time_point {1050ms});
+  kms.images.consecutive_vaapi_failures = 1;
+  request_retry_image(kms, true);
+
+  const Clock::time_point fresh_stamp {1200ms};
+  if (fresh_presentation) {
+    kms.publish_frame(3, fresh_stamp);
+  } else {
+    kms.tick({}, false);
+    if (kms.presentation_pending) {
+      kms.presentation_latch.mark_delivered(kms.presentation_latch.capture_generation());
+      kms.presentation_pending = kms.presentation_latch.capture_ready();
+      kms.publish_frame(2, retained_stamp);
+    }
+  }
+  const auto retry_image = kms.images.pop(0ms);
+  const auto peer_image = healthy_images.pop(0ms);
+  if (!retry_image || !peer_image) return 1;
+  kms.tick({}, false);  // Both consumers already took the image.
+  const auto retry = send_frame(&recovering, retry_image->frame_timestamp);
+  const auto peer = send_frame(&healthy, peer_image->frame_timestamp);
+  std::cout << kms.refreshes << ' ' << retry_image->sequence << ' ' << peer_image->sequence << '\n'
+            << first.tick << ' ' << last_capture.tick << ' ' << repeat.tick << ' ' << peer.tick << ' ' << retry.tick << '\n'
+            << repeat.repeated << ' ' << peer.repeated << ' '
+            << (peer.source_stamp == (fresh_presentation ? fresh_stamp : retained_stamp)) << '\n';
+  return 0;
 }
 
 int retry_during_kms_deactivation() {
@@ -426,6 +500,7 @@ int main(int argc, char **argv) {
   capture.shutdown.stop_on_wait = mode == "stop";
   if (mode == "drain") return drain_captured_frame();
   if (mode == "deactivate") return retry_during_kms_deactivation();
+  if (mode == "idle-rtp" || mode == "fresh-rtp") return idle_vaapi_retry_after_synthetic_repeat(mode == "fresh-rtp");
   if (mode.starts_with("reinit-first")) capture.shutdown.reinit_attempt = 1;
   if (mode.starts_with("reinit-second")) capture.shutdown.reinit_attempt = 2;
   capture.inspect_replacement = mode.ends_with("-late") || mode.ends_with("-ready");
@@ -468,6 +543,7 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
         input_only_end = "          std::this_thread::sleep_for(300ms);\n        }\n      }\n    }\n"
         after_input_only = run.split(input_only_end, 1)[1]
         kms = (root / "src/platform/linux/kmsgrab.cpp").read_text()
+        stream = (root / "src/stream.cpp").read_text()
         vaapi = (root / "src/platform/linux/vaapi.cpp").read_text().split("class va_vram_t:", 1)[1]
         reinit = source[source.index("auto status = disp->capture("):].split("case platf::capture_e::reinit:", 1)[1]
         snippets = {
@@ -478,6 +554,9 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
             "KMS_REFRESH": between(kms, "      void request_refresh() override {", "      [[nodiscard]] bool is_event_driven_capture").replace(" override", ""),
             "CAPTURE_CALLBACK": callback[:callback.index("        if (!capture_ctx_queue->running())")],
             "REQUEST_AFTER_REBUILD": after_input_only[:after_input_only.index("    std::optional<std::chrono::steady_clock::time_point> encode_frame_timestamp;")],
+            "RTP_SESSION": between(stream, "      std::uint32_t lowseq;", "      udp::endpoint peer;"),
+            "RTP_ACCOUNT": between(stream, "      std::size_t frame_packets_accepted = 0;", "\n      try {"),
+            "RTP_STAMP": between(stream, "        bool frame_is_dupe = false;", "\n        // PyroWave record framing:"),
             "AVCODEC": between(source, "  int encode_avcodec(", "  int encode_nvenc("),
             "ENCODE": between(source, "  int encode(\n", "#ifdef SUNSHINE_ENABLE_NV_TRUEHDR"),
             "RESULT": between(source, "  enum class encode_run_result_e", "  encode_run_result_e encode_run("),
@@ -564,6 +643,12 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
             "moving-frame,moving-import", "idle-frame", mode="kms",
         )
         self.assertEqual((output, refreshes, idle_callbacks), ((2, [100], [1, 2]), 1, 1))
+
+    def test_idle_vaapi_retry_after_synthetic_repeat(self):
+        self.assertEqual(self.run_fixture("idle-rtp"), ["1 2 2", "90000 93600 94500 94501 93600", "1 0 1"])
+
+    def test_fresh_presentation_satisfies_vaapi_retry_for_both_consumers(self):
+        self.assertEqual(self.run_fixture("fresh-rtp"), ["0 3 3", "90000 93600 94500 108000 108000", "1 0 1"])
 
     def test_idle_kms_retry_is_bounded_when_failures_persist(self):
         for failure in ("import", "submit"):
