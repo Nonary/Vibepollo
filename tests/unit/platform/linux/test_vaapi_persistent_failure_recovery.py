@@ -76,6 +76,7 @@ int avcodec_send_frame(Driver *driver, Frame *frame) {
 }
 int avcodec_receive_packet(Driver *driver, Packet *packet) {
   if (driver->emitted || driver->step.starts_with("buffer")) return AVERROR(EAGAIN);
+  if (driver->step == "receive") return -1;
   driver->emitted = true;
   packet->pts = driver->pts - (driver->step == "delayed");
   if (driver->step == "empty") packet->size = 0;
@@ -435,7 +436,7 @@ struct Capture {
   struct Shutdown {
     Capture &capture;
     bool stopping = false, stop_on_wait = false;
-    bool replace_retained_frame = false;
+    std::optional<Clock::time_point> fresh_at, cancel_at;
     int reinit_attempt = 0, leases_at_reinit = 0;
     std::vector<int> delays;
     std::chrono::steady_clock::time_point wait_start;
@@ -468,18 +469,18 @@ struct Capture {
         }
       }
       const auto wait_end = retry_now + delay;
-      if (replace_retained_frame) {
-        // A peer can refresh the retained frame while this consumer waits.
-        if (retry_now < Clock::time_point {400ms} && wait_end >= Clock::time_point {400ms}) {
-          capture.kms.export_presentation();
-        }
-        if (retry_now < Clock::time_point {500ms} && wait_end >= Clock::time_point {500ms}) {
-          ++capture.kms.presentation_sequence;
-          capture.kms.export_presentation();
-        }
+      // A peer can refresh the retained frame while this consumer waits.
+      if (fresh_at == Clock::time_point {800ms} &&
+          retry_now < Clock::time_point {400ms} && wait_end >= Clock::time_point {400ms}) {
+        capture.kms.export_presentation();
+      }
+      if (fresh_at && retry_now < *fresh_at && wait_end >= *fresh_at) {
+        ++capture.kms.presentation_sequence;
+        capture.kms.export_presentation();
       }
       retry_now = wait_end;
       delays.back() = std::chrono::duration_cast<std::chrono::milliseconds>(retry_now - wait_start).count();
+      stopping = cancel_at && retry_now >= *cancel_at;
     }
     explicit Shutdown(Capture &capture): capture {capture} {}
   } shutdown {*this};
@@ -530,7 +531,10 @@ int main(int argc, char **argv) {
   Capture capture;
   const Step mode = argv[1];
   capture.shutdown.stop_on_wait = mode == "stop";
-  capture.shutdown.replace_retained_frame = mode == "kms-fresh";
+  if (mode == "kms-fresh") capture.shutdown.fresh_at = Clock::time_point {800ms};
+  if (mode == "kms-two-rejected") capture.shutdown.fresh_at = Clock::time_point {400ms};
+  if (mode == "kms-cancel") capture.shutdown.cancel_at = Clock::time_point {800ms};
+  if (mode == "kms-reinit") capture.shutdown.reinit_attempt = 3;
   if (mode == "drain") return drain_captured_frame();
   if (mode == "deactivate") return retry_during_kms_deactivation();
   if (mode == "idle-rtp" || mode == "fresh-rtp") return idle_vaapi_retry_after_synthetic_repeat(mode == "fresh-rtp");
@@ -593,7 +597,7 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
             "AVCODEC": between(source, "  int encode_avcodec(", "  int encode_nvenc("),
             "ENCODE": between(source, "  int encode(\n", "#ifdef SUNSHINE_ENABLE_NV_TRUEHDR"),
             "RESULT": between(source, "  enum class encode_run_result_e", "  encode_run_result_e encode_run("),
-            "PROGRESS": next((line for line in run.splitlines() if "std::optional<int64_t> first_vaapi_capture_pts;" in line), ""),
+            "PROGRESS": between(run, "    std::optional<int64_t> first_vaapi_capture_pts;", "    encode_bootstrap_state_t bootstrap_state"),
             "CONVERT_FAILURE": between(run, "          if (session->convert(*img))", "          // Direct WGC input"),
             "SUBMIT": submit[:submit.index("      // A dropped submission")],
             "RECOVERY": between(
@@ -672,10 +676,12 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
                 self.assertEqual((output, leases), ((len(steps), delays, [1]), 1))
 
     def test_idle_kms_retry_recovers_after_transient_failure(self):
-        output, (_, refreshes, idle_callbacks) = self.run_with_metrics(
-            "moving-frame,moving-import", "idle-frame", mode="kms",
-        )
-        self.assertEqual((output, refreshes, idle_callbacks), ((2, [100], [1, 2]), 1, 1))
+        for failure, pts in (("import", 2), ("submit", 3)):
+            with self.subTest(failure=failure):
+                output, (_, refreshes, idle_callbacks) = self.run_with_metrics(
+                    f"moving-frame,moving-{failure}", "idle-frame", mode="kms",
+                )
+                self.assertEqual((output, refreshes, idle_callbacks), ((2, [100], [1, pts]), 1, 1))
 
     def test_idle_vaapi_retry_after_synthetic_repeat(self):
         self.assertEqual(self.run_fixture("idle-rtp"), ["1 2 2", "90000 93600 94500 94501 93600", "1 0 1"])
@@ -684,34 +690,49 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
         self.assertEqual(self.run_fixture("fresh-rtp"), ["0 3 3", "90000 93600 94500 108000 108000", "1 0 1"])
 
     def test_idle_kms_retry_is_bounded_when_failures_persist(self):
-        for failure, delays in (("import", [100, 200, 300]), ("submit", [100, 200])):
+        for failure in ("import", "submit"):
             with self.subTest(failure=failure):
                 output, (_, refreshes, idle_callbacks) = self.run_with_metrics(
-                    f"moving-frame,moving-{failure}", f"idle-{failure}", f"idle-{failure}", "idle-frame", mode="kms",
+                    f"moving-frame,moving-{failure}", f"idle-{failure}", f"idle-{failure}", "idle-frame", mode="kms-cancel",
                 )
-                self.assertEqual((output, refreshes, idle_callbacks), ((3, delays, [1]), 2, 2))
+                self.assertEqual((output, refreshes, idle_callbacks), ((3, [100, 200, 500], [1]), 2, 2))
 
     def test_rejected_retained_frame_then_fresh_presentation(self):
-        output, (_, refreshes, idle_callbacks) = self.run_with_metrics(
-            "moving-frame,moving-import", "idle-import", "idle-import", "idle-frame", mode="kms-fresh",
-        )
-        self.assertEqual((output, refreshes, idle_callbacks), ((4, [100, 200, 200], [1, 2]), 2, 2))
-
-    def test_grace_ends_if_fresh_presentation_is_also_rejected(self):
-        self.assertEqual(
-            self.run_script(
-                "moving-frame,moving-import", "idle-import", "idle-import", "idle-import", "idle-frame", mode="kms-fresh",
-            ),
-            (4, [100, 200, 200], [1]),
-        )
-
-    def test_mixed_kms_failures_keep_original_budget(self):
-        for retry in ("idle-submit", "moving-import"):
-            with self.subTest(retry=retry):
-                self.assertEqual(
-                    self.run_script("moving-frame,moving-import", retry, "idle-import", "idle-frame", mode="kms"),
-                    (3, [100, 200], [1]),
+        for failure, pts in (("import", 2), ("submit", 5)):
+            with self.subTest(failure=failure):
+                output, (_, refreshes, idle_callbacks) = self.run_with_metrics(
+                    f"moving-frame,moving-{failure}", f"idle-{failure}", f"idle-{failure}", "idle-frame", mode="kms-fresh",
                 )
+                self.assertEqual((output, refreshes, idle_callbacks), ((4, [100, 200, 500], [1, pts]), 2, 2))
+
+    def test_two_rejected_presentations_then_fresh_presentation(self):
+        for tail, packets in ((["idle-frame"], [1, 2]), (["idle-import", "moving-frame"], [1])):
+            with self.subTest(tail=tail):
+                self.assertEqual(
+                    self.run_script(
+                        "moving-frame,moving-import", "moving-import", "idle-import", *tail,
+                        mode="kms-two-rejected",
+                    ),
+                    (4, [100, 200, 100], packets),
+                )
+
+    def test_unidentified_failure_keeps_original_budget(self):
+        self.assertEqual(
+            self.run_script("moving-frame,moving-import", "idle-import", "idle-receive", "idle-frame", mode="kms-fresh"),
+            (3, [100, 200], [1]),
+        )
+
+    def test_wait_for_presentation_releases_display_for_reinit(self):
+        output, (leases, _, _) = self.run_with_metrics(
+            "moving-frame,moving-import", "idle-import", "idle-import", "moving-frame", mode="kms-reinit",
+        )
+        self.assertEqual((output, leases), ((4, [100, 200, 10], [1, 2]), 1))
+
+    def test_startup_rejections_keep_original_budget(self):
+        self.assertEqual(
+            self.run_script("moving-import", "idle-import", "idle-import", "idle-frame", mode="kms-fresh"),
+            (3, [100, 200], []),
+        )
 
     def test_moving_kms_satisfies_retry_without_forced_refresh(self):
         output, (_, refreshes, idle_callbacks) = self.run_with_metrics(

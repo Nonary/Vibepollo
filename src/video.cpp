@@ -1697,9 +1697,11 @@ namespace video {
   struct capture_images_t: img_event_t::element_type {
     // VAAPI retry state is accessed only by the encoder thread.
     int consecutive_vaapi_failures = 0;
+    int distinct_vaapi_failures = 0;
+    bool vaapi_has_captured_output = false;
     std::uint64_t rejected_vaapi_presentation = 0;
-    // Capture reinit generation and DRM sequence shared by the failures so far.
-    std::optional<std::pair<std::uint64_t, std::uint64_t>> repeated_vaapi_presentation;
+    // Capture reinit generation and DRM sequence of the last failure.
+    std::pair<std::uint64_t, std::uint64_t> last_rejected_vaapi_presentation {};
     // Zero means no request. Other values carry the observed image generation plus one.
     std::atomic_uint64_t refresh_requested {0};
   };
@@ -3921,7 +3923,8 @@ namespace video {
     std::optional<std::chrono::steady_clock::time_point> host_processing_timestamp,
     const frame_qualification_t &qualification = {},
     const bool drain = false,
-    int64_t *latest_output_pts = nullptr
+    int64_t *latest_output_pts = nullptr,
+    bool *input_rejected = nullptr
   ) {
     auto &frame = session.device->frame;
     frame->pts = frame_nr;
@@ -3934,6 +3937,9 @@ namespace video {
     // send the frame to the encoder, or with drain, the end of input so it emits what it holds
     auto ret = avcodec_send_frame(ctx.get(), drain ? nullptr : frame);
     if (ret < 0) {
+      if (input_rejected) {
+        *input_rejected = true;
+      }
       char err_str[AV_ERROR_MAX_STRING_SIZE] {0};
       BOOST_LOG(error) << "Could not send a frame for encoding: "sv << av_make_error_string(err_str, AV_ERROR_MAX_STRING_SIZE, ret);
 
@@ -4130,13 +4136,14 @@ namespace video {
     std::optional<std::chrono::steady_clock::time_point> capture_timestamp,
     std::optional<std::chrono::steady_clock::time_point> host_processing_timestamp,
     const frame_qualification_t &qualification = {},
-    int64_t *latest_output_pts = nullptr
+    int64_t *latest_output_pts = nullptr,
+    bool *input_rejected = nullptr
   ) {
     thread_local logging::min_max_avg_periodic_logger<double> encode_duration_logger(debug, "Video encode call duration", "ms");
     const auto encode_start = std::chrono::steady_clock::now();
     int result = -1;
     if (auto avcodec_session = dynamic_cast<avcodec_encode_session_t *>(&session)) {
-      result = encode_avcodec(frame_nr, *avcodec_session, packets, channel_data, frame_timestamp, capture_timestamp, host_processing_timestamp, qualification, false, latest_output_pts);
+      result = encode_avcodec(frame_nr, *avcodec_session, packets, channel_data, frame_timestamp, capture_timestamp, host_processing_timestamp, qualification, false, latest_output_pts, input_rejected);
     } else if (auto nvenc_session = dynamic_cast<nvenc_encode_session_t *>(&session)) {
       result = encode_nvenc(frame_nr, *nvenc_session, packets, channel_data, frame_timestamp, capture_timestamp, host_processing_timestamp, qualification);
     } else if (auto amf_session = dynamic_cast<amf_encode_session_t *>(&session)) {
@@ -5750,6 +5757,7 @@ namespace video {
 
     std::optional<std::chrono::steady_clock::time_point> encode_frame_timestamp;
     std::optional<int64_t> first_vaapi_capture_pts;
+    std::uint64_t vaapi_input_presentation = 0;
     encode_bootstrap_state_t bootstrap_state {.allow_placeholder_before_first_real = frame_nr <= 1};
 
     auto deliver_ready_amf_output = [&]() {
@@ -5957,6 +5965,9 @@ namespace video {
             native_amf_runtime_failed = native_amf_session;
             break;
           }
+          if (vaapi_session) {
+            vaapi_input_presentation = img->presentation_sequence;
+          }
 
           // Direct WGC input reads the helper's live frame, so the conversion reports
           // which frame it actually got. Pixels this session already sent would only
@@ -6030,17 +6041,25 @@ namespace video {
         first_vaapi_capture_pts = frame_nr;
       }
       int64_t output_pts = AV_NOPTS_VALUE;
+      bool input_rejected = false;
       const auto encode_error = encode(
         frame_nr++, *session, packets, channel_data, frame_timestamp,
-        capture_timestamp, host_processing_timestamp, qualification, vaapi_session ? &output_pts : nullptr
+        capture_timestamp, host_processing_timestamp, qualification,
+        vaapi_session ? &output_pts : nullptr, vaapi_session ? &input_rejected : nullptr
       );
       // FFmpeg can accept input without output, or emit an earlier placeholder.
       if (first_vaapi_capture_pts && output_pts >= *first_vaapi_capture_pts) {
         images->consecutive_vaapi_failures = 0;
+        images->distinct_vaapi_failures = 0;
+        images->vaapi_has_captured_output = true;
       }
       if (encode_error) {
         BOOST_LOG(error) << "Could not encode video packet"sv;
         if (vaapi_session) {
+          // A receive error may concern a different frame already in FFmpeg.
+          if (input_rejected) {
+            images->rejected_vaapi_presentation = vaapi_input_presentation;
+          }
           return encode_run_result_e::vaapi_runtime_failed;
         }
         native_amf_runtime_failed = native_amf_session;
@@ -7213,41 +7232,36 @@ namespace video {
         }
         const std::pair<std::uint64_t, std::uint64_t> presentation {reinit_generation, rejected_sequence};
         const int failures = ++images->consecutive_vaapi_failures;
-        if (failures == 1) {
-          images->repeated_vaapi_presentation = presentation;
-        } else if (images->repeated_vaapi_presentation != presentation) {
-          images->repeated_vaapi_presentation.reset();
-        }
-        // A refresh can re-export the retained framebuffer. If all three
-        // conversions failed on it, give the compositor one chance to replace it.
-        const bool wait_for_presentation = failures == 3 && rejected_sequence != 0 &&
-                                           images->repeated_vaapi_presentation == presentation;
-        if (failures >= 3 && !wait_for_presentation) {
-          BOOST_LOG(error) << "VAAPI: ending stream after " << failures << " consecutive failures without captured video output"sv;
-          return;
-        }
-        const auto retry_delay = wait_for_presentation ? 300ms : (failures == 1 ? 100ms : 200ms);
-        if (wait_for_presentation) {
-          BOOST_LOG(warning) << "VAAPI: waiting up to " << retry_delay.count() << "ms for a new KMS presentation"sv;
-        } else {
-          BOOST_LOG(warning) << "VAAPI: retrying encoder in " << retry_delay.count() << "ms"sv;
+        if (failures == 1 || rejected_sequence == 0 || presentation != images->last_rejected_vaapi_presentation) {
+          ++images->distinct_vaapi_failures;
+          images->last_rejected_vaapi_presentation = presentation;
         }
         // encode_run has torn down the encoder. Drop our display lease before
         // waiting so the shared capture worker can finish a concurrent reinit.
         display.reset();
-        const auto deadline = std::chrono::steady_clock::now() + retry_delay;
-        while (!initialization_cancelled() && source_ctx.reinit_event.generation() == reinit_generation) {
-          if (wait_for_presentation) {
+        if (failures >= 3) {
+          if (!images->vaapi_has_captured_output || rejected_sequence == 0 || images->distinct_vaapi_failures >= 3) {
+            BOOST_LOG(error) << "VAAPI: ending stream after " << failures << " consecutive failures without captured video output"sv;
+            return;
+          }
+          // Two retries can re-export the same retained framebuffer. Wait for
+          // fresh input before creating another encoder.
+          BOOST_LOG(warning) << "VAAPI: waiting for a new KMS presentation"sv;
+          while (!initialization_cancelled() && source_ctx.reinit_event.generation() == reinit_generation) {
             if (const auto pending = images->view(0ms); pending && pending->presentation_sequence > rejected_sequence) {
               break;
             }
+            shutdown_event->view(10ms);
           }
+          continue;
+        }
+
+        const auto retry_delay = failures == 1 ? 100ms : 200ms;
+        BOOST_LOG(warning) << "VAAPI: retrying encoder in " << retry_delay.count() << "ms"sv;
+        const auto deadline = std::chrono::steady_clock::now() + retry_delay;
+        while (!initialization_cancelled() && source_ctx.reinit_event.generation() == reinit_generation) {
           const auto remaining = deadline - std::chrono::steady_clock::now();
           if (remaining <= std::chrono::steady_clock::duration::zero()) {
-            if (wait_for_presentation) {
-              BOOST_LOG(error) << "VAAPI: ending stream after timing out waiting for a new KMS presentation"sv;
-              return;
-            }
             break;
           }
           shutdown_event->view(std::min<std::chrono::steady_clock::duration>(remaining, 10ms));
