@@ -7310,7 +7310,14 @@ namespace nvhttp {
     response->close_connection_after_response = true;
   }
 
-  void getClipboard(resp_https_t response, req_https_t request) {
+#ifdef _WIN32
+  template<class TryRetry>
+#endif
+  void getClipboard(resp_https_t response, req_https_t request
+#ifdef _WIN32
+                    , TryRetry try_retry
+#endif
+  ) {
     print_req<SunshineHTTPS>(request);
 
     auto verified_client = get_verified_cert(request);
@@ -7351,9 +7358,20 @@ namespace nvhttp {
       return;
     }
 
-    std::string content = platf::get_clipboard();
-    response->write(content);
-    return;
+#ifdef _WIN32
+    auto read = platf::begin_clipboard_read();
+    if (const auto *content = std::get_if<std::string>(&read)) {
+      response->write(*content);
+      return;
+    }
+    if (!try_retry([response, retry = std::get<platf::clipboard_retry_t>(std::move(read))] {
+          response->write(retry());
+        })) {
+      response->write(std::string {});
+    }
+#else
+    response->write(platf::get_clipboard());
+#endif
   }
 
   void setClipboard(resp_https_t response, req_https_t request) {
@@ -7696,6 +7714,12 @@ namespace nvhttp {
     thread_pool_util::ThreadPool metrics_route_pool;
     metrics_route_pool.start(1);
     auto metrics_busy = std::make_shared<std::atomic_bool>(false);
+#ifdef _WIN32
+    // Delayed clipboard rendering can tie up a worker. Admit only one
+    // recovery and keep discovery and stream operations on their own workers.
+    thread_pool_util::ThreadPool clipboard_retry_pool {1};
+    single_flight::admission_t clipboard_retry_admission;
+#endif
 
     // Verify certificates after establishing connection
     https_server.verify = [](req_https_t req, SSL *ssl, pending_peer_factory_t pending_peer) {
@@ -8008,7 +8032,17 @@ namespace nvhttp {
         cancel(std::move(resp), std::move(req));
       });
     };
+#ifdef _WIN32
+    https_server.resource["^/actions/clipboard$"]["GET"] = [&clipboard_retry_pool, &clipboard_retry_admission, run_on_blocking_pool](auto resp, auto req) {
+      getClipboard(std::move(resp), std::move(req), [&](auto retry) {
+        return clipboard_retry_admission.try_submit([&](auto admitted) {
+          run_on_blocking_pool(clipboard_retry_pool, std::move(admitted));
+        }, std::move(retry));
+      });
+    };
+#else
     https_server.resource["^/actions/clipboard$"]["GET"] = getClipboard;
+#endif
     https_server.resource["^/actions/clipboard$"]["POST"] = setClipboard;
     https_server.resource["^/bitrate$"]["GET"] = [run_blocking_nvhttp](auto response, auto request) {
       bitrate_policy::run(
@@ -8124,6 +8158,10 @@ namespace nvhttp {
     discovery_route_pool.join();
     metrics_route_pool.stop();
     metrics_route_pool.join();
+#ifdef _WIN32
+    clipboard_retry_pool.stop();
+    clipboard_retry_pool.join();
+#endif
     webrtc_stream::shutdown_all_sessions();
     rtsp_stream::terminate_sessions(false);
     remote_session::notify_monitor_shutdown();

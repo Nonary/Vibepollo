@@ -13,6 +13,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <variant>
 #include <vector>
 
 // lib includes
@@ -26,6 +27,12 @@
 #include "utf_utils.h"
 
 namespace platf {
+  using clipboard_retry_t = std::function<std::string()>;
+  using clipboard_read_t = std::variant<std::string, clipboard_retry_t>;
+
+  /// Read text directly or return eligible recovery work for a blocking worker.
+  clipboard_read_t begin_clipboard_read();
+
   /// Interface resolved by routed_link_bps(), for diagnostics.
   struct routed_link_info_t {
     std::uint64_t luid = 0;

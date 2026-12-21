@@ -223,7 +223,6 @@ namespace {
 namespace bp = boost_process_shim;
 
 static std::string ensureCrLf(const std::string &utf8Str);
-static std::wstring getClipboardData();
 static int setClipboardData(const std::wstring &utf16Str);
 
 using namespace std::literals;
@@ -3669,8 +3668,11 @@ namespace platf {
 
   std::string
     get_clipboard() {
-    std::string currentClipboard = utf_utils::to_utf8(getClipboardData());
-    return currentClipboard;
+    auto read = begin_clipboard_read();
+    if (auto *retry = std::get_if<clipboard_retry_t>(&read)) {
+      return (*retry)();
+    }
+    return std::get<std::string>(std::move(read));
   }
 
   bool
@@ -3725,7 +3727,7 @@ static std::string ensureCrLf(const std::string &utf8Str) {
   return result;
 }
 
-static std::wstring getClipboardData() {
+platf::clipboard_read_t platf::begin_clipboard_read() {
   struct read_failure_t {
     std::string_view operation;
     DWORD code;
@@ -3760,78 +3762,85 @@ static std::wstring getClipboardData() {
     return std::wstring {text};
   };
 
-  read_failure_t failure {};
-  const auto warn_read_failure = [&failure]() -> std::wstring {
-    BOOST_LOG(warning) << failure.operation << " failed: " << failure.code;
-    return {};
-  };
-
-  // A delayed-rendering owner can block the HTTPS I/O thread. Retry only
-  // prompt failures, since GetClipboardData can fail without a timeout code.
+  // Retry only prompt failures, since GetClipboardData can fail without a timeout code.
   constexpr auto retry_budget_ms = 50ULL;
   const auto started = GetTickCount64();
   const auto retry_budget_exhausted = [started] {
     return GetTickCount64() - started >= retry_budget_ms;
   };
 
+  read_failure_t failure {};
   if (auto text = read_text(failure)) {
-    return std::move(*text);
+    return utf_utils::to_utf8(*text);
   }
+  const auto warn_read_failure = [failure]() -> std::string {
+    BOOST_LOG(warning) << failure.operation << " failed: " << failure.code;
+    return {};
+  };
   if (failure.code == ERROR_TIMEOUT || failure.code == WAIT_TIMEOUT ||
       retry_budget_exhausted() || !platf::is_running_as_system()) {
     return warn_read_failure();
   }
 
-  // The installer service runs this process as SYSTEM in the console session.
-  // Retry as that session's user, even if the active console has since changed.
-  DWORD session_id;
-  if (!ProcessIdToSessionId(GetCurrentProcessId(), &session_id)) {
-    const auto winerr = GetLastError();
-    BOOST_LOG(warning) << failure.operation << " failed: " << failure.code
-                       << ". Could not determine the host session for clipboard read: " << winerr;
-    return {};
-  }
-  if (session_id == 0) {
-    return warn_read_failure();
-  }
+  return clipboard_retry_t {[failure, read_text, warn_read_failure, retry_budget_exhausted]() -> std::string {
+    if (retry_budget_exhausted()) {
+      return warn_read_failure();
+    }
 
-  HANDLE user_token;
-  if (!WTSQueryUserToken(session_id, &user_token)) {
-    const auto winerr = GetLastError();
-    BOOST_LOG(warning) << failure.operation << " failed: " << failure.code
-                       << ". Could not get the host session user for clipboard read: " << winerr;
-    return {};
-  }
-  auto close_token = util::fail_guard([user_token] {
-    CloseHandle(user_token);
-  });
-
-  if (!ImpersonateLoggedOnUser(user_token)) {
-    const auto winerr = GetLastError();
-    BOOST_LOG(warning) << failure.operation << " failed: " << failure.code
-                       << ". Could not impersonate the host session user for clipboard read: " << winerr;
-    return {};
-  }
-  auto revert_user = util::fail_guard([] {
-    if (!RevertToSelf()) {
+    // The installer service runs this process as SYSTEM in the console session.
+    // Retry as that session's user, even if the active console has since changed.
+    DWORD session_id;
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &session_id)) {
       const auto winerr = GetLastError();
-      BOOST_LOG(fatal) << "Failed to revert impersonation after clipboard read: " << winerr;
-      std::terminate();
-    }
-  });
-
-  if (!retry_budget_exhausted()) {
-    read_failure_t retry_failure {};
-    if (auto text = read_text(retry_failure)) {
-      return std::move(*text);
-    }
-    if (retry_failure.operation != failure.operation || retry_failure.code != failure.code) {
       BOOST_LOG(warning) << failure.operation << " failed: " << failure.code
-                         << ". Clipboard retry: " << retry_failure.operation << " failed: " << retry_failure.code;
+                         << ". Could not determine the host session for clipboard read: " << winerr;
       return {};
     }
-  }
-  return warn_read_failure();
+    if (session_id == 0) {
+      return warn_read_failure();
+    }
+
+    HANDLE user_token;
+    if (!WTSQueryUserToken(session_id, &user_token)) {
+      const auto winerr = GetLastError();
+      BOOST_LOG(warning) << failure.operation << " failed: " << failure.code
+                         << ". Could not get the host session user for clipboard read: " << winerr;
+      return {};
+    }
+    auto close_token = util::fail_guard([user_token] {
+      CloseHandle(user_token);
+    });
+    if (retry_budget_exhausted()) {
+      return warn_read_failure();
+    }
+
+    if (!ImpersonateLoggedOnUser(user_token)) {
+      const auto winerr = GetLastError();
+      BOOST_LOG(warning) << failure.operation << " failed: " << failure.code
+                         << ". Could not impersonate the host session user for clipboard read: " << winerr;
+      return {};
+    }
+    auto revert_user = util::fail_guard([] {
+      if (!RevertToSelf()) {
+        const auto winerr = GetLastError();
+        BOOST_LOG(fatal) << "Failed to revert impersonation after clipboard read: " << winerr;
+        std::terminate();
+      }
+    });
+
+    if (!retry_budget_exhausted()) {
+      read_failure_t retry_failure {};
+      if (auto text = read_text(retry_failure)) {
+        return utf_utils::to_utf8(*text);
+      }
+      if (retry_failure.operation != failure.operation || retry_failure.code != failure.code) {
+        BOOST_LOG(warning) << failure.operation << " failed: " << failure.code
+                           << ". Clipboard retry: " << retry_failure.operation << " failed: " << retry_failure.code;
+        return {};
+      }
+    }
+    return warn_read_failure();
+  }};
 }
 
 static int setClipboardData(const std::wstring &utf16Str) {
