@@ -1695,7 +1695,11 @@ namespace video {
 
   // Each subscription survives encoder rebuilds and has its own retry budget.
   struct capture_images_t: img_event_t::element_type {
-    int consecutive_vaapi_failures = 0;  // Accessed only by the encoder thread.
+    // VAAPI retry state is accessed only by the encoder thread.
+    int consecutive_vaapi_failures = 0;
+    std::uint64_t rejected_vaapi_presentation = 0;
+    // Capture reinit generation and DRM sequence shared by the failures so far.
+    std::optional<std::pair<std::uint64_t, std::uint64_t>> repeated_vaapi_presentation;
     // Zero means no request. Other values carry the observed image generation plus one.
     std::atomic_uint64_t refresh_requested {0};
   };
@@ -5947,6 +5951,7 @@ namespace video {
           if (session->convert(*img)) {
             BOOST_LOG(error) << "Could not convert image"sv;
             if (vaapi_session) {
+              images->rejected_vaapi_presentation = img->presentation_sequence;
               return encode_run_result_e::vaapi_runtime_failed;
             }
             native_amf_runtime_failed = native_amf_session;
@@ -7202,22 +7207,47 @@ namespace video {
           (encode_result == encode_run_result_e::vaapi_runtime_failed ||
            encode_result == encode_run_result_e::initialization_failed)) {
         const auto reinit_generation = source_ctx.reinit_event.generation();
+        const auto rejected_sequence = std::exchange(images->rejected_vaapi_presentation, 0);
         if (initialization_cancelled()) {
           continue;
         }
-        if (++images->consecutive_vaapi_failures >= 3) {
-          BOOST_LOG(error) << "VAAPI: ending stream after 3 consecutive failures without captured video output"sv;
+        const std::pair<std::uint64_t, std::uint64_t> presentation {reinit_generation, rejected_sequence};
+        const int failures = ++images->consecutive_vaapi_failures;
+        if (failures == 1) {
+          images->repeated_vaapi_presentation = presentation;
+        } else if (images->repeated_vaapi_presentation != presentation) {
+          images->repeated_vaapi_presentation.reset();
+        }
+        // A refresh can re-export the retained framebuffer. If all three
+        // conversions failed on it, give the compositor one chance to replace it.
+        const bool wait_for_presentation = failures == 3 && rejected_sequence != 0 &&
+                                           images->repeated_vaapi_presentation == presentation;
+        if (failures >= 3 && !wait_for_presentation) {
+          BOOST_LOG(error) << "VAAPI: ending stream after " << failures << " consecutive failures without captured video output"sv;
           return;
         }
-        const auto retry_delay = images->consecutive_vaapi_failures == 1 ? 100ms : 200ms;
-        BOOST_LOG(warning) << "VAAPI: retrying encoder in " << retry_delay.count() << "ms"sv;
+        const auto retry_delay = wait_for_presentation ? 300ms : (failures == 1 ? 100ms : 200ms);
+        if (wait_for_presentation) {
+          BOOST_LOG(warning) << "VAAPI: waiting up to " << retry_delay.count() << "ms for a new KMS presentation"sv;
+        } else {
+          BOOST_LOG(warning) << "VAAPI: retrying encoder in " << retry_delay.count() << "ms"sv;
+        }
         // encode_run has torn down the encoder. Drop our display lease before
         // waiting so the shared capture worker can finish a concurrent reinit.
         display.reset();
         const auto deadline = std::chrono::steady_clock::now() + retry_delay;
         while (!initialization_cancelled() && source_ctx.reinit_event.generation() == reinit_generation) {
+          if (wait_for_presentation) {
+            if (const auto pending = images->view(0ms); pending && pending->presentation_sequence > rejected_sequence) {
+              break;
+            }
+          }
           const auto remaining = deadline - std::chrono::steady_clock::now();
           if (remaining <= std::chrono::steady_clock::duration::zero()) {
+            if (wait_for_presentation) {
+              BOOST_LOG(error) << "VAAPI: ending stream after timing out waiting for a new KMS presentation"sv;
+              return;
+            }
             break;
           }
           shutdown_event->view(std::min<std::chrono::steady_clock::duration>(remaining, 10ms));

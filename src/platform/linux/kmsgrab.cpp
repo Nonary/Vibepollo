@@ -2163,6 +2163,7 @@ namespace platf {
               // not schedule frame display from this RTP timestamp.
               img_out->frame_timestamp = captured_timestamp;
               img_out->capture_pacing_timestamp = capture_delivery_timestamp;
+              img_out->presentation_sequence = captured_sequence;
             }
 
             switch (status) {

@@ -41,7 +41,13 @@ constexpr int64_t AV_NOPTS_VALUE = INT64_MIN;
 
 namespace platf {
   enum class mem_type_e { vaapi, other };
-  struct img_t { std::uint64_t sequence = 0; int sd = 0; Stamp frame_timestamp {}; };
+  struct img_t {
+    std::uint64_t sequence = 0;
+    int sd = 0;
+    Stamp frame_timestamp {};
+    std::uint64_t presentation_sequence = 0;
+    Step step {};
+  };
 }
 #define KITTY_WHILE_LOOP(init, condition, body) for (init; condition;) body
 namespace logging {
@@ -108,7 +114,7 @@ struct avcodec_encode_session_t : encode_session_t {
   struct Nal { std::array<char, 1> old {}, _new {}; } sps, vps;
   std::vector<std::pair<std::string_view, std::string_view>> replacements;
   int inject = 0;
-  int convert(Step step) { return step == "import" || step == "reinit-during-import"; }
+  int convert(const platf::img_t &img) { return img.step == "import" || img.step == "reinit-during-import"; }
 };
 struct nvenc_encode_session_t : encode_session_t {};
 struct amf_encode_session_t : encode_session_t {};
@@ -174,6 +180,7 @@ struct KmsSource {
     std::uint64_t publications = 0;
     bool running() const { return true; }
     bool peek() const { return bool(pending); }
+    auto view(std::chrono::milliseconds) const { return pending; }
     std::uint64_t generation() const { return publications; }
     void raise(const std::shared_ptr<platf::img_t> &img) { pending = img; ++publications; }
     void discard() { pending.reset(); }
@@ -184,6 +191,7 @@ struct KmsSource {
   capture_images_t images;
   bool presentation_pending = false;
   std::optional<std::chrono::steady_clock::time_point> presentation_timestamp;
+  std::uint64_t presentation_sequence = 0, capture_sequence = 0;
   platf::kms::pacing::presentation_latch_t presentation_latch;
   bool capture_starved = false;
   int refreshes = 0, idle_callbacks = 0;
@@ -234,21 +242,29 @@ struct KmsSource {
     refreshes += presentation_latch.capture_generation() != generation;
   }
 
-  bool next_image(bool moving) {
+  void export_presentation() {
+    auto img = std::make_shared<platf::img_t>();
+    img->sequence = ++capture_sequence;
+    img->presentation_sequence = presentation_sequence;
+    tick(std::move(img), true);
+  }
+
+  auto next_image(bool moving) {
     if (moving) {
-      tick(std::make_shared<platf::img_t>(), true);
+      ++presentation_sequence;
+      export_presentation();
     }
     for (int i = 0; i < 100 && !images.peek(); ++i) {
       if (presentation_pending) {
         presentation_latch.mark_delivered(presentation_latch.capture_generation());
         presentation_pending = presentation_latch.capture_ready();
-        tick(std::make_shared<platf::img_t>(), true);
+        export_presentation();
       } else {
         ++idle_callbacks;
         tick({}, false);
       }
     }
-    return bool(images.pop(0ms));
+    return images.pop(0ms);
   }
 
   void publish_frame(int sequence, Stamp timestamp = {}) {
@@ -383,8 +399,10 @@ encode_run_result_e attempt(
     }
     const bool moving = step.starts_with("moving-");
     const bool queued = step.starts_with("queued-");
+    std::shared_ptr<platf::img_t> img;
     if (moving || queued || step.starts_with("idle-")) {
-      if (!kms.next_image(moving)) {
+      img = kms.next_image(moving);
+      if (!img) {
         kms.capture_starved = true;
         return encode_run_result_e::completed;
       }
@@ -392,10 +410,12 @@ encode_run_result_e attempt(
       if (queued) {
         kms.tick({}, false);
       }
+    } else {
+      img = std::make_shared<platf::img_t>();
     }
     driver_session.avcodec_ctx->step = step;
     [[maybe_unused]] const bool placeholder_input = step == "buffer-placeholder";
-    auto *img = &step;
+    img->step = step;
     @CONVERT_FAILURE@
     @SUBMIT@
   }
@@ -415,6 +435,7 @@ struct Capture {
   struct Shutdown {
     Capture &capture;
     bool stopping = false, stop_on_wait = false;
+    bool replace_retained_frame = false;
     int reinit_attempt = 0, leases_at_reinit = 0;
     std::vector<int> delays;
     std::chrono::steady_clock::time_point wait_start;
@@ -446,7 +467,18 @@ struct Capture {
           capture.replacement_ready = true;
         }
       }
-      retry_now += delay;
+      const auto wait_end = retry_now + delay;
+      if (replace_retained_frame) {
+        // A peer can refresh the retained frame while this consumer waits.
+        if (retry_now < Clock::time_point {400ms} && wait_end >= Clock::time_point {400ms}) {
+          capture.kms.export_presentation();
+        }
+        if (retry_now < Clock::time_point {500ms} && wait_end >= Clock::time_point {500ms}) {
+          ++capture.kms.presentation_sequence;
+          capture.kms.export_presentation();
+        }
+      }
+      retry_now = wait_end;
       delays.back() = std::chrono::duration_cast<std::chrono::milliseconds>(retry_now - wait_start).count();
     }
     explicit Shutdown(Capture &capture): capture {capture} {}
@@ -498,6 +530,7 @@ int main(int argc, char **argv) {
   Capture capture;
   const Step mode = argv[1];
   capture.shutdown.stop_on_wait = mode == "stop";
+  capture.shutdown.replace_retained_frame = mode == "kms-fresh";
   if (mode == "drain") return drain_captured_frame();
   if (mode == "deactivate") return retry_during_kms_deactivation();
   if (mode == "idle-rtp" || mode == "fresh-rtp") return idle_vaapi_retry_after_synthetic_repeat(mode == "fresh-rtp");
@@ -505,7 +538,7 @@ int main(int argc, char **argv) {
   if (mode.starts_with("reinit-second")) capture.shutdown.reinit_attempt = 2;
   capture.inspect_replacement = mode.ends_with("-late") || mode.ends_with("-ready");
   capture.immediate_replacement = mode.ends_with("-ready");
-  if (mode == "kms") capture.kms.presentation_mode.activate();
+  if (mode.starts_with("kms")) capture.kms.presentation_mode.activate();
   std::vector<std::vector<Step>> script;
   for (int i = 2; i < argc; ++i) {
     Step steps = argv[i];
@@ -651,12 +684,34 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
         self.assertEqual(self.run_fixture("fresh-rtp"), ["0 3 3", "90000 93600 94500 108000 108000", "1 0 1"])
 
     def test_idle_kms_retry_is_bounded_when_failures_persist(self):
-        for failure in ("import", "submit"):
+        for failure, delays in (("import", [100, 200, 300]), ("submit", [100, 200])):
             with self.subTest(failure=failure):
                 output, (_, refreshes, idle_callbacks) = self.run_with_metrics(
                     f"moving-frame,moving-{failure}", f"idle-{failure}", f"idle-{failure}", "idle-frame", mode="kms",
                 )
-                self.assertEqual((output, refreshes, idle_callbacks), ((3, [100, 200], [1]), 2, 2))
+                self.assertEqual((output, refreshes, idle_callbacks), ((3, delays, [1]), 2, 2))
+
+    def test_rejected_retained_frame_then_fresh_presentation(self):
+        output, (_, refreshes, idle_callbacks) = self.run_with_metrics(
+            "moving-frame,moving-import", "idle-import", "idle-import", "idle-frame", mode="kms-fresh",
+        )
+        self.assertEqual((output, refreshes, idle_callbacks), ((4, [100, 200, 200], [1, 2]), 2, 2))
+
+    def test_grace_ends_if_fresh_presentation_is_also_rejected(self):
+        self.assertEqual(
+            self.run_script(
+                "moving-frame,moving-import", "idle-import", "idle-import", "idle-import", "idle-frame", mode="kms-fresh",
+            ),
+            (4, [100, 200, 200], [1]),
+        )
+
+    def test_mixed_kms_failures_keep_original_budget(self):
+        for retry in ("idle-submit", "moving-import"):
+            with self.subTest(retry=retry):
+                self.assertEqual(
+                    self.run_script("moving-frame,moving-import", retry, "idle-import", "idle-frame", mode="kms"),
+                    (3, [100, 200], [1]),
+                )
 
     def test_moving_kms_satisfies_retry_without_forced_refresh(self):
         output, (_, refreshes, idle_callbacks) = self.run_with_metrics(

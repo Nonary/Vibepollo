@@ -593,6 +593,8 @@ namespace platf {
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
     std::optional<std::chrono::steady_clock::time_point> host_processing_timestamp;
     std::optional<std::chrono::steady_clock::time_point> capture_pacing_timestamp;
+    // Source presentation identity, preserved across re-exports. Zero when unavailable.
+    std::uint64_t presentation_sequence = 0;
     // Set only by a backend that obtained a real frame from the reserved connector.
     std::shared_ptr<capture_qualification_t> capture_qualification;
     capture_route_e capture_route = capture_route_e::direct;
