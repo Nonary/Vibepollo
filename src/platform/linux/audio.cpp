@@ -23,6 +23,7 @@
 #include "src/logging.h"
 #include "src/platform/common.h"
 #include "audio_sink_status.h"
+#include "display_helper_process.h"
 #include "src/thread_safe.h"
 
 namespace platf {
@@ -89,6 +90,7 @@ namespace platf {
     struct session_command_result_t {
       bool success {false};
       bool completion_unknown {false};
+      bool timed_out {false};
       std::string stdout_text;
       std::string stderr_text;
     };
@@ -102,7 +104,8 @@ namespace platf {
       return value.substr(first, last - first + 1);
     }
 
-    session_command_result_t run_session_command(const std::vector<std::string> &command) {
+    session_command_result_t run_session_command(const std::vector<std::string> &command,
+                                                  std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt) {
       session_command_result_t result;
       std::vector<const gchar *> argv;
       argv.reserve(command.size() + 2);
@@ -124,6 +127,12 @@ namespace platf {
           g_error_free(error);
         }
         return result;
+      }
+      if (deadline) {
+        auto reply = linux_private_display::helper_process::communicate_until(process, *deadline, true);
+        g_object_unref(process);
+        return {reply.success, reply.completion_unknown, reply.timed_out,
+                std::move(reply.stdout_text), std::move(reply.stderr_text)};
       }
 
       gchar *stdout_text = nullptr;
@@ -329,6 +338,21 @@ namespace platf {
         inventory = query_session_audio({"audio-list-sinks"}, session_routing_deadline(true));
       }
       if (!inventory.success) {
+        // Resolve to a name before writing if the broker can still return a
+        // detailed list. A later index-to-name lookup could see a reused index.
+        const auto details = query_session_audio({"audio-list-sinks", "details"}, session_routing_deadline(true));
+        if (details.success) {
+          const auto sinks = nlohmann::json::parse(details.stdout_text, nullptr, false);
+          if (sinks.is_array()) {
+            for (const auto &entry : sinks) {
+              if (entry.contains("index") && entry["index"].is_number_unsigned() &&
+                  entry["index"].get<std::uint64_t>() == index &&
+                  entry.contains("name") && entry["name"].is_string() && entry["name"] != "") {
+                return session_sink_target_t {entry["name"].get<std::string>()};
+              }
+            }
+          }
+        }
         // Let pactl resolve the index so an unavailable inventory cannot mute
         // a working stream. Cleanup needs a verified symbolic identity.
         return session_sink_target_t {sink, true};
@@ -444,9 +468,6 @@ namespace platf {
             // The broker lost the acknowledgement. The old route can still
             // be visible while the single assignment is taking effect.
             current = observe_session_sink(configured, true);
-            if (!current) {
-              return -1;
-            }
           }
           if (current && *current != expected) {
             return -1;
@@ -477,10 +498,9 @@ namespace platf {
         bool restore_host_first = false;
         if (configured_before_ && can_restore_host && !original.empty() && original != sink &&
             sink != *restore_if_current_) {
-          const auto sinks = session_sink_inventory();
-          const auto preferred_route = session_sink_route(sinks, original);
-          restore_host_first = session_sink_route(sinks, sink) == sink_route_e::available &&
-                               (preferred_route == sink_route_e::absent || preferred_route == sink_route_e::unavailable);
+          // Keep the captured fallback above the streaming output in
+          // WirePlumber history, even if the preferred device has returned.
+          restore_host_first = session_sink_route(session_sink_inventory(), sink) == sink_route_e::available;
         }
 
         auto current = current_session_sink(configured_before_.has_value());
@@ -496,43 +516,45 @@ namespace platf {
           return write_default_sink(sink).success ? 0 : -1;
         }
 
-        if (restore_host_first) {
-          // WirePlumber remembers each configured choice. Put the host ahead
-          // of the streaming sink and any outputs that returned during streaming.
-          const auto host_write = write_configured_sink(sink);
-          if (!host_write.success && !host_write.completion_unknown) {
+        const auto &target = restore_host_first ? sink : original;
+        auto restored = write_configured_sink(target);
+        if (restored.timed_out) {
+          return -1;
+        }
+        if (!restored.success && !restored.completion_unknown) {
+          // Retry through pactl only for the verified host and only while we
+          // still own the streaming route. Use the normalized restore target.
+          if (!can_restore_host || target != sink ||
+              session_sink_route(session_sink_inventory(), sink) != sink_route_e::available) {
             return -1;
           }
-          // An unknown acknowledgement can still leave the host configured.
-          // Check ownership before the next write without replaying this one.
           current = current_session_sink(true);
           if (!current) {
-            BOOST_LOG(warning) << "Couldn't verify session audio routing after restoring the host output";
             return -1;
           }
-          if (*current != sink) {
-            return host_write.success ? 0 : -1;
+          if (current != restore_if_current_) {
+            return 0;
+          }
+          restored = write_default_sink(sink, session_restore_deadline());
+          if (restored.timed_out || (!restored.success && !restored.completion_unknown)) {
+            return -1;
           }
         }
-        // Keep the preferred device configured so it can take over on return.
-        const auto restored = write_configured_sink(original);
-        if (restored.success) {
-          return 0;
+        if (!restore_host_first) {
+          return restored.success ? 0 : -1;
         }
-        if (restored.completion_unknown || !can_restore_host || configured_before_ != sink ||
-            session_sink_route(session_sink_inventory(), sink) != sink_route_e::available) {
-          return -1;
-        }
-        // A rejected metadata write can still leave pactl usable for the same
-        // host. Recheck ownership before attempting that write.
+
+        // The host write may have taken effect even if its acknowledgement
+        // was lost. A different preference prevents the second write.
         current = current_session_sink(true);
         if (!current) {
+          BOOST_LOG(warning) << "Couldn't verify session audio routing after restoring the host output";
           return -1;
         }
-        if (current != restore_if_current_) {
-          return 0;
+        if (*current != sink) {
+          return restored.success ? 0 : -1;
         }
-        return write_default_sink(sink).success ? 0 : -1;
+        return write_configured_sink(original).success ? 0 : -1;
       }
 
       void reset_default_device(const std::string &sink) override {
@@ -636,8 +658,12 @@ namespace platf {
       std::optional<std::string> restore_if_current_;
       std::string host_sink_;
 
+      static std::chrono::steady_clock::time_point session_restore_deadline() {
+        return std::chrono::steady_clock::now() + std::chrono::milliseconds {900};
+      }
+
       session_command_result_t write_configured_sink(const std::string &sink) {
-        auto result = run_session_command({"audio-default-preference", sink});
+        auto result = run_session_command({"audio-default-preference", sink}, session_restore_deadline());
         if (result.completion_unknown) {
           BOOST_LOG(warning) << "Couldn't confirm the session's configured audio output: " << result.stderr_text;
         } else if (!result.success) {
@@ -646,8 +672,9 @@ namespace platf {
         return result;
       }
 
-      session_command_result_t write_default_sink(const std::string &sink) {
-        auto result = run_session_command({"audio-set-default", sink});
+      session_command_result_t write_default_sink(const std::string &sink,
+                                                  std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt) {
+        auto result = run_session_command({"audio-set-default", sink}, deadline);
         if (result.completion_unknown) {
           BOOST_LOG(warning) << "Couldn't confirm session default sink [" << sink << "]: " << result.stderr_text;
         } else if (!result.success) {

@@ -163,14 +163,28 @@ static int check_display_cancellation(void) {
   const uint64_t started = monotonic_milliseconds();
   CHECK(terminate_display_worker(worker, &exited, &status, signal_test_worker));
   CHECK(exited && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
-  CHECK(display_worker_completion_status(status, true, true) == VIBEPOLLO_SESSION_COMPLETION_UNKNOWN);
-  CHECK(display_worker_completion_status(status, false, true) == VIBEPOLLO_SESSION_COMPLETION_UNKNOWN);
-  CHECK(display_worker_completion_status(status, true, false) == 126);
-  CHECK(display_worker_completion_status(0, false, true) == 0);
-  CHECK(display_worker_completion_status(1 << 8, false, true) == 1);
+  CHECK(worker_completion_status(status, true, true) == VIBEPOLLO_SESSION_COMPLETION_UNKNOWN);
+  CHECK(worker_completion_status(status, false, true) == VIBEPOLLO_SESSION_COMPLETION_UNKNOWN);
+  CHECK(worker_completion_status(status, true, false) == 126);
+  CHECK(worker_completion_status(0, false, true) == 0);
+  CHECK(worker_completion_status(1 << 8, false, true) == 1);
   CHECK(monotonic_milliseconds() - started < 1000);
   errno = 0;
   CHECK(waitpid(worker, &status, WNOHANG) < 0 && errno == ECHILD);
+  return 0;
+}
+
+static int check_audio_worker_completion(void) {
+  char *assignment[] = {"broker", "audio-set-default", "sink-sunshine-stereo", NULL};
+  char *restore[] = {"broker", "audio-default-preference", "", NULL};
+  char *read[] = {"broker", "audio-default-preference", NULL};
+  const bool assigning = request_is_mutating(3, assignment);
+  const bool restoring = request_is_mutating(3, restore);
+  CHECK(worker_completion_status(SIGKILL, false, assigning) == VIBEPOLLO_SESSION_COMPLETION_UNKNOWN);
+  CHECK(worker_completion_status(SIGTERM, false, restoring) == VIBEPOLLO_SESSION_COMPLETION_UNKNOWN);
+  CHECK(worker_completion_status(126 << 8, false, assigning) == 126);
+  CHECK(worker_completion_status(137 << 8, false, assigning) == 137);
+  CHECK(worker_completion_status(SIGKILL, false, request_is_mutating(2, read)) == 137);
   return 0;
 }
 
@@ -362,6 +376,7 @@ int main(void) {
   CHECK(!check_kwin_capture_channel());
   CHECK(!check_capture_slot_resolution());
   CHECK(!check_display_cancellation());
+  CHECK(!check_audio_worker_completion());
   char *observe_request[] = {"broker", "display-observe", NULL};
   CHECK(display_observe_arguments_are_safe(2, observe_request));
   CHECK(!display_observe_arguments_are_safe(3, observe_request));

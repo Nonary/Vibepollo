@@ -603,7 +603,7 @@ if relay_worker.index("display_borrow_clear_uncertainty(mutation_lock)") > relay
     raise AssertionError("durable mutation marker must be retired before clean completion is acknowledged")
 require(broker, "if (!worker_exited) return VIBEPOLLO_SESSION_COMPLETION_UNKNOWN", "no acknowledgement before reap")
 require(broker, "terminate_display_worker(worker, worker_exited, status, signal_cross_uid_worker)", "display cancellation before acknowledgement")
-require(broker, "display_mutating && (cancelled || WIFSIGNALED(status))", "interrupted compositor mutations remain uncertain")
+require(broker, "mutating && (cancelled || WIFSIGNALED(status))", "interrupted session mutations remain uncertain")
 for method, handler in (("GET", "getClientDisplayLayout"), ("PUT", "putClientDisplayLayout")):
     require(confighttp, f'register_blocking_api_route("^/api/clients/display-layout$", "{method}", {handler})', "display queries outside HTTPS loop")
 initialize_body = private_display.split("\n  bool initialize() {", 1)[1].split(

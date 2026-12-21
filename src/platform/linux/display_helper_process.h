@@ -24,7 +24,7 @@ namespace platf::linux_private_display::helper_process {
       GCancellable *cancel;
       bool brokered;
       bool done {false};
-      result_t result;
+      result_t result {};
     } reply {process, g_cancellable_new(), brokered};
 
     // A private context keeps helper timeouts independent of the GUI/default

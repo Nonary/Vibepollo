@@ -100,7 +100,13 @@ class SessionAudioRestore(unittest.TestCase):
 
     def test_slow_numeric_inventory_does_not_prevent_assignment(self):
         self.scenario("numeric-delay")
+
+    def test_numeric_assignment_can_use_detailed_inventory_after_short_list_times_out(self):
         self.scenario("numeric-noinfo")
+        self.scenario("numeric-noinfo-pulse")
+        self.scenario("numeric-noinfo-new")
+        self.scenario("numeric-noinfo-new-pulse")
+        self.scenario("numeric-noinfo-unverified")
 
     def test_numeric_sink_preserves_newer_output(self):
         self.scenario("numeric-new-output")
@@ -119,6 +125,15 @@ class SessionAudioRestore(unittest.TestCase):
         self.scenario("persistent-late-ack-visible")
         self.scenario("persistent-late-ack-visible-new")
         self.scenario("persistent-late-ack-unapplied")
+
+    def test_failed_late_ack_recheck_defers_to_terminal_ownership(self):
+        self.scenario("persistent-late-ack-recheck")
+        self.scenario("persistent-late-ack-recheck-new")
+
+    def test_interrupted_worker_assignment_is_reconciled_without_replay(self):
+        self.scenario("worker-signal")
+        self.scenario("worker-signal-new")
+        self.scenario("worker-signal-unapplied-later")
 
     def test_lost_ack_reconciles_at_terminal_after_immediate_reads_fail(self):
         self.scenario("lost-ack-deferred-applied")
@@ -148,8 +163,17 @@ class SessionAudioRestore(unittest.TestCase):
         self.scenario("fallback-persistent-virtual")
         self.scenario("fallback-persistent-headset")
 
-    def test_available_preference_restores_in_one_write(self):
+    def test_available_preference_keeps_host_ahead_of_persistent_stream_sink(self):
         self.scenario("fallback-preferred-available")
+        self.scenario("fallback-returns-virtual")
+        self.scenario("fallback-returns-headset")
+
+    def test_unknown_preferred_route_does_not_prevent_promoting_verified_host(self):
+        self.scenario("fallback-noinfo-virtual")
+        self.scenario("fallback-noinfo-headset")
+        self.scenario("fallback-preferred-unknown")
+        self.scenario("fallback-enumerated-preferred-malformed")
+        self.scenario("fallback-new-virtual")
 
     def test_owned_module_restores_fallback_and_preference(self):
         self.scenario("fallback-temporary")
@@ -174,6 +198,17 @@ class SessionAudioRestore(unittest.TestCase):
         self.scenario("persistent-restore-write-rejected-changed")
         self.scenario("persistent-restore-write-rejected-disconnected")
         self.scenario("persistent-restore-write-unknown")
+        self.scenario("stale-auto-null-reject-virtual")
+
+    def test_rejected_intermediate_host_write_uses_guarded_fallback(self):
+        self.scenario("fallback-host-write-reject-virtual")
+        self.scenario("fallback-ack-rejected")
+
+    def test_stalled_metadata_write_releases_terminal_cleanup_without_replay(self):
+        self.scenario("persistent-restore-stall")
+        self.scenario("persistent-restore-stall-new")
+        self.scenario("fallback-stall-virtual")
+        self.scenario("persistent-restore-delay")
 
     def test_listed_preference_with_unavailable_active_port_uses_host(self):
         self.scenario("fallback-route-unavailable-headset")
@@ -187,7 +222,6 @@ class SessionAudioRestore(unittest.TestCase):
         self.scenario("fallback-host-disconnected")
         self.scenario("fallback-host-port-missing")
         self.scenario("fallback-host-port-malformed")
-        self.scenario("fallback-preferred-unknown")
         self.scenario("fallback-inventory-malformed")
 
     def test_enumerated_host_ports_can_restore_fallback(self):
@@ -200,21 +234,19 @@ class SessionAudioRestore(unittest.TestCase):
         self.scenario("fallback-enumerated-preferred-disconnected")
         self.scenario("fallback-enumerated-preferred-disconnected-virtual")
 
-    def test_selectable_enumerated_preferred_ports_restore_directly(self):
+    def test_selectable_enumerated_preferred_ports_keep_host_fallback(self):
         self.scenario("fallback-enumerated-preferred-available")
         self.scenario("fallback-enumerated-preferred-unknown")
 
     def test_disconnected_or_malformed_enumerated_ports_keep_one_write(self):
         self.scenario("fallback-enumerated-host-disconnected")
         self.scenario("fallback-enumerated-host-malformed")
-        self.scenario("fallback-enumerated-preferred-malformed")
 
     def test_lost_intermediate_ack_preserves_hdmi_preference(self):
         self.scenario("fallback-ack-applied-headset")
         self.scenario("fallback-ack-applied-virtual")
 
     def test_intermediate_ack_reconciliation_requires_ownership(self):
-        self.scenario("fallback-ack-rejected")
         self.scenario("fallback-ack-unapplied")
         self.scenario("fallback-ack-unverified")
         self.scenario("fallback-ack-newer")
