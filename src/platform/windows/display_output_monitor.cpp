@@ -2,6 +2,7 @@
 #include "src/logging.h"
 #include "src/platform/windows/wgc_capture_policy.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cwchar>
 #include <future>
@@ -307,26 +308,21 @@ namespace platf::dxgi {
           }
           next_poll = failed_at + sample_retry_interval;
         } else {
+          const auto observed_at = std::chrono::steady_clock::now();
           const auto captured_target = target_identity(adapter_, output_, hdr_valid_, hdr_);
           const auto observed_target = target_identity(sample->adapter_luid, sample->desc, sample->hdr_valid, sample->hdr);
-          const bool same_output_sdr = now < hdr_settle_until_ && sample->hdr_valid && !sample->hdr &&
+          const bool same_output_sdr = observed_at < hdr_settle_until_ && sample->hdr_valid && !sample->hdr &&
                                        wgc_policy::matches_captured_output(captured_target, observed_target);
           // A resumed output can briefly report SDR while Windows settles. Keep
           // the HDR capture open until the same output consistently reports SDR.
           if (same_output_sdr) {
-            if (!sdr_since) sdr_since = now;
+            if (!sdr_since) sdr_since = observed_at;
           } else {
             sdr_since.reset();
           }
-          const bool waiting_for_sdr_confirmation = sdr_since && now - *sdr_since < sdr_confirmation_interval;
+          const bool waiting_for_sdr_confirmation = sdr_since && observed_at - *sdr_since < sdr_confirmation_interval;
           if (waiting_for_sdr_confirmation) {
-            if (input_change != wgc_policy::input_geometry_change_e::unchanged) {
-              wgc_policy::invalidate_unverified_target_geometry_before_retry(
-                preserve_capture_for_input_geometry_, policy_mapping_valid, [this] { invalidate_input_geometry(); });
-            }
-            sample_failure_since.reset();
-            last_sample = std::move(sample);
-            next_poll = now + sample_retry_interval;
+            next_poll = std::min(observed_at + sample_retry_interval, hdr_settle_until_);
           } else if (!wgc_policy::matches_captured_target(captured_target, observed_target)) {
             wgc_policy::invalidate_changed_target_geometry_before_reinitialize(
               preserve_capture_for_input_geometry_,
@@ -346,7 +342,9 @@ namespace platf::dxgi {
                                << " monitor_id=" << diagnostic_id_;
             }
             break;
-          } else if (!preserve_capture_for_input_geometry_) {
+          }
+
+          if (!preserve_capture_for_input_geometry_) {
             // Preserve the original Desktop Duplication observation policy.
             if (sample_failure_since) {
               BOOST_LOG(debug) << "Display output observation recovered after a transient failure.";
@@ -397,12 +395,17 @@ namespace platf::dxgi {
                 BOOST_LOG(debug) << "Display output and desktop observations recovered after a transient failure.";
               }
               sample_failure_since.reset();
-              policy_mapping_valid = true;
-              if (decision.action == wgc_policy::geometry_update_action_e::publish) {
+              if (waiting_for_sdr_confirmation && decision.action == wgc_policy::geometry_update_action_e::publish) {
+                // The current mapping no longer fits. Wait for matching capture
+                // color before publishing a new one for this generation.
+                if (policy_mapping_valid) invalidate_input_geometry();
+                policy_mapping_valid = false;
+              } else if (decision.action == wgc_policy::geometry_update_action_e::publish) {
                 if (!publish_input_geometry(decision.mapping.offset_x, decision.mapping.offset_y,
                                             decision.mapping.desktop_width, decision.mapping.desktop_height)) {
                   break;
                 }
+                policy_mapping_valid = true;
                 policy_input_geometry = decision.mapping;
                 BOOST_LOG(debug) << "Published verified input geometry: generation=" << diagnostic_id_
                                  << " sequence=" << input_geometry_snapshot()->geometry_sequence
