@@ -655,6 +655,25 @@ int main(int argc, char **argv) {
   }
   if (mode == "kms-peer-later") capture.shutdown.peer_joins[1] = Clock::time_point {1800ms};
   if (mode == "kms-startup-peer-failure") capture.shutdown.peer_joins[0] = Clock::time_point {4000ms};
+  if (mode.starts_with("kms-failed-rebuild-")) {
+    capture.shutdown.peer_joins[0] = Clock::time_point {50ms};
+    if (mode == "kms-failed-rebuild-before") capture.shutdown.fresh_at = Clock::time_point {290ms};
+    if (mode == "kms-failed-rebuild-after" || mode == "kms-failed-rebuild-stale") {
+      capture.shutdown.fresh_at = Clock::time_point {310ms};
+    }
+    if (mode == "kms-failed-rebuild-stale") capture.shutdown.peer_joins[1] = Clock::time_point {250ms};
+    if (mode == "kms-failed-rebuild-cancel") capture.shutdown.cancel_at = Clock::time_point {330ms};
+    if (mode == "kms-failed-rebuild-reinit") capture.shutdown.reinit_attempt = 3;
+    if (mode == "kms-failed-rebuild-gap") {
+      capture.shutdown.gap_at = Clock::time_point {310ms};
+      capture.shutdown.restore_at = Clock::time_point {550ms};
+      capture.shutdown.gap_poll_interval = 10ms;
+    }
+    if (mode == "kms-failed-rebuild-startup-deadline") {
+      capture.shutdown.peer_joins[1] = Clock::time_point {5200ms};
+      capture.shutdown.fresh_at = Clock::time_point {5310ms};
+    }
+  }
   if (mode == "kms-two-rejected" || mode == "kms-retained-reinit") {
     capture.shutdown.fresh_at = Clock::time_point {400ms};
   }
@@ -961,6 +980,32 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
                 with self.subTest(failure=failure, order=order):
                     self.assertEqual(self.run_script(first, *order, "idle-frame", mode="kms"), (4, [100, 200], [pts]))
 
+        for failure, pts in (("import", 2), ("submit", 4)):
+            for timing, extra_wait in (("before", []), ("after", [10]), ("stale", [10])):
+                with self.subTest(failure=failure, timing=timing):
+                    self.assertEqual(
+                        self.run_script(
+                            f"moving-frame,moving-{failure}", f"idle-{failure}", "init", "idle-frame",
+                            mode=f"kms-failed-rebuild-{timing}",
+                        ),
+                        (4, [100, 200, *extra_wait], [1, pts]),
+                    )
+
+    def test_failed_rebuild_frame_wait_is_interruptible(self):
+        steps = ("moving-frame,moving-import", "idle-import", "init", "moving-frame")
+        self.assertEqual(self.run_script(*steps, mode="kms-failed-rebuild-cancel"), (3, [100, 200, 30], [1]))
+        output, (leases, _, _) = self.run_with_metrics(*steps, mode="kms-failed-rebuild-reinit")
+        self.assertEqual((output, leases), ((4, [100, 200, 10], [1, 2]), 1))
+
+    def test_failed_rebuild_frame_wait_keeps_startup_deadline(self):
+        self.assertEqual(
+            self.run_script(
+                "moving-import", "idle-import", "idle-import", "init", "idle-frame",
+                mode="kms-failed-rebuild-startup-deadline",
+            ),
+            (4, [100, 200, 4900, 100], []),
+        )
+
     def test_failed_rebuild_with_queued_frame_keeps_distinct_failure_limit(self):
         for third_failure in ("init", "idle-import"):
             with self.subTest(third_failure=third_failure):
@@ -970,9 +1015,12 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
                 )
 
     def test_failed_rebuild_requires_a_newer_frame_on_the_same_crtc(self):
-        for second, mode in (("idle-import", "kms-retained-reinit"), ("idle-import-with-fresh", "kms-reassigned-crtc")):
+        for second, mode, waits in (
+            ("idle-import", "kms-retained-reinit", [100, 10, 200]),
+            ("idle-import-with-fresh", "kms-reassigned-crtc", [100, 10]),
+        ):
             with self.subTest(mode=mode):
-                self.assertEqual(self.run_script("moving-import", second, "init", "idle-frame", mode=mode), (3, [100, 10], []))
+                self.assertEqual(self.run_script("moving-import", second, "init", "idle-frame", mode=mode), (3, waits, []))
 
     def test_queued_fresh_frame_does_not_bypass_gap_handoff_after_failed_rebuild(self):
         steps = ("moving-import", "idle-import-with-fresh", "init-gap", "idle-frame")
@@ -980,6 +1028,13 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
         self.assertEqual((output, leases), ((4, [100, 200, 150], [1]), 1))
         self.assertEqual(self.run_script(*steps, mode="kms-gap-cancel"), (3, [100, 200, 70], []))
         self.assertEqual(self.run_script(*steps, mode="kms-gap-stalled"), (3, [100, 200, 5000], []))
+
+    def test_framebuffer_gap_can_start_during_failed_rebuild_frame_wait(self):
+        output, (leases, _, _) = self.run_with_metrics(
+            "moving-frame,moving-import", "idle-import", "init", "idle-frame",
+            mode="kms-failed-rebuild-gap",
+        )
+        self.assertEqual((output, leases), ((4, [100, 200, 250], [1, 2]), 1))
 
     def test_captured_payload_clears_last_rejected_presentation(self):
         self.assertEqual(

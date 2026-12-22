@@ -7288,39 +7288,40 @@ namespace video {
         if (failures >= capture_images_t::vaapi_failure_limit) {
           if (rejected_sequence == 0 || images->distinct_vaapi_failures >= capture_images_t::vaapi_failure_limit) {
             const auto &last_rejected = images->last_rejected_vaapi_presentation;
-            bool retry_queued_frame = false;
-            if (encode_result == encode_run_result_e::initialization_failed &&
+            const bool wait_for_newer_frame = encode_result == encode_run_result_e::initialization_failed &&
                 images->distinct_vaapi_failures < capture_images_t::vaapi_failure_limit &&
-                crtc_id != 0 && last_rejected && last_rejected->first == crtc_id) {
-              // Initialization leaves the pending frame in the queue. The last
-              // rejection belongs to this output and the sequence to this CRTC.
-              std::uint64_t observed_generation = 0;
-              const auto pending = images->view_if_newer(observed_generation);
-              retry_queued_frame = pending && pending->presentation_sequence > last_rejected->second.sequence;
-            }
+                crtc_id != 0 && last_rejected && last_rejected->first == crtc_id;
             const auto capture_interrupted = [&]() {
               return initialization_cancelled() || source_ctx.reinit_event.generation() != reinit_generation;
             };
-            // A queued frame can fail during a KMS modeset. Give an active
-            // framebuffer hold time to hand off to capture reinitialization,
-            // even if the rejected frame has no presentation sequence.
-            if (framebuffer_gap) {
-              const auto gap_wait_started = std::chrono::steady_clock::now();
-              while (!capture_interrupted()) {
-                const auto last_observation = framebuffer_gap->load(std::memory_order_relaxed);
-                if (last_observation == std::chrono::steady_clock::time_point::min()) {
-                  break;
-                }
+            // Initialization leaves the pending frame in the queue. Give a
+            // newer presentation on this CRTC one retry interval to arrive.
+            const auto wait_started = std::chrono::steady_clock::now();
+            const auto frame_deadline = wait_for_newer_frame ?
+              std::min(wait_started + 200ms, images->vaapi_startup_recovery_deadline.value_or(std::chrono::steady_clock::time_point::max())) :
+              wait_started;
+            std::uint64_t observed_generation = 0;
+            bool retry_queued_frame = false;
+            while (!capture_interrupted()) {
+              const auto now = std::chrono::steady_clock::now();
+              auto remaining = frame_deadline - now;
+              const auto last_observation = framebuffer_gap ? framebuffer_gap->load(std::memory_order_relaxed) :
+                                                              std::chrono::steady_clock::time_point::min();
+              if (last_observation != std::chrono::steady_clock::time_point::min()) {
                 // KMS owns the gap limit and may observe recovery or expiry
                 // after its next scheduled snapshot. Bound capture inactivity.
-                const auto gap_deadline = std::max(gap_wait_started, last_observation) + 5s;
-                const auto remaining = gap_deadline - std::chrono::steady_clock::now();
-                if (remaining <= std::chrono::steady_clock::duration::zero()) {
-                  retry_queued_frame = false;
+                remaining = std::max(wait_started, last_observation) + 5s - now;
+              } else if (wait_for_newer_frame && now <= frame_deadline) {
+                const auto pending = images->view_if_newer(observed_generation);
+                if (pending && pending->presentation_sequence > last_rejected->second.sequence) {
+                  retry_queued_frame = true;
                   break;
                 }
-                shutdown_event->view(std::min<std::chrono::steady_clock::duration>(remaining, 10ms));
               }
+              if (remaining <= std::chrono::steady_clock::duration::zero()) {
+                break;
+              }
+              shutdown_event->view(std::min<std::chrono::steady_clock::duration>(remaining, 10ms));
             }
             if (capture_interrupted() || retry_queued_frame) {
               continue;
