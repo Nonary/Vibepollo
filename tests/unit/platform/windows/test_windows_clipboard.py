@@ -38,6 +38,7 @@ FAKES = r"""
 #include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/post.hpp>
+#include <boost/asio/ssl.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <server_http.hpp>
 
@@ -277,14 +278,84 @@ struct reply_t {
   std::string content;
   std::string headers;
   bool close;
+  std::string prefetched;
 };
 namespace SimpleWeb {
   enum class clipboard_peer_t { silent, closed, readable };
+
+  // Run real TLS over two byte queues so the test needs no listener or Win32 clipboard.
+  struct ClipboardTlsWire {
+    using lowest_layer_type = ClipboardTlsWire;
+    using executor_type = io_context::executor_type;
+    io_context &io;
+    std::string &incoming, &outgoing;
+
+    auto &lowest_layer() { return *this; }
+    auto get_executor() { return io.get_executor(); }
+
+    template<class Buffers>
+    std::size_t read_some(const Buffers &buffers, error_code &ec) {
+      const auto count = asio::buffer_copy(buffers, asio::buffer(incoming));
+      incoming.erase(0, count);
+      ec = count ? error_code {} : asio::error::would_block;
+      return count;
+    }
+
+    template<class Buffers>
+    std::size_t write_some(const Buffers &buffers, error_code &ec) {
+      const auto count = asio::buffer_size(buffers);
+      const auto offset = outgoing.size();
+      outgoing.resize(offset + count);
+      asio::buffer_copy(asio::buffer(outgoing.data() + offset, count), buffers);
+      ec.clear();
+      return count;
+    }
+  };
+
+  struct ClipboardTls {
+    std::string to_server, to_client;
+    asio::ssl::context server_context = make_server_context();
+    asio::ssl::context client_context {asio::ssl::context::tls_client};
+    asio::ssl::stream<ClipboardTlsWire> server, client;
+
+    static asio::ssl::context make_server_context() {
+      asio::ssl::context context {asio::ssl::context::tls_server};
+      context.use_certificate_chain_file("clipboard-test-cert");
+      context.use_private_key_file("clipboard-test-private", asio::ssl::context::pem);
+      return context;
+    }
+
+    explicit ClipboardTls(io_context &io):
+        server(ClipboardTlsWire {io, to_server, to_client}, server_context),
+        client(ClipboardTlsWire {io, to_client, to_server}, client_context) {
+      const auto handshake = [](auto &stream, auto role) {
+        error_code ec;
+        stream.handshake(role, ec);
+        assert(!ec || ec == asio::error::would_block);
+        return !ec;
+      };
+      using role = asio::ssl::stream_base;
+      bool client_ready = false, server_ready = false;
+      for (int round = 0; round < 8 && !(client_ready && server_ready); ++round) {
+        client_ready = client_ready || handshake(client, role::client);
+        server_ready = server_ready || handshake(server, role::server);
+      }
+      assert(client_ready && server_ready && to_server.empty());
+    }
+
+    void close_notify() {
+      error_code ec;
+      client.shutdown(ec);
+      assert(ec == asio::error::would_block && (SSL_get_shutdown(client.native_handle()) & SSL_SENT_SHUTDOWN));
+      assert(!to_server.empty());
+    }
+  };
 
   struct ClipboardTestSocket {
     io_context &io;
     std::shared_ptr<std::promise<void>> closed;
     std::shared_ptr<clipboard_peer_t> peer;
+    ClipboardTls *tls;
     bool nonblocking = false;
 
     ~ClipboardTestSocket() { assert(!nonblocking); }
@@ -295,6 +366,10 @@ namespace SimpleWeb {
     void non_blocking(bool mode, error_code &) { nonblocking = mode; }
     std::size_t receive(const asio::mutable_buffer &buffer, asio::socket_base::message_flags flags, error_code &ec) {
       assert(nonblocking && flags == asio::socket_base::message_peek);
+      if (tls && !tls->to_server.empty()) {
+        ec.clear();
+        return asio::buffer_copy(buffer, asio::buffer(tls->to_server));
+      }
       if (peer && *peer == clipboard_peer_t::readable) {
         assert(buffer.size() == 1);
         *static_cast<char *>(buffer.data()) = 'x';
@@ -306,6 +381,13 @@ namespace SimpleWeb {
         ec = asio::error::eof;
       }
       return 0;
+    }
+    std::size_t read_some(const asio::mutable_buffer &buffer, error_code &ec) {
+      assert(nonblocking);
+      if (tls) {
+        return tls->server.read_some(buffer, ec);
+      }
+      return receive(buffer, asio::socket_base::message_peek, ec);
     }
     void shutdown(asio::ip::tcp::socket::shutdown_type, error_code &) {
       if (closed) closed->set_value();
@@ -320,8 +402,8 @@ namespace SimpleWeb {
   public:
     // Request transport checks from nvhttp_server.h.
     static auto make_session(io_context &io, long timeout, std::shared_ptr<std::promise<void>> closed,
-                             std::shared_ptr<clipboard_peer_t> peer, const std::string &content) {
-      auto connection = std::make_shared<Connection>(std::make_shared<ScopeRunner>(), io, std::move(closed), std::move(peer));
+                             std::shared_ptr<clipboard_peer_t> peer, const std::string &content, ClipboardTls *tls) {
+      auto connection = std::make_shared<Connection>(std::make_shared<ScopeRunner>(), io, std::move(closed), std::move(peer), tls);
       auto session = std::make_shared<Session>((std::numeric_limits<std::size_t>::max)(), connection);
       session->request->query_string = "type=text";
       std::ostream body {&session->request->content_streambuf};
@@ -340,7 +422,9 @@ namespace SimpleWeb {
           const auto end = wire.find("\r\n\r\n");
           assert(wire.starts_with("HTTP/1.1 ") && end != std::string::npos);
           const auto status = static_cast<StatusCode>(std::stoi(wire.substr(9, 3)));
-          reply.set_value({status, wire.substr(end + 4), wire.substr(0, end + 2), response->close_connection_after_response});
+          const auto buffered = response->session->request->streambuf->data();
+          reply.set_value({status, wire.substr(end + 4), wire.substr(0, end + 2), response->close_connection_after_response,
+                           {asio::buffers_begin(buffered), asio::buffers_end(buffered)}});
         }
         delete response;
       }};
@@ -406,16 +490,16 @@ DISPATCH_SETUP = r"""
   std::thread https_io([&] { https_server.io_service->run(); });
   const auto send = [&](const char *method, const char *path = "^/actions/clipboard$", std::size_t bytes = 0,
                         long transport_timeout = 0, std::shared_ptr<std::promise<void>> closed = {},
-                        std::shared_ptr<SimpleWeb::clipboard_peer_t> peer = {}) {
+                        std::shared_ptr<SimpleWeb::clipboard_peer_t> peer = {}, SimpleWeb::ClipboardTls *tls = nullptr) {
     std::promise<reply_t> reply;
     auto result = reply.get_future();
     const bool reading = std::string_view {method} == "GET";
     boost::asio::post(*https_server.io_service, [&, handler = https_server.resource.at(path).at(method),
                                                   reply = std::move(reply), closed = std::move(closed), peer = std::move(peer),
-                                                  bytes, reading, transport_timeout]() mutable {
+                                                  bytes, reading, transport_timeout, tls]() mutable {
       using Server = SimpleWeb::Server<SimpleWeb::ClipboardTestSocket>;
       const auto content = bytes ? std::string(bytes, 'x') : (reading ? "" : "write request\n");
-      auto session = Server::make_session(*https_server.io_service, transport_timeout, std::move(closed), std::move(peer), content);
+      auto session = Server::make_session(*https_server.io_service, transport_timeout, std::move(closed), std::move(peer), content, tls);
       auto request = session->request;
       handler(Server::make_response(std::move(session), std::move(reply)), std::move(request));
     });
@@ -618,11 +702,17 @@ DISPATCH_CHECKS = r"""
   if (mode.starts_with("transport-")) {
     using SimpleWeb::clipboard_peer_t;
     const bool expired = mode == "transport-expired";
-    const bool disconnected = mode == "transport-closed";
+    const bool disconnected = mode == "transport-closed" || mode == "transport-tls-close";
+    const bool pipelined = mode == "transport-tls-pipelined";
+    const std::string next_request = "GET /other HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    std::optional<SimpleWeb::ClipboardTls> tls;
+    if (mode.starts_with("transport-tls-")) {
+      tls.emplace(*https_server.io_service);
+    }
     auto peer = std::make_shared<clipboard_peer_t>(mode == "transport-readable" ? clipboard_peer_t::readable : clipboard_peer_t::silent);
     auto closed = std::make_shared<std::promise<void>>();
     auto shutdown = closed->get_future();
-    auto write = send("POST", "^/actions/clipboard$", 0, expired ? 1 : 300, closed, peer);
+    auto write = send("POST", "^/actions/clipboard$", 0, expired ? 1 : 300, closed, peer, tls ? &*tls : nullptr);
     auto unrelated = send("GET", "^/other$");
     assert(take(unrelated).content == "other response");
     assert(opened && write.wait_for(0s) == std::future_status::timeout);
@@ -631,9 +721,16 @@ DISPATCH_CHECKS = r"""
     }
     std::promise<void> resume_https;
     if (disconnected) {
-      *peer = clipboard_peer_t::closed;
+      if (tls) {
+        tls->close_notify();
+      } else {
+        *peer = clipboard_peer_t::closed;
+      }
       // Hold completion on HTTPS until the reader releases the clipboard and a local copy wins it.
       boost::asio::post(*https_server.io_service, [resume = resume_https.get_future()] { resume.wait(); });
+    }
+    if (pipelined) {
+      boost::asio::write(tls->client, boost::asio::buffer(next_request));
     }
     release_recovery.set_value();
     if (disconnected) {
@@ -648,6 +745,14 @@ DISPATCH_CHECKS = r"""
     assert((!disconnected || text == L"newer local copy") && "Deferred paste overwrote a newer local copy");
     assert(writes == (expired || disconnected ? 0u : 1u));
     assert(reply.status == (expired || disconnected ? StatusCode::client_error_request_timeout : StatusCode::success_ok));
+    if (pipelined) {
+      assert(reply.prefetched.size() <= next_request.size());
+      auto request = reply.prefetched;
+      request.resize(next_request.size());
+      boost::asio::read(tls->server, boost::asio::buffer(request.data() + reply.prefetched.size(),
+                                                       request.size() - reply.prefetched.size()));
+      assert(request == next_request);
+    }
     return 0;
   }
   if (mode.starts_with("chained-")) {
@@ -1107,7 +1212,8 @@ int check_dispatch(std::string_view mode) {
   busy_followup = mode == "chained-lookup-repeat-open";
   delay_retry_read = !delay_token_query;
   shutting_down = mode.starts_with("shutdown-");
-  observe_worker_exit = mode == "transport-closed" || mode.ends_with("-expire") || mode.starts_with("fresh-") || mode.starts_with("early-") ||
+  observe_worker_exit = mode == "transport-closed" || mode == "transport-tls-close" || mode.ends_with("-expire") ||
+                        mode.starts_with("fresh-") || mode.starts_with("early-") ||
                         (delay_second_token_query && mode != "chained-lookup-retry");
   if (mode == "stream-survives") {
     rtsp_stream::sessions.push_back(std::make_shared<stream::session_t>());
@@ -1132,7 +1238,7 @@ int check_dispatch(std::string_view mode) {
                           shutdown + "  };\n" + DISPATCH_CHECKS + CHECKS)
         subprocess.run(["c++", "-std=c++23", "-Wall", "-Wextra", "-Werror", "-pthread", "-I", str(ROOT),
                         "-isystem", str(ROOT / "third-party/Simple-Web-Server"),
-                        str(source), "-o", str(cls.binary)], check=True, timeout=30)
+                        str(source), "-lssl", "-lcrypto", "-o", str(cls.binary)], check=True, timeout=30)
 
     def run_scenario(self, name, expected_exit=0):
         result = subprocess.run([str(self.binary), name], cwd=self.binary.parent,
@@ -1228,6 +1334,14 @@ int check_dispatch(std::string_view mode) {
 
     def test_queued_paste_requires_live_transport(self):
         for mode in ("transport-expired", "transport-closed", "transport-live", "transport-readable"):
+            with self.subTest(mode=mode):
+                self.run_scenario(mode)
+
+    def test_deferred_paste_tls_close_notify(self):
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-noenc", "-days", "1",
+                        "-subj", "/CN=clipboard-test", "-out", "clipboard-test-cert", "-keyout", "clipboard-test-private"],
+                       cwd=self.binary.parent, capture_output=True, check=True, timeout=10)
+        for mode in ("transport-tls-close", "transport-tls-live", "transport-tls-pipelined"):
             with self.subTest(mode=mode):
                 self.run_scenario(mode)
 

@@ -55,7 +55,14 @@ namespace SimpleWeb {
         return false;
       }
 
-      auto &socket = connection->socket->next_layer();
+      auto &next_request = *request.streambuf;
+      if (next_request.size() == next_request.max_size()) {
+        return false;
+      }
+      const auto buffer = next_request.prepare(1);
+
+      auto &tls = *connection->socket;
+      auto &socket = tls.next_layer();
       const bool was_nonblocking = socket.non_blocking();
       error_code ec;
       if (!was_nonblocking) {
@@ -65,14 +72,14 @@ namespace SimpleWeb {
         }
       }
 
-      // Peek at TCP so a silent peer does not block HTTPS and queued TLS bytes remain available.
-      char byte;
-      const auto received = socket.receive(asio::buffer(&byte, 1), asio::socket_base::message_peek, ec);
+      // Let TLS process close_notify. Preserve any byte read for the next HTTP request.
+      const auto received = tls.read_some(buffer, ec);
+      next_request.commit(received);
       error_code restore_ec;
       if (!was_nonblocking) {
         socket.non_blocking(false, restore_ec);
       }
-      return !restore_ec && (received != 0 || ec == asio::error::would_block || ec == asio::error::try_again);
+      return !restore_ec && ((!ec && received != 0) || ec == asio::error::would_block || ec == asio::error::try_again);
     }
   };
 }  // namespace SimpleWeb
