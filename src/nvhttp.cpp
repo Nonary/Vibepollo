@@ -7455,6 +7455,7 @@ namespace nvhttp {
       PERM permission;
       clipboard_sessions_t sessions;
       clock_t::time_point deadline;
+      std::optional<std::string> first_warning;
     };
 
     struct recovery_t {
@@ -7468,7 +7469,7 @@ namespace nvhttp {
   public:
     void access(SimpleWeb::io_context &io, resp_https_t response, req_https_t request, PERM permission, clipboard_sessions_t sessions) {
       const auto now = clock_t::now();
-      pending_t pending {std::move(response), std::move(request), permission, std::move(sessions), now + request_timeout};
+      pending_t pending {std::move(response), std::move(request), permission, std::move(sessions), now + request_timeout, {}};
       if (!recovery_) {
         execute(io, pending);
         return;
@@ -7528,21 +7529,47 @@ namespace nvhttp {
       return bytes != 0 && (pending_bytes_ > max_pending_bytes || bytes > max_pending_bytes - pending_bytes_);
     }
 
+    static platf::clipboard_retry_result_t read_on_worker(std::mutex &clipboard_access, const std::function<bool()> &can_retry) {
+      platf::clipboard_read_t read;
+      {
+        std::lock_guard lock {clipboard_access};
+        if (!can_retry()) {
+          return {};
+        }
+        read = platf::begin_clipboard_read(/*known_system_user=*/true);
+      }
+      if (auto *retry = std::get_if<platf::clipboard_retry_t>(&read)) {
+        return retry->run(clipboard_access, can_retry);
+      }
+      return std::get<platf::clipboard_retry_result_t>(std::move(read));
+    }
+
     bool execute(SimpleWeb::io_context &io, pending_t &pending, bool defer_retry = false) {
       if (pending.permission == PERM::clipboard_set) {
-        write_clipboard_text(pending.response, pending.request);
+        if (SunshineHTTPSServer::request_content_expired(*pending.request)) {
+          reject(pending.response, status_t::client_error_request_timeout);
+        } else {
+          write_clipboard_text(pending.response, pending.request);
+        }
         return true;
       }
       const auto deadline = std::min(pending.deadline, clock_t::now() + request_timeout);
-      auto read = platf::begin_clipboard_read();
-      if (const auto *content = std::get_if<std::string>(&read)) {
-        pending.response->write(*content);
-        return true;
+      platf::clipboard_retry_t retry;
+      if (pending.first_warning) {
+        // The first read already missed. A fresh attempt can wait for the owner to render.
+        retry = {std::move(*pending.first_warning), read_on_worker};
+      } else {
+        auto read = platf::begin_clipboard_read();
+        if (auto *result = std::get_if<platf::clipboard_retry_result_t>(&read)) {
+          pending.response->write(platf::finish_clipboard_retry(std::move(*result)));
+          return true;
+        }
+        retry = std::get<platf::clipboard_retry_t>(std::move(read));
       }
       if (recovery_ && defer_retry) {
+        pending.first_warning = std::move(retry.first_warning);
         return false;
       }
-      auto retry = std::get<platf::clipboard_retry_t>(std::move(read));
       if (recovery_ || clock_t::now() >= deadline || exceeds_pending_bytes(pending.request->content.size())) {
         pending.response->write(platf::finish_clipboard_retry({{}, std::move(retry.first_warning)}));
         return true;

@@ -37,10 +37,11 @@ namespace platf {
     std::string first_warning;
     std::function<clipboard_retry_result_t(std::mutex &, const std::function<bool()> &)> run;
   };
-  using clipboard_read_t = std::variant<std::string, clipboard_retry_t>;
+  using clipboard_read_t = std::variant<clipboard_retry_result_t, clipboard_retry_t>;
 
   /// Read text directly or return eligible recovery work for a blocking worker.
-  clipboard_read_t begin_clipboard_read();
+  /// A worker repeating an eligible SYSTEM read can reuse the caller's account check.
+  clipboard_read_t begin_clipboard_read(bool known_system_user = false);
   std::string finish_clipboard_retry(clipboard_retry_result_t result);
 
   /// Interface resolved by routed_link_bps(), for diagnostics.

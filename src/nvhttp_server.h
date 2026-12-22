@@ -33,10 +33,29 @@ namespace nvhttp {
     }
   };
 
-  class SunshineHTTPSServer: public SimpleWeb::ServerBase<SunshineHTTPS> {
+}  // namespace nvhttp
+
+namespace SimpleWeb {
+  // ServerBase grants the server specialization access to the request's transport.
+  template<>
+  class Server<nvhttp::SunshineHTTPS>: public ServerBase<nvhttp::SunshineHTTPS> {
+  public:
+    using ServerBase::ServerBase;
+
+    // Called on the HTTPS I/O thread. Check the deadline even if the timer callback has yet to run.
+    static bool request_content_expired(const Request &request) {
+      const auto connection = request.connection.lock();
+      return !connection || (connection->timer && connection->timer->expiry() <= asio::steady_timer::clock_type::now());
+    }
+  };
+}  // namespace SimpleWeb
+
+namespace nvhttp {
+
+  class SunshineHTTPSServer: public SimpleWeb::Server<SunshineHTTPS> {
   public:
     SunshineHTTPSServer(const std::string &certification_file, const std::string &private_key_file):
-        ServerBase<SunshineHTTPS>::ServerBase(443),
+        SimpleWeb::Server<SunshineHTTPS>(443),
         context(boost::asio::ssl::context::tls_server) {
       // Disabling TLS 1.0 and 1.1 (see RFC 8996)
       context.set_options(boost::asio::ssl::context::no_tlsv1);

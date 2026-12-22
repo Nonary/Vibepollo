@@ -76,6 +76,10 @@ std::promise<void> recovery_entered, release_recovery, recovery_cleaned_up;
 auto recovery_released = release_recovery.get_future();
 std::promise<void> second_recovery_entered, release_second_recovery;
 auto second_recovery_released = release_second_recovery.get_future();
+std::promise<void> repeated_read_entered, release_repeated_read;
+auto repeated_read_released = release_repeated_read.get_future();
+bool hold_repeated_read = false, busy_followup = false;
+unsigned direct_opens = 0;
 unsigned delayed_reads = 0;
 int token, data;
 std::vector<char> write_buffer;
@@ -121,7 +125,11 @@ void SetLastError(DWORD error) { last_error = error; }
 bool OpenClipboard(void *window) {
   assert(!window);
   ++open_attempts;
-  if ((!impersonating && deny_direct_open) || (impersonating && reject_retry_open) || opened.exchange(true)) {
+  if (!impersonating) {
+    ++direct_opens;
+  }
+  if ((!impersonating && (deny_direct_open || (busy_followup && direct_opens == 3))) ||
+      (impersonating && reject_retry_open) || opened.exchange(true)) {
     last_error = ERROR_BUSY;
     return false;
   }
@@ -131,6 +139,10 @@ bool OpenClipboard(void *window) {
 HANDLE GetClipboardData(unsigned format) {
   assert(opened && format == CF_UNICODETEXT);
   ++reads;
+  if (!impersonating && hold_repeated_read && direct_opens == 4) {
+    repeated_read_entered.set_value();
+    repeated_read_released.wait();
+  }
   if (impersonating && delay_retry_read) {
     if (++delayed_reads == 1) {
       recovery_entered.set_value();
@@ -267,15 +279,36 @@ struct reply_t {
   bool close;
 };
 namespace SimpleWeb {
-  struct ClipboardTestSocket {};
+  struct ClipboardTestSocket {
+    io_context &io;
+    std::shared_ptr<std::promise<void>> closed;
+    auto get_executor() { return io.get_executor(); }
+    auto &lowest_layer() { return *this; }
+    void shutdown(asio::ip::tcp::socket::shutdown_type, error_code &) {
+      if (closed) closed->set_value();
+    }
+    void cancel(error_code &) {}
+  };
   using ClipboardTestResponse = ServerBase<ClipboardTestSocket>::Response;
+  using ClipboardTestRequest = ServerBase<ClipboardTestSocket>::Request;
 
-  // Serialize with the bundled writer. A null session keeps the fixture socket-free.
   template<>
-  class Server<ClipboardTestSocket> {
+  class Server<ClipboardTestSocket>: public ServerBase<ClipboardTestSocket> {
   public:
-    static std::shared_ptr<ClipboardTestResponse> make_response(std::promise<reply_t> reply) {
-      return {new ClipboardTestResponse(nullptr, 0), [reply = std::move(reply)](auto *response) mutable {
+    // Request content deadline check from nvhttp_server.h.
+    static auto make_session(io_context &io, long timeout, std::shared_ptr<std::promise<void>> closed, const std::string &content) {
+      auto connection = std::make_shared<Connection>(std::make_shared<ScopeRunner>(), io, std::move(closed));
+      auto session = std::make_shared<Session>((std::numeric_limits<std::size_t>::max)(), connection);
+      session->request->query_string = "type=text";
+      std::ostream body {&session->request->content_streambuf};
+      body << content;
+      connection->set_timeout(timeout);
+      return session;
+    }
+
+    // Serialize with the bundled writer and keep the transport alive like the server does.
+    static std::shared_ptr<ClipboardTestResponse> make_response(std::shared_ptr<Session> session, std::promise<reply_t> reply) {
+      return {new ClipboardTestResponse(std::move(session), 0), [reply = std::move(reply)](auto *response) mutable {
         if (response->size()) {
           std::ostringstream buffer;
           buffer << response->rdbuf();
@@ -290,16 +323,9 @@ namespace SimpleWeb {
     }
   };
 }
-struct request_t {
-  std::string_view parse_query_string() { return "text"; }
-  struct {
-    std::string value = "write request\n";
-    std::size_t size() const { return value.size(); }
-    std::string string() const { return value; }
-  } content;
-};
+using SunshineHTTPSServer = SimpleWeb::Server<SimpleWeb::ClipboardTestSocket>;
 using resp_https_t = std::shared_ptr<SimpleWeb::ClipboardTestResponse>;
-using req_https_t = std::shared_ptr<request_t>;
+using req_https_t = std::shared_ptr<SimpleWeb::ClipboardTestRequest>;
 struct SunshineHTTPS {};
 template<class T>
 void print_req(const req_https_t &) {}
@@ -312,7 +338,7 @@ std::atomic_bool connected = true, authorized = true;
 auto get_verified_cert(const req_https_t &) { return std::make_shared<client_t>(); }
 bool has_client_perm(const verified_client_t &, PERM perm) { return perm == PERM::_allow_view || authorized; }
 void log_permission_denied(std::string_view, std::string_view, const std::shared_ptr<client_t> &) {}
-std::string_view get_arg(std::string_view value, std::string_view) { return value; }
+std::string get_arg(const SimpleWeb::CaseInsensitiveMultimap &args, const std::string &key) { return args.find(key)->second; }
 namespace stream {
   struct session_t {
     std::string uuid = "connected-client";
@@ -354,19 +380,18 @@ DISPATCH_SETUP = r"""
   };
   auto work = boost::asio::make_work_guard(*https_server.io_service);
   std::thread https_io([&] { https_server.io_service->run(); });
-  const auto send = [&](const char *method, const char *path = "^/actions/clipboard$", std::size_t bytes = 0) {
+  const auto send = [&](const char *method, const char *path = "^/actions/clipboard$", std::size_t bytes = 0,
+                        long transport_timeout = 0, std::shared_ptr<std::promise<void>> closed = {}) {
     std::promise<reply_t> reply;
     auto result = reply.get_future();
-    auto response = SimpleWeb::Server<SimpleWeb::ClipboardTestSocket>::make_response(std::move(reply));
     const bool reading = std::string_view {method} == "GET";
-    boost::asio::post(*https_server.io_service, [handler = https_server.resource.at(path).at(method), response, bytes, reading] {
-      auto request = std::make_shared<request_t>();
-      if (bytes) {
-        request->content.value.assign(bytes, 'x');
-      } else if (reading) {
-        request->content.value.clear();
-      }
-      handler(response, std::move(request));
+    boost::asio::post(*https_server.io_service, [&, handler = https_server.resource.at(path).at(method),
+                                                  reply = std::move(reply), closed = std::move(closed), bytes, reading, transport_timeout]() mutable {
+      using Server = SimpleWeb::Server<SimpleWeb::ClipboardTestSocket>;
+      const auto content = bytes ? std::string(bytes, 'x') : (reading ? "" : "write request\n");
+      auto session = Server::make_session(*https_server.io_service, transport_timeout, std::move(closed), content);
+      auto request = session->request;
+      handler(Server::make_response(std::move(session), std::move(reply)), std::move(request));
     });
     return result;
   };
@@ -564,11 +589,31 @@ DISPATCH_CHECKS = r"""
     stop_server();
     return 0;
   }
+  if (mode.starts_with("transport-")) {
+    const bool expired = mode == "transport-expired";
+    auto closed = std::make_shared<std::promise<void>>();
+    auto shutdown = closed->get_future();
+    auto write = send("POST", "^/actions/clipboard$", 0, expired ? 1 : 300, closed);
+    auto unrelated = send("GET", "^/other$");
+    assert(take(unrelated).content == "other response");
+    assert(opened && write.wait_for(0s) == std::future_status::timeout);
+    if (expired) {
+      assert(shutdown.wait_for(2s) == std::future_status::ready);
+    }
+    release_recovery.set_value();
+    assert(take(clipboard).content == utf8_text);
+    const auto reply = take(write);
+    stop_server();
+    assert(writes == (expired ? 0u : 1u));
+    assert(reply.status == (expired ? StatusCode::client_error_request_timeout : StatusCode::success_ok));
+    return 0;
+  }
   if (mode.starts_with("chained-")) {
+    const bool resume_lookup = mode == "chained-lookup-repeat-return";
     const bool late_paste = mode == "chained-lookup-late-paste";
     const bool reads_only = mode == "chained-lookup-reads-only";
-    const bool stalled_followup = mode == "chained-lookup-stalled" || late_paste;
-    const bool retry_followup = mode == "chained-lookup-retry" || stalled_followup || reads_only;
+    const bool stalled_followup = mode == "chained-lookup-stalled" || late_paste || (hold_repeated_read && !resume_lookup);
+    const bool retry_followup = mode == "chained-lookup-retry" || stalled_followup || reads_only || resume_lookup;
     clipboard_clock_t::elapsed += clipboard_clock_t::duration {300ms}.count();
     assert(take(clipboard).content.empty());
     auto read = send("GET");
@@ -594,11 +639,40 @@ DISPATCH_CHECKS = r"""
     assert(expired.status == StatusCode::success_ok && expired.content.empty());
     unrelated = send("GET", "^/other$");
     take(unrelated);
+    if (hold_repeated_read) {
+      assert(direct_opens == 3 && followup.wait_for(0s) == std::future_status::timeout);
+      if (resume_lookup) {
+        deny_direct_read = false;
+        release_second_recovery.set_value();
+        assert(repeated_read_entered.get_future().wait_for(1s) == std::future_status::ready);
+      } else {
+        clipboard_clock_t::elapsed += clipboard_clock_t::duration {300ms}.count();
+      }
+      unrelated = send("GET", "^/other$");
+      assert(unrelated.wait_for(1s) == std::future_status::ready && "A repeated clipboard read blocked HTTPS");
+      assert(take(unrelated).content == "other response");
+      if (resume_lookup) {
+        assert(followup.wait_for(0s) == std::future_status::timeout);
+        assert(write.wait_for(0s) == std::future_status::timeout);
+        release_repeated_read.set_value();
+      }
+      assert(write.wait_for(1s) == std::future_status::ready && "The queued paste did not resume");
+      const auto next = take(followup);
+      assert(next.status == StatusCode::success_ok && next.content == (resume_lookup ? utf8_text : ""));
+      assert(take(write).status == StatusCode::success_ok && writes == 1);
+      assert(direct_opens == (resume_lookup ? 4u : 3u) + writes);
+      if (!resume_lookup) {
+        release_second_recovery.set_value();
+      }
+      assert(recovery_cleaned_up.get_future().wait_for(1s) == std::future_status::ready);
+      stop_server();
+      return 0;
+    }
     if (reads_only) {
       assert(!opened && followup.wait_for(0s) == std::future_status::timeout);
-      // At the grace deadline the first two reads will miss, but the last can read directly.
+      // The follow-up already missed. Make the next new read miss and the last read succeed.
       deny_direct_read = false;
-      deny_next_direct_reads = 2;
+      deny_next_direct_reads = 1;
       auto needs_retry = send("GET");
       auto fresh = send("GET");
       unrelated = send("GET", "^/other$");
@@ -857,6 +931,7 @@ int main(int argc, char **argv) {
   const std::string_view mode = argv[1];
   if (mode.starts_with("delayed-") || mode.starts_with("overlap-") || mode.starts_with("shutdown-") ||
       mode.starts_with("lookup-") || mode.starts_with("fresh-") || mode.starts_with("early-") ||
+      mode.starts_with("transport-") ||
       mode.starts_with("paste-") || mode.starts_with("stream-") || mode.starts_with("teardown-") || mode.starts_with("chained-")) {
     const auto result = check_dispatch(mode);
     if (shutting_down && result == 0) {
@@ -960,6 +1035,10 @@ class WindowsClipboardTest(unittest.TestCase):
         start = nvhttp.rindex(prev_end, 0, nvhttp.index("  void getClipboard(")) + len(prev_end)
         handler = nvhttp[start:nvhttp.index("\n  void setBitrate(", start)]
         handler = handler.replace("SimpleWeb::asio::steady_timer", "clipboard_timer_t")
+        server = (ROOT / "src/nvhttp_server.h").read_text()
+        start = server.index("    static bool request_content_expired(")
+        transport_guard = server[start:server.index("\n  };", start)]
+        http_fakes = HTTP_FAKES.replace("    // Request content deadline check from nvhttp_server.h.", transport_guard)
         rtsp = (ROOT / "src/rtsp.cpp").read_text()
         start = rtsp.index("    std::vector<std::shared_ptr<stream::session_t>>\n      get_sessions_snapshot()")
         registry_queries = rtsp[start:rtsp.index("\n  private:", start)] + "}\n"
@@ -982,6 +1061,8 @@ int check_dispatch(std::string_view mode) {
   slow_token_query = mode == "delayed-token";
   delay_token_query = slow_token_query || mode.starts_with("lookup-");
   delay_second_token_query = mode.starts_with("chained-lookup");
+  hold_repeated_read = mode.starts_with("chained-lookup-repeat-");
+  busy_followup = mode == "chained-lookup-repeat-open";
   delay_retry_read = !delay_token_query;
   shutting_down = mode.starts_with("shutdown-");
   observe_worker_exit = mode.ends_with("-expire") || mode.starts_with("fresh-") || mode.starts_with("early-") ||
@@ -1002,7 +1083,7 @@ int check_dispatch(std::string_view mode) {
                           clipboard_io + "\nnamespace platf {\n" + adapter + "}\n" +
                           "\nnamespace task_pool_util {" + task_pool +
                           "\nnamespace thread_pool_util {" + thread_pool +
-                          HTTP_FAKES + registry_queries + "\n#define _WIN32\n" + handler + dispatch +
+                          http_fakes + registry_queries + "\n#define _WIN32\n" + handler + dispatch +
                           pool_setup + "[[maybe_unused]]\n" + submit + route + DISPATCH_SETUP +
                           "  const auto stop_server = [&] {\n"
                           "    https_server.io_service->stop();\n    https_io.join();\n" +
@@ -1102,6 +1183,16 @@ int check_dispatch(std::string_view mode) {
 
     def test_queued_paste_survives_a_second_retry(self):
         self.run_scenario("chained-retry")
+
+    def test_queued_paste_requires_live_transport(self):
+        for mode in ("transport-expired", "transport-live"):
+            with self.subTest(mode=mode):
+                self.run_scenario(mode)
+
+    def test_deferred_read_does_not_block_https_again(self):
+        for mode in ("chained-lookup-repeat-data", "chained-lookup-repeat-open", "chained-lookup-repeat-return"):
+            with self.subTest(mode=mode):
+                self.run_scenario(mode)
 
     def test_queued_read_and_paste_resume_during_stalled_second_lookup(self):
         self.run_scenario("chained-lookup")

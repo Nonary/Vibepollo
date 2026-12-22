@@ -3673,7 +3673,7 @@ namespace platf {
       std::mutex clipboard_access;
       return finish_clipboard_retry(retry->run(clipboard_access, [] { return true; }));
     }
-    return std::get<std::string>(std::move(read));
+    return finish_clipboard_retry(std::get<clipboard_retry_result_t>(std::move(read)));
   }
 
   bool
@@ -3728,7 +3728,7 @@ static std::string ensureCrLf(const std::string &utf8Str) {
   return result;
 }
 
-platf::clipboard_read_t platf::begin_clipboard_read() {
+platf::clipboard_read_t platf::begin_clipboard_read(bool known_system_user) {
   struct read_failure_t {
     std::string_view operation;
     DWORD code;
@@ -3772,12 +3772,12 @@ platf::clipboard_read_t platf::begin_clipboard_read() {
 
   read_failure_t failure {};
   if (auto text = read_text(failure)) {
-    return utf_utils::to_utf8(*text);
+    return clipboard_retry_result_t {std::move(*text), {}};
   }
   const auto first_warning = std::string {failure.operation} + " failed: " + std::to_string(failure.code);
   if (failure.code == ERROR_TIMEOUT || failure.code == WAIT_TIMEOUT ||
-      retry_budget_exhausted() || !platf::is_running_as_system()) {
-    return platf::finish_clipboard_retry({{}, first_warning});
+      retry_budget_exhausted() || (!known_system_user && !platf::is_running_as_system())) {
+    return clipboard_retry_result_t {{}, first_warning};
   }
 
   // Carry diagnostics and UTF-16 text back to the caller so the worker can
