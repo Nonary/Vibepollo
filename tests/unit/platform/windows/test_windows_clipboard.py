@@ -71,6 +71,9 @@ bool shutting_down = false, observe_worker_exit = false;
 thread_local DWORD last_error = ERROR_SUCCESS;
 std::promise<void> recovery_entered, release_recovery, recovery_cleaned_up;
 auto recovery_released = release_recovery.get_future();
+std::promise<void> second_recovery_entered, release_second_recovery;
+auto second_recovery_released = release_second_recovery.get_future();
+unsigned delayed_reads = 0;
 int token, data;
 std::vector<char> write_buffer;
 enum class log_level { debug, warning, error, fatal };
@@ -93,6 +96,9 @@ namespace platf {
 
 namespace utf_utils {
   std::string to_utf8(const std::wstring &value) {
+    if (paste_bytes && value == std::wstring(paste_bytes, L'x')) {
+      return std::string(paste_bytes, 'x');
+    }
     assert(value.empty() || value == unicode_text);
     return value.empty() ? std::string {} : utf8_text;
   }
@@ -123,8 +129,13 @@ HANDLE GetClipboardData(unsigned format) {
   assert(opened && format == CF_UNICODETEXT);
   ++reads;
   if (impersonating && delay_retry_read) {
-    recovery_entered.set_value();
-    recovery_released.wait();
+    if (++delayed_reads == 1) {
+      recovery_entered.set_value();
+      recovery_released.wait();
+    } else {
+      second_recovery_entered.set_value();
+      second_recovery_released.wait();
+    }
   }
   ticks += read_duration_ms;
   if (deny_direct_read && (!impersonating || repeat_read_error)) {
@@ -221,7 +232,7 @@ HANDLE SetClipboardData(unsigned format, HGLOBAL handle) {
   assert(write_buffer.size() == (expected.size() + 1) * 2);
   assert(std::memcmp(write_buffer.data(), expected.c_str(), write_buffer.size()) == 0);
   ++writes;
-  text.clear();
+  text = paste_bytes ? expected : std::wstring {};
   return handle;
 }
 """
@@ -292,9 +303,29 @@ auto get_verified_cert(const req_https_t &) { return std::make_shared<client_t>(
 bool has_client_perm(const verified_client_t &, PERM perm) { return perm == PERM::_allow_view || authorized; }
 void log_permission_denied(std::string_view, std::string_view, const std::shared_ptr<client_t> &) {}
 std::string_view get_arg(std::string_view value, std::string_view) { return value; }
+namespace stream {
+  struct session_t {
+    std::string uuid = "connected-client";
+  };
+  namespace session {
+    enum class state_e { RUNNING };
+    state_e state(session_t &) { return state_e::RUNNING; }
+    std::string uuid(const session_t &session) { return session.uuid; }
+  }
+}
 namespace rtsp_stream {
+  std::mutex sessions_mutex;
+  std::vector<std::shared_ptr<stream::session_t>> sessions {std::make_shared<stream::session_t>()};
+  std::vector<std::shared_ptr<stream::session_t>> get_sessions_snapshot() {
+    std::lock_guard lock {sessions_mutex};
+    return connected ? sessions : std::vector<std::shared_ptr<stream::session_t>> {};
+  }
   std::list<std::string> get_all_session_uuids() {
-    return connected ? std::list<std::string> {"connected-client"} : std::list<std::string> {};
+    std::list<std::string> uuids;
+    for (const auto &session : get_sessions_snapshot()) {
+      uuids.push_back(session->uuid);
+    }
+    return uuids;
   }
 }
 """
@@ -350,22 +381,31 @@ DISPATCH_CHECKS = r"""
     assert(future.wait_for(1s) == std::future_status::ready);
     return future.get();
   };
-  if (mode.starts_with("fresh-")) {
-    clipboard_clock_t::elapsed += clipboard_clock_t::duration {250ms}.count();
-    const auto expired = take(clipboard);
-    assert(expired.status == StatusCode::success_ok && expired.content.empty() && opened);
+  const bool early = mode.starts_with("early-");
+  if (early || mode.starts_with("fresh-")) {
+    const auto check_expired = [&] {
+      const auto expired = take(clipboard);
+      assert(expired.status == StatusCode::success_ok && expired.content.empty() && opened);
+    };
+    clipboard_clock_t::elapsed += clipboard_clock_t::duration {early ? 249ms : 251ms}.count();
+    if (!early) {
+      check_expired();
+    }
 
     deny_direct_open = false;
     deny_direct_read = false;
-    const bool writing = mode.starts_with("fresh-write-");
+    const bool writing = mode.find("-write-") != std::string_view::npos;
     auto fresh = send(writing ? "POST" : "GET");
     auto unrelated = send("GET", "^/other$");
     assert(take(unrelated).content == "other response");
     assert(fresh.wait_for(0s) == std::future_status::timeout && opened);
 
-    // Keep the exclusive clipboard open beyond the fresh request's former deadline.
     const bool stalled = mode == "fresh-write-stalled";
-    clipboard_clock_t::elapsed += clipboard_clock_t::duration {stalled ? 30s : 400ms}.count();
+    const auto wait = stalled ? 30s : 650ms - (early ? 249ms : 251ms);
+    clipboard_clock_t::elapsed += clipboard_clock_t::duration {wait}.count();
+    if (early) {
+      check_expired();
+    }
     if (stalled) {
       assert(take(fresh).status == StatusCode::server_error_service_unavailable && opened);
       release_recovery.set_value();
@@ -379,16 +419,92 @@ DISPATCH_CHECKS = r"""
     assert(recovery_cleaned_up.get_future().wait_for(1s) == std::future_status::ready);
     stop_server();
     if (reply.status != StatusCode::success_ok) {
-      std::cerr << "Fresh request returned " << static_cast<int>(reply.status) << " with " << writes << " clipboard writes.\n";
+      std::cerr << "Queued request returned " << static_cast<int>(reply.status) << " with " << writes << " clipboard writes.\n";
       return 1;
     }
     assert(reply.content == (writing ? std::string {} : utf8_text));
     assert(writes == (writing ? 1u : 0u));
     return 0;
   }
+  if (mode.starts_with("stream-")) {
+    const bool replaced = mode == "stream-replaced";
+    clipboard_clock_t::elapsed += clipboard_clock_t::duration {300ms}.count();
+    assert(take(clipboard).content.empty());
+    deny_direct_read = false;
+    auto read = send("GET");
+    auto write = send("POST");
+    auto unrelated = send("GET", "^/other$");
+    assert(take(unrelated).content == "other response");
+    assert(read.wait_for(0s) == std::future_status::timeout);
+    assert(write.wait_for(0s) == std::future_status::timeout);
+    // Keep the removed object alive to model other teardown owners.
+    std::shared_ptr<stream::session_t> removed;
+    {
+      std::lock_guard lock {rtsp_stream::sessions_mutex};
+      removed = rtsp_stream::sessions.front();
+      rtsp_stream::sessions.erase(rtsp_stream::sessions.begin());
+    }
+    if (replaced) {
+      auto disconnected = send("GET");
+      assert(take(disconnected).status == StatusCode::client_error_forbidden);
+    }
+    clipboard_clock_t::elapsed += clipboard_clock_t::duration {2700ms}.count();
+    {
+      std::lock_guard lock {rtsp_stream::sessions_mutex};
+      rtsp_stream::sessions.push_back(std::make_shared<stream::session_t>());
+    }
+    clipboard_clock_t::elapsed += clipboard_clock_t::duration {2s}.count();
+    release_recovery.set_value();
+    const auto read_reply = take(read);
+    const auto write_reply = take(write);
+    if (replaced) {
+      assert(read_reply.status == StatusCode::client_error_forbidden && read_reply.content.empty());
+      assert(write_reply.status == StatusCode::client_error_forbidden);
+      assert(reads == 2 && writes == 0);
+      auto fresh = send("GET");
+      assert(take(fresh).content == utf8_text);
+    } else {
+      assert(read_reply.status == StatusCode::success_ok && read_reply.content == utf8_text);
+      assert(write_reply.status == StatusCode::success_ok && writes == 1);
+    }
+    stop_server();
+    return 0;
+  }
+  if (mode == "chained-retry") {
+    clipboard_clock_t::elapsed += clipboard_clock_t::duration {300ms}.count();
+    assert(take(clipboard).content.empty());
+    auto read = send("GET");
+    auto write = send("POST");
+    auto unrelated = send("GET", "^/other$");
+    assert(take(unrelated).content == "other response");
+    clipboard_clock_t::elapsed += clipboard_clock_t::duration {350ms}.count();
+    release_recovery.set_value();
+    assert(second_recovery_entered.get_future().wait_for(1s) == std::future_status::ready);
+    assert(read.wait_for(0s) == std::future_status::timeout);
+    clipboard_clock_t::elapsed += clipboard_clock_t::duration {400ms}.count();
+    const auto expired = take(read);
+    assert(expired.status == StatusCode::success_ok && expired.content.empty() && opened);
+    release_second_recovery.set_value();
+    const auto written = take(write);
+    stop_server();
+    assert(written.status == StatusCode::success_ok && writes == 1);
+    return 0;
+  }
   if (mode.starts_with("paste-")) {
-    paste_bytes = 1024 * 1024 + (mode == "paste-over-limit");
+    const bool get_first = mode == "paste-get-first";
+    const bool get_last = mode == "paste-get-last";
+    paste_bytes = 1024 * 1024 + (mode != "paste-at-limit");
+    std::future<reply_t> read;
+    if (get_first || get_last) {
+      deny_direct_read = false;
+    }
+    if (get_first) {
+      read = send("GET");
+    }
     auto write = send("POST", "^/actions/clipboard$", paste_bytes);
+    if (get_last) {
+      read = send("GET");
+    }
     auto extra = send("POST");
     auto unrelated = send("GET", "^/other$");
     assert(take(unrelated).content == "other response");
@@ -402,10 +518,16 @@ DISPATCH_CHECKS = r"""
     }
     assert(take(extra).status == StatusCode::server_error_service_unavailable);
 
+    clipboard_clock_t::elapsed += clipboard_clock_t::duration {100ms}.count();
     release_recovery.set_value();
     const auto retried = take(clipboard);
     assert(retried.status == StatusCode::success_ok && retried.content == utf8_text);
     const auto written = take(write);
+    if (read.valid()) {
+      const auto reply = take(read);
+      assert(reply.status == StatusCode::success_ok);
+      assert(reply.content == (get_first ? utf8_text : std::string(paste_bytes, 'x')));
+    }
     stop_server();
     assert(written.status == StatusCode::success_ok && writes == 1);
     return 0;
@@ -430,6 +552,11 @@ DISPATCH_CHECKS = r"""
     const auto expired = take(clipboard);
     assert(expired.status == StatusCode::success_ok && expired.content.empty());
     if (delay_retry_read) {
+      auto unrelated = send("GET", "^/other$");
+      assert(take(unrelated).content == "other response");
+      assert(queued_read.wait_for(0s) == std::future_status::timeout);
+      assert(large_write.wait_for(0s) == std::future_status::timeout);
+      clipboard_clock_t::elapsed += clipboard_clock_t::duration {29s}.count();
       assert(take(queued_read).status == StatusCode::server_error_service_unavailable);
       assert(take(large_write).status == StatusCode::server_error_service_unavailable);
       writes_waiting.pop_back();
@@ -532,7 +659,8 @@ int main(int argc, char **argv) {
   assert(argc == 2);
   const std::string_view mode = argv[1];
   if (mode.starts_with("delayed-") || mode.starts_with("overlap-") || mode.starts_with("shutdown-") ||
-      mode.starts_with("lookup-") || mode.starts_with("fresh-") || mode.starts_with("paste-")) {
+      mode.starts_with("lookup-") || mode.starts_with("fresh-") || mode.starts_with("early-") ||
+      mode.starts_with("paste-") || mode.starts_with("stream-") || mode == "chained-retry") {
     const auto result = check_dispatch(mode);
     if (shutting_down && result == 0) {
       // The server and its route state have both been destroyed.
@@ -654,7 +782,10 @@ int check_dispatch(std::string_view mode) {
   delay_token_query = slow_token_query || mode.starts_with("lookup-");
   delay_retry_read = !delay_token_query;
   shutting_down = mode.starts_with("shutdown-");
-  observe_worker_exit = mode.ends_with("-expire") || mode.starts_with("fresh-");
+  observe_worker_exit = mode.ends_with("-expire") || mode.starts_with("fresh-") || mode.starts_with("early-");
+  if (mode == "stream-survives") {
+    rtsp_stream::sessions.push_back(std::make_shared<stream::session_t>());
+  }
   struct {
     std::map<std::string, std::map<std::string, std::function<void(resp_https_t, req_https_t)>>> resource;
     std::shared_ptr<SimpleWeb::io_context> io_service = std::make_shared<SimpleWeb::io_context>();
@@ -743,11 +874,31 @@ int check_dispatch(std::string_view mode) {
                 with self.subTest(method=method, failure=failure):
                     self.run_scenario(f"fresh-{method}-{failure}")
 
+    def test_requests_queued_before_get_expiry_survive_slow_rendering(self):
+        for method in ("read", "write"):
+            for failure in ("busy", "null"):
+                with self.subTest(method=method, failure=failure):
+                    self.run_scenario(f"early-{method}-{failure}")
+
+    def test_queued_requests_reject_a_replacement_stream(self):
+        self.run_scenario("stream-replaced")
+
+    def test_queued_requests_run_if_one_admitting_stream_remains(self):
+        self.run_scenario("stream-survives")
+
+    def test_queued_paste_survives_a_second_retry(self):
+        self.run_scenario("chained-retry")
+
     def test_follow_up_wait_is_bounded_when_rendering_stalls(self):
         self.run_scenario("fresh-write-stalled")
 
     def test_solitary_paste_can_exceed_pending_byte_budget(self):
         for mode in ("paste-at-limit", "paste-over-limit"):
+            with self.subTest(mode=mode):
+                self.run_scenario(mode)
+
+    def test_bodyless_get_and_one_large_paste_fit_in_either_order(self):
+        for mode in ("paste-get-first", "paste-get-last"):
             with self.subTest(mode=mode):
                 self.run_scenario(mode)
 
