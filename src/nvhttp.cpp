@@ -40,6 +40,7 @@
 #include <boost/asio/post.hpp>
 #include <boost/asio/ssl/context.hpp>
 #include <boost/asio/ssl/context_base.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/property_tree/ptree.hpp>
 #include <boost/property_tree/xml_parser.hpp>
@@ -7313,6 +7314,15 @@ namespace nvhttp {
     response->close_connection_after_response = true;
   }
 
+  bool clipboard_has_permission(const verified_client_t &client, PERM permission) {
+    return has_client_perm(client, PERM::_allow_view) && has_client_perm(client, permission);
+  }
+
+  bool clipboard_has_stream(const verified_client_t &client) {
+    const auto connected_uuids = rtsp_stream::get_all_session_uuids();
+    return std::find(connected_uuids.begin(), connected_uuids.end(), client->uuid) != connected_uuids.end();
+  }
+
 #ifdef _WIN32
   template<class Read>
 #endif
@@ -7325,9 +7335,7 @@ namespace nvhttp {
 
     auto verified_client = get_verified_cert(request);
 
-    if (
-      !has_client_perm(verified_client, PERM::_allow_view) || !has_client_perm(verified_client, PERM::clipboard_read)
-    ) {
+    if (!clipboard_has_permission(verified_client, PERM::clipboard_read)) {
       log_permission_denied("Read Clipboard"sv, "Read clipboard"sv, verified_client);
 
       response->write(SimpleWeb::StatusCode::client_error_unauthorized);
@@ -7345,15 +7353,7 @@ namespace nvhttp {
       return;
     }
 
-    std::list<std::string> connected_uuids = rtsp_stream::get_all_session_uuids();
-
-    bool found = !connected_uuids.empty();
-
-    if (found) {
-      found = (std::find(connected_uuids.begin(), connected_uuids.end(), verified_client->uuid) != connected_uuids.end());
-    }
-
-    if (!found) {
+    if (!clipboard_has_stream(verified_client)) {
       BOOST_LOG(debug) << "Client [" << verified_client->name << "] trying to get clipboard is not connected to a stream";
 
       response->write(SimpleWeb::StatusCode::client_error_forbidden);
@@ -7362,10 +7362,21 @@ namespace nvhttp {
     }
 
 #ifdef _WIN32
-    read(std::move(response));
+    read(std::move(response), std::move(request));
 #else
     response->write(platf::get_clipboard());
 #endif
+  }
+
+  void write_clipboard_text(const resp_https_t &response, const req_https_t &request) {
+    if (!platf::set_clipboard(request->content.string())) {
+      BOOST_LOG(debug) << "Setting clipboard failed!";
+
+      response->write(SimpleWeb::StatusCode::server_error_internal_server_error);
+      response->close_connection_after_response = true;
+    }
+
+    response->write();
   }
 
 #ifdef _WIN32
@@ -7380,9 +7391,7 @@ namespace nvhttp {
 
     auto verified_client = get_verified_cert(request);
 
-    if (
-      !has_client_perm(verified_client, PERM::_allow_view) || !has_client_perm(verified_client, PERM::clipboard_set)
-    ) {
+    if (!clipboard_has_permission(verified_client, PERM::clipboard_set)) {
       log_permission_denied("Write Clipboard"sv, "Set clipboard"sv, verified_client);
 
       response->write(SimpleWeb::StatusCode::client_error_unauthorized);
@@ -7400,15 +7409,7 @@ namespace nvhttp {
       return;
     }
 
-    std::list<std::string> connected_uuids = rtsp_stream::get_all_session_uuids();
-
-    bool found = !connected_uuids.empty();
-
-    if (found) {
-      found = (std::find(connected_uuids.begin(), connected_uuids.end(), verified_client->uuid) != connected_uuids.end());
-    }
-
-    if (!found) {
+    if (!clipboard_has_stream(verified_client)) {
       BOOST_LOG(debug) << "Client [" << verified_client->name << "] trying to set clipboard is not connected to a stream";
 
       response->write(SimpleWeb::StatusCode::client_error_forbidden);
@@ -7416,59 +7417,58 @@ namespace nvhttp {
       return;
     }
 
-    auto write = [response = std::move(response), content = request->content.string()] {
-      bool success = platf::set_clipboard(content);
-
-      if (!success) {
-        BOOST_LOG(debug) << "Setting clipboard failed!";
-
-        response->write(SimpleWeb::StatusCode::server_error_internal_server_error);
-        response->close_connection_after_response = true;
-      }
-
-      response->write();
-    };
 #ifdef _WIN32
-    dispatch(std::move(write));
+    dispatch(std::move(response), std::move(request));
 #else
-    write();
+    write_clipboard_text(response, request);
 #endif
   }
 
 #ifdef _WIN32
   // Requests and responses belong to the HTTPS thread until it has joined.
   class clipboard_routes_t {
+    using timer_t = SimpleWeb::asio::steady_timer;
+    using clock_t = timer_t::clock_type;
+    using status_t = SimpleWeb::StatusCode;
+    static constexpr auto request_timeout = std::chrono::milliseconds {250};
+    static constexpr std::size_t max_deferred_requests = 16;
+    static constexpr std::size_t max_pending_bytes = 1024 * 1024;
+
+    struct pending_t {
+      resp_https_t response;
+      req_https_t request;
+      PERM permission;
+      clock_t::time_point deadline;
+    };
+
     struct recovery_t {
       std::mutex clipboard_access;
       std::mutex completion_mutex;
       std::function<void(platf::clipboard_retry_result_t)> publish;
+      std::string first_warning;
     };
 
   public:
-    void access(std::function<void()> operation) {
+    void access(SimpleWeb::io_context &io, resp_https_t response, req_https_t request, PERM permission) {
+      pending_t pending {std::move(response), std::move(request), permission, clock_t::now() + request_timeout};
       if (!recovery_) {
-        operation();
+        execute(io, std::move(pending));
         return;
       }
       std::unique_lock lock {recovery_->clipboard_access, std::try_to_lock};
       if (lock && deferred_.empty()) {
-        operation();
-      } else {
-        deferred_.push_back(std::move(operation));
+        execute(io, std::move(pending));
+        return;
       }
-    }
 
-    void read(SimpleWeb::io_context &io, resp_https_t response) {
-      access([this, &io, response = std::move(response)] {
-        auto read = platf::begin_clipboard_read();
-        if (const auto *content = std::get_if<std::string>(&read)) {
-          response->write(*content);
-        } else if (recovery_) {
-          response->write(std::string {});
-        } else {
-          start_retry(io, response, std::get<platf::clipboard_retry_t>(std::move(read)));
-        }
-      });
+      const auto bytes = pending.request->content.size();
+      if (deferred_.size() >= max_deferred_requests || bytes > max_pending_bytes - pending_bytes_) {
+        reject(pending.response, status_t::server_error_service_unavailable);
+        return;
+      }
+      deferred_.push_back(std::move(pending));
+      pending_bytes_ += bytes;
+      schedule_expiry(io);
     }
 
     // The I/O thread has joined and the server still owns its context.
@@ -7477,21 +7477,115 @@ namespace nvhttp {
         std::lock_guard lock {recovery->completion_mutex};
         recovery->publish = {};
       }
-      response_.reset();
+      timer_.reset();
+      retry_request_.reset();
       deferred_.clear();
     }
 
   private:
-    void start_retry(SimpleWeb::io_context &io, resp_https_t response, platf::clipboard_retry_t retry) {
+    static status_t eligibility(const req_https_t &request, PERM permission) {
+      const auto client = get_verified_cert(request);
+      if (!clipboard_has_permission(client, permission)) {
+        return status_t::client_error_unauthorized;
+      }
+      return clipboard_has_stream(client) ? status_t::success_ok : status_t::client_error_forbidden;
+    }
+
+    static void reject(const resp_https_t &response, status_t status) {
+      response->close_connection_after_response = true;
+      response->write(status);
+    }
+
+    void execute(SimpleWeb::io_context &io, pending_t pending) {
+      if (pending.permission == PERM::clipboard_set) {
+        write_clipboard_text(pending.response, pending.request);
+        return;
+      }
+      auto read = platf::begin_clipboard_read();
+      if (const auto *content = std::get_if<std::string>(&read)) {
+        pending.response->write(*content);
+        return;
+      }
+      auto retry = std::get<platf::clipboard_retry_t>(std::move(read));
+      if (recovery_ || clock_t::now() >= pending.deadline || pending.request->content.size() > max_pending_bytes - pending_bytes_) {
+        pending.response->write(platf::finish_clipboard_retry({{}, std::move(retry.first_warning)}));
+        return;
+      }
+      start_retry(io, std::move(pending), std::move(retry));
+    }
+
+    pending_t pop_deferred() {
+      auto pending = std::move(deferred_.front());
+      deferred_.pop_front();
+      pending_bytes_ -= pending.request->content.size();
+      return pending;
+    }
+
+    void expire_requests() {
+      const auto now = clock_t::now();
+      if (retry_request_ && retry_request_->deadline <= now) {
+        pending_bytes_ -= retry_request_->request->content.size();
+        retry_request_->response->write(platf::finish_clipboard_retry({{}, std::move(recovery_->first_warning)}));
+        retry_request_.reset();
+      }
+      while (!deferred_.empty() && deferred_.front().deadline <= now) {
+        reject(pop_deferred().response, status_t::server_error_service_unavailable);
+      }
+    }
+
+    void schedule_expiry(SimpleWeb::io_context &io) {
+      // An armed timer can only precede a newly admitted request's deadline.
+      if (timer_pending_ || (!retry_request_ && deferred_.empty())) {
+        return;
+      }
+      if (!timer_) {
+        timer_.emplace(io);
+      }
+      timer_pending_ = true;
+      timer_->expires_at(retry_request_ ? retry_request_->deadline : deferred_.front().deadline);
+      timer_->async_wait([this, &io](const SimpleWeb::error_code &ec) {
+        timer_pending_ = false;
+        if (!ec) {
+          expire_requests();
+          schedule_expiry(io);
+        }
+      });
+    }
+
+    void finish_retry(SimpleWeb::io_context &io, platf::clipboard_retry_result_t result) {
+      expire_requests();
+      if (auto pending = std::exchange(retry_request_, {})) {
+        pending_bytes_ -= pending->request->content.size();
+        const auto status = eligibility(pending->request, pending->permission);
+        if (status != status_t::success_ok) {
+          reject(pending->response, status);
+        } else if (clock_t::now() >= pending->deadline) {
+          pending->response->write(platf::finish_clipboard_retry({{}, std::move(recovery_->first_warning)}));
+        } else {
+          pending->response->write(platf::finish_clipboard_retry(std::move(result)));
+        }
+      }
+      recovery_.reset();
+      while (!recovery_ && !deferred_.empty()) {
+        auto pending = pop_deferred();
+        const auto status = eligibility(pending.request, pending.permission);
+        if (status != status_t::success_ok) {
+          reject(pending.response, status);
+        } else if (clock_t::now() >= pending.deadline) {
+          reject(pending.response, status_t::server_error_service_unavailable);
+        } else {
+          execute(io, std::move(pending));
+        }
+      }
+    }
+
+    void start_retry(SimpleWeb::io_context &io, pending_t pending, platf::clipboard_retry_t retry) {
       auto recovery = std::make_shared<recovery_t>();
-      recovery->publish = [this, &io](platf::clipboard_retry_result_t result) {
-        boost::asio::post(io, [this, result = std::move(result)]() mutable {
-          auto response = std::move(response_);
-          recovery_.reset();
-          response->write(platf::finish_clipboard_retry(std::move(result)));
-          auto deferred = std::exchange(deferred_, {});
-          for (auto &operation : deferred) {
-            access(std::move(operation));
+      recovery->first_warning = std::move(retry.first_warning);
+      recovery->publish = [this, &io, owner = std::weak_ptr {recovery}](platf::clipboard_retry_result_t result) {
+        boost::asio::post(io, [this, &io, owner, result = std::move(result)]() mutable {
+          if (const auto recovery = owner.lock(); recovery && recovery == recovery_) {
+            finish_retry(io, std::move(result));
           }
         });
       };
@@ -7499,10 +7593,17 @@ namespace nvhttp {
       // GetClipboardData can wait for the owner to render text. Keep that
       // wait outside shutdown and hold server state only behind publish.
       try {
-        std::thread([recovery, retry = std::move(retry)] {
+        std::thread([recovery, run = std::move(retry.run), request = std::weak_ptr {pending.request}, deadline = pending.deadline] {
+          const auto can_retry = [&] {
+            // stop() closes this gate before the server and its identity state can go away.
+            std::lock_guard lock {recovery->completion_mutex};
+            const auto current = request.lock();
+            return recovery->publish && current &&
+                   eligibility(current, PERM::clipboard_read) == status_t::success_ok && clock_t::now() < deadline;
+          };
           platf::clipboard_retry_result_t result;
           try {
-            result = retry(recovery->clipboard_access);
+            result = run(recovery->clipboard_access, can_retry);
           } catch (const std::exception &e) {
             result.warning = std::string {"Clipboard retry failed: "} + e.what();
           } catch (...) {
@@ -7515,16 +7616,21 @@ namespace nvhttp {
         }).detach();
       } catch (const std::system_error &e) {
         BOOST_LOG(warning) << "Could not start clipboard retry: " << e.what();
-        response->write(std::string {});
+        pending.response->write(platf::finish_clipboard_retry({{}, std::move(recovery->first_warning)}));
         return;
       }
+      pending_bytes_ += pending.request->content.size();
       recovery_ = std::move(recovery);
-      response_ = std::move(response);
+      retry_request_ = std::move(pending);
+      schedule_expiry(io);
     }
 
     std::shared_ptr<recovery_t> recovery_;
-    resp_https_t response_;
-    std::deque<std::function<void()>> deferred_;
+    std::optional<pending_t> retry_request_;
+    std::deque<pending_t> deferred_;
+    std::size_t pending_bytes_ = 0;
+    std::optional<timer_t> timer_;
+    bool timer_pending_ = false;
   };
 #endif
 
@@ -8129,13 +8235,13 @@ namespace nvhttp {
     };
 #ifdef _WIN32
     https_server.resource["^/actions/clipboard$"]["GET"] = [&](auto resp, auto req) {
-      getClipboard(std::move(resp), std::move(req), [&](auto response) {
-        clipboard_routes.read(*https_server.io_service, std::move(response));
+      getClipboard(std::move(resp), std::move(req), [&](auto response, auto request) {
+        clipboard_routes.access(*https_server.io_service, std::move(response), std::move(request), PERM::clipboard_read);
       });
     };
     https_server.resource["^/actions/clipboard$"]["POST"] = [&](auto resp, auto req) {
-      setClipboard(std::move(resp), std::move(req), [&](auto write) {
-        clipboard_routes.access(std::move(write));
+      setClipboard(std::move(resp), std::move(req), [&](auto response, auto request) {
+        clipboard_routes.access(*https_server.io_service, std::move(response), std::move(request), PERM::clipboard_set);
       });
     };
 #else

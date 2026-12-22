@@ -3671,7 +3671,7 @@ namespace platf {
     auto read = begin_clipboard_read();
     if (auto *retry = std::get_if<clipboard_retry_t>(&read)) {
       std::mutex clipboard_access;
-      return finish_clipboard_retry((*retry)(clipboard_access));
+      return finish_clipboard_retry(retry->run(clipboard_access, [] { return true; }));
     }
     return std::get<std::string>(std::move(read));
   }
@@ -3782,8 +3782,8 @@ platf::clipboard_read_t platf::begin_clipboard_read() {
 
   // Carry diagnostics and UTF-16 text back to the caller so the worker can
   // finish after HTTPS shutdown without using the process logger.
-  return clipboard_retry_t {[failure, read_text, first_warning, retry_budget_exhausted](std::mutex &clipboard_access) -> clipboard_retry_result_t {
-    if (retry_budget_exhausted()) {
+  auto retry = [failure, read_text, first_warning, retry_budget_exhausted](std::mutex &clipboard_access, const std::function<bool()> &can_retry) -> clipboard_retry_result_t {
+    if (retry_budget_exhausted() || !can_retry()) {
       return {{}, first_warning};
     }
 
@@ -3806,7 +3806,7 @@ platf::clipboard_read_t platf::begin_clipboard_read() {
     auto close_token = util::fail_guard([user_token] {
       CloseHandle(user_token);
     });
-    if (retry_budget_exhausted()) {
+    if (retry_budget_exhausted() || !can_retry()) {
       return {{}, first_warning};
     }
 
@@ -3824,7 +3824,7 @@ platf::clipboard_read_t platf::begin_clipboard_read() {
 
     // Token lookup and impersonation do not own the clipboard.
     std::lock_guard lock {clipboard_access};
-    if (!retry_budget_exhausted()) {
+    if (can_retry() && !retry_budget_exhausted()) {
       read_failure_t retry_failure {};
       if (auto text = read_text(retry_failure)) {
         return {std::move(*text), {}};
@@ -3835,7 +3835,8 @@ platf::clipboard_read_t platf::begin_clipboard_read() {
       }
     }
     return {{}, first_warning};
-  }};
+  };
+  return clipboard_retry_t {first_warning, std::move(retry)};
 }
 
 std::string platf::finish_clipboard_retry(clipboard_retry_result_t result) {

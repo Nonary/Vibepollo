@@ -38,6 +38,7 @@ FAKES = r"""
 #include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/post.hpp>
+#include <boost/asio/steady_timer.hpp>
 
 #include "src/single_flight.h"
 
@@ -57,6 +58,7 @@ const std::string utf8_text = "caf\xc3\xa9 \xe6\xb0\xb4\r\n";
 std::wstring text = unicode_text;
 bool system_user = true, deny_direct_read = false, has_text = true;
 bool deny_direct_open = false, delay_token_query = false, delay_retry_read = false;
+bool slow_token_query = false;
 bool reject_retry_open = false, repeat_read_error = false;
 bool has_token = true, allow_impersonation = true, allow_revert = true;
 std::atomic_bool opened = false;
@@ -64,7 +66,7 @@ bool locked = false, token_open = false;
 thread_local bool impersonating = false;
 unsigned open_attempts = 0, reads = 0, closes = 0, token_queries = 0, impersonations = 0;
 unsigned writes = 0;
-bool shutting_down = false;
+bool shutting_down = false, observe_worker_exit = false;
 thread_local DWORD last_error = ERROR_SUCCESS;
 std::promise<void> recovery_entered, release_recovery, recovery_cleaned_up;
 auto recovery_released = release_recovery.get_future();
@@ -160,7 +162,9 @@ bool WTSQueryUserToken(DWORD session, HANDLE *result) {
   if (delay_token_query) {
     recovery_entered.set_value();
     recovery_released.wait();
-    ticks += 100;
+    if (slow_token_query) {
+      ticks += 100;
+    }
   }
   if (!has_token) {
     return false;
@@ -187,7 +191,7 @@ void OutputDebugStringA(const char *message) {
 void CloseHandle(HANDLE handle) {
   assert(handle == &token && token_open && !impersonating);
   token_open = false;
-  if (shutting_down) {
+  if (shutting_down || observe_worker_exit) {
     recovery_cleaned_up.set_value_at_thread_exit();
   }
 }
@@ -212,16 +216,32 @@ HANDLE SetClipboardData(unsigned format, HGLOBAL handle) {
   assert(write_buffer.size() == (expected.size() + 1) * 2);
   assert(std::memcmp(write_buffer.data(), expected.c_str(), write_buffer.size()) == 0);
   ++writes;
+  text.clear();
   return handle;
 }
 """
 
 HTTP_FAKES = r"""
+struct clipboard_clock_t : std::chrono::steady_clock {
+  static inline std::atomic<rep> elapsed {0};
+  static time_point now() noexcept { return time_point {duration {elapsed.load()}}; }
+};
+struct clipboard_wait_traits_t : boost::asio::wait_traits<clipboard_clock_t> {
+  using boost::asio::wait_traits<clipboard_clock_t>::to_wait_duration;
+  static auto to_wait_duration(const clipboard_clock_t::duration &wait) {
+    return std::min(wait, clipboard_clock_t::duration {1ms});
+  }
+};
 namespace SimpleWeb {
   using io_context = boost::asio::io_context;
+  using error_code = boost::system::error_code;
+  namespace asio {
+    using steady_timer = boost::asio::basic_waitable_timer<clipboard_clock_t, clipboard_wait_traits_t>;
+  }
   enum class StatusCode {
     success_ok = 200, client_error_bad_request = 400, client_error_unauthorized = 401,
-    client_error_forbidden = 403, server_error_internal_server_error = 500
+    client_error_forbidden = 403, server_error_internal_server_error = 500,
+    server_error_service_unavailable = 503
   };
 }
 struct reply_t {
@@ -247,7 +267,9 @@ struct response_t {
 struct request_t {
   std::string_view parse_query_string() { return "text"; }
   struct {
-    std::string string() { return "write request\n"; }
+    std::string value = "write request\n";
+    std::size_t size() const { return value.size(); }
+    std::string string() const { return value; }
   } content;
 };
 using resp_https_t = std::shared_ptr<response_t>;
@@ -259,12 +281,16 @@ enum class PERM { _allow_view, clipboard_read, clipboard_set };
 struct client_t {
   std::string name = "Client", uuid = "connected-client";
 };
+using verified_client_t = std::shared_ptr<client_t>;
+std::atomic_bool connected = true, authorized = true;
 auto get_verified_cert(const req_https_t &) { return std::make_shared<client_t>(); }
-bool has_client_perm(const std::shared_ptr<client_t> &, PERM) { return true; }
+bool has_client_perm(const verified_client_t &, PERM perm) { return perm == PERM::_allow_view || authorized; }
 void log_permission_denied(std::string_view, std::string_view, const std::shared_ptr<client_t> &) {}
 std::string_view get_arg(std::string_view value, std::string_view) { return value; }
 namespace rtsp_stream {
-  std::list<std::string> get_all_session_uuids() { return {"connected-client"}; }
+  std::list<std::string> get_all_session_uuids() {
+    return connected ? std::list<std::string> {"connected-client"} : std::list<std::string> {};
+  }
 }
 """
 
@@ -274,11 +300,15 @@ DISPATCH_SETUP = r"""
   };
   auto work = boost::asio::make_work_guard(*https_server.io_service);
   std::thread https_io([&] { https_server.io_service->run(); });
-  const auto send = [&](const char *method, const char *path = "^/actions/clipboard$") {
+  const auto send = [&](const char *method, const char *path = "^/actions/clipboard$", std::size_t bytes = 0) {
     auto response = std::make_shared<response_t>();
     auto result = response->body.get_future();
-    boost::asio::post(*https_server.io_service, [handler = https_server.resource.at(path).at(method), response] {
-      handler(response, std::make_shared<request_t>());
+    boost::asio::post(*https_server.io_service, [handler = https_server.resource.at(path).at(method), response, bytes] {
+      auto request = std::make_shared<request_t>();
+      if (bytes) {
+        request->content.value.assign(bytes, 'x');
+      }
+      handler(response, std::move(request));
     });
     return result;
   };
@@ -307,6 +337,47 @@ DISPATCH_CHECKS = r"""
     }
     return 0;
   }
+  using SimpleWeb::StatusCode;
+  const auto take = [](auto &future) {
+    assert(future.wait_for(1s) == std::future_status::ready);
+    return future.get();
+  };
+  if (mode.ends_with("-expire")) {
+    std::vector<std::future<reply_t>> writes_waiting;
+    std::future<reply_t> queued_read, large_write;
+    if (delay_retry_read) {
+      large_write = send("POST", "^/actions/clipboard$", 700 * 1024);
+      auto oversized = send("POST", "^/actions/clipboard$", 500 * 1024);
+      queued_read = send("GET");
+      for (int i = 0; i < 15; ++i) {
+        writes_waiting.push_back(send("POST"));
+      }
+      assert(take(oversized).status == StatusCode::server_error_service_unavailable);
+      assert(take(writes_waiting.back()).status == StatusCode::server_error_service_unavailable);
+      assert(large_write.wait_for(0s) == std::future_status::timeout);
+      assert(queued_read.wait_for(0s) == std::future_status::timeout);
+    }
+    assert(clipboard.wait_for(0s) == std::future_status::timeout);
+    clipboard_clock_t::elapsed += clipboard_clock_t::duration {1s}.count();
+    const auto expired = take(clipboard);
+    assert(expired.status == StatusCode::success_ok && expired.content.empty());
+    if (delay_retry_read) {
+      assert(take(queued_read).status == StatusCode::server_error_service_unavailable);
+      assert(take(large_write).status == StatusCode::server_error_service_unavailable);
+      writes_waiting.pop_back();
+      for (auto &pending : writes_waiting) {
+        assert(take(pending).status == StatusCode::server_error_service_unavailable);
+      }
+    }
+    deny_direct_read = false;
+    auto fresh = send("GET");
+    release_recovery.set_value();
+    assert(take(fresh).content == utf8_text);
+    assert(recovery_cleaned_up.get_future().wait_for(1s) == std::future_status::ready);
+    stop_server();
+    assert(writes == 0 && reads == (delay_retry_read ? 3u : 2u));
+    return 0;
+  }
   const bool overlap = mode.starts_with("overlap-");
   std::future<reply_t> second_read, write;
   if (overlap) {
@@ -324,9 +395,30 @@ DISPATCH_CHECKS = r"""
   }
   assert(unrelated.get().content == "other response");
   assert(clipboard.wait_for(0s) == std::future_status::timeout);
+  if (mode.ends_with("-disconnect") || mode.ends_with("-revoke")) {
+    connected = !mode.ends_with("-disconnect");
+    authorized = !mode.ends_with("-revoke");
+    const auto denied = connected ? StatusCode::client_error_unauthorized : StatusCode::client_error_forbidden;
+    auto fresh = send("GET");
+    assert(take(fresh).status == denied);
+    release_recovery.set_value();
+    const auto original = take(clipboard);
+    assert(original.status == denied && original.content.empty());
+    if (overlap) {
+      assert(take(second_read).status == denied);
+      assert(take(write).status == denied);
+    }
+    stop_server();
+    assert(open_attempts == (overlap ? 2u : 1u));
+    assert(reads == (overlap ? 2u : 1u));
+    assert(writes == 0);
+    return 0;
+  }
   if (delay_token_query) {
+    deny_direct_open = false;
     auto busy = send("GET");
-    assert(busy.wait_for(1s) == std::future_status::ready && busy.get().content.empty());
+    assert(take(busy).content.empty());
+    assert(warnings == 1 && warning_messages.str() == "GetClipboardData(CF_UNICODETEXT) failed: 5");
     // Direct reads still complete while the one recovery slot is occupied.
     deny_direct_read = false;
     auto direct = send("GET");
@@ -334,15 +426,19 @@ DISPATCH_CHECKS = r"""
     text.clear();
     auto empty = send("GET");
     assert(empty.wait_for(1s) == std::future_status::ready && empty.get().content.empty());
+    assert(warnings == 1);
   }
   const bool waited = !overlap || (second_read.wait_for(0s) == std::future_status::timeout &&
                                   write.wait_for(0s) == std::future_status::timeout);
   release_recovery.set_value();
   assert(clipboard.wait_for(1s) == std::future_status::ready);
   assert(clipboard.get().content == (delay_token_query ? std::string {} : utf8_text));
+  if (delay_token_query) {
+    assert(warnings == 2 && warning_messages.str().ends_with("OpenClipboard failed: 170"));
+  }
   assert(token_queries == 1 && !impersonating && !token_open);
   assert(impersonations == (delay_token_query ? 0u : 1u));
-  const auto expected_reads = delay_token_query ? 4u : (mode.ends_with("-busy") ? 1u : 2u);
+  const auto expected_reads = delay_token_query ? 3u : (mode.ends_with("-busy") ? 1u : 2u);
   if (overlap) {
     assert(second_read.wait_for(1s) == std::future_status::ready);
     const auto second = second_read.get();
@@ -367,7 +463,7 @@ CHECKS = r"""
 int main(int argc, char **argv) {
   assert(argc == 2);
   const std::string_view mode = argv[1];
-  if (mode.starts_with("delayed-") || mode.starts_with("overlap-") || mode.starts_with("shutdown-")) {
+  if (mode.starts_with("delayed-") || mode.starts_with("overlap-") || mode.starts_with("shutdown-") || mode.starts_with("lookup-")) {
     const auto result = check_dispatch(mode);
     if (shutting_down && result == 0) {
       // The server and its route state have both been destroyed.
@@ -466,7 +562,8 @@ class WindowsClipboardTest(unittest.TestCase):
         task_pool = (ROOT / "src/task_pool.h").read_text().split("namespace task_pool_util {", 1)[1]
         thread_pool = (ROOT / "src/thread_pool.h").read_text().split("namespace thread_pool_util {", 1)[1]
         nvhttp = (ROOT / "src/nvhttp.cpp").read_text()
-        start = nvhttp.rindex("\n  }", 0, nvhttp.index("  void getClipboard(")) + len("\n  }")
+        prev_end = "\n    response->close_connection_after_response = true;\n  }"
+        start = nvhttp.rindex(prev_end, 0, nvhttp.index("  void getClipboard(")) + len(prev_end)
         handler = nvhttp[start:nvhttp.index("\n  void setBitrate(", start)]
         start = nvhttp.index("    auto metrics_busy =")
         pool_setup = nvhttp[nvhttp.index("\n", start):nvhttp.index("    // Verify certificates", start)]
@@ -479,14 +576,16 @@ class WindowsClipboardTest(unittest.TestCase):
         shutdown = nvhttp[nvhttp.index("\n", start):nvhttp.index("    webrtc_stream::shutdown_all_sessions();", start)]
         dispatch = r"""
 int check_dispatch(std::string_view mode) {
-  deny_direct_open = mode.ends_with("-busy");
+  deny_direct_open = mode.ends_with("-busy") || mode == "delayed-token";
   deny_direct_read = true;
   if (mode.ends_with("-null")) {
     direct_error = ERROR_SUCCESS;
   }
-  delay_token_query = mode == "delayed-token";
+  slow_token_query = mode == "delayed-token";
+  delay_token_query = slow_token_query || mode.starts_with("lookup-");
   delay_retry_read = !delay_token_query;
   shutting_down = mode.starts_with("shutdown-");
+  observe_worker_exit = mode.ends_with("-expire");
   struct {
     std::map<std::string, std::map<std::string, std::function<void(resp_https_t, req_https_t)>>> resource;
     std::shared_ptr<SimpleWeb::io_context> io_service = std::make_shared<SimpleWeb::io_context>();
@@ -556,6 +655,16 @@ int check_dispatch(std::string_view mode) {
 
     def test_clipboard_operations_wait_for_recovery_to_release_clipboard(self):
         for mode in ("overlap-busy", "overlap-null"):
+            with self.subTest(mode=mode):
+                self.run_scenario(mode)
+
+    def test_pending_clipboard_requests_recheck_stream_and_permissions(self):
+        for mode in ("lookup-disconnect", "lookup-revoke", "overlap-disconnect", "overlap-revoke"):
+            with self.subTest(mode=mode):
+                self.run_scenario(mode)
+
+    def test_pending_clipboard_requests_expire_and_reject_excess_work(self):
+        for mode in ("lookup-expire", "overlap-expire"):
             with self.subTest(mode=mode):
                 self.run_scenario(mode)
 

@@ -33,7 +33,10 @@ namespace platf {
     std::string warning;
   };
 
-  using clipboard_retry_t = std::function<clipboard_retry_result_t(std::mutex &)>;
+  struct clipboard_retry_t {
+    std::string first_warning;
+    std::function<clipboard_retry_result_t(std::mutex &, const std::function<bool()> &)> run;
+  };
   using clipboard_read_t = std::variant<std::string, clipboard_retry_t>;
 
   /// Read text directly or return eligible recovery work for a blocking worker.
