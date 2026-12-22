@@ -7329,8 +7329,8 @@ namespace video {
             if (remaining > std::chrono::steady_clock::duration::zero()) {
               shutdown_event->view(std::min<std::chrono::steady_clock::duration>(remaining, 10ms));
             } else if (framebuffer_gap &&
-                       framebuffer_gap->load(std::memory_order_relaxed) != std::chrono::steady_clock::time_point::min()) {
-              // KMS will reinitialize when the framebuffer returns or its gap expires.
+                       framebuffer_gap->load(std::memory_order_relaxed) > now - 5s) {
+              // Give KMS time to reinitialize while capture still reports progress.
               shutdown_event->view(10ms);
             } else {
               BOOST_LOG(error) << "VAAPI: timed out waiting for a usable KMS frame at stream startup"sv;

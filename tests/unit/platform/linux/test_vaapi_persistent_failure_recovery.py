@@ -527,12 +527,15 @@ struct Capture {
         capture.kms.export_presentation();
       }
       while (gap_at && wait_end >= *gap_at) {
-        retry_now = gap_poll_interval == 0ns ? wait_end : *gap_at;
+        retry_now = *gap_at;
         const auto frame = retry_now >= restore_at ? KmsSource::framebuffer_gap_t::frame_e::acquired :
                                                    KmsSource::framebuffer_gap_t::frame_e::missing;
         if (capture.kms.framebuffer_status(frame) != capture_e::reinit) {
-          if (gap_poll_interval == 0ns) break;
-          *gap_at += gap_poll_interval;
+          if (gap_poll_interval == 0ns) {
+            gap_at.reset();
+          } else {
+            *gap_at += gap_poll_interval;
+          }
           continue;
         }
         leases_at_reinit = capture.producer_display.use_count();
@@ -624,9 +627,18 @@ int main(int argc, char **argv) {
     capture.shutdown.reinit_attempt = 2;
     capture.switch_output = mode == "kms-display-switch";
   }
-  if (mode == "kms-startup-gap") {
+  if (mode.starts_with("kms-startup-gap")) {
     capture.shutdown.gap_at = Clock::time_point {4500ms};
-    capture.shutdown.restore_at = Clock::time_point {6000ms};
+    capture.shutdown.cancel_at = Clock::time_point {30s};
+    if (mode == "kms-startup-gap-stalled") {
+      capture.shutdown.restore_at = Clock::time_point::max();
+    } else if (mode == "kms-startup-gap-boundary") {
+      capture.shutdown.gap_poll_interval = 16ms;
+      capture.shutdown.restore_at = Clock::time_point {9499ms};
+    } else {
+      capture.shutdown.gap_poll_interval = 10ms;
+      capture.shutdown.restore_at = Clock::time_point {6000ms};
+    }
   }
   if (mode.ends_with("-gap-recover")) {
     capture.shutdown.gap_at = capture.shutdown.restore_at = Clock::time_point {450ms};
@@ -941,10 +953,25 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
         )
 
     def test_startup_gap_started_during_retained_frame_wait(self):
-        output, (leases, _, _) = self.run_with_metrics(
-            "moving-import", "idle-import", "idle-import", "idle-frame", mode="kms-startup-gap",
-        )
-        self.assertEqual((output, leases), ((4, [100, 200, 5700], [1]), 1))
+        # The 16 ms snapshots see the restored framebuffer at 9508 ms.
+        for mode, wait in (("kms-startup-gap", 5700), ("kms-startup-gap-boundary", 9210)):
+            for failure, pts in (("import", 1), ("submit", 4)):
+                with self.subTest(mode=mode, failure=failure):
+                    output, (leases, _, _) = self.run_with_metrics(
+                        f"moving-{failure}", f"idle-{failure}", f"idle-{failure}", "idle-frame", mode=mode,
+                    )
+                    self.assertEqual((output, leases), ((4, [100, 200, wait], [pts]), 1))
+
+    def test_startup_gap_stalls_during_retained_frame_wait(self):
+        for failure in ("import", "submit"):
+            with self.subTest(failure=failure):
+                self.assertEqual(
+                    self.run_script(
+                        f"moving-{failure}", f"idle-{failure}", f"idle-{failure}", "idle-frame",
+                        mode="kms-startup-gap-stalled",
+                    ),
+                    (3, [100, 200, 9200], []),
+                )
 
     def test_rejected_independent_refresh_does_not_extend_startup_wait(self):
         self.assertEqual(
