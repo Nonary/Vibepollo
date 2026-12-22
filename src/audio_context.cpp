@@ -25,7 +25,7 @@ namespace audio {
 
   audio_ctx_ref_t context_manager_t::acquire(std::shared_ptr<void> *join_hold) {
     auto ref = shared_.ref();
-    if (join_hold && !*join_hold && ref && ref->control) {
+    if (join_hold && !*join_hold && ref && ref->control && ref->control->defer_capture_release_until_join()) {
       *join_hold = std::make_shared<audio_ctx_ref_t>(ref);
     }
     return ref;

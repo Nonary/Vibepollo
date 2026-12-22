@@ -171,8 +171,11 @@ namespace platf {
 
     constexpr auto session_routing_first_attempt = std::chrono::milliseconds {300};
     constexpr auto session_routing_retry = std::chrono::milliseconds {600};
-    constexpr auto session_inventory_final_attempt = std::chrono::milliseconds {900};
+    constexpr auto session_inventory_final_attempt = std::chrono::milliseconds {1200};
     constexpr auto session_ownership_read_budget = std::chrono::milliseconds {1800};
+    // Preference operations can take longer than pactl calls. Include time
+    // for the broker to relay completion after the desktop worker replies.
+    constexpr auto session_preference_budget = std::chrono::milliseconds {2200};
     constexpr auto session_sink_info_budget = std::chrono::milliseconds {1800};
 
     auto session_routing_deadline(bool retry = false) {
@@ -219,7 +222,7 @@ namespace platf {
     }
 
     std::optional<std::string> current_session_sink(bool configured, bool confirmed_assignment = false) {
-      auto deadline = std::chrono::steady_clock::now() + session_ownership_read_budget;
+      auto deadline = std::chrono::steady_clock::now() + (configured ? session_preference_budget : session_ownership_read_budget);
       const auto retry_deadline = deadline + session_routing_first_attempt;
       const int max_attempts = confirmed_assignment ? 3 : 2;
       // Allow a slow first reply to finish and keep a separate window for a
@@ -471,6 +474,8 @@ namespace platf {
 
     class session_audio_control_t final: public audio_control_t {
     public:
+      bool defer_capture_release_until_join() const override { return true; }
+
       int set_sink(const std::string &sink) override {
         auto target = resolve_session_sink(sink);
         if (!target) {
@@ -709,7 +714,8 @@ namespace platf {
       }
 
       session_command_result_t write_configured_sink(const std::string &sink) {
-        auto result = run_session_command({"audio-default-preference", sink}, session_cleanup_command_deadline());
+        const auto deadline = std::chrono::steady_clock::now() + session_preference_budget;
+        auto result = run_session_command({"audio-default-preference", sink}, deadline);
         if (result.completion_unknown) {
           BOOST_LOG(warning) << "Couldn't confirm the session's configured audio output: " << result.stderr_text;
         } else if (!result.success) {

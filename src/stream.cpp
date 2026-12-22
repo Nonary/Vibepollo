@@ -3814,8 +3814,7 @@ namespace stream {
 
     BOOST_LOG(debug) << "Start capturing Audio"sv;
 #ifdef __linux__
-    // Linux acquires audio on the capture thread. Its join releases this
-    // reference after the watchdog is disarmed.
+    // The session broker defers bounded audio cleanup until after the join watchdog.
     audio::capture(session->mail, session->config.audio, session, !session->audio_disabled, &session->audio_context_guard);
 #else
     audio::capture(session->mail, session->config.audio, session, !session->audio_disabled);

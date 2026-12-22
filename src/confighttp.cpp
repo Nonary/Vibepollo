@@ -6444,6 +6444,8 @@ namespace confighttp {
     blocking_route_pool.start(1);
     thread_pool_util::ThreadPool metadata_route_pool;
     metadata_route_pool.start(1);
+    thread_pool_util::ThreadPool close_route_pool;
+    close_route_pool.start(1);
     clear_token_route_catalog();
     auto register_api_route = [&](const char *pattern, const char *method, const auto &handler, bool stream_start = false) {
       server.resource[pattern][method] = [method, handler, stream_start](resp_https_t response, req_https_t request) {
@@ -6515,8 +6517,8 @@ namespace confighttp {
     register_api_route("^/api/apps/reorder$", "POST", reorderApps);
     register_api_route("^/api/apps/delete$", "POST", deleteApp);
     register_blocking_api_route("^/api/apps/launch$", "POST", launchApp, nullptr, true);
-    register_api_route("^/api/apps/close$", "POST", [&blocking_route_pool](auto response, auto request) {
-      closeApp(std::move(response), std::move(request), blocking_route_pool);
+    register_api_route("^/api/apps/close$", "POST", [&close_route_pool](auto response, auto request) {
+      closeApp(std::move(response), std::move(request), close_route_pool);
     });
     register_api_route("^/api/apps/system/(desktop|monitor|input)/restore$", "POST", restoreSystemApp);
 #if defined(_WIN32) || defined(__linux__)
@@ -6688,8 +6690,10 @@ namespace confighttp {
     tcp.join();
     blocking_route_pool.stop();
     metadata_route_pool.stop();
+    close_route_pool.stop();
     blocking_route_pool.join();
     metadata_route_pool.join();
+    close_route_pool.join();
     webrtc_stream::shutdown_all_sessions();
     // util::jthread (cleanup_thread) auto-joins on destruction, no need for joinable/join
   }

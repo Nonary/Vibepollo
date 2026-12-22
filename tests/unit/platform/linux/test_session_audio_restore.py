@@ -42,13 +42,17 @@ class SessionAudioRestore(unittest.TestCase):
         close_app_start = config_http.index("  void closeApp(")
         close_app_end = config_http.index("\n  }", close_app_start) + len("\n  }")
         (build / "close_app.inc").write_text(config_http[close_app_start:close_app_end])
-        routes_start = config_http.index("    auto register_api_route =")
+        pools_start = config_http.index("    thread_pool_util::ThreadPool blocking_route_pool;")
+        pools_end = config_http.index("    clear_token_route_catalog();", pools_start)
+        routes_start = config_http.index("    auto register_api_route =", pools_end)
         routes_end = config_http.index('    register_api_route("^/api/pin$', routes_start)
         close_route_start = config_http.rindex("\n", 0, config_http.index('"^/api/apps/close$"')) + 1
         close_route_end = config_http.index("\n    register_", close_route_start)
         close_route = config_http[close_route_start:close_route_end]
+        nightly_start = config_http.rindex("\n", 0, config_http.index('"^/api/updates/nightly-metadata$"')) + 1
+        nightly_route = config_http[nightly_start:config_http.index("\n", nightly_start)]
         (build / "close_app_routes.inc").write_text(
-            config_http[routes_start:routes_end] + "    (void) register_blocking_api_route;\n" + close_route
+            config_http[pools_start:pools_end] + config_http[routes_start:routes_end] + close_route + "\n" + nightly_route
         )
         cls.binary = build / "session-audio-restore"
         flags = ["-std=c++23", "-pthread", "-Wall", "-Wextra", "-Werror"]
@@ -130,6 +134,10 @@ class SessionAudioRestore(unittest.TestCase):
                 self.scenario(f"persistent-restore-delay-{delay}{mode}")
                 self.scenario(f"persistent-restore-delay-{delay}{mode}-new")
 
+    def test_slow_terminal_metadata_read_restores_only_owned_output(self):
+        self.scenario("persistent-restore-delay-1900")
+        self.scenario("persistent-restore-delay-1900-new")
+
     def test_terminal_ownership_read_has_a_retry_after_a_timeout(self):
         self.scenario("persistent-restore-delay-first-timeout")
         self.scenario("persistent-restore-delay-first-timeout-new")
@@ -161,6 +169,9 @@ class SessionAudioRestore(unittest.TestCase):
         self.scenario("numeric-delay")
         self.scenario("numeric-short-slow")
         self.scenario("numeric-short-slow-older")
+        self.scenario("numeric-short-slow-1050")
+        self.scenario("numeric-short-slow-1050-older")
+        self.scenario("numeric-short-slow-missing")
 
     def test_numeric_assignment_can_use_detailed_inventory_after_short_list_times_out(self):
         self.scenario("numeric-noinfo")
@@ -288,6 +299,10 @@ class SessionAudioRestore(unittest.TestCase):
         self.scenario("fallback-join-stalled")
         self.scenario("join-unload-stall")
 
+    def test_direct_audio_final_release_stays_under_rtsp_watchdog(self):
+        self.scenario("direct-join-healthy")
+        self.scenario("direct-join-server-loss")
+
     def test_queued_close_does_not_terminate_a_replacement(self):
         self.scenario("close-replacement")
         self.scenario("close-relaunch")
@@ -296,6 +311,12 @@ class SessionAudioRestore(unittest.TestCase):
         self.scenario("fallback-close-fast-virtual")
         self.scenario("fallback-close-delayed-virtual")
         self.scenario("fallback-close-delayed-new-virtual")
+
+    def test_close_app_finishes_while_nightly_metadata_is_pending(self):
+        self.scenario("close-nightly-busy")
+
+    def test_close_app_waits_for_slow_retained_audio_cleanup(self):
+        self.scenario("fallback-close-uniform")
 
     def test_terminal_inventory_retries_failure_and_timeout(self):
         self.scenario("fallback-inventory-retry-headset")
@@ -307,6 +328,9 @@ class SessionAudioRestore(unittest.TestCase):
         self.scenario("fallback-inventory-slow-details-virtual")
         self.scenario("fallback-inventory-slow-details-new-virtual")
         self.scenario("fallback-inventory-slow-details-disconnected-virtual")
+        self.scenario("fallback-inventory-slow-details-1050-virtual")
+        self.scenario("fallback-inventory-slow-details-1050-new-virtual")
+        self.scenario("fallback-inventory-slow-details-1050-disconnected-virtual")
 
     def test_rejected_final_metadata_write_requires_ownership_for_fallback(self):
         self.scenario("persistent-restore-write-rejected")
@@ -326,6 +350,8 @@ class SessionAudioRestore(unittest.TestCase):
         self.scenario("persistent-slow-write-new")
         self.scenario("persistent-slow-write-1600")
         self.scenario("persistent-slow-write-1600-new")
+        self.scenario("persistent-slow-write-1900")
+        self.scenario("persistent-slow-write-1900-new")
 
     def test_stalled_metadata_write_releases_terminal_cleanup_without_replay(self):
         self.scenario("persistent-restore-stall")

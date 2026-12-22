@@ -60,6 +60,9 @@ namespace platf {
 
     virtual std::optional<sink_t> sink_info() = 0;
 
+    // Opt in when terminal routing and module cleanup have their own deadlines.
+    virtual bool defer_capture_release_until_join() const { return false; }
+
     /**
      * @brief Restores the host audio sink after streaming stops.
      * @note Most platforms restore a single sink. Windows overrides this to

@@ -28,6 +28,7 @@ import urllib.request
 CONTROLLER = "vibepollo-session-controller.service"
 HOST = "vibepollo.service"
 SCOPES = {"/api/session/status": "GET", "/api/apps/close": "POST"}
+CLOSE_RESPONSE_TIMEOUT = 30
 RELEASES_API = "https://api.github.com/repos/Nonary/Vibepollo/releases"
 RELEASES_PAGE = "https://github.com/Nonary/Vibepollo/releases"
 
@@ -76,6 +77,9 @@ def api_request(port, fingerprint, token, path, method="GET"):
         connection.request(method, path, body="{}" if method == "POST" else None,
                            headers={"Authorization": "Bearer " + token,
                                     "Content-Type": "application/json"})
+        if path == "/api/apps/close":
+            # Stop confirms completion after restoring audio and releasing the app's devices.
+            connection.sock.settimeout(CLOSE_RESPONSE_TIMEOUT)
         response = connection.getresponse()
         # http.client does not follow redirects, keeping credentials on loopback.
         if response.status in (401, 403):
