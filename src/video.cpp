@@ -7273,6 +7273,25 @@ namespace video {
         display.reset();
         if (failures >= capture_images_t::vaapi_failure_limit) {
           if (rejected_sequence == 0 || images->distinct_vaapi_failures >= capture_images_t::vaapi_failure_limit) {
+            // A queued frame can fail during a KMS modeset. Give an active
+            // framebuffer hold time to hand off to capture reinitialization,
+            // even if the rejected frame has no presentation sequence.
+            if (framebuffer_gap && framebuffer_gap->load(std::memory_order_relaxed)) {
+              const auto gap_deadline = std::chrono::steady_clock::now() + 5s;
+              const auto capture_interrupted = [&]() {
+                return initialization_cancelled() || source_ctx.reinit_event.generation() != reinit_generation;
+              };
+              while (!capture_interrupted() && framebuffer_gap->load(std::memory_order_relaxed)) {
+                const auto remaining = gap_deadline - std::chrono::steady_clock::now();
+                if (remaining <= std::chrono::steady_clock::duration::zero()) {
+                  break;
+                }
+                shutdown_event->view(std::min<std::chrono::steady_clock::duration>(remaining, 10ms));
+              }
+              if (capture_interrupted()) {
+                continue;
+              }
+            }
             BOOST_LOG(error) << "VAAPI: ending stream after " << failures << " consecutive failures without captured video output"sv;
             return;
           }

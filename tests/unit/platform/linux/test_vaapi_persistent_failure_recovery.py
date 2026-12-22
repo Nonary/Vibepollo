@@ -256,7 +256,9 @@ struct KmsSource {
   void export_presentation() {
     auto img = std::make_shared<platf::img_t>();
     img->sequence = ++capture_sequence;
-    img->presentation_sequence = presentation_sequence;
+    if (presentation_mode.event_capture_enabled()) {
+      img->presentation_sequence = presentation_sequence;
+    }
     tick(std::move(img), true);
   }
 
@@ -266,10 +268,15 @@ struct KmsSource {
     export_presentation();
   }
 
-  auto next_image(bool moving) {
-    if (moving) {
+  auto next_image(bool moving, bool start_gap) {
+    if (moving || start_gap) {
       ++presentation_sequence;
       export_presentation();
+    }
+    if (start_gap) {
+      framebuffer_status(framebuffer_gap_t::frame_e::missing);
+      ++idle_callbacks;
+      tick({}, false);
     }
     for (int i = 0; i < 100 && !images.peek(); ++i) {
       if (presentation_pending) {
@@ -416,14 +423,15 @@ encode_run_result_e attempt(
     }
     const bool moving = step.starts_with("moving-");
     const bool queued = step.starts_with("queued-");
+    const bool start_gap = step.starts_with("gap-");
     std::shared_ptr<platf::img_t> img;
-    if (moving || queued || step.starts_with("idle-")) {
-      img = kms.next_image(moving);
+    if (moving || queued || start_gap || step.starts_with("idle-")) {
+      img = kms.next_image(moving, start_gap);
       if (!img) {
         kms.capture_starved = true;
         return encode_run_result_e::completed;
       }
-      step.remove_prefix(moving || queued ? 7 : 5);
+      step.remove_prefix(step.find('-') + 1);
       if (queued) {
         kms.tick({}, false);
       }
@@ -522,6 +530,10 @@ struct Capture {
           ) == capture_e::reinit) {
         leases_at_reinit = capture.producer_display.use_count();
         ++capture.source_ctx.reinit_event.changes;
+        capture.kms.framebuffer_gap = {};
+        capture.producer_display = std::make_shared<Display>(
+          capture.producer_display->capture_output_id, capture.kms.framebuffer_gap.hold_state()
+        );
         capture.kms.presentation_sequence = 1;
         capture.kms.export_presentation();
         gap_at.reset();
@@ -608,6 +620,10 @@ int main(int argc, char **argv) {
     capture.shutdown.gap_at = Clock::time_point {4500ms};
     capture.shutdown.restore_at = Clock::time_point {6000ms};
   }
+  if (mode.ends_with("-gap-recover")) {
+    capture.shutdown.gap_at = capture.shutdown.restore_at = Clock::time_point {450ms};
+  }
+  if (mode.ends_with("-gap-cancel")) capture.shutdown.cancel_at = Clock::time_point {370ms};
   if (mode == "drain") return drain_captured_frame();
   if (mode == "deactivate") return retry_during_kms_deactivation();
   if (mode == "idle-rtp" || mode == "fresh-rtp") return idle_vaapi_retry_after_synthetic_repeat(mode == "fresh-rtp");
@@ -834,6 +850,47 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
             "moving-frame,moving-import", "idle-import", "idle-import", "moving-frame", mode="kms-reinit",
         )
         self.assertEqual((output, leases), ((4, [100, 200, 10], [1, 2]), 1))
+
+    def test_third_rejection_during_framebuffer_gap_resumes_output(self):
+        for mode in ("kms", "fixed"):
+            for failure, pts in (("import", 2), ("submit", 5)):
+                with self.subTest(mode=mode, failure=failure):
+                    output, (leases, _, _) = self.run_with_metrics(
+                        f"moving-frame,moving-{failure}", f"moving-{failure}", f"gap-{failure}", "idle-frame",
+                        mode=f"{mode}-gap-recover",
+                    )
+                    self.assertEqual((output, leases), ((4, [100, 200, 150], [1, pts]), 1))
+
+    def test_same_output_rebuild_after_gap_keeps_failure_budget(self):
+        for mode in ("kms", "fixed"):
+            with self.subTest(mode=mode):
+                self.assertEqual(
+                    self.run_script(
+                        "moving-frame,moving-import", "moving-import", "gap-import", "idle-import", "moving-frame",
+                        mode=f"{mode}-gap-recover",
+                    ),
+                    (4, [100, 200, 150], [1]),
+                )
+
+    def test_third_rejection_without_gap_keeps_failure_limit(self):
+        for mode in ("kms", "fixed"):
+            for failure in ("import", "submit"):
+                with self.subTest(mode=mode, failure=failure):
+                    self.assertEqual(
+                        self.run_script(
+                            f"moving-frame,moving-{failure}", f"moving-{failure}", f"moving-{failure}", "moving-frame",
+                            mode=mode,
+                        ),
+                        (3, [100, 200], [1]),
+                    )
+
+    def test_terminal_gap_wait_is_cancelable_and_bounded(self):
+        for mode, wait in (("kms-gap-cancel", 70), ("kms-gap-stalled", 5000)):
+            with self.subTest(mode=mode):
+                self.assertEqual(
+                    self.run_script("moving-frame,moving-import", "moving-import", "gap-import", "moving-frame", mode=mode),
+                    (3, [100, 200, wait], [1]),
+                )
 
     def test_startup_recovers_on_a_fresh_presentation(self):
         for mode, wait in (("kms-fresh", 500), ("kms-late", 1700)):
