@@ -39,6 +39,7 @@ FAKES = r"""
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/asio/steady_timer.hpp>
+#include <server_http.hpp>
 
 #include "src/single_flight.h"
 
@@ -248,38 +249,37 @@ struct clipboard_wait_traits_t : boost::asio::wait_traits<clipboard_clock_t> {
     return std::min(wait, clipboard_clock_t::duration {1ms});
   }
 };
-namespace SimpleWeb {
-  using io_context = boost::asio::io_context;
-  using error_code = boost::system::error_code;
-  namespace asio {
-    using steady_timer = boost::asio::basic_waitable_timer<clipboard_clock_t, clipboard_wait_traits_t>;
-  }
-  enum class StatusCode {
-    success_ok = 200, client_error_bad_request = 400, client_error_unauthorized = 401,
-    client_error_forbidden = 403, server_error_internal_server_error = 500,
-    server_error_service_unavailable = 503
-  };
-}
+using clipboard_timer_t = boost::asio::basic_waitable_timer<clipboard_clock_t, clipboard_wait_traits_t>;
 struct reply_t {
   SimpleWeb::StatusCode status;
   std::string content;
+  std::string headers;
+  bool close;
 };
-struct response_t {
-  std::promise<reply_t> body;
-  bool close_connection_after_response = false;
-  std::optional<reply_t> reply;
-  ~response_t() {
-    if (reply) {
-      body.set_value(std::move(*reply));
+namespace SimpleWeb {
+  struct ClipboardTestSocket {};
+  using ClipboardTestResponse = ServerBase<ClipboardTestSocket>::Response;
+
+  // Serialize with the bundled writer. A null session keeps the fixture socket-free.
+  template<>
+  class Server<ClipboardTestSocket> {
+  public:
+    static std::shared_ptr<ClipboardTestResponse> make_response(std::promise<reply_t> reply) {
+      return {new ClipboardTestResponse(nullptr, 0), [reply = std::move(reply)](auto *response) mutable {
+        if (response->size()) {
+          std::ostringstream buffer;
+          buffer << response->rdbuf();
+          const auto wire = std::move(buffer).str();
+          const auto end = wire.find("\r\n\r\n");
+          assert(wire.starts_with("HTTP/1.1 ") && end != std::string::npos);
+          const auto status = static_cast<StatusCode>(std::stoi(wire.substr(9, 3)));
+          reply.set_value({status, wire.substr(end + 4), wire.substr(0, end + 2), response->close_connection_after_response});
+        }
+        delete response;
+      }};
     }
-  }
-  void write(std::string value) { reply.emplace(SimpleWeb::StatusCode::success_ok, std::move(value)); }
-  void write(SimpleWeb::StatusCode status = SimpleWeb::StatusCode::success_ok) {
-    if (!reply) {
-      reply.emplace(status, "");
-    }
-  }
-};
+  };
+}
 struct request_t {
   std::string_view parse_query_string() { return "text"; }
   struct {
@@ -288,7 +288,7 @@ struct request_t {
     std::string string() const { return value; }
   } content;
 };
-using resp_https_t = std::shared_ptr<response_t>;
+using resp_https_t = std::shared_ptr<SimpleWeb::ClipboardTestResponse>;
 using req_https_t = std::shared_ptr<request_t>;
 struct SunshineHTTPS {};
 template<class T>
@@ -315,19 +315,27 @@ namespace stream {
 }
 namespace rtsp_stream {
   std::mutex sessions_mutex;
-  std::vector<std::shared_ptr<stream::session_t>> sessions {std::make_shared<stream::session_t>()};
-  std::vector<std::shared_ptr<stream::session_t>> get_sessions_snapshot() {
-    std::lock_guard lock {sessions_mutex};
-    return connected ? sessions : std::vector<std::shared_ptr<stream::session_t>> {};
-  }
-  std::list<std::string> get_all_session_uuids() {
-    std::list<std::string> uuids;
-    for (const auto &session : get_sessions_snapshot()) {
-      uuids.push_back(session->uuid);
+  std::function<void()> after_registry_unlock;
+  struct registry_t {
+    std::vector<std::shared_ptr<stream::session_t>> sessions;
+    struct guard_t {
+      std::unique_lock<std::mutex> lock {sessions_mutex};
+      ~guard_t() {
+        auto after_unlock = std::exchange(after_registry_unlock, {});
+        lock.unlock();
+        if (after_unlock) {
+          after_unlock();
+        }
+      }
+    };
+    guard_t lock() { return {}; }
+    registry_t *operator->() {
+      static registry_t disconnected;
+      return connected ? this : &disconnected;
     }
-    return uuids;
-  }
-}
+  } _session_state {{std::make_shared<stream::session_t>()}};
+  auto &sessions = _session_state.sessions;
+  // Registry queries are extracted from rtsp.cpp below.
 """
 
 DISPATCH_SETUP = r"""
@@ -337,8 +345,9 @@ DISPATCH_SETUP = r"""
   auto work = boost::asio::make_work_guard(*https_server.io_service);
   std::thread https_io([&] { https_server.io_service->run(); });
   const auto send = [&](const char *method, const char *path = "^/actions/clipboard$", std::size_t bytes = 0) {
-    auto response = std::make_shared<response_t>();
-    auto result = response->body.get_future();
+    std::promise<reply_t> reply;
+    auto result = reply.get_future();
+    auto response = SimpleWeb::Server<SimpleWeb::ClipboardTestSocket>::make_response(std::move(reply));
     const bool reading = std::string_view {method} == "GET";
     boost::asio::post(*https_server.io_service, [handler = https_server.resource.at(path).at(method), response, bytes, reading] {
       auto request = std::make_shared<request_t>();
@@ -354,6 +363,86 @@ DISPATCH_SETUP = r"""
 """
 
 DISPATCH_CHECKS = r"""
+  using SimpleWeb::StatusCode;
+  const auto take = [](auto &future) {
+    assert(future.wait_for(1s) == std::future_status::ready);
+    auto reply = future.get();
+    const auto length = "\r\nContent-Length: " + std::to_string(reply.content.size()) + "\r\n";
+    if (reply.headers.find(length) == std::string::npos) {
+      std::cerr << "Incorrect Content-Length for status " << static_cast<int>(reply.status) << '\n';
+      std::abort();
+    }
+    if (reply.status >= StatusCode::client_error_bad_request) {
+      assert(reply.content.empty() && reply.close);
+    }
+    return reply;
+  };
+  if (mode.starts_with("teardown-")) {
+    std::promise<void> registry_unlocked, session_released, release_join;
+    auto wait_for_unlock = registry_unlocked.get_future();
+    auto wait_for_release = session_released.get_future().share();
+    auto wait_for_join = release_join.get_future();
+    std::once_flag release_once;
+    const auto signal_release = [&] {
+      std::call_once(release_once, [&] { session_released.set_value(); });
+    };
+    std::thread::id join_thread;
+    rtsp_stream::sessions.front() = {new stream::session_t, [&](auto *session) {
+      join_thread = std::this_thread::get_id();
+      signal_release();
+      wait_for_join.wait();
+      delete session;
+    }};
+    const bool recheck = mode == "teardown-recheck";
+    std::future<reply_t> pending;
+    if (recheck) {
+      auto clipboard = send("GET");
+      assert(recovery_entered.get_future().wait_for(2s) == std::future_status::ready);
+      pending = send("POST");
+      auto barrier = send("GET", "^/other$");
+      take(barrier);
+      clipboard_clock_t::elapsed += clipboard_clock_t::duration {251ms}.count();
+      assert(take(clipboard).content.empty());
+    } else {
+      deny_direct_read = false;
+    }
+
+    std::thread teardown([&] {
+      wait_for_unlock.wait();
+      std::shared_ptr<stream::session_t> removed;
+      {
+        std::lock_guard lock {rtsp_stream::sessions_mutex};
+        removed = std::move(rtsp_stream::sessions.front());
+        rtsp_stream::sessions.clear();
+      }
+      removed.reset();
+      signal_release();
+    });
+    {
+      std::lock_guard lock {rtsp_stream::sessions_mutex};
+      rtsp_stream::after_registry_unlock = [&] {
+        registry_unlocked.set_value();
+        wait_for_release.wait();
+      };
+    }
+    if (recheck) {
+      release_recovery.set_value();
+    } else {
+      pending = send(mode == "teardown-post" ? "POST" : "GET");
+    }
+    assert(wait_for_release.wait_for(2s) == std::future_status::ready);
+    auto unrelated = send("GET", "^/other$");
+    const auto teardown_id = teardown.get_id();
+    const bool responsive = unrelated.wait_for(1s) == std::future_status::ready;
+    release_join.set_value();
+    teardown.join();
+    const auto reply = take(pending);
+    stop_server();
+    assert(responsive && "Final session release blocked an unrelated HTTPS request");
+    assert(join_thread == teardown_id);
+    assert(reply.status == StatusCode::success_ok);
+    return 0;
+  }
   auto clipboard = send("GET");
   assert(recovery_entered.get_future().wait_for(2s) == std::future_status::ready);
   if (shutting_down) {
@@ -376,11 +465,6 @@ DISPATCH_CHECKS = r"""
     }
     return 0;
   }
-  using SimpleWeb::StatusCode;
-  const auto take = [](auto &future) {
-    assert(future.wait_for(1s) == std::future_status::ready);
-    return future.get();
-  };
   const bool early = mode.starts_with("early-");
   if (early || mode.starts_with("fresh-")) {
     const auto check_expired = [&] {
@@ -660,7 +744,7 @@ int main(int argc, char **argv) {
   const std::string_view mode = argv[1];
   if (mode.starts_with("delayed-") || mode.starts_with("overlap-") || mode.starts_with("shutdown-") ||
       mode.starts_with("lookup-") || mode.starts_with("fresh-") || mode.starts_with("early-") ||
-      mode.starts_with("paste-") || mode.starts_with("stream-") || mode == "chained-retry") {
+      mode.starts_with("paste-") || mode.starts_with("stream-") || mode.starts_with("teardown-") || mode == "chained-retry") {
     const auto result = check_dispatch(mode);
     if (shutting_down && result == 0) {
       // The server and its route state have both been destroyed.
@@ -762,6 +846,10 @@ class WindowsClipboardTest(unittest.TestCase):
         prev_end = "\n    response->close_connection_after_response = true;\n  }"
         start = nvhttp.rindex(prev_end, 0, nvhttp.index("  void getClipboard(")) + len(prev_end)
         handler = nvhttp[start:nvhttp.index("\n  void setBitrate(", start)]
+        handler = handler.replace("SimpleWeb::asio::steady_timer", "clipboard_timer_t")
+        rtsp = (ROOT / "src/rtsp.cpp").read_text()
+        start = rtsp.index("    std::vector<std::shared_ptr<stream::session_t>>\n      get_sessions_snapshot()")
+        registry_queries = rtsp[start:rtsp.index("\n  private:", start)] + "}\n"
         start = nvhttp.index("    auto metrics_busy =")
         pool_setup = nvhttp[nvhttp.index("\n", start):nvhttp.index("    // Verify certificates", start)]
         start = nvhttp.index("    auto run_on_blocking_pool =")
@@ -799,12 +887,13 @@ int check_dispatch(std::string_view mode) {
                           clipboard_io + "\nnamespace platf {\n" + adapter + "}\n" +
                           "\nnamespace task_pool_util {" + task_pool +
                           "\nnamespace thread_pool_util {" + thread_pool +
-                          HTTP_FAKES + "\n#define _WIN32\n" + handler + dispatch +
+                          HTTP_FAKES + registry_queries + "\n#define _WIN32\n" + handler + dispatch +
                           pool_setup + "[[maybe_unused]]\n" + submit + route + DISPATCH_SETUP +
                           "  const auto stop_server = [&] {\n"
                           "    https_server.io_service->stop();\n    https_io.join();\n" +
                           shutdown + "  };\n" + DISPATCH_CHECKS + CHECKS)
         subprocess.run(["c++", "-std=c++23", "-Wall", "-Wextra", "-Werror", "-pthread", "-I", str(ROOT),
+                        "-isystem", str(ROOT / "third-party/Simple-Web-Server"),
                         str(source), "-o", str(cls.binary)], check=True, timeout=30)
 
     def run_scenario(self, name, expected_exit=0):
@@ -885,6 +974,16 @@ int check_dispatch(std::string_view mode) {
 
     def test_queued_requests_run_if_one_admitting_stream_remains(self):
         self.run_scenario("stream-survives")
+
+    def test_final_session_release_stays_off_https(self):
+        for mode in ("teardown-get", "teardown-post", "teardown-recheck"):
+            with self.subTest(mode=mode):
+                self.run_scenario(mode)
+
+    def test_deferred_errors_and_direct_replies_have_content_length(self):
+        for mode in ("overlap-revoke", "overlap-disconnect", "overlap-expire", "stream-survives"):
+            with self.subTest(mode=mode):
+                self.run_scenario(mode)
 
     def test_queued_paste_survives_a_second_retry(self):
         self.run_scenario("chained-retry")

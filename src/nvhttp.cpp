@@ -7320,20 +7320,6 @@ namespace nvhttp {
 
 #ifdef _WIN32
   using clipboard_sessions_t = std::vector<std::weak_ptr<stream::session_t>>;
-
-  bool clipboard_session_matches(stream::session_t &session, const verified_client_t &client) {
-    return stream::session::uuid(session) == client->uuid && stream::session::state(session) == stream::session::state_e::RUNNING;
-  }
-
-  clipboard_sessions_t clipboard_sessions(const verified_client_t &client) {
-    clipboard_sessions_t sessions;
-    for (const auto &session : rtsp_stream::get_sessions_snapshot()) {
-      if (clipboard_session_matches(*session, client)) {
-        sessions.emplace_back(session);
-      }
-    }
-    return sessions;
-  }
 #else
   bool clipboard_has_stream(const verified_client_t &client) {
     const auto connected_uuids = rtsp_stream::get_all_session_uuids();
@@ -7372,7 +7358,7 @@ namespace nvhttp {
     }
 
 #ifdef _WIN32
-    auto sessions = clipboard_sessions(verified_client);
+    auto sessions = rtsp_stream::get_running_session_refs(verified_client->uuid);
     if (sessions.empty()) {
 #else
     if (!clipboard_has_stream(verified_client)) {
@@ -7433,7 +7419,7 @@ namespace nvhttp {
     }
 
 #ifdef _WIN32
-    auto sessions = clipboard_sessions(verified_client);
+    auto sessions = rtsp_stream::get_running_session_refs(verified_client->uuid);
     if (sessions.empty()) {
 #else
     if (!clipboard_has_stream(verified_client)) {
@@ -7522,11 +7508,10 @@ namespace nvhttp {
       if (!clipboard_has_permission(client, permission)) {
         return status_t::client_error_unauthorized;
       }
-      const auto active_sessions = rtsp_stream::get_sessions_snapshot();
-      for (const auto &session : sessions) {
-        if (const auto admitted = session.lock(); admitted &&
-            std::find(active_sessions.begin(), active_sessions.end(), admitted) != active_sessions.end() &&
-            clipboard_session_matches(*admitted, client)) {
+      for (const auto &active : rtsp_stream::get_running_session_refs(client->uuid)) {
+        if (std::any_of(sessions.begin(), sessions.end(), [&](const auto &admitted) {
+              return !admitted.owner_before(active) && !active.owner_before(admitted);
+            })) {
           return status_t::success_ok;
         }
       }
@@ -7534,8 +7519,8 @@ namespace nvhttp {
     }
 
     static void reject(const resp_https_t &response, status_t status) {
-      response->close_connection_after_response = true;
       response->write(status);
+      response->close_connection_after_response = true;
     }
 
     bool exceeds_pending_bytes(std::size_t bytes) const {
