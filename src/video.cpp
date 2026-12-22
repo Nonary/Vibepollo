@@ -7240,18 +7240,26 @@ namespace video {
         // waiting so the shared capture worker can finish a concurrent reinit.
         display.reset();
         if (failures >= 3) {
-          if (!images->vaapi_has_captured_output || rejected_sequence == 0 || images->distinct_vaapi_failures >= 3) {
+          if (rejected_sequence == 0 || images->distinct_vaapi_failures >= 3) {
             BOOST_LOG(error) << "VAAPI: ending stream after " << failures << " consecutive failures without captured video output"sv;
             return;
           }
           // Two retries can re-export the same retained framebuffer. Wait for
-          // fresh input before creating another encoder.
+          // fresh input before creating another encoder. Bound the wait at startup.
+          const auto deadline = images->vaapi_has_captured_output ?
+                                  std::chrono::steady_clock::time_point::max() :
+                                  std::chrono::steady_clock::now() + 1s;
           BOOST_LOG(warning) << "VAAPI: waiting for a new KMS presentation"sv;
           while (!initialization_cancelled() && source_ctx.reinit_event.generation() == reinit_generation) {
             if (const auto pending = images->view(0ms); pending && pending->presentation_sequence > rejected_sequence) {
               break;
             }
-            shutdown_event->view(10ms);
+            const auto remaining = deadline - std::chrono::steady_clock::now();
+            if (remaining <= std::chrono::steady_clock::duration::zero()) {
+              BOOST_LOG(error) << "VAAPI: timed out waiting for a new KMS presentation at stream startup"sv;
+              return;
+            }
+            shutdown_event->view(std::min<std::chrono::steady_clock::duration>(remaining, 10ms));
           }
           continue;
         }

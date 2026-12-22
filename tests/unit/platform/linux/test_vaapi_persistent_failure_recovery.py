@@ -728,9 +728,35 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
         )
         self.assertEqual((output, leases), ((4, [100, 200, 10], [1, 2]), 1))
 
-    def test_startup_rejections_keep_original_budget(self):
+    def test_startup_recovers_on_a_fresh_presentation(self):
+        for failure, pts in (("import", 1), ("submit", 4)):
+            with self.subTest(failure=failure):
+                output, (_, refreshes, idle_callbacks) = self.run_with_metrics(
+                    f"moving-{failure}", f"idle-{failure}", f"idle-{failure}", "idle-frame", mode="kms-fresh",
+                )
+                self.assertEqual((output, refreshes, idle_callbacks), ((4, [100, 200, 500], [pts]), 2, 2))
+
+    def test_startup_wait_for_a_fresh_presentation_times_out(self):
         self.assertEqual(
-            self.run_script("moving-import", "idle-import", "idle-import", "idle-frame", mode="kms-fresh"),
+            self.run_script("moving-import", "idle-import", "idle-import", "moving-frame", mode="kms"),
+            (3, [100, 200, 1000], []),
+        )
+
+    def test_shutdown_interrupts_startup_wait_for_a_fresh_presentation(self):
+        self.assertEqual(
+            self.run_script("moving-import", "idle-import", "idle-import", "moving-frame", mode="kms-cancel"),
+            (3, [100, 200, 500], []),
+        )
+
+    def test_startup_wait_for_a_fresh_presentation_releases_display_for_reinit(self):
+        output, (leases, _, _) = self.run_with_metrics(
+            "moving-import", "idle-import", "idle-import", "moving-frame", mode="kms-reinit",
+        )
+        self.assertEqual((output, leases), ((4, [100, 200, 10], [1]), 1))
+
+    def test_distinct_startup_rejections_keep_original_budget(self):
+        self.assertEqual(
+            self.run_script("moving-import", "moving-import", "moving-import", "moving-frame", mode="kms-fresh"),
             (3, [100, 200], []),
         )
 
