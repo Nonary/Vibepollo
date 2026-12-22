@@ -12,7 +12,8 @@ class SessionAudioRestore(unittest.TestCase):
     def setUpClass(cls):
         fixture = Path(__file__).resolve().with_suffix(".cpp")
         root = fixture.parents[4]
-        source = Path(os.environ.get("VIBEPOLLO_TEST_AUDIO_SOURCE", root / "src/platform/linux/audio.cpp")).read_text()
+        source_root = Path(os.environ.get("VIBEPOLLO_TEST_SOURCE_ROOT", root))
+        source = Path(os.environ.get("VIBEPOLLO_TEST_AUDIO_SOURCE", source_root / "src/platform/linux/audio.cpp")).read_text()
 
         def section(start, end):
             begin = source.find(start)
@@ -28,23 +29,37 @@ class SessionAudioRestore(unittest.TestCase):
         cls.addClassCleanup(temporary.cleanup)
         build = Path(temporary.name)
         (build / "session_audio_control.inc").write_text(production)
-        config_http = Path(os.environ.get("VIBEPOLLO_TEST_CONFIG_HTTP_SOURCE", root / "src/confighttp.cpp")).read_text()
+        capture = (source_root / "src/audio.cpp").read_text().split("  void capture(", 1)[1]
+        acquire_ref = next(line for line in capture.splitlines() if line.strip().startswith("auto ref ="))
+        (build / "capture_audio_ref.inc").write_text(acquire_ref + "\n")
+        process = (source_root / "src/process.cpp").read_text()
+        instance_start = process.find("  void proc_t::publish_app_instance(")
+        instance_end = process.index("  void proc_t::terminate(")
+        (build / "close_app_instance.inc").write_text(
+            "" if instance_start == -1 else process[instance_start:instance_end]
+        )
+        config_http = Path(os.environ.get("VIBEPOLLO_TEST_CONFIG_HTTP_SOURCE", source_root / "src/confighttp.cpp")).read_text()
         close_app_start = config_http.index("  void closeApp(")
         close_app_end = config_http.index("\n  }", close_app_start) + len("\n  }")
         (build / "close_app.inc").write_text(config_http[close_app_start:close_app_end])
         routes_start = config_http.index("    auto register_api_route =")
         routes_end = config_http.index('    register_api_route("^/api/pin$', routes_start)
-        close_routes = [line for line in config_http.splitlines() if '"^/api/apps/close$"' in line]
+        close_route_start = config_http.rindex("\n", 0, config_http.index('"^/api/apps/close$"')) + 1
+        close_route_end = config_http.index("\n    register_", close_route_start)
+        close_route = config_http[close_route_start:close_route_end]
         (build / "close_app_routes.inc").write_text(
-            config_http[routes_start:routes_end] + "    (void) register_blocking_api_route;\n" + "\n".join(close_routes)
+            config_http[routes_start:routes_end] + "    (void) register_blocking_api_route;\n" + close_route
         )
         cls.binary = build / "session-audio-restore"
         flags = ["-std=c++23", "-pthread", "-Wall", "-Wextra", "-Werror"]
+        if instance_start != -1:
+            flags += ["-DFIXTURE_APP_INSTANCE"]
         if include := os.environ.get("AUDIO_SNAPSHOT_JSON_INCLUDE_DIR"):
             flags += ["-I", include]
         gio = subprocess.check_output(["pkg-config", "--cflags", "--libs", "gio-2.0"], text=True).split()
-        subprocess.run([os.environ.get("CXX", "c++"), *flags, "-I", str(root), "-I", str(build),
-                        str(fixture), str(root / "src/audio_context.cpp"), *gio, "-o", str(cls.binary)],
+        subprocess.run([os.environ.get("CXX", "c++"), *flags, "-I", str(source_root), "-I", str(root),
+                        "-I", str(root / "src"), "-I", str(build), str(fixture),
+                        str(source_root / "src/audio_context.cpp"), *gio, "-o", str(cls.binary)],
                        check=True, timeout=60)
 
     def scenario(self, name):
@@ -109,6 +124,11 @@ class SessionAudioRestore(unittest.TestCase):
         self.scenario("persistent-restore-delay-980-new")
         self.scenario("persistent-restore-delay-first-only")
 
+    def test_uniformly_slow_ownership_read_preserves_newer_choices(self):
+        for mode in ("", "-pulse"):
+            self.scenario(f"persistent-restore-delay-1250{mode}")
+            self.scenario(f"persistent-restore-delay-1250{mode}-new")
+
     def test_terminal_ownership_read_has_a_retry_after_a_timeout(self):
         self.scenario("persistent-restore-delay-first-timeout")
         self.scenario("persistent-restore-delay-first-timeout-new")
@@ -118,11 +138,12 @@ class SessionAudioRestore(unittest.TestCase):
         self.scenario("wire-clear-new")
         self.scenario("wire-clear-immediate")
 
-    def test_untrackable_clear_preserves_host_and_newer_choices(self):
+    def test_clear_without_metadata_uses_automatic_output_and_preserves_newer_choices(self):
         self.scenario("pulse-clear")
         self.scenario("pulse-clear-new")
         self.scenario("pulse-clear-immediate")
         self.scenario("wire-clear-no-metadata")
+        self.scenario("wire-clear-no-metadata-new")
 
     def test_numeric_sink_is_restored_by_resolved_name(self):
         self.scenario("numeric-owned")
@@ -157,6 +178,10 @@ class SessionAudioRestore(unittest.TestCase):
         self.scenario("numeric-noinfo-targeted-slower")
         self.scenario("numeric-noinfo-new-targeted-slower")
         self.scenario("numeric-noinfo-old-slow")
+
+    def test_uniformly_slow_numeric_lookup_resolves_before_capture(self):
+        self.scenario("numeric-noinfo-targeted-1600-slow")
+        self.scenario("numeric-noinfo-new-targeted-1600-slow")
 
     def test_numeric_sink_preserves_newer_output(self):
         self.scenario("numeric-new-output")
@@ -249,6 +274,20 @@ class SessionAudioRestore(unittest.TestCase):
         self.scenario("fallback-inventory-slow-targeted-1250-new-virtual")
         self.scenario("fallback-inventory-slow-targeted-1250-disconnected-virtual")
 
+    def test_uniformly_slow_host_lookups_preserve_only_available_owned_fallbacks(self):
+        self.scenario("fallback-inventory-slow-targeted-1600-virtual")
+        self.scenario("fallback-inventory-slow-targeted-1600-new-virtual")
+        self.scenario("fallback-inventory-slow-targeted-1600-disconnected-virtual")
+
+    def test_rtsp_watchdog_covers_capture_and_excludes_terminal_audio_cleanup(self):
+        self.scenario("fallback-join-success")
+        self.scenario("fallback-join-rejected")
+        self.scenario("fallback-join-stalled")
+
+    def test_queued_close_does_not_terminate_a_replacement(self):
+        self.scenario("close-replacement")
+        self.scenario("close-relaunch")
+
     def test_close_app_keeps_other_requests_responsive_during_audio_cleanup(self):
         self.scenario("fallback-close-fast-virtual")
         self.scenario("fallback-close-delayed-virtual")
@@ -272,6 +311,12 @@ class SessionAudioRestore(unittest.TestCase):
     def test_rejected_intermediate_host_write_uses_guarded_fallback(self):
         self.scenario("fallback-host-write-reject-virtual")
         self.scenario("fallback-ack-rejected")
+
+    def test_slow_metadata_write_restores_only_an_owned_output(self):
+        self.scenario("persistent-slow-write-800")
+        self.scenario("persistent-slow-write")
+        self.scenario("persistent-slow-write-ack")
+        self.scenario("persistent-slow-write-new")
 
     def test_stalled_metadata_write_releases_terminal_cleanup_without_replay(self):
         self.scenario("persistent-restore-stall")

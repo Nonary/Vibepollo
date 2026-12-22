@@ -98,6 +98,8 @@ namespace platf {
       unsigned targeted_index_reads = 0;
       unsigned targeted_delay_ms = 0;
       unsigned restore_write_delay_ms = 0;
+      unsigned terminal_delay_ms = 0;
+      bool delay_write_ack_only = false;
       std::string effective = hdmi;
       std::string captured_sink;
       std::string preference = hdmi;
@@ -145,6 +147,7 @@ namespace platf {
       std::string stdout_text;
       std::string stderr_text;
       unsigned delay_ms = 0;
+      std::vector<std::string> pending_write {};
     };
 
     std::string sink_with_port(std::string_view name, std::string_view availability, bool malformed = false) {
@@ -182,11 +185,6 @@ namespace platf {
         }
       }
       if (verb == "audio-server-info") {
-        if (!desktop.pipewire && desktop.change_after_clear) {
-          // The desktop can select the headset during assignment even if the clear is skipped.
-          desktop.configure("headset");
-          desktop.effective = "headset";
-        }
         return {0, desktop.pipewire ? "Server String: fake\nServer Name: PulseAudio (on PipeWire 1.6.12)\n" :
                                         "Server String: fake\nServer Name: pulseaudio\n", {}};
       }
@@ -297,7 +295,6 @@ namespace platf {
           }
           return {0, std::move(output), {}};
         }
-        ++desktop.preference_writes;
         if (command[1] == desktop.host_write_sink && !desktop.host_write_sink.empty()) {
           if (desktop.apply_host_write) desktop.configure(command[1]);
           if (desktop.lose_host_verification) desktop.ownership_failures = 2;
@@ -326,10 +323,16 @@ namespace platf {
     GSubprocess *fixture_spawn(const gchar *const *argv, GSubprocessFlags, GError **) {
       std::vector<std::string> command;
       for (auto arg = argv + 1; *arg; ++arg) command.emplace_back(*arg);
-      auto reply = broker_reply(command);
+      unsigned delay = desktop.terminal_delay_ms;
       if (command[0] == "audio-default-preference" && command.size() == 2) {
-        reply.delay_ms = desktop.restore_write_delay_ms;
+        ++desktop.preference_writes;
+        if (desktop.restore_write_delay_ms) delay = desktop.restore_write_delay_ms;
+        if (delay && !desktop.delay_write_ack_only) {
+          return reinterpret_cast<GSubprocess *>(new broker_reply_t {0, {}, {}, delay, std::move(command)});
+        }
       }
+      auto reply = broker_reply(command);
+      reply.delay_ms = delay;
       return reinterpret_cast<GSubprocess *>(new broker_reply_t {std::move(reply)});
     }
 
@@ -358,13 +361,14 @@ namespace platf {
   namespace linux_private_display::helper_process {
     [[maybe_unused]] result_t fixture_communicate_until(GSubprocess *process, std::chrono::steady_clock::time_point deadline, bool) {
       using clock = fixture_std::chrono::steady_clock;
-      const auto &reply = *reinterpret_cast<broker_reply_t *>(process);
+      auto &reply = *reinterpret_cast<broker_reply_t *>(process);
       const auto finish = clock::now() + std::chrono::milliseconds {reply.delay_ms};
       if (finish >= deadline) {
         clock::current = deadline;
         return {false, true, true, {}, "Worker reply timed out"};
       }
       clock::current = finish;
+      if (!reply.pending_write.empty()) reply = broker_reply(reply.pending_write);
       return {reply.status == 0, false, reply.status == VIBEPOLLO_SESSION_COMPLETION_UNKNOWN,
               reply.stdout_text, reply.stderr_text};
     }
@@ -428,6 +432,7 @@ namespace platf {
         if (args[1] == "audio-sink-info") {
           clock::current += std::chrono::milliseconds {desktop.targeted_delay_ms};
         }
+        clock::current = std::min(deadline, clock::now() + std::chrono::milliseconds {desktop.terminal_delay_ms});
         if (clock::now() >= deadline) {
           return {false, {}};
         }
@@ -480,6 +485,7 @@ void check(bool condition, const char *message) {
 namespace close_app_fixture {
   struct response_t {
     bool ok = false;
+    bool sent = false;
   };
   using resp_https_t = std::shared_ptr<response_t>;
   using req_https_t = std::shared_ptr<int>;
@@ -495,12 +501,45 @@ namespace close_app_fixture {
   void bad_request(resp_https_t, req_https_t, const char *) { check(false, "unexpected request error"); }
   void send_response(resp_https_t response, const nlohmann::json &body) {
     response->ok = body.at("status").get<bool>();
+    response->sent = true;
+  }
+
+  namespace nvhttp {
+    std::mutex &stream_lifecycle_mutex() {
+      static std::mutex mutex;
+      return mutex;
+    }
   }
 
   namespace proc {
-    struct {
-      std::function<void()> terminate;
+    struct proc_t {
+      std::function<void()> cleanup;
+      int app_id = 0;
+      int terminated = 0;
+      std::atomic_uint64_t _app_instance {0};
+
+      void launch(int id) {
+        std::lock_guard lock {nvhttp::stream_lifecycle_mutex()};
+        app_id = id;
+#ifdef FIXTURE_APP_INSTANCE
+        publish_app_instance();
+#endif
+      }
+
+      void terminate(bool = false, bool = true, bool = false, bool lock_held = false) {
+        std::unique_lock lock {nvhttp::stream_lifecycle_mutex(), std::defer_lock};
+        if (!lock_held) lock.lock();
+        terminated = std::exchange(app_id, 0);
+        _app_instance.store(0);
+        if (cleanup) cleanup();
+      }
+
+      void publish_app_instance();
+      std::uint64_t current_app_instance() const;
+      bool terminate_if_current(std::uint64_t instance);
     } proc;
+
+#include "close_app_instance.inc"
   }
 
   namespace thread_pool_util {
@@ -512,7 +551,7 @@ namespace close_app_fixture {
 
 #include "close_app.inc"
 
-  void close_while_serving_requests(const std::function<void()> &restore_audio, unsigned expected_writes) {
+  void close_while_serving_requests(const std::function<void()> &restore_audio, unsigned expected_writes, int replacement = 0) {
     struct {
       std::map<std::string, std::map<std::string, handler_t>> resource;
     } server;
@@ -522,7 +561,8 @@ namespace close_app_fixture {
 
     struct metadata_t { std::shared_ptr<void> audio_context_guard; };
     unsigned display_teardowns = 0;
-    proc::proc.terminate = [&] {
+    proc::proc.launch(42);
+    proc::proc.cleanup = [&] {
       audio::begin_app_audio_termination(std::shared_ptr<metadata_t> {}, restore_audio);
       check(platf::desktop.preference_writes == expected_writes,
             "audio restoration decisions must finish before display teardown");
@@ -531,13 +571,21 @@ namespace close_app_fixture {
     const auto close = std::make_shared<response_t>();
     const auto lightweight = std::make_shared<response_t>();
     const auto request = std::make_shared<int>();
+    blocking_route_pool.push([] {});  // Stand-in for a pending nightly metadata request.
     server.resource.at("^/api/apps/close$").at("POST")(close, request);
     server.resource.at("^/lightweight$").at("GET")(lightweight, request);
-    check(lightweight->ok && !close->ok && display_teardowns == 0 && blocking_route_pool.tasks.size() == 1,
+    check(lightweight->ok && !close->sent && display_teardowns == 0 && blocking_route_pool.tasks.size() == 2,
           "an unrelated request must complete while the app close is pending on the worker");
-    blocking_route_pool.tasks.front()();
-    check(close->ok && display_teardowns == 1, "the queued close must finish cleanup once before responding");
-    proc::proc.terminate = {};
+    if (replacement) proc::proc.launch(replacement);
+    for (auto &task : blocking_route_pool.tasks) task();
+    if (replacement) {
+      check(close->sent && !close->ok && display_teardowns == 0 && proc::proc.app_id == replacement,
+            "a queued close must reject a replacement instance even if it reused the app ID");
+    } else {
+      check(close->ok && display_teardowns == 1 && proc::proc.terminated == 42,
+            "the queued close must finish cleanup once before responding");
+    }
+    proc::proc.cleanup = {};
   }
 }  // namespace close_app_fixture
 
@@ -546,6 +594,12 @@ int main(int argc, char **argv) {
   const std::string_view scenario {argv[1]};
   using namespace platf;
 
+  if (scenario == "close-replacement" || scenario == "close-relaunch") {
+    close_app_fixture::close_while_serving_requests([] {}, 0, scenario == "close-relaunch" ? 42 : 43);
+    return 0;
+  }
+
+  const bool terminal_join = scenario.starts_with("fallback-join-");
   const bool snapshot_fault = scenario.starts_with("snapshot-");
   const bool delete_fault = scenario.starts_with("automatic-delete-");
   const bool automatic = scenario == "automatic" || scenario == "snapshot-preference-automatic" || delete_fault;
@@ -574,7 +628,7 @@ int main(int argc, char **argv) {
     scenario == "fallback-host-port-malformed" || enumerated_host_disconnected ||
     scenario == "fallback-enumerated-host-malformed";
   const bool restore_ack = scenario.starts_with("fallback-ack-");
-  const bool host_write_rejected = scenario.starts_with("fallback-host-write-reject-");
+  const bool host_write_rejected = scenario.starts_with("fallback-host-write-reject-") || scenario == "fallback-join-rejected";
   const bool numeric = scenario.starts_with("numeric");
   const bool numeric_noinfo = scenario.starts_with("numeric-noinfo");
   const bool older_numeric_lookup = scenario == "numeric-noinfo-old-slow";
@@ -590,16 +644,18 @@ int main(int argc, char **argv) {
     scenario == "persistent-late-ack-unapplied" || scenario == "worker-signal-unapplied-later";
   const bool restore_delay = scenario.starts_with("persistent-restore-delay") || scenario == "restore-delay";
   const bool first_ownership_timeout = scenario.starts_with("persistent-restore-delay-first-timeout");
+  const bool slow_restore_write = scenario.starts_with("persistent-slow-write");
   const bool restore_stall = scenario.starts_with("persistent-restore-stall") || scenario == "fallback-stall-virtual";
   const bool restore_write_failure = scenario.starts_with("persistent-restore-write-") ||
     scenario == "stale-auto-null-reject-virtual";
   const bool clear = scenario.starts_with("wire-clear") || scenario.starts_with("pulse-clear");
-  const bool untrackable_clear = scenario.starts_with("pulse-clear") || scenario == "wire-clear-no-metadata";
+  const bool untrackable_clear = scenario.starts_with("pulse-clear") || scenario.starts_with("wire-clear-no-metadata");
   const bool stale_virtual = scenario.starts_with("stale-virtual");
   const bool absent_host = scenario == "stale-virtual-no-host" || scenario == "stale-auto-null-no-host";
   const bool preexisting_virtual = scenario == "preexisting-virtual" || scenario == "retry-double-owned-virtual" ||
     delete_fault || scenario == "fallback-persistent-virtual" ||
     (fallback && scenario.ends_with("-virtual")) || late_ack || restore_write_failure || restore_stall || worker_signal ||
+    slow_restore_write ||
     scenario.starts_with("persistent-restore-delay") || scenario == "fallback-persistent-noinfo" ||
     scenario == "fallback-persistent-slow";
   const bool newer_preference = scenario == "new-preference" || scenario == "retry-new-preference" ||
@@ -613,12 +669,12 @@ int main(int argc, char **argv) {
     target = scenario == "numeric-missing" ? "99" : "42";
   } else if (clear) {
     target = "@NONE@";
-  } else if (fallback && !fallback_temporary && !preexisting_virtual) {
+  } else if (fallback && !fallback_temporary && !preexisting_virtual && !terminal_join) {
     target = "headset";
   }
 
-  desktop.pipewire = !scenario.starts_with("pulse") && !scenario.ends_with("-pulse");
-  desktop.preference_metadata_unavailable = scenario == "wire-clear-no-metadata";
+  desktop.pipewire = !scenario.starts_with("pulse") && scenario.find("-pulse") == std::string_view::npos;
+  desktop.preference_metadata_unavailable = scenario.starts_with("wire-clear-no-metadata");
   desktop.slow_snapshot = scenario == "slow-delayed-hdmi";
   desktop.older_broker = scenario == "older-broker";
   if (snapshot_fault) {
@@ -629,7 +685,8 @@ int main(int argc, char **argv) {
   if (scenario == "numeric-delay") desktop.inventory_delay_ms = 450;
   if (numeric_noinfo) desktop.inventory_delay_ms = 750;
   if (slow_numeric_lookup) {
-    const unsigned delay = older_numeric_lookup ? 750 : scenario.ends_with("-slower") ? 1250 : 1050;
+    const unsigned delay = older_numeric_lookup ? 750 : scenario.find("-1600") != std::string_view::npos ? 1600 :
+      scenario.ends_with("-slower") ? 1250 : 1050;
     desktop.short_inventory_delay_ms = delay;
     desktop.inventory_delay_ms = delay;
     desktop.targeted_delay_ms = delay;
@@ -696,8 +753,17 @@ int main(int argc, char **argv) {
   }};
   manager.app_started();
   int assignment_result;
+  std::shared_ptr<void> rtsp_hold;
+  audio::audio_ctx_ref_t capture_ref;
   {
-    auto owner = manager.acquire();
+    auto owner = [&] {
+      if (!terminal_join) return manager.acquire();
+      [[maybe_unused]] auto *join_hold = &rtsp_hold;
+      [[maybe_unused]] auto context_manager = [&]() -> auto & { return manager; };
+      [[maybe_unused]] auto get_audio_ctx_ref = [&] { return manager.acquire(); };
+#include "capture_audio_ref.inc"
+      return ref;
+    }();
     manager.owner_acquired();
     assignment_result = manager.assign(*owner.get(), target, false);
     if (slow_numeric_lookup) {
@@ -706,6 +772,13 @@ int main(int argc, char **argv) {
       check(mic && desktop.captured_sink == (numeric_new ? "other-speaker" : "headset"),
             "a slow index lookup must allow capture from the selected monitor");
     }
+    if (clear) {
+      check(assignment_result == 0, "a supported explicit clear must succeed");
+      const auto mic = owner->control->microphone(speaker::map_stereo, 2, 48000, 480, false, true);
+      check(mic && desktop.captured_sink == (desktop.change_after_clear ? "headset" : "controller"),
+            "an explicit clear must capture the automatic output or a newer user choice");
+    }
+    if (terminal_join) capture_ref = std::move(owner);
     manager.owner_released();
   }
   check(desktop.unloaded == 0, "a resumable disconnect must retain the audio control");
@@ -740,7 +813,7 @@ int main(int argc, char **argv) {
   } else if ((clear && scenario.ends_with("-new")) || (restore_delay && scenario.ends_with("-new")) ||
              (late_ack && scenario.ends_with("-new")) || scenario == "worker-signal-new" || fallback_new) {
     desktop.configure("headset");
-    desktop.rescan();
+    desktop.effective = "headset";
   } else if ((late_ack || worker_signal) && unapplied) {
     // The user later chooses the same sink as the failed assignment.
     desktop.configure(streaming_sink);
@@ -750,8 +823,9 @@ int main(int argc, char **argv) {
   if (scenario.starts_with("persistent-restore-delay-800")) desktop.ownership_delay_ms = 800;
   if (scenario.starts_with("persistent-restore-delay-700")) desktop.ownership_delay_ms = 700;
   if (scenario.starts_with("persistent-restore-delay-980")) desktop.ownership_delay_ms = 980;
+  if (scenario.starts_with("persistent-restore-delay-1250")) desktop.ownership_delay_ms = 1250;
   if (first_ownership_timeout) {
-    desktop.first_ownership_delay_ms = 1300;
+    desktop.first_ownership_delay_ms = 1650;
     desktop.ownership_delay_ms = 210;
   }
   if (scenario == "persistent-restore-delay-first-only") {
@@ -805,7 +879,8 @@ int main(int argc, char **argv) {
   desktop.slow_restore_inventory = scenario.starts_with("fallback-inventory-timeout");
   if (scenario == "fallback-persistent-slow") desktop.restore_inventory_delay_ms = 450;
   if (slow_host_lookup) {
-    const unsigned delay = scenario.starts_with("fallback-inventory-slow-targeted-1250") ? 1250 : 1050;
+    const unsigned delay = scenario.find("-1600") != std::string_view::npos ? 1600 :
+      scenario.find("-1250") != std::string_view::npos ? 1250 : 1050;
     desktop.restore_inventory_delay_ms = delay;
     desktop.targeted_delay_ms = delay;
     if (slow_host_disconnected) desktop.hdmi_port_availability = "not available";
@@ -826,17 +901,47 @@ int main(int argc, char **argv) {
     desktop.restore_write_delay_ms = 3000;
     desktop.final_write_status = VIBEPOLLO_SESSION_COMPLETION_UNKNOWN;
     desktop.change_on_final_rejection = scenario.ends_with("-new");
+    desktop.delay_write_ack_only = fallback || desktop.change_on_final_rejection;
     if (fallback) {
       desktop.host_write_sink = hdmi;
       desktop.host_write_status = VIBEPOLLO_SESSION_COMPLETION_UNKNOWN;
     }
   }
+  if (slow_restore_write) {
+    desktop.restore_write_delay_ms = scenario.ends_with("-800") ? 800 : 1050;
+    desktop.delay_write_ack_only = scenario.ends_with("-ack");
+    if (scenario.ends_with("-new")) desktop.configure("headset");
+    desktop.rescan();
+  }
+  if (terminal_join) desktop.terminal_delay_ms = 800;
   const auto cleanup_started = fixture_std::chrono::steady_clock::now();
   const auto restore_audio = [&] {
     app_active = false;
     manager.app_termination_requested();
   };
-  if (close_app) {
+  if (terminal_join) {
+    using namespace std::chrono_literals;
+    using clock = fixture_std::chrono::steady_clock;
+    restore_audio();
+    const bool capture_stalled = scenario == "fallback-join-stalled";
+    auto capture = std::thread([ref = std::move(capture_ref), capture_stalled]() mutable {
+      if (capture_stalled) clock::current += 10500ms;
+      ref.release();
+    });
+    auto video = std::thread([] {});
+    bool fatal = false;
+    audio::join_rtsp_capture(rtsp_hold, video, capture, [] {}, [&]() -> std::shared_ptr<void> {
+      return std::shared_ptr<void>(nullptr, [&](void *) {
+        fatal = clock::now() - cleanup_started >= 10s;
+        check(desktop.unloaded == 0 && desktop.preference_writes == 0,
+              "audio cleanup must run after the join watchdog is disarmed");
+      });
+    }, [](audio::join_stage_e) {});
+    check(fatal == capture_stalled, "the watchdog must cover a capture stall and exclude terminal routing");
+    if (host_write_rejected) {
+      check(desktop.restore_inventory_reads == 3, "rejection must reuse the first verified route");
+    }
+  } else if (close_app) {
     close_app_fixture::close_while_serving_requests(restore_audio, fallback_new ? 0 : 2);
   } else {
     restore_audio();
@@ -863,6 +968,10 @@ int main(int argc, char **argv) {
           "only a definite rejection while still owned may trigger the automatic fallback");
   } else if (automatic || absent_host) {
     check(desktop.preference.empty(), "cleanup must leave automatic output policy active");
+  } else if (slow_restore_write) {
+    const bool newer = scenario.ends_with("-new");
+    check(desktop.effective == (newer ? "headset" : hdmi) && desktop.preference_writes == (newer ? 0u : 1u) &&
+          desktop.default_writes.size() == 1, "a slow metadata write must restore HDMI once while still owned");
   } else if (restore_stall) {
     const std::string expected = fallback ? hdmi : scenario.ends_with("-new") ? "headset" : streaming_sink;
     check(fixture_std::chrono::steady_clock::now() - cleanup_started < std::chrono::seconds {2},
@@ -922,20 +1031,23 @@ int main(int argc, char **argv) {
     check(desktop.preference_writes == 2 && desktop.default_writes.size() == (host_write_rejected ? 2u : 1u),
           "cleanup must promote the verified host before restoring the preferred output");
   } else if (restore_delay || late_ack || worker_signal || clear || restore_write_failure) {
-    const std::string expected = scenario.ends_with("-new") || scenario.ends_with("-immediate") ||
-      scenario.ends_with("-changed") ? "headset" :
+    const bool newer = scenario.ends_with("-new") || scenario.ends_with("-immediate") || scenario.ends_with("-changed");
+    const std::string expected = newer ? "headset" : untrackable_clear ? "controller" :
       unapplied || scenario.ends_with("-unknown") || scenario.ends_with("-disconnected") ? streaming_sink : hdmi;
-    check(desktop.effective == expected && desktop.preference == expected,
-          "terminal cleanup did not restore HDMI or preserve the later selection as expected");
+    check(desktop.effective == expected, "terminal cleanup did not preserve the expected effective output");
+    if (desktop.pipewire && !untrackable_clear) {
+      check(desktop.preference == expected, "terminal cleanup did not preserve the expected configured preference");
+    }
     if (untrackable_clear) {
-      check(desktop.default_writes.empty() && desktop.preference_writes == 0,
-            "assignment and cleanup must leave the user's output policy alone when a clear cannot be tracked");
+      check(desktop.default_writes == std::vector<std::string> {"@NONE@"} && desktop.preference_writes == 0 &&
+            desktop.preference == (newer ? "headset" : ""),
+            "a clear without preference metadata must leave the automatic policy or a newer selection in place");
     } else if (restore_write_failure) {
       check(desktop.preference_writes == 1 && desktop.default_writes.size() == (expected == hdmi ? 2u : 1u),
             "only a definite rejection with verified ownership may fall back to pactl");
     } else if (restore_delay) {
       const unsigned expected_reads = first_ownership_timeout ? 2 : 1;
-      const auto budget = std::chrono::milliseconds {first_ownership_timeout ? 1500 : 1200};
+      const auto budget = std::chrono::milliseconds {first_ownership_timeout ? 1800 : 1500};
       check(desktop.ownership_reads == expected_reads && fixture_std::chrono::steady_clock::now() - cleanup_started <= budget,
             "ownership recovery must use the first usable reply within the cleanup budget");
     }
@@ -978,7 +1090,7 @@ int main(int argc, char **argv) {
   check(assignment_result == (expects_assignment ? 0 : -1), "unexpected sink assignment result");
   if (scenario.starts_with("retry-")) {
     const unsigned expected_reads = scenario.starts_with("retry-double-") || scenario == "retry-unavailable" ? 3 : 2;
-    const auto budget = std::chrono::milliseconds {scenario == "retry-timeout" ? 1500 : 900};
+    const auto budget = std::chrono::milliseconds {scenario == "retry-timeout" ? 1800 : 900};
     check(desktop.ownership_reads == expected_reads &&
           fixture_std::chrono::steady_clock::now() - cleanup_started <= budget,
           "ownership recovery must remain bounded");

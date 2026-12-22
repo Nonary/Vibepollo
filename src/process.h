@@ -162,6 +162,9 @@ namespace proc {
       bool stream_lifecycle_lock_held = false,
       bool config_read_gate_held = false
     );
+    // A snapshot for queued closes, validated under the lifecycle lock.
+    std::uint64_t current_app_instance() const;
+    bool terminate_if_current(std::uint64_t instance);
     bool last_run_app_frame_gen_limiter_fix() const;
     bool is_launch_deferred() const;
     bool has_trackable_running_app() const;
@@ -196,7 +199,10 @@ namespace proc {
     void run_steam_big_picture(platf::steam::stream_ui::action action);
 #endif
 
+    void publish_app_instance();
+
     std::atomic<int> _app_id {0};
+    std::atomic_uint64_t _app_instance {0};
     std::atomic_bool _tracked_app_exiting {false};
     std::string _app_name;
 

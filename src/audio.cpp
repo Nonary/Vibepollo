@@ -332,7 +332,7 @@ namespace audio {
     }
   }
 
-  void capture(safe::mail_t mail, config_t config, void *channel_data, bool stream_audio) {
+  void capture(safe::mail_t mail, config_t config, void *channel_data, bool stream_audio, std::shared_ptr<void> *join_hold) {
     auto shutdown_event = mail->event<bool>(mail::shutdown);
     if (!stream_audio || config.input_only) {
       shutdown_event->view();
@@ -343,7 +343,7 @@ namespace audio {
       apply_surround_params(stream, config.customStreamParams);
     }
 
-    auto ref = get_audio_ctx_ref();
+    auto ref = context_manager().acquire(join_hold);
     if (!ref) {
       return;
     }

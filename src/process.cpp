@@ -1048,6 +1048,7 @@ namespace proc {
   proc_t::proc_t(proc_t &&other) noexcept:
       rtsp_pause(std::exchange(other.rtsp_pause, rtsp_pause_e::unstreamed)),
       _app_id(other._app_id.load(std::memory_order_acquire)),
+      _app_instance(other._app_instance.exchange(0, std::memory_order_acq_rel)),
       _env(std::move(other._env)),
       _pending_catalog_environment(std::move(other._pending_catalog_environment)),
       _stream_owned_environment_keys(std::move(other._stream_owned_environment_keys)),
@@ -1103,6 +1104,7 @@ namespace proc {
       stop_lossless_scaling_support();
 #endif
       catalog::move_state(catalog_state(), other.catalog_state());
+      _app_instance.store(other._app_instance.exchange(0, std::memory_order_acq_rel), std::memory_order_release);
       rtsp_pause = std::exchange(other.rtsp_pause, rtsp_pause_e::unstreamed);
       _app_launch_time = other._app_launch_time;
       _active_client_uuid = std::move(other._active_client_uuid);
@@ -1408,6 +1410,7 @@ namespace proc {
   void proc_t::launch_input_only() {
     rtsp_pause = initial_rtsp_pause_state();
     _app_id = input_only_app_id;
+    publish_app_instance();
     _app_name = "Remote Input";
     _app.uuid = REMOTE_INPUT_UUID;
     _app.terminate_on_pause = true;
@@ -1468,6 +1471,7 @@ namespace proc {
     rtsp_pause = initial_rtsp_pause_state();
     _app = app;
     _app_id = util::from_view(app.id);
+    publish_app_instance();
     audio::app_started();
 #ifdef _WIN32
     platf::dualsense_usbip_gamepad::set_application_active(true);
@@ -3361,6 +3365,26 @@ namespace proc {
 #endif
   }
 
+  void proc_t::publish_app_instance() {
+    static std::atomic_uint64_t next_instance {1};
+    _app_instance.store(next_instance.fetch_add(1, std::memory_order_relaxed), std::memory_order_release);
+  }
+
+  std::uint64_t proc_t::current_app_instance() const {
+    return _app_instance.load(std::memory_order_acquire);
+  }
+
+  bool proc_t::terminate_if_current(std::uint64_t instance) {
+    host_stream_control::activity_guard_t activity;
+    if (!activity) return false;
+    std::lock_guard lock {nvhttp::stream_lifecycle_mutex()};
+    if (current_app_instance() != instance) return false;
+    if (instance != 0) {
+      terminate(false, true, false, true);
+    }
+    return true;
+  }
+
   void proc_t::terminate(
     bool immediate,
     bool needs_refresh,
@@ -3381,6 +3405,7 @@ namespace proc {
         std::unique_lock<std::mutex> {nvhttp::stream_lifecycle_mutex()};
     }
 
+    _app_instance.store(0, std::memory_order_release);
     rtsp_pause = rtsp_pause_e::terminating;
 
     // Stop launch-time focus work before tearing down the application.

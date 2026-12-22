@@ -2349,23 +2349,33 @@ namespace confighttp {
    */
 
   /**
-   * @brief Close the currently running application.
+   * @brief Queue a close for the application running when the request is accepted.
    * @param response The HTTP response object.
    * @param request The HTTP request object.
+   * @param worker_pool The worker that can wait for application cleanup.
    *
    * @api_examples{/api/apps/close| POST| null}
    */
-  void closeApp(resp_https_t response, req_https_t request) {
-    if (!validateContentType(response, request, "application/json") || !authenticate(response, request)) {
+  void closeApp(resp_https_t response, req_https_t request, thread_pool_util::ThreadPool &worker_pool) {
+    if (!authenticate(response, request) || !validateContentType(response, request, "application/json")) {
       return;
     }
 
+    const auto instance = proc::proc.current_app_instance();
     print_req(request);
-
-    proc::proc.terminate();
-    nlohmann::json output_tree;
-    output_tree["status"] = true;
-    send_response(response, output_tree);
+    worker_pool.push([response, request, instance] {
+      try {
+        nlohmann::json output_tree;
+        output_tree["status"] = proc::proc.terminate_if_current(instance);
+        send_response(response, output_tree);
+      } catch (const std::exception &e) {
+        BOOST_LOG(error) << "Close application failed: " << e.what();
+        bad_request(response, request, "Internal server error");
+      } catch (...) {
+        BOOST_LOG(error) << "Close application failed with an unknown exception";
+        bad_request(response, request, "Internal server error");
+      }
+    });
   }
 
   /**
@@ -6505,7 +6515,9 @@ namespace confighttp {
     register_api_route("^/api/apps/reorder$", "POST", reorderApps);
     register_api_route("^/api/apps/delete$", "POST", deleteApp);
     register_blocking_api_route("^/api/apps/launch$", "POST", launchApp, nullptr, true);
-    register_blocking_api_route("^/api/apps/close$", "POST", closeApp);
+    register_api_route("^/api/apps/close$", "POST", [&blocking_route_pool](auto response, auto request) {
+      closeApp(std::move(response), std::move(request), blocking_route_pool);
+    });
     register_api_route("^/api/apps/system/(desktop|monitor|input)/restore$", "POST", restoreSystemApp);
 #if defined(_WIN32) || defined(__linux__)
     register_api_route("^/api/apps/rtx_hdr/live$", "POST", updateAppRtxHdrLive);

@@ -23,8 +23,12 @@ namespace audio {
     }
   }
 
-  audio_ctx_ref_t context_manager_t::acquire() {
-    return shared_.ref();
+  audio_ctx_ref_t context_manager_t::acquire(std::shared_ptr<void> *join_hold) {
+    auto ref = shared_.ref();
+    if (join_hold && !*join_hold && ref && ref->control) {
+      *join_hold = std::make_shared<audio_ctx_ref_t>(ref);
+    }
+    return ref;
   }
 
   std::shared_ptr<void> context_manager_t::before_display_change(bool audio_enabled) {
@@ -146,8 +150,8 @@ namespace audio {
 
   void join_rtsp_capture(std::shared_ptr<void> &hold, std::thread &video, std::thread &audio, const std::function<void()> &control_end, const std::function<std::shared_ptr<void>()> &watchdog, const std::function<void(join_stage_e)> &stage) {
     join_capture_and_release(hold, [&] {
-      // The watchdog covers only joins. Endpoint restoration on final release
-      // can call Windows policy RPCs and must run after watchdog destruction.
+      // The watchdog covers capture and control joins. Restoring audio on
+      // final release can block on the audio server after those joins finish.
       auto deadline = watchdog();
       stage(join_stage_e::video);
       video.join();

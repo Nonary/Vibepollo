@@ -37,7 +37,7 @@ namespace audio {
     context_manager_t(const context_manager_t &) = delete;
     context_manager_t &operator=(const context_manager_t &) = delete;
 
-    audio_ctx_ref_t acquire();
+    audio_ctx_ref_t acquire(std::shared_ptr<void> *join_hold = nullptr);
     std::shared_ptr<void> before_display_change(bool audio_enabled);
     std::shared_ptr<void> before_display_change(bool audio_enabled, bool input_only) {
       return input_only ? std::shared_ptr<void> {} : before_display_change(audio_enabled);

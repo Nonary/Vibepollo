@@ -171,8 +171,8 @@ namespace platf {
 
     constexpr auto session_routing_first_attempt = std::chrono::milliseconds {300};
     constexpr auto session_routing_retry = std::chrono::milliseconds {600};
-    constexpr auto session_ownership_read_budget = std::chrono::milliseconds {1200};
-    constexpr auto session_sink_info_budget = std::chrono::milliseconds {1500};
+    constexpr auto session_ownership_read_budget = std::chrono::milliseconds {1500};
+    constexpr auto session_sink_info_budget = std::chrono::milliseconds {1800};
 
     auto session_routing_deadline(bool retry = false) {
       // The broker can poll for another 200 ms after draining a worker's output.
@@ -491,12 +491,12 @@ namespace platf {
         }
 
         const bool clearing = *target == "@NONE@";
-        if (clearing && !preference) {
-          // With only the effective default, a policy-selected output and a
-          // newer user choice look identical. Keep the current route for capture.
-          return 0;
-        }
         const auto result = write_default_sink(*target);
+        if (clearing && !preference) {
+          // Honor automatic routing. Without preference metadata, the
+          // effective default cannot distinguish policy from a newer choice.
+          return result.success ? 0 : -1;
+        }
         auto expected = clearing ? std::string {} : std::move(*target);
         if (!result.success && !result.completion_unknown) {
           return -1;
@@ -555,7 +555,7 @@ namespace platf {
         }
 
         if (!configured_before_) {
-          return write_default_sink(sink).success ? 0 : -1;
+          return write_default_sink(sink, session_restore_deadline()).success ? 0 : -1;
         }
 
         const auto &target = restore_host_first ? sink : original;
@@ -564,9 +564,10 @@ namespace platf {
           return -1;
         }
         if (!restored.success && !restored.completion_unknown) {
-          // pactl can also clear the PipeWire preference. For an explicit
-          // target, verify that the captured host route is still available.
-          if (!target.empty() && (!can_restore_host || target != sink || !session_host_route_available(sink))) {
+          // pactl can also clear the preference or assign the captured host.
+          // An intermediate host write already checked that host's route.
+          if (!target.empty() && (!can_restore_host || target != sink ||
+                                  (!restore_host_first && !session_host_route_available(sink)))) {
             return -1;
           }
           current = current_session_sink(true);
@@ -701,7 +702,7 @@ namespace platf {
       std::string host_sink_;
 
       static std::chrono::steady_clock::time_point session_restore_deadline() {
-        return std::chrono::steady_clock::now() + std::chrono::milliseconds {900};
+        return std::chrono::steady_clock::now() + std::chrono::milliseconds {1500};
       }
 
       session_command_result_t write_configured_sink(const std::string &sink) {
