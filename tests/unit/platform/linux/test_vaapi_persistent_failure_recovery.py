@@ -194,6 +194,7 @@ struct KmsSource {
   capture_images_t images;
   bool presentation_pending = false;
   std::optional<std::chrono::steady_clock::time_point> presentation_timestamp;
+  Clock::time_point retained_timestamp {};
   std::uint64_t presentation_sequence = 0, capture_sequence = 0;
   platf::kms::pacing::presentation_latch_t presentation_latch;
   bool capture_starved = false;
@@ -259,8 +260,15 @@ struct KmsSource {
     img->sequence = ++capture_sequence;
     if (presentation_mode.event_capture_enabled()) {
       img->presentation_sequence = presentation_sequence;
+      img->frame_timestamp = retained_timestamp;
     }
     tick(std::move(img), true);
+  }
+
+  void present_next_frame() {
+    ++presentation_sequence;
+    retained_timestamp += 1ms;
+    export_presentation();
   }
 
   void deliver_pending_presentation() {
@@ -271,8 +279,7 @@ struct KmsSource {
 
   auto next_image(bool moving, bool start_gap) {
     if (moving || start_gap) {
-      ++presentation_sequence;
-      export_presentation();
+      present_next_frame();
     }
     if (start_gap) {
       framebuffer_status(framebuffer_gap_t::frame_e::missing);
@@ -426,8 +433,10 @@ encode_run_result_e attempt(
     const bool moving = step.starts_with("moving-");
     const bool queued = step.starts_with("queued-");
     const bool start_gap = step.starts_with("gap-");
+    const bool retained = step.starts_with("retained-");
     std::shared_ptr<platf::img_t> img;
-    if (moving || queued || start_gap || step.starts_with("idle-")) {
+    if (retained) kms.export_presentation();  // A peer refreshes the retained frame.
+    if (moving || queued || start_gap || retained || step.starts_with("idle-")) {
       img = kms.next_image(moving, start_gap);
       if (!img) {
         kms.capture_starved = true;
@@ -454,6 +463,8 @@ encode_run_result_e attempt(
 }
 
 struct Capture {
+  enum class Reexport { none, retained, new_crtc, new_timestamp };
+
   struct SourceContext {
     struct {
       unsigned changes = 0;
@@ -500,6 +511,15 @@ struct Capture {
           capture.replacement_ready = true;
         }
         capture.producer_display = std::make_shared<Display>(*capture.producer_display);
+        if (capture.reexport_on_reinit != Reexport::none) {
+          if (capture.reexport_on_reinit == Reexport::new_crtc) {
+            ++capture.producer_display->capture_crtc_id;
+          }
+          if (capture.reexport_on_reinit == Reexport::new_timestamp) {
+            capture.kms.retained_timestamp = wait_start + 10ms;
+          }
+          capture.kms.export_presentation();
+        }
         if (capture.switch_output) {
           capture.producer_display->capture_output_id = "card0:DP-2";
           capture.kms.presentation_sequence = 1;
@@ -523,8 +543,7 @@ struct Capture {
         }
       }
       if (fresh_at && retry_now < *fresh_at && wait_end >= *fresh_at) {
-        ++capture.kms.presentation_sequence;
-        capture.kms.export_presentation();
+        capture.kms.present_next_frame();
       }
       while (gap_at && wait_end >= *gap_at) {
         retry_now = *gap_at;
@@ -558,6 +577,7 @@ struct Capture {
   struct Display {
     std::string capture_output_id;
     std::shared_ptr<const std::atomic<Clock::time_point>> gap;
+    std::uint32_t capture_crtc_id = 7;
     auto framebuffer_gap_progress() const { return gap; }
   };
   KmsSource kms;
@@ -565,6 +585,7 @@ struct Capture {
   Queue queue;
   int attempts = 0, frame_nr = 1;
   bool switch_output = false;
+  Reexport reexport_on_reinit = Reexport::none;
   bool inspect_replacement = false, immediate_replacement = false, replacement_ready = false;
   std::vector<int> textures;
 
@@ -620,7 +641,18 @@ int main(int argc, char **argv) {
   }
   if (mode == "kms-peer-later") capture.shutdown.peer_joins[1] = Clock::time_point {1800ms};
   if (mode == "kms-startup-peer-failure") capture.shutdown.peer_joins[0] = Clock::time_point {4000ms};
-  if (mode == "kms-two-rejected") capture.shutdown.fresh_at = Clock::time_point {400ms};
+  if (mode == "kms-two-rejected" || mode == "kms-retained-reinit") {
+    capture.shutdown.fresh_at = Clock::time_point {400ms};
+  }
+  if (mode == "kms-retained-reinit") {
+    capture.shutdown.reinit_attempt = 2;
+    capture.reexport_on_reinit = Capture::Reexport::retained;
+  }
+  if (mode == "kms-reassigned-crtc" || mode == "kms-reused-sequence") {
+    capture.shutdown.reinit_attempt = 2;
+    capture.reexport_on_reinit = mode == "kms-reassigned-crtc" ? Capture::Reexport::new_crtc : Capture::Reexport::new_timestamp;
+    capture.shutdown.cancel_at = Clock::time_point {800ms};
+  }
   if (mode == "kms-cancel") capture.shutdown.cancel_at = Clock::time_point {800ms};
   if (mode == "kms-reinit") capture.shutdown.reinit_attempt = 3;
   if (mode == "kms-display-switch" || mode == "kms-same-output-reinit") {
@@ -806,6 +838,23 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
             (3, [100, 10], [1]),
         )
 
+    def test_same_output_reinit_reexports_last_rejected_presentation(self):
+        for failure, pts in (("import", 2), ("submit", 5)):
+            with self.subTest(failure=failure):
+                output, (leases, _, _) = self.run_with_metrics(
+                    f"moving-frame,moving-{failure}", f"moving-{failure}",
+                    f"idle-{failure}", "idle-frame", mode="kms-retained-reinit",
+                )
+                self.assertEqual((output, leases), ((4, [100, 10, 290], [1, pts]), 1))
+
+    def test_reused_sequence_does_not_hide_a_distinct_presentation(self):
+        for mode in ("kms-reassigned-crtc", "kms-reused-sequence"):
+            with self.subTest(mode=mode):
+                self.assertEqual(
+                    self.run_script("moving-frame,moving-import", "moving-import", "idle-import", mode=mode),
+                    (3, [100, 10], [1]),
+                )
+
     def test_idle_kms_retry_recovers_after_transient_failure(self):
         for failure, pts in (("import", 2), ("submit", 3)):
             with self.subTest(failure=failure):
@@ -873,6 +922,30 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
         self.assertEqual(
             self.run_script("moving-frame,moving-import", "idle-import", "idle-receive", "idle-frame", mode="kms-fresh"),
             (3, [100, 200], [1]),
+        )
+        self.assertEqual(
+            self.run_script("moving-frame,moving-import", "init", "moving-import", "idle-frame", mode="kms-two-rejected"),
+            (3, [100, 200], [1]),
+        )
+
+    def test_unidentified_failure_between_rejections_of_same_presentation(self):
+        for failure, intervening, pts in (("import", "init", 2), ("submit", "init", 4), ("import", "idle-receive", 3)):
+            with self.subTest(failure=failure, intervening=intervening):
+                self.assertEqual(
+                    self.run_script(
+                        f"moving-frame,moving-{failure}", intervening, f"idle-{failure}", "idle-frame",
+                        mode="kms-two-rejected",
+                    ),
+                    (4, [100, 200, 100], [1, pts]),
+                )
+
+    def test_captured_payload_clears_last_rejected_presentation(self):
+        self.assertEqual(
+            self.run_script(
+                "moving-frame,moving-import", "idle-frame,retained-import", "moving-import", "moving-import",
+                "moving-frame", mode="kms-cancel",
+            ),
+            (4, [100, 100, 200], [1, 2]),
         )
 
     def test_wait_for_presentation_releases_display_for_reinit(self):

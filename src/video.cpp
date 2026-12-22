@@ -1697,27 +1697,38 @@ namespace video {
   struct capture_images_t: img_event_t::element_type {
     static constexpr int vaapi_failure_limit = 3;
 
+    struct presentation_t {
+      std::uint64_t sequence = 0;
+      std::optional<std::chrono::steady_clock::time_point> timestamp;
+
+      bool operator==(const presentation_t &) const = default;
+    };
+
     // VAAPI retry state is accessed only by the encoder thread.
     int consecutive_vaapi_failures = 0;
     int distinct_vaapi_failures = 0;
     bool vaapi_has_captured_output = false;
     std::string vaapi_capture_output;
-    std::uint64_t rejected_vaapi_presentation = 0;
-    // Capture reinit generation and DRM sequence of the last failure.
-    std::pair<std::uint64_t, std::uint64_t> last_rejected_vaapi_presentation {};
+    presentation_t rejected_vaapi_presentation {};
+    // CRTC and original presentation metadata within the selected output.
+    std::optional<std::pair<std::uint32_t, presentation_t>> last_rejected_vaapi_presentation;
     std::optional<std::chrono::steady_clock::time_point> vaapi_startup_recovery_deadline;
     // Zero means no request. Other values carry the observed image generation plus one.
     std::atomic_uint64_t refresh_requested {0};
+
+    void reset_vaapi_failures() {
+      consecutive_vaapi_failures = 0;
+      distinct_vaapi_failures = 0;
+      last_rejected_vaapi_presentation.reset();
+      vaapi_startup_recovery_deadline.reset();
+    }
 
     void set_vaapi_capture_output(const std::string &output) {
       if (vaapi_capture_output == output) {
         return;
       }
       vaapi_capture_output = output;
-      consecutive_vaapi_failures = 0;
-      distinct_vaapi_failures = 0;
-      last_rejected_vaapi_presentation = {};
-      vaapi_startup_recovery_deadline.reset();
+      reset_vaapi_failures();
     }
   };
 
@@ -5784,7 +5795,7 @@ namespace video {
 
     std::optional<std::chrono::steady_clock::time_point> encode_frame_timestamp;
     std::optional<int64_t> first_vaapi_capture_pts;
-    std::uint64_t vaapi_input_presentation = 0;
+    capture_images_t::presentation_t vaapi_input_presentation {};
     encode_bootstrap_state_t bootstrap_state {.allow_placeholder_before_first_real = frame_nr <= 1};
 
     auto deliver_ready_amf_output = [&]() {
@@ -5986,14 +5997,14 @@ namespace video {
           if (session->convert(*img)) {
             BOOST_LOG(error) << "Could not convert image"sv;
             if (vaapi_session) {
-              images->rejected_vaapi_presentation = img->presentation_sequence;
+              images->rejected_vaapi_presentation = {img->presentation_sequence, img->frame_timestamp};
               return encode_run_result_e::vaapi_runtime_failed;
             }
             native_amf_runtime_failed = native_amf_session;
             break;
           }
           if (vaapi_session) {
-            vaapi_input_presentation = img->presentation_sequence;
+            vaapi_input_presentation = {img->presentation_sequence, img->frame_timestamp};
           }
 
           // Direct WGC input reads the helper's live frame, so the conversion reports
@@ -6076,10 +6087,8 @@ namespace video {
       );
       // FFmpeg can accept input without output, or emit an earlier placeholder.
       if (first_vaapi_capture_pts && output_pts >= *first_vaapi_capture_pts) {
-        images->consecutive_vaapi_failures = 0;
-        images->distinct_vaapi_failures = 0;
+        images->reset_vaapi_failures();
         images->vaapi_has_captured_output = true;
-        images->vaapi_startup_recovery_deadline.reset();
       }
       if (encode_error) {
         BOOST_LOG(error) << "Could not encode video packet"sv;
@@ -7257,15 +7266,19 @@ namespace video {
           (encode_result == encode_run_result_e::vaapi_runtime_failed ||
            encode_result == encode_run_result_e::initialization_failed)) {
         const auto reinit_generation = source_ctx.reinit_event.generation();
-        const auto rejected_sequence = std::exchange(images->rejected_vaapi_presentation, 0);
+        const auto rejected = std::exchange(images->rejected_vaapi_presentation, {});
+        const auto rejected_sequence = rejected.sequence;
         if (initialization_cancelled()) {
           continue;
         }
-        const std::pair<std::uint64_t, std::uint64_t> presentation {reinit_generation, rejected_sequence};
+        const auto presentation = std::pair {display->capture_crtc_id, rejected};
         const int failures = ++images->consecutive_vaapi_failures;
-        if (failures == 1 || rejected_sequence == 0 || presentation != images->last_rejected_vaapi_presentation) {
+        if (rejected_sequence == 0 || presentation != images->last_rejected_vaapi_presentation) {
           ++images->distinct_vaapi_failures;
-          images->last_rejected_vaapi_presentation = presentation;
+          // An unidentified failure consumes budget without replacing the last known rejection.
+          if (rejected_sequence != 0) {
+            images->last_rejected_vaapi_presentation = presentation;
+          }
         }
         const auto framebuffer_gap = display->framebuffer_gap_progress();
         // encode_run has torn down the encoder. Drop our display lease before

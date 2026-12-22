@@ -1052,6 +1052,10 @@ namespace platf {
 
             if (qualified_connector && !connector_id) return -1;
 
+            capture_crtc_id = static_cast<std::uint32_t>(crtc_id);
+            if (!connector_id) {
+              capture_output_id = filestring + ":crtc-" + std::to_string(capture_crtc_id);
+            }
             direct_import_required = card.requires_direct_import();
             this->card = std::move(card);
             goto break_loop;
