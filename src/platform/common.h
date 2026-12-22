@@ -206,11 +206,15 @@ namespace platf {
       return msg;
     }
 
-    static gamepad_feedback_msg_t make_dualsense_output(std::uint16_t id, const dualsense_controls::output_payload &payload) {
+    static gamepad_feedback_msg_t make_dualsense_output(
+      std::uint16_t id, const dualsense_controls::output_payload &payload,
+      std::weak_ptr<controller_speaker_pcm::producer_epoch> epoch = {}
+    ) {
       gamepad_feedback_msg_t msg;
       msg.type = gamepad_feedback_e::dualsense_output;
       msg.id = id;
       msg.data.dualsense_output = payload;
+      msg.dualsense_output_epoch = std::move(epoch);
       return msg;
     }
 
@@ -220,6 +224,8 @@ namespace platf {
     bool from_vigem {false};
     // Invalidated on detach/rebind/reset, including messages already popped.
     std::weak_ptr<controller_speaker_pcm::producer_epoch> speaker_epoch;
+    // Extended feedback follows the controller binding even when PCM resets.
+    std::weak_ptr<controller_speaker_pcm::producer_epoch> dualsense_output_epoch;
 
     union {
       controller_speaker_pcm::block speaker;

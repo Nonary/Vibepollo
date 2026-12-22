@@ -1566,14 +1566,18 @@ namespace stream {
 
     const auto send_result = detail::send_and_observe_result(
       [&] {
+        const auto enqueue = [&] {
+          const bool pcm = msg.type == platf::gamepad_feedback_e::haptics_pcm || msg.type == platf::gamepad_feedback_e::speaker_pcm;
+          return session->broadcast_ref->control_server.send(payload, session->control.peer, pcm);
+        };
+        // Serialize only final ENet queue admission with retirement or reset.
         if (msg.type == platf::gamepad_feedback_e::speaker_pcm) {
-          // Encryption is complete. Serialize only ENet queue admission with
-          // epoch reset, not network flushing or the producer slot mutex.
-          return controller_speaker_pcm::enqueue_if_current(msg.speaker_epoch, msg.data.speaker.generation, [&] {
-            return session->broadcast_ref->control_server.send(payload, session->control.peer, true);
-          });
+          return controller_speaker_pcm::enqueue_if_current(msg.speaker_epoch, msg.data.speaker.generation, enqueue);
         }
-        return session->broadcast_ref->control_server.send(payload, session->control.peer, msg.type == platf::gamepad_feedback_e::haptics_pcm);
+        if (msg.type == platf::gamepad_feedback_e::dualsense_output) {
+          return controller_speaker_pcm::enqueue_if_current(msg.dualsense_output_epoch, dualsense_controls::output_binding_generation, enqueue);
+        }
+        return enqueue();
       },
       [&](const int result) {
         if (msg.type == platf::gamepad_feedback_e::haptics_pcm &&

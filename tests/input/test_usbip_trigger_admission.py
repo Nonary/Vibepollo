@@ -43,6 +43,11 @@ helpers = '\n'.join(block(common, common.index(n)) for n in (
 usbip = read('src/platform/windows/dualsense_usbip_gamepad.cpp')
 publish = block(usbip, usbip.index('      bool publish_latest(')) if '      bool publish_latest(' in usbip else ''
 flush = block(usbip, usbip.index('      void flush_output() {'))
+retire_name = 'retire_ds_controls' if 'void retire_ds_controls(' in usbip else 'discard_ds_controls'
+retire = block(usbip, usbip.index(f'      void {retire_name}() {{'))
+stream = read('src/stream.cpp')
+send = stream.index('const auto send_result = detail::send_and_observe_result(', stream.index('  int send_feedback_msg('))
+admission = block(stream, stream.index('[&] {', send))
 policy = read('src/platform/windows/vhf_gamepad_policy.h')
 outcome = block(policy, policy.index('  enum class rumble_poll_outcome_e')) + ';'
 observation = block(policy, policy.index('  struct rumble_poll_observation_t')) + ';'
@@ -64,6 +69,7 @@ using namespace std::literals;
 constexpr int LI_MOTION_TYPE_ACCEL = 1, LI_MOTION_TYPE_GYRO = 2;
 @TYPES@
 namespace platf {
+    using ::gamepad_feedback_e;
     using ::gamepad_feedback_msg_t;
     @CAPACITY@
 }
@@ -91,10 +97,16 @@ struct usb_slot {
     bool pending_rumble = false, pending_rgb = false;
     std::uint8_t pending_triggers = 0;
     std::uint16_t pending_ds_controls = 0;
-    struct { dualsense_controls::output_payload current_ds_controls() { return {}; } } output;
+    std::shared_ptr<controller_speaker_pcm::producer_epoch> dualsense_output_epoch =
+        std::make_shared<controller_speaker_pcm::producer_epoch>(dualsense_controls::output_binding_generation);
+    struct {
+        dualsense_controls::output_payload controls {};
+        dualsense_controls::output_payload current_ds_controls() { return controls; }
+    } output;
     bool pending_accel_request = false, pending_gyro_request = false;
 @PUBLISH@
 @FLUSH@
+@RETIRE@
 };
 int checks = 0, failures = 0;
 void check(bool ok, const char* message) { ++checks; failures += !ok; std::cout << (ok ? "PASS " : "FAIL ") << message << '\n'; }
@@ -102,6 +114,48 @@ int count_triggers(queue_t& q, int id, int flags) {
     const auto& v = q.unsafe();
     return (int)std::count_if(v.begin(), v.end(), [&](const gamepad_feedback_msg_t& m) {
         return m.type == gamepad_feedback_e::set_adaptive_triggers && m.id == id && (flags < 0 || m.data.adaptive_triggers.event_flags == flags); });
+}
+void output_retirement_at_send() {
+    using namespace dualsense_controls;
+    struct {
+        std::vector<std::string> accepted;
+        int send(const std::string &payload, int, bool) { accepted.push_back(payload); return 0; }
+    } transport;
+    struct { decltype(transport)& control_server; } broadcast {transport};
+    struct { decltype(&broadcast) broadcast_ref; struct { int peer; } control; } state {&broadcast, {1}};
+    auto *session = &state;
+    auto queue = std::make_shared<queue_t>(32, false);
+    usb_slot old_pad;
+    old_pad.feedback_queue = queue;
+    old_pad.pending_ds_controls = out_speaker_volume;
+    old_pad.output.controls.speaker_volume = 80;
+    old_pad.flush_output();
+    auto popped = queue->try_pop();
+    if (!popped) { check(false, "old controller publishes volume feedback"); return; }
+    auto &msg = *popped;
+    const auto encoded = encode_output(session_feature, msg.id, msg.data.dualsense_output);
+    if (!encoded) { check(false, "old controller volume feedback encodes"); return; }
+    std::string payload(reinterpret_cast<const char *>(encoded->data()), encoded->size());
+    auto enqueue = @ADMISSION@;
+
+    // Retirement and index reuse interleave after encoding and before ENet queue admission.
+    old_pad.@RETIRE_NAME@();
+    usb_slot new_pad;
+    new_pad.feedback_queue = queue;
+    new_pad.pending_ds_controls = out_player_leds;
+    new_pad.output.controls.player_leds = 4;
+    new_pad.flush_output();
+    check(enqueue() == 0 && transport.accepted.empty(), "already encoded output from the retired binding is dropped");
+    transport.accepted.clear();
+
+    const auto replacement = queue->try_pop();
+    if (!replacement) { check(false, "replacement publishes LED feedback"); return; }
+    msg = *replacement;
+    const auto leds = encode_output(session_feature, msg.id, msg.data.dualsense_output);
+    if (!leds) { check(false, "replacement LED feedback encodes"); return; }
+    payload.assign(reinterpret_cast<const char *>(leds->data()), leds->size());
+    check(enqueue() == 0 && transport.accepted == std::vector<std::string>{payload},
+          "current binding output is admitted after index reuse");
 }
 int main() {
     std::cout.setf(std::ios::unitbuf);
@@ -202,12 +256,14 @@ int main() {
     queue->stop();
     pad.pending_triggers = 0x04; pad.flush_output();
     check(pad.pending_triggers == 0x04, "a refused trigger program keeps its enable pending");
+    output_retirement_at_send();
     std::cout << checks << " checks, " << failures << " failures\n";
     return failures != 0;
 }
 '''.replace('@TYPES@', types).replace('@HELPERS@', helpers).replace('@OUTCOME@', outcome).replace('@OBSERVATION@', observation).replace(
     '@DISPATCH@', dispatch).replace('@PUBLISH@', publish).replace('@FLUSH@', flush)
 code = code.replace('@CAPACITY@', capacity).replace('@WEBRTC_MAILBOX@', webrtc_mailbox).replace('@INPUT_MAILBOX@', input_mailbox)
+code = code.replace('@RETIRE@', retire).replace('@RETIRE_NAME@', retire_name).replace('@ADMISSION@', admission)
 
 with tempfile.TemporaryDirectory(prefix='usbip-triggers-') as directory:
     work = Path(directory)

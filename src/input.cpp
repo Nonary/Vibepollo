@@ -2109,7 +2109,7 @@ namespace input {
 
     if (entry.controller_mic) {
       const auto [controller, sequence, sample_count, received_at] = *entry.controller_mic;
-      if (controller < input->gamepads.size() && input->gamepads[controller].id >= 0) {
+      if (config::input.controller && controller < input->gamepads.size() && input->gamepads[controller].id >= 0) {
         platf::gamepad_mic_audio(platf_input, {
           {input->gamepads[controller].id, controller},
           sequence,

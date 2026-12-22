@@ -11,6 +11,8 @@
 namespace dualsense_controls {
   // Session feature flag in x-ml-general.featureFlags (SDP).
   constexpr std::uint32_t session_feature = 0x10;
+  // Each binding owns its send gate, which changes to generation zero on retirement.
+  constexpr std::uint32_t output_binding_generation = 1;
 
   // Host -> Client control stream packet carrying DualSense extended outputs.
   constexpr std::uint16_t output_packet_type = 0x5506;

@@ -321,10 +321,27 @@ void audio_queue_tests() {
   dispatch_mic(&session, payload);
   task_pool.drain();
   check(platf::delivered == std::vector<std::uint32_t>{3}, "negotiated protocol 13 dispatches the microphone packet");
-  context->input_closed = true;
-  mic(4);
+  platf::delivered.clear();
+  for (bool mute_first : {false, true}) {
+    if (mute_first) {
+      status(muted, microphone, controller);
+    }
+    mic(4);
+    config::input.controller = false;
+    task_pool.drain();
+    check(platf::delivered.empty(), mute_first ? "disabling controller input drops queued audio behind a mute"
+                                             : "disabling controller input drops an already admitted microphone frame");
+    platf::delivered.clear();
+    config::input.controller = true;
+  }
+  status(0, microphone, controller);
+  mic(5);
   task_pool.drain();
-  check(platf::delivered == std::vector<std::uint32_t>{3}, "closed contexts discard microphone packets");
+  check(platf::delivered == std::vector<std::uint32_t>{5}, "re-enabling controller input admits fresh unmuted audio");
+  context->input_closed = true;
+  mic(6);
+  task_pool.drain();
+  check(platf::delivered == std::vector<std::uint32_t>{5}, "closed contexts discard microphone packets");
 }
 #endif
 int main() {

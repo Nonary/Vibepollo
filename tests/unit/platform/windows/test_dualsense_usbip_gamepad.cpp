@@ -565,6 +565,8 @@ TEST_F(DualSenseUsbipGamepadTests, ReusedIndexKeepsOnlyNewExtendedOutputs) {
 TEST_F(DualSenseUsbipGamepadTests, RetainedDeviceReplaysItsExtendedOutputSnapshot) {
   using namespace dualsense_controls;
   sessions::set_application_active(true);
+  auto scope = sessions::start_session();
+  ASSERT_TRUE(scope);
   platf::usbip_gamepad_t backend;
   auto feedback = queue();
   auto metadata = arrival();
@@ -589,10 +591,23 @@ TEST_F(DualSenseUsbipGamepadTests, RetainedDeviceReplaysItsExtendedOutputSnapsho
   const auto pending = drain(feedback);
   ASSERT_EQ(pending.size(), 1u);
   check_snapshot(pending.front());
+  const auto accepts_snapshot = [](const auto &message) {
+    bool accepted = false;
+    controller_speaker_pcm::enqueue_if_current(message.dualsense_output_epoch, output_binding_generation, [&] {
+      accepted = true;
+      return 0;
+    });
+    return accepted;
+  };
+  const auto old_epoch = pending.front().dualsense_output_epoch.lock();
+  ASSERT_TRUE(old_epoch);
+  scope.reset();  // Flushes PCM on the live slot.
+  EXPECT_TRUE(accepts_snapshot(pending.front()));
   report.player_leds = 5;
   endpoint->hid(report);
   backend.free(0);
   EXPECT_TRUE(drain(feedback).empty());
+  EXPECT_FALSE(accepts_snapshot(pending.front()));
   // The retained device still receives HID output while no client is bound.
   report.player_leds = 4;
   endpoint->hid(report);
@@ -603,6 +618,8 @@ TEST_F(DualSenseUsbipGamepadTests, RetainedDeviceReplaysItsExtendedOutputSnapsho
   ASSERT_EQ(replay.size(), 2u);
   EXPECT_EQ(replay.back().id, 4);
   check_snapshot(replay.back());
+  EXPECT_TRUE(accepts_snapshot(replay.back()));
+  EXPECT_FALSE(accepts_snapshot(pending.front()));
   backend.free(0, false);
 }
 

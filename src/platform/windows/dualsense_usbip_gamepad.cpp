@@ -54,6 +54,8 @@ namespace platf {
       std::uint16_t client_index = 0;
       std::uint8_t global_index = 0;
       feedback_queue_t feedback_queue;
+      std::shared_ptr<controller_speaker_pcm::producer_epoch> dualsense_output_epoch =
+        std::make_shared<controller_speaker_pcm::producer_epoch>(dualsense_controls::output_binding_generation);
       std::unique_ptr<dualsense_usbip::controller> controller;
       lvg::driver::ds5_state state {};
       lvg::input_state_request input {};
@@ -103,7 +105,7 @@ namespace platf {
         if (pending_ds_controls) {
           auto controls = output.current_ds_controls();
           controls.valid_mask = pending_ds_controls;
-          if (raise_gamepad_feedback(*feedback_queue, gamepad_feedback_msg_t::make_dualsense_output(client_index, controls))) {
+          if (raise_gamepad_feedback(*feedback_queue, gamepad_feedback_msg_t::make_dualsense_output(client_index, controls, dualsense_output_epoch))) {
             pending_ds_controls = 0;
           }
         }
@@ -146,7 +148,9 @@ namespace platf {
       void clear_pcm();
       void clear_actuators();
       void clear_speaker();
-      void discard_ds_controls() {
+      void retire_ds_controls() {
+        // A message already popped by the control thread must also lose its send permission.
+        dualsense_output_epoch->reset(0);
         if (feedback_queue) {
           feedback_queue->discard_if([index = client_index](const gamepad_feedback_msg_t &msg) {
             return msg.type == gamepad_feedback_e::dualsense_output && msg.id == index;
@@ -433,6 +437,7 @@ namespace platf {
           retained->speaker_capable = metadata.speaker_owner && controller_speaker_pcm::capable(metadata.type, metadata.capabilities);
           retained->persist_after_disconnect = metadata.persist_after_disconnect;
           retained->feedback_queue = feedback_queue;
+          retained->dualsense_output_epoch = std::make_shared<controller_speaker_pcm::producer_epoch>(dualsense_controls::output_binding_generation);
           retained->clear_pcm();
           retained->audio_status = 0;
           retained->mic_buffer.reset();
@@ -477,8 +482,8 @@ namespace platf {
         std::lock_guard slot_lock {slot->mutex};
         slot->advance_speaker_incarnation();
         slot->active = false;
+        slot->retire_ds_controls();
         slot->clear_pcm();
-        slot->discard_ds_controls();
         slot->feedback_queue.reset();
         controller = std::move(slot->controller);
       }
@@ -582,8 +587,8 @@ namespace platf {
       std::lock_guard lock {slot->mutex};
       slot->advance_speaker_incarnation();
       slot->active = false;
+      slot->retire_ds_controls();
       slot->clear_pcm();
-      slot->discard_ds_controls();
       slot->feedback_queue.reset();
       slot->state.reset();
       slot->contacts.clear();
