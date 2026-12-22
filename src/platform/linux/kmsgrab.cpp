@@ -1791,6 +1791,7 @@ namespace platf {
           return;
         }
 
+        initial_presentation_sequence = presentation_sequence;
         presentation_mode.activate();
         presentation_rate_limiter.reset();
         last_source_presentation_timestamp.reset();

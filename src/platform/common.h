@@ -939,6 +939,8 @@ namespace platf {
     std::string capture_output_id;
     // KMS CRTC that owns the presentation sequence. Zero for other backends.
     std::uint32_t capture_crtc_id = 0;
+    // Completed presentation observed during KMS initialization. Zero when unavailable.
+    std::uint64_t initial_presentation_sequence = 0;
 #ifdef __linux__
     // Connector actually opened, used to verify explicit switches before delivering frames.
     std::string captured_connector;

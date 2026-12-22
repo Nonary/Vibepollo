@@ -1717,7 +1717,7 @@ namespace video {
     // Zero means no request. Other values carry the observed image generation plus one.
     std::atomic_uint64_t refresh_requested {0};
 
-    void raise(const std::shared_ptr<platf::img_t> &img, std::uint32_t crtc_id) {
+    void raise(const std::shared_ptr<platf::img_t> &img, std::uint32_t crtc_id, std::uint64_t initial_presentation_sequence) {
       if (!img || img->presentation_sequence == 0) {
         img_event_t::element_type::raise(img);
         return;
@@ -1734,10 +1734,10 @@ namespace video {
         if (last_rejected_vaapi_presentation->first == crtc_id) {
           wait_after_sequence = last_rejected_vaapi_presentation->second.sequence;
         } else {
-          // A replacement CRTC has its own sequence. Its first export
-          // establishes the baseline and may be a retained presentation.
+          // The first delivery can already be newer than the completed
+          // presentation observed when the replacement CRTC opened.
           if (!first_replacement_sequence) {
-            first_replacement_sequence = img->presentation_sequence;
+            first_replacement_sequence = initial_presentation_sequence ? initial_presentation_sequence : img->presentation_sequence;
           }
           wait_after_sequence = first_replacement_sequence;
         }
@@ -3778,7 +3778,7 @@ namespace video {
           }
 
           if (frame_captured) {
-            capture_ctx->images->raise(img, disp->capture_crtc_id);
+            capture_ctx->images->raise(img, disp->capture_crtc_id, disp->initial_presentation_sequence);
           } else {
             // A newer frame satisfies the request even if the encoder already
             // consumed it before this idle callback.

@@ -165,6 +165,7 @@ namespace platf {
     std::string captured_connector;
     std::string capture_output_id;
     std::uint32_t capture_crtc_id = 0;
+    std::uint64_t initial_presentation_sequence = 0;
     virtual ~display_t() = default;
     virtual bool is_hdr() = 0;
     virtual bool get_hdr_metadata(SS_HDR_METADATA&) = 0;
@@ -285,7 +286,7 @@ namespace video {
 @@MAKE_ENCODE_DEVICE@@
   struct capture_images_t: safe::queue_t<std::shared_ptr<platf::img_t>> {
     std::atomic_uint64_t refresh_requested {0};
-    void raise(const std::shared_ptr<platf::img_t> &img, std::uint32_t) {
+    void raise(const std::shared_ptr<platf::img_t> &img, std::uint32_t, std::uint64_t) {
       safe::queue_t<std::shared_ptr<platf::img_t>>::raise(img);
     }
     std::uint64_t generation() const { return probe::deliveries; }

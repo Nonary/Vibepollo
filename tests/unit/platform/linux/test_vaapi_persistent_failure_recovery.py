@@ -36,6 +36,7 @@ HARNESS = r"""
 
 using namespace std::literals;
 using video::frame_qualification_t;
+namespace pacing = platf::kms::pacing;
 using Clock = std::chrono::steady_clock;
 using Stamp = std::optional<Clock::time_point>;
 using Step = std::string_view;
@@ -231,6 +232,19 @@ struct KmsSource {
   Clock::time_point next_gap_topology_check {};
   int crtc_id = 1;
   std::uint32_t capture_crtc_id = 7;
+  std::uint64_t initial_presentation_sequence = 0;
+  struct {
+    bool requires_presentation_events() const { return true; }
+  } card;
+  enum class frame_export_e { ready };
+  capture_e wait_for_presentation(std::chrono::milliseconds) { return capture_e::ok; }
+  frame_export_e dequeue_presentation_frame() {
+    presentation_sequence = 1;
+    retained_timestamp = Clock::time_point {1ms};
+    return frame_export_e::ready;
+  }
+  @INITIALIZE_PRESENTATION@
+
   bool gap_topology_changed() { return false; }
   @GAP_STATUS@
   bool is_event_driven_capture() const {
@@ -560,14 +574,17 @@ struct Capture {
             ++capture.producer_display->capture_crtc_id;
             capture.kms.capture_crtc_id = capture.producer_display->capture_crtc_id;
             if (capture.restart_presentation_sequence) {
-              capture.kms.presentation_sequence = 1;
-              capture.kms.retained_timestamp = Clock::time_point {1ms};
+              capture.kms.initialize_presentation_events();
             }
           }
           if (capture.reexport_on_reinit == Reexport::new_timestamp) {
             capture.kms.retained_timestamp = reinit_at;
           }
-          capture.kms.export_presentation();
+          if (capture.coalesce_first_presentation) {
+            capture.kms.present_next_frame();
+          } else {
+            capture.kms.export_presentation();
+          }
         }
         if (capture.switch_output) {
           capture.producer_display->capture_output_id = "card0:DP-2";
@@ -666,6 +683,7 @@ struct Capture {
   int attempts = 0, frame_nr = 1;
   bool switch_output = false;
   bool restart_presentation_sequence = false;
+  bool coalesce_first_presentation = false;
   Reexport reexport_on_reinit = Reexport::none;
   bool inspect_replacement = false, immediate_replacement = false, replacement_ready = false;
   std::chrono::milliseconds slow_init_time {110ms};
@@ -821,9 +839,12 @@ int main(int argc, char **argv) {
     capture.reexport_on_reinit = mode == "kms-reused-sequence" ? Capture::Reexport::new_timestamp : Capture::Reexport::new_crtc;
     capture.shutdown.cancel_at = Clock::time_point {800ms};
   }
-  if (mode == "kms-reassigned-crtc-fresh") {
+  if (mode.starts_with("kms-reassigned-crtc-")) {
     capture.kms.presentation_sequence = 10;
     capture.restart_presentation_sequence = true;
+    capture.coalesce_first_presentation = mode == "kms-reassigned-crtc-coalesced";
+  }
+  if (mode == "kms-reassigned-crtc-fresh") {
     capture.shutdown.fresh_at = Clock::time_point {125ms};
     capture.shutdown.replacement_at = Clock::time_point {135ms};
   }
@@ -920,6 +941,9 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
             "DRAIN_OLD_IMAGES": reinit.split("            release_image_pool();", 1)[1].split("#ifdef _WIN32\n            // Every encoder", 1)[0],
             "KMS_CAPTURE": between(kms, "      capture_e capture(", "      bool commit_pending_capture_metadata").replace(" override", ""),
             "KMS_REFRESH": between(kms, "      void request_refresh() override {", "      [[nodiscard]] bool is_event_driven_capture").replace(" override", ""),
+            "INITIALIZE_PRESENTATION": between(
+                kms, "      void initialize_presentation_events() {", "        presentation_rate_limiter.reset();",
+            ) + "      }",
             "GAP_STATUS": between(kms, "      capture_e framebuffer_status(", "\n      /**").replace("std::chrono::steady_clock::now()", "retry_now"),
             "CAPTURE_CALLBACK": callback[:callback.index("        if (!capture_ctx_queue->running())")],
             "REQUEST_AFTER_REBUILD": after_input_only[:after_input_only.index("    std::optional<std::chrono::steady_clock::time_point> encode_frame_timestamp;")],
@@ -1236,17 +1260,22 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
 
     def test_fresh_frames_on_reassigned_crtc_survive_failed_rebuild(self):
         for failure, pts in (("import", 1), ("submit", 3)):
-            with self.subTest(failure=failure):
-                # The old CRTC rejects sequence 11 twice. On the replacement,
-                # sequence 1 is queued first, then 2 and 3 arrive during initialization.
-                attempts, waits, packets, _, _, capture_times = self.run_fixture(
-                    "kms-reassigned-crtc-fresh", f"moving-{failure}", f"idle-{failure}", "slow-init", "idle-frame",
-                )
-                self.assertEqual(
-                    (int(attempts), list(map(int, waits.split())), list(map(int, packets.split())),
-                     list(map(int, capture_times.split()))),
-                    (4, [100, 10], [pts], [3]),
-                )
+            # The old CRTC rejects sequence 11 twice. The replacement observes sequence 1
+            # during KMS initialization. Capture timestamps in ms mirror its sequence numbers.
+            for delivery, expected in (
+                ("fresh", (4, [100, 10], [pts], [3])),  # Publish 1, 2 and 3.
+                ("coalesced", (4, [100, 10], [pts], [2])),  # Publish only 2.
+                ("retained", (3, [100, 10], [], [])),  # Publish only 1.
+            ):
+                with self.subTest(failure=failure, delivery=delivery):
+                    attempts, waits, packets, _, _, capture_times = self.run_fixture(
+                        f"kms-reassigned-crtc-{delivery}", f"moving-{failure}", f"idle-{failure}", "slow-init", "idle-frame",
+                    )
+                    self.assertEqual(
+                        (int(attempts), list(map(int, waits.split())), list(map(int, packets.split())),
+                         list(map(int, capture_times.split()))),
+                        expected,
+                    )
 
     def test_reassigned_crtc_progress_keeps_startup_deadline(self):
         for timing, packets in (("replaced", [1]), ("late-only", [])):
