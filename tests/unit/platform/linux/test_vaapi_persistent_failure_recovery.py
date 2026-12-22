@@ -184,6 +184,11 @@ struct KmsSource {
     bool running() const { return true; }
     bool peek() const { return bool(pending); }
     auto view(std::chrono::milliseconds) const { return pending; }
+    std::shared_ptr<platf::img_t> view_if_newer(std::uint64_t &observed) const {
+      if (!pending || observed == publications) return {};
+      observed = publications;
+      return pending;
+    }
     std::uint64_t generation() const { return publications; }
     void raise(const std::shared_ptr<platf::img_t> &img) { pending = img; ++publications; }
     void discard() { pending.reset(); }
@@ -417,7 +422,12 @@ encode_run_result_e attempt(
   const bool native_amf_session = false;
   bool native_amf_runtime_failed = false;
   struct { int encoded = 0; } loop_stats;
-  if (steps.front() == "init") return encode_run_result_e::initialization_failed;
+  if (steps.front() == "init" || steps.front() == "init-gap") {
+    if (steps.front() == "init-gap") {
+      kms.framebuffer_status(KmsSource::framebuffer_gap_t::frame_e::missing);
+    }
+    return encode_run_result_e::initialization_failed;
+  }
   if (steps.front().starts_with("queued-")) {
     kms.publish_frame(1);
   }
@@ -448,6 +458,10 @@ encode_run_result_e attempt(
       }
     } else {
       img = std::make_shared<platf::img_t>();
+    }
+    if (step.ends_with("-with-fresh")) {
+      step.remove_suffix(std::string_view("-with-fresh").size());
+      kms.present_next_frame();  // Capture publishes while the rejected input is in flight.
     }
     driver_session.avcodec_ctx->step = step;
     [[maybe_unused]] const bool placeholder_input = step == "buffer-placeholder";
@@ -938,6 +952,34 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
                     ),
                     (4, [100, 200, 100], [1, pts]),
                 )
+
+    def test_queued_fresh_frame_survives_one_failed_rebuild(self):
+        for failure, pts in (("import", 1), ("submit", 3)):
+            first = f"moving-{failure}"
+            second = f"idle-{failure}-with-fresh"
+            for order in ((second, "init"), ("init", second)):
+                with self.subTest(failure=failure, order=order):
+                    self.assertEqual(self.run_script(first, *order, "idle-frame", mode="kms"), (4, [100, 200], [pts]))
+
+    def test_failed_rebuild_with_queued_frame_keeps_distinct_failure_limit(self):
+        for third_failure in ("init", "idle-import"):
+            with self.subTest(third_failure=third_failure):
+                self.assertEqual(
+                    self.run_script("moving-import", "idle-import-with-fresh", "init", third_failure, "moving-frame", mode="kms"),
+                    (4, [100, 200], []),
+                )
+
+    def test_failed_rebuild_requires_a_newer_frame_on_the_same_crtc(self):
+        for second, mode in (("idle-import", "kms-retained-reinit"), ("idle-import-with-fresh", "kms-reassigned-crtc")):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.run_script("moving-import", second, "init", "idle-frame", mode=mode), (3, [100, 10], []))
+
+    def test_queued_fresh_frame_does_not_bypass_gap_handoff_after_failed_rebuild(self):
+        steps = ("moving-import", "idle-import-with-fresh", "init-gap", "idle-frame")
+        output, (leases, _, _) = self.run_with_metrics(*steps, mode="kms-gap-recover")
+        self.assertEqual((output, leases), ((4, [100, 200, 150], [1]), 1))
+        self.assertEqual(self.run_script(*steps, mode="kms-gap-cancel"), (3, [100, 200, 70], []))
+        self.assertEqual(self.run_script(*steps, mode="kms-gap-stalled"), (3, [100, 200, 5000], []))
 
     def test_captured_payload_clears_last_rejected_presentation(self):
         self.assertEqual(

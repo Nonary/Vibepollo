@@ -7271,7 +7271,8 @@ namespace video {
         if (initialization_cancelled()) {
           continue;
         }
-        const auto presentation = std::pair {display->capture_crtc_id, rejected};
+        const auto crtc_id = display->capture_crtc_id;
+        const auto presentation = std::pair {crtc_id, rejected};
         const int failures = ++images->consecutive_vaapi_failures;
         if (rejected_sequence == 0 || presentation != images->last_rejected_vaapi_presentation) {
           ++images->distinct_vaapi_failures;
@@ -7286,14 +7287,25 @@ namespace video {
         display.reset();
         if (failures >= capture_images_t::vaapi_failure_limit) {
           if (rejected_sequence == 0 || images->distinct_vaapi_failures >= capture_images_t::vaapi_failure_limit) {
+            const auto &last_rejected = images->last_rejected_vaapi_presentation;
+            bool retry_queued_frame = false;
+            if (encode_result == encode_run_result_e::initialization_failed &&
+                images->distinct_vaapi_failures < capture_images_t::vaapi_failure_limit &&
+                crtc_id != 0 && last_rejected && last_rejected->first == crtc_id) {
+              // Initialization leaves the pending frame in the queue. The last
+              // rejection belongs to this output and the sequence to this CRTC.
+              std::uint64_t observed_generation = 0;
+              const auto pending = images->view_if_newer(observed_generation);
+              retry_queued_frame = pending && pending->presentation_sequence > last_rejected->second.sequence;
+            }
+            const auto capture_interrupted = [&]() {
+              return initialization_cancelled() || source_ctx.reinit_event.generation() != reinit_generation;
+            };
             // A queued frame can fail during a KMS modeset. Give an active
             // framebuffer hold time to hand off to capture reinitialization,
             // even if the rejected frame has no presentation sequence.
             if (framebuffer_gap) {
               const auto gap_wait_started = std::chrono::steady_clock::now();
-              const auto capture_interrupted = [&]() {
-                return initialization_cancelled() || source_ctx.reinit_event.generation() != reinit_generation;
-              };
               while (!capture_interrupted()) {
                 const auto last_observation = framebuffer_gap->load(std::memory_order_relaxed);
                 if (last_observation == std::chrono::steady_clock::time_point::min()) {
@@ -7304,13 +7316,14 @@ namespace video {
                 const auto gap_deadline = std::max(gap_wait_started, last_observation) + 5s;
                 const auto remaining = gap_deadline - std::chrono::steady_clock::now();
                 if (remaining <= std::chrono::steady_clock::duration::zero()) {
+                  retry_queued_frame = false;
                   break;
                 }
                 shutdown_event->view(std::min<std::chrono::steady_clock::duration>(remaining, 10ms));
               }
-              if (capture_interrupted()) {
-                continue;
-              }
+            }
+            if (capture_interrupted() || retry_queued_frame) {
+              continue;
             }
             BOOST_LOG(error) << "VAAPI: ending stream after " << failures << " consecutive failures without captured video output"sv;
             return;
