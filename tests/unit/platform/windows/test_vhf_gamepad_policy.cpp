@@ -571,7 +571,7 @@ namespace {
       return raise_gamepad_feedback(target, std::move(msg));
     };
 
-    // Every controller's protected state (15 keys each) plus the reserved settings chunks fill
+    // Every controller's protected state plus the reserved settings chunks fill
     // the mailbox to capacity with items plain raise() cannot evict.
     for (std::uint16_t id = 0; id < 16; ++id) {
       ASSERT_TRUE(raise_gamepad_feedback(*queue, gamepad_feedback_msg_t::make_rumble(id, 0x100, 0x200)));
@@ -589,6 +589,9 @@ namespace {
           ASSERT_TRUE(raise_gamepad_feedback(*queue, gamepad_feedback_msg_t::make_steam_haptic(id, 12, {type, side})));
         }
       }
+    }
+    for (std::uint16_t id = 0; id < 16; ++id) {
+      ASSERT_TRUE(raise_gamepad_feedback(*queue, gamepad_feedback_msg_t::make_dualsense_output(id, {dualsense_controls::out_player_leds, 1})));
     }
     for (std::uint8_t chunk = 0; chunk < 16; ++chunk) {
       ASSERT_TRUE(raise_gamepad_feedback(*queue, gamepad_feedback_msg_t::make_steam_settings(chunk, 0x87, 1, {chunk, 1, 0})));

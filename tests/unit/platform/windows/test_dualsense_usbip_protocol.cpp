@@ -291,6 +291,30 @@ namespace {
     CHECK(get32(peer.take_output(), 20) == std::uint32_t(-32));
   }
 
+  void capture_honors_master_mute() {
+    std::uint8_t sample = 0x21;
+    session peer(0, {.mic_pcm = [&](auto pcm) { std::fill(pcm.begin(), pcm.end(), sample++); }});
+    attach(peer);
+    const auto now = std::chrono::steady_clock::now();
+    const auto capture = [&](std::uint32_t sequence, std::uint8_t expected) {
+      const auto time = now + std::chrono::milliseconds(10 * sequence);
+      CHECK(peer.feed(submit(sequence, true, 2, 192, {}, {}, {{0, 192}}), time));
+      peer.poll(time + std::chrono::milliseconds(2));
+      const auto result = peer.take_output();
+      CHECK(result.size() == 48 + 192 + 16);
+      CHECK(result.size() >= 240 && std::all_of(result.begin() + 48, result.begin() + 240, [expected](auto value) {
+        return value == expected;
+      }));
+    };
+    capture(1, 0x21);
+    CHECK(get32(control(peer, 0x21, 1, 0x0100, 0x0500, 1, {1}), 20) == 0);
+    const auto muted = control(peer, 0xa1, 0x81, 0x0100, 0x0500, 1);
+    CHECK(muted.size() == 49 && muted[48] == 1);
+    capture(2, 0);
+    CHECK(get32(control(peer, 0x21, 1, 0x0100, 0x0500, 1, {0}), 20) == 0);
+    capture(3, 0x23);
+  }
+
   void audio_controls() {
     session peer(0);
     attach(peer);
@@ -446,6 +470,7 @@ int main() {
   descriptors_and_features();
   hid_and_unlink();
   audio_capture_and_pacing();
+  capture_honors_master_mute();
   audio_controls();
   reset_and_shared_audio_clock();
   malformed_and_fragmented();

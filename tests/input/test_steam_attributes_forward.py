@@ -45,17 +45,15 @@ common = read('src/platform/common.h')
 vhf = read('src/platform/windows/vhf_gamepad.cpp')
 client_h = (DRIVER / 'include/libvirtualgamepad/client.h').read_text(encoding='utf-8')
 
-platf_types = ''.join(struct(common, n) for n in ('gamepad_id_t', 'gamepad_arrival_t', 'steam_controller_attributes_t'))
+platf_types = ''.join(struct(common, n) for n in ('gamepad_id_t', 'gamepad_arrival_t', 'steam_controller_attributes_t', 'gamepad_audio_status_t'))
 lvg_attrs = block(client_h, 'struct steam_controller_attributes {') + ';\n'
 relay = block(vhf, '  void vhf_gamepad_t::attributes(').replace('vhf_gamepad_t::', '')
 decode = '\n'.join(block(inp, m) for m in (
-    '  std::optional<packet_size_bounds_t> packet_size_bounds(',
     '  void copy_steam_attribute_string(',
     '  void forward_steam_attributes(',
     '  void passthrough(std::shared_ptr<input_t> &input, PSS_CONTROLLER_ARRIVAL_PACKET packet)',
     '  void passthrough(std::shared_ptr<input_t> &input, PSS_STEAM_CONTROLLER_ATTRIBUTES_PACKET packet)',
 ))
-size_types = struct(inp, 'validated_input_packet_t') + struct(inp, 'packet_size_bounds_t')
 
 code = r'''
 #include <algorithm>
@@ -75,6 +73,7 @@ code = r'''
 #include <string_view>
 #include <vector>
 #include "src/steam_controller_protocol.h"
+#include "src/input_validation_policy.h"
 #include "src/platform/windows/vhf_gamepad_policy.h"
 @LVG_ATTRS@
 using namespace std::literals;
@@ -133,6 +132,7 @@ namespace platf {
   }
 }
 int platf_input;
+namespace platf { void gamepad_audio_status(int, const gamepad_audio_status_t &) {} }
 std::bitset<MAX_GAMEPADS> gamepadMask;
 int alloc_id(std::bitset<MAX_GAMEPADS> &mask) { for (int i = 0; i < MAX_GAMEPADS; ++i) if (!mask[i]) { mask[i] = true; return i; } return -1; }
 void free_id(std::bitset<MAX_GAMEPADS> &mask, int id) { mask[id] = false; }
@@ -142,6 +142,7 @@ struct gamepad_t {
   std::uint8_t arrival_type {};
   std::uint16_t arrival_capabilities {};
   std::optional<platf::steam_controller_attributes_t> pending_steam_attributes;
+  std::optional<std::uint8_t> pending_audio_status;
 };
 struct input_t {
   std::vector<gamepad_t> gamepads {MAX_GAMEPADS};
@@ -151,7 +152,6 @@ struct input_t {
   bool persist_gamepads = false;
   int feedback_queue = 0;
 };
-@SIZE_TYPES@
 @DECODE@
 
 SS_CONTROLLER_ARRIVAL_PACKET arrival_packet(std::uint8_t n, std::uint8_t type, std::uint16_t caps) {
@@ -178,8 +178,14 @@ int main() {
   auto reset = [&] { logs.clear(); platf::forwarded.clear(); platf::impl->client.calls.clear(); platf::impl->client.status = ERROR_SUCCESS;
                      for (auto &s : platf::impl->slots) s = {}; gamepadMask.reset(); platf::alloc_result = 0; platf::alloc_calls = 0; };
 
-  const auto bounds = packet_size_bounds(SS_STEAM_CONTROLLER_ATTRIBUTES_MAGIC);
-  check(bounds && bounds->min_total_size == 84 && bounds->max_total_size == 84 && sizeof(SS_STEAM_CONTROLLER_ATTRIBUTES_PACKET) == 84,
+  const auto validates_at_size = [](std::uint8_t size) {
+    std::vector<std::uint8_t> bytes(size);
+    bytes[3] = size - 4;
+    bytes[4] = SS_STEAM_CONTROLLER_ATTRIBUTES_MAGIC & 0xff;
+    bytes[7] = SS_STEAM_CONTROLLER_ATTRIBUTES_MAGIC >> 24;
+    return bool(input::validation::validate_packet(bytes));
+  };
+  check(validates_at_size(84) && !validates_at_size(83) && !validates_at_size(85) && sizeof(SS_STEAM_CONTROLLER_ATTRIBUTES_PACKET) == 84,
         "the size table admits exactly the 84-byte attributes packet");
 
   // The normal order: arrival, then attributes, for a Steam Controller client that reads them.
@@ -321,7 +327,7 @@ int main() {
   check(platf::forwarded.empty() && platf::alloc_calls == 1, "nothing is decoded while controller input is disabled");
   return failures != 0;
 }
-'''.replace('@PLATF_TYPES@', platf_types).replace('@RELAY@', relay).replace('@SIZE_TYPES@', size_types).replace('@DECODE@', decode)
+'''.replace('@PLATF_TYPES@', platf_types).replace('@RELAY@', relay).replace('@DECODE@', decode)
 code = code.replace('@LVG_ATTRS@', 'namespace lvg {\n' + lvg_attrs + '}\n')
 
 # The user-facing warning is one sentence everywhere it appears.
@@ -342,6 +348,7 @@ with tempfile.TemporaryDirectory(prefix='steam-attrs-') as directory:
     subprocess.run(['g++', '-std=c++20', '-g', '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
                     f'-I{work}', f'-I{ROOT}', f'-I{ROOT / "third-party"}', f'-I{DRIVER / "include"}',
                     str(work / 'test.cpp'), str(ROOT / 'src/platform/windows/vhf_gamepad_policy.cpp'),
+                    str(ROOT / 'src/input_validation_policy.cpp'),
                     '-o', str(work / 'test')], check=True)
     result = subprocess.run([str(work / 'test')], capture_output=True, text=True, env=dict(os.environ, ASAN_OPTIONS='detect_leaks=0'))
     print(result.stdout, end='')

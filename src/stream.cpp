@@ -1913,11 +1913,11 @@ namespace stream {
         std::copy(payload.end() - 16, payload.end(), std::begin(iv));
       }
 
-      input::passthrough(session->input, std::move(plaintext), session->permission);
+      input::passthrough(session->input, std::move(plaintext), session->permission, session->config.mlFeatureFlags);
     });
 
     server->map(dualsense_mic_audio::packet_type, [](session_t *session, const std::string_view &payload) {
-      if (!(session->config.mlFeatureFlags & dualsense_mic_audio::session_feature)) {
+      if (session->config.controlProtocolType != 13 || !(session->config.mlFeatureFlags & dualsense_mic_audio::session_feature)) {
         return;
       }
       input::passthrough_controller_mic(
@@ -2074,7 +2074,7 @@ namespace stream {
       // IDX_INPUT_DATA callback will attempt to decrypt unencrypted data, therefore we need pass it directly
       if (*type == packetTypes[IDX_INPUT_DATA]) {
         plaintext.erase(std::begin(plaintext), std::begin(plaintext) + 4);
-        input::passthrough(session->input, std::move(plaintext), session->permission);
+        input::passthrough(session->input, std::move(plaintext), session->permission, session->config.mlFeatureFlags);
       } else {
         server->call(*type, session, next_payload, true);
       }

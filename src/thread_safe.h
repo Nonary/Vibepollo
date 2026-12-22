@@ -406,8 +406,9 @@ namespace safe {
       return true;
     }
 
-    /// Coalesce obsolete snapshots at the tail (the newest value replaces every
-    /// pending match and lands behind the events queued since), with three classes:
+    /// Coalesce obsolete snapshots at the tail. The callback may fold pending
+    /// fields into the incoming value before it returns true to remove a match.
+    /// Admission uses three classes:
     ///   * priority values (`priority`) are never evicted and may evict an ordinary
     ///     item on overflow; callers supply a bounded key space and enough capacity
     ///     for every distinct priority key;
@@ -416,12 +417,14 @@ namespace safe {
     ///   * ordinary events are bounded by `event_limit` and evict their oldest sibling.
     /// At total capacity, priority/reserved arrivals evict an ordinary event first,
     /// then a reserved one; priority snapshots remain protected.
-    template<class Predicate, class Priority, class Reserved>
-    bool raise_latest_classed(T value, Predicate matches, Priority priority,
+    template<class Coalesce, class Priority, class Reserved>
+    bool raise_latest_classed(T value, Coalesce coalesce, Priority priority,
         std::uint32_t event_limit, Reserved reserved, std::uint32_t reserved_limit) {
       std::lock_guard ul {_lock};
       if (!_poll_state.running()) return false;
-      _queue.erase(std::remove_if(_queue.begin(), _queue.end(), matches), _queue.end());
+      _queue.erase(std::remove_if(_queue.begin(), _queue.end(), [&](const T &pending) {
+        return coalesce(value, pending);
+      }), _queue.end());
       const bool important = priority(value);
       const bool is_reserved = !important && reserved(value);
       const auto class_limit = is_reserved ? reserved_limit : event_limit;

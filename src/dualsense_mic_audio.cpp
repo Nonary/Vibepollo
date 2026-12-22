@@ -143,8 +143,11 @@ namespace dualsense_mic_audio {
     }
 
     std::lock_guard lock {mutex_};
-    if (muted_) {
+    if (muted_ || usb_muted_) {
       return 0;
+    }
+    if (has_sequence_ && now - last_push_ > idle_timeout) {
+      reset_stream_state_locked();
     }
     if (!ensure_decoder_locked()) {
       return 0;
@@ -167,12 +170,14 @@ namespace dualsense_mic_audio {
           if (decoded_plc > 0) {
             append_mono_as_stereo_locked({mono.data(), static_cast<std::size_t>(decoded_plc)});
             total_samples += static_cast<std::size_t>(decoded_plc);
+            ++expected_sequence_;
+          } else {
+            break;
           }
         }
       } else if (delta != 0) {
         // Large jump / stream restart: reset decoder and buffer.
-        opus_decoder_ctl(decoder_, OPUS_RESET_STATE);
-        clear_ring_locked();
+        reset_stream_state_locked();
       }
     }
 
@@ -207,12 +212,11 @@ namespace dualsense_mic_audio {
     std::fill(out.begin(), out.end(), std::uint8_t {0});
 
     std::lock_guard lock {mutex_};
-    if (muted_) {
-      clear_ring_locked();
+    if (muted_ || usb_muted_) {
       return 0;
     }
-    if (last_push_ != std::chrono::steady_clock::time_point {} && now > last_push_ && (now - last_push_) > idle_timeout) {
-      clear_ring_locked();
+    if (has_sequence_ && now - last_push_ > idle_timeout) {
+      reset_stream_state_locked();
       return 0;
     }
     if (!primed_ || count_bytes_ == 0) {
@@ -246,11 +250,20 @@ namespace dualsense_mic_audio {
 
   bool slot_buffer::is_muted() const {
     std::lock_guard lock {mutex_};
-    return muted_;
+    return muted_ || usb_muted_;
+  }
+
+  void slot_buffer::set_usb_muted(bool muted) {
+    std::lock_guard lock {mutex_};
+    if (usb_muted_ != muted) {
+      usb_muted_ = muted;
+      reset_stream_state_locked();
+    }
   }
 
   void slot_buffer::reset() {
     std::lock_guard lock {mutex_};
+    // A retained USB device keeps its host mute setting when the client changes.
     muted_ = false;
     reset_stream_state_locked();
   }

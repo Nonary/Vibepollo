@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace {
@@ -198,4 +199,69 @@ TEST(DualSenseMicAudio, MuteDiscardsBufferedAudioReturnsSilenceAndResumesWithout
   EXPECT_TRUE(any_nonzero);
 
   opus_encoder_destroy(enc);
+}
+
+TEST(DualSenseMicAudio, IdleGapStartsFreshWithOrWithoutAnInterveningRead) {
+  int err = OPUS_OK;
+  const std::unique_ptr<OpusEncoder, decltype(&opus_encoder_destroy)> enc {
+    opus_encoder_create(48000, 1, OPUS_APPLICATION_VOIP, &err), opus_encoder_destroy
+  };
+  ASSERT_EQ(err, OPUS_OK);
+  const auto frame = encode_sine_opus(enc.get(), 0);
+  const auto then = std::chrono::steady_clock::time_point {} + std::chrono::seconds(1);
+  const auto now = then + std::chrono::milliseconds(500);
+  for (bool read_during_gap : {false, true}) {
+    dualsense_mic_audio::slot_buffer buffer;
+    ASSERT_EQ(buffer.push_opus(4, 960, frame, then), 960u);
+    if (read_during_gap) {
+      std::array<std::uint8_t, 192> pcm {};
+      EXPECT_EQ(buffer.read_stereo_pcm(pcm, now), 0u);
+    }
+    EXPECT_EQ(buffer.push_opus(read_during_gap ? 0 : 5, 960, frame, now), 960u);
+    EXPECT_EQ(buffer.buffered_frames(), 960u);
+  }
+}
+
+TEST(DualSenseMicAudio, PlcDoesNotConcealTheSameSequenceAfterDecodeError) {
+  int err = OPUS_OK;
+  const std::unique_ptr<OpusEncoder, decltype(&opus_encoder_destroy)> enc {
+    opus_encoder_create(48000, 1, OPUS_APPLICATION_VOIP, &err), opus_encoder_destroy
+  };
+  ASSERT_EQ(err, OPUS_OK);
+  const auto first = encode_sine_opus(enc.get(), 0);
+  const auto fourth = encode_sine_opus(enc.get(), 3);
+  const std::array<std::uint8_t, 1> invalid {0xff};  // Code 3 needs a second byte with the frame count.
+  const auto now = std::chrono::steady_clock::time_point {} + std::chrono::seconds(1);
+  for (bool corrupt_third : {false, true}) {
+    dualsense_mic_audio::slot_buffer buffer;
+    ASSERT_EQ(buffer.push_opus(0, 960, first, now), 960u);
+    if (corrupt_third) {
+      EXPECT_EQ(buffer.push_opus(2, 960, invalid, now), 960u);
+    }
+    buffer.push_opus(3, 960, fourth, now);
+    EXPECT_EQ(buffer.buffered_frames(), 3840u);
+  }
+}
+
+TEST(DualSenseMicAudio, UsbMuteDiscardsAudioWithoutCaptureAndSurvivesClientReset) {
+  int err = OPUS_OK;
+  const std::unique_ptr<OpusEncoder, decltype(&opus_encoder_destroy)> enc {
+    opus_encoder_create(48000, 1, OPUS_APPLICATION_VOIP, &err), opus_encoder_destroy
+  };
+  ASSERT_EQ(err, OPUS_OK);
+  const auto frame = encode_sine_opus(enc.get(), 0);
+  const auto now = std::chrono::steady_clock::time_point {} + std::chrono::seconds(1);
+  dualsense_mic_audio::slot_buffer buffer;
+  ASSERT_EQ(buffer.push_opus(0, 960, frame, now), 960u);
+  buffer.set_usb_muted(true);
+  buffer.reset();
+  buffer.set_muted(false);
+  EXPECT_EQ(buffer.push_opus(1, 960, frame, now), 0u);
+  EXPECT_EQ(buffer.buffered_frames(), 0u);
+  buffer.set_muted(true);
+  buffer.set_usb_muted(false);
+  EXPECT_EQ(buffer.push_opus(2, 960, frame, now), 0u);
+  buffer.set_muted(false);
+  EXPECT_EQ(buffer.push_opus(3, 960, frame, now), 960u);
+  EXPECT_EQ(buffer.buffered_frames(), 960u);
 }

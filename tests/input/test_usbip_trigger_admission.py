@@ -36,7 +36,7 @@ types = common[common.index('  enum class gamepad_feedback_e'):common.index('  u
 helpers = '\n'.join(block(common, common.index(n)) for n in (
     'inline unsigned steam_haptic_stop_key', '  inline unsigned gamepad_feedback_state_key', '  inline bool raise_gamepad_feedback('))
 usbip = read('src/platform/windows/dualsense_usbip_gamepad.cpp')
-publish = block(usbip, usbip.index('      bool publish_latest(gamepad_feedback_msg_t message) {'))
+publish = block(usbip, usbip.index('      bool publish_latest(')) if '      bool publish_latest(' in usbip else ''
 flush = block(usbip, usbip.index('      void flush_output() {'))
 policy = read('src/platform/windows/vhf_gamepad_policy.h')
 outcome = block(policy, policy.index('  enum class rumble_poll_outcome_e')) + ';'
@@ -53,6 +53,7 @@ code = r'''
 #include <utility>
 #include <vector>
 #include "thread_safe_test.h"
+#include "dualsense_controls_protocol.h"
 #include "controller_speaker_pcm.h"
 using namespace std::literals;
 constexpr int LI_MOTION_TYPE_ACCEL = 1, LI_MOTION_TYPE_GYRO = 2;
@@ -79,6 +80,8 @@ struct usb_slot {
     vhf_gamepad::rumble_rgb_t last_output {};
     bool pending_rumble = false, pending_rgb = false;
     std::uint8_t pending_triggers = 0;
+    std::uint16_t pending_ds_controls = 0;
+    struct { dualsense_controls::output_payload current_ds_controls() { return {}; } } output;
     bool pending_accel_request = false, pending_gyro_request = false;
 @PUBLISH@
 @FLUSH@
@@ -143,6 +146,22 @@ int main() {
     const auto& x = queue->unsafe();
     const int rumbles = (int)std::count_if(x.begin(), x.end(), [](const gamepad_feedback_msg_t& m) { return m.type == gamepad_feedback_e::rumble && m.id == 3; });
     check(rumbles == 1 && !pad.pending_rumble, "the USB/IP rumble keeps one pending entry with the latest value");
+
+    queue->reset();
+    for (std::uint16_t id = 0; id < 9; ++id) {
+        for (std::uint16_t mask = 1; mask <= dualsense_controls::out_all_mask; ++mask) {
+            raise_gamepad_feedback(*queue, gamepad_feedback_msg_t::make_dualsense_output(id, {mask}));
+        }
+    }
+    pad.last_output = {};
+    pad.pending_rumble = true;
+    pad.flush_output();
+    bool stopped = false;
+    while (const auto msg = queue->pop(0ms)) {
+        stopped |= msg->id == 3 && msg->type == gamepad_feedback_e::rumble &&
+                   msg->data.rumble.lowfreq == 0 && msg->data.rumble.highfreq == 0;
+    }
+    check(stopped && !pad.pending_rumble, "an unqueued USB/IP stop survives a stalled consumer's extended output backlog");
 
     // A stopped mailbox refuses: the enables stay pending for the next flush.
     queue->stop();

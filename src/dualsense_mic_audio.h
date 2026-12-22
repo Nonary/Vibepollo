@@ -83,6 +83,7 @@ namespace dualsense_mic_audio {
     );
 
     void set_muted(bool muted);
+    void set_usb_muted(bool muted);
     bool is_muted() const;
     void reset();
     std::size_t buffered_frames() const;
@@ -100,6 +101,7 @@ namespace dualsense_mic_audio {
     std::size_t write_pos_ = 0;
     std::size_t count_bytes_ = 0;
     bool muted_ = false;
+    bool usb_muted_ = false;
     bool has_sequence_ = false;
     std::uint32_t expected_sequence_ = 0;
     std::uint16_t last_frame_samples_ = 960;

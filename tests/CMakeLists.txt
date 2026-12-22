@@ -2251,7 +2251,7 @@ sunshine_register_component(NAME test_component_dualsense_controls TEST_SOURCE u
     INCLUDE_DIRECTORIES ${_dualsense_protocol_test_adapter}
         "${SUNSHINE_TEST_REPOSITORY_ROOT}/third-party/libvirtualgamepad/include"
     LINK_LIBRARIES sunshine_test_moonlight_headers)
-if(NOT TARGET Opus::opus)
+if(SUNSHINE_TEST_ENABLE_COMPONENT AND NOT TARGET Opus::opus)
     list(APPEND CMAKE_MODULE_PATH "${SUNSHINE_TEST_REPOSITORY_ROOT}/cmake/dependencies")
     find_package(Opus REQUIRED)
 endif()

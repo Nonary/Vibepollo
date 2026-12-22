@@ -51,6 +51,7 @@ code = r'''
 #include <utility>
 #include <vector>
 #include "thread_safe_test.h"
+#include "dualsense_controls_protocol.h"
 #include "controller_speaker_pcm.h"
 using namespace std::literals;
 @TYPES@
@@ -58,7 +59,8 @@ using namespace std::literals;
 @OUTCOME@
 @OBSERVATION@
 @DISPATCH@
-constexpr std::uint32_t CAPACITY = 256;
+@CAPACITY@
+constexpr auto CAPACITY = GAMEPAD_FEEDBACK_QUEUE_CAPACITY;
 int main() {
     int checks = 0, failures = 0;
     auto check = [&](bool ok, const char* message) {
@@ -78,7 +80,7 @@ int main() {
     };
     // The stream mailbox: bounded, dropping the newest plain raise() when full.
     auto queue = std::make_shared<safe::queue_t<gamepad_feedback_msg_t>>(CAPACITY, false);
-    // Every controller's protected state (15 keys each) and the reserved settings chunks.
+    // Every controller's protected state and the reserved settings chunks.
     for (std::uint16_t id = 0; id < 16; ++id) {
         raise_gamepad_feedback(*queue, gamepad_feedback_msg_t::make_rumble(id, 0x100, 0x200));
         raise_gamepad_feedback(*queue, gamepad_feedback_msg_t::make_rumble_triggers(id, 1, 2));
@@ -89,10 +91,14 @@ int main() {
         for (std::uint8_t type : {0x81, 0x82})
             for (std::uint8_t side = 0; side < 3; ++side)
                 raise_gamepad_feedback(*queue, gamepad_feedback_msg_t::make_steam_haptic(id, 12, {type, side}));
+        for (std::uint16_t mask = 1; mask <= dualsense_controls::out_all_mask; ++mask)
+            raise_gamepad_feedback(*queue, gamepad_feedback_msg_t::make_dualsense_output(id, {mask, 5, 2, 1, 95, 42}));
+        // The newest player LED update must preserve the pending volumes.
+        raise_gamepad_feedback(*queue, gamepad_feedback_msg_t::make_dualsense_output(id, {dualsense_controls::out_player_leds, 4}));
     }
     for (std::uint8_t chunk = 0; chunk < 16; ++chunk)
         raise_gamepad_feedback(*queue, gamepad_feedback_msg_t::make_steam_settings(chunk, 0x87, 1, {chunk, 1, 0}));
-    check(queue->unsafe().size() == CAPACITY, "240 state keys and 16 settings chunks fill the mailbox");
+    check(queue->unsafe().size() == CAPACITY, "256 state keys and 16 settings chunks fill the mailbox");
     check(!queue->try_raise(gamepad_feedback_msg_t::make_rumble(1, 0, 0)), "a plain raise is refused at capacity");
 
     // Controller 1: active motors to a stop, observed as a motor transition.
@@ -110,6 +116,16 @@ int main() {
     });
     check(delivered.size() == CAPACITY && stops == 1 && stale == 0,
           "the stop reaches the client in place of the stale motor state and nothing else is lost");
+    const auto merged = std::count_if(delivered.begin(), delivered.end(), [](const auto &msg) {
+        if (msg.type != gamepad_feedback_e::dualsense_output) return false;
+        const auto &out = msg.data.dualsense_output;
+        return out.valid_mask == dualsense_controls::out_all_mask && out.player_leds == 4 &&
+               out.led_brightness == 2 && out.mic_led == 1 && out.speaker_volume == 95 && out.headphone_volume == 42;
+    });
+    check(merged == 16, "independent fields survive coalescing with the latest value for overlapping fields");
+    check(std::count_if(delivered.begin(), delivered.end(), [](const auto &msg) {
+        return msg.type == gamepad_feedback_e::steam_settings;
+    }) == 16, "extended controls leave room for every reserved settings chunk");
 
     // Dedup and absence never touch the queue; a stopped queue rejects.
     rumble_poll_observation_t same = stop; same.outcome = rumble_poll_outcome_e::deduplicated;
@@ -123,6 +139,7 @@ int main() {
 }
 '''.replace('@TYPES@', types).replace('@HELPERS@', helpers).replace('@OUTCOME@', outcome).replace(
     '@OBSERVATION@', observation).replace('@DISPATCH@', dispatch)
+code = code.replace('@CAPACITY@', next(line for line in common.splitlines() if 'constexpr std::uint32_t GAMEPAD_FEEDBACK_QUEUE_CAPACITY' in line))
 
 with tempfile.TemporaryDirectory(prefix='vhf-admission-') as directory:
     work = Path(directory)

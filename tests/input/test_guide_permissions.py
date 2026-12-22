@@ -17,6 +17,7 @@ from test_delayed_mouse_release import ROOT, function
 from test_guide_session_config import input_harness
 
 DISPATCH = r'''
+#include "src/controller_speaker_pcm.h"
 struct input_header { int magic; };
 using PNV_INPUT_HEADER = input_header *;
 template<int N> struct unused_packet {};
@@ -29,6 +30,16 @@ using PSS_PEN_PACKET = unused_packet<5> *;
 using PSS_CONTROLLER_TOUCH_PACKET = unused_packet<6> *;
 using PSS_CONTROLLER_MOTION_PACKET = unused_packet<7> *;
 using PSS_CONTROLLER_BATTERY_PACKET = unused_packet<8> *;
+using PSS_STEAM_CONTROLLER_ATTRIBUTES_PACKET = unused_packet<9> *;
+namespace platf {
+  struct mic_event {
+    gamepad_id_t id;
+    std::uint32_t sequence;
+    std::uint16_t sample_count;
+    std::vector<std::uint8_t> opus_payload;
+  };
+  void gamepad_mic_audio(input_t &, const mic_event &) {}
+}
 void passthrough(std::shared_ptr<input_t> &, PNV_REL_MOUSE_MOVE_PACKET) {}
 void passthrough(std::shared_ptr<input_t> &, PNV_MOUSE_BUTTON_PACKET) {}
 void passthrough(std::shared_ptr<input_t> &, PSS_CONTROLLER_ARRIVAL_PACKET) {}
@@ -143,11 +154,15 @@ def main():
                                          'void passthrough_next_message(std::shared_ptr<input_t>);')
     code = code.replace('if (data.size() != sizeof(uint32_t)) return std::nullopt;',
                         'if (data.size() < sizeof(uint32_t)) return std::nullopt;')
+    code = code.replace('constexpr int KEY_UP_EVENT_MAGIC = 2;', 'constexpr int KEY_UP_EVENT_MAGIC = 0x04;')
     if 'void update_guide_button_permissions(' not in source:
         code += '\nvoid update_guide_button_permissions(const std::shared_ptr<input_t> &, const crypto::PERM &) {}\n'
     batch_enum = source[source.index('  enum class batch_result_e {'):source.index('  };', source.index('  enum class batch_result_e {')) + len('  };')]
     dispatch = function(source, 'void passthrough_next_message(std::shared_ptr<input_t> input)')
-    enqueue = function(source, 'void passthrough(std::shared_ptr<input_t> &input, std::vector<std::uint8_t> &&input_data, const crypto::PERM &permission)')
+    enqueue = function(source, 'void passthrough(std::shared_ptr<input_t> &input, std::vector<std::uint8_t> &&input_data, const crypto::PERM &permission')
+    enqueue = enqueue.replace('std::uint32_t features)', 'std::uint32_t features = 0)', 1)
+    if 'void queue_input(' in source:
+        enqueue = function(source, 'void queue_input(') + '\n' + enqueue
     update = function(args.stream_source.read_text(), 'bool update_device_info(session_t &session, const std::string &name, const crypto::PERM &newPerm)')
     code += DISPATCH + batch_enum + '\nbatch_result_e batch(PNV_INPUT_HEADER, PNV_INPUT_HEADER) { return batch_result_e::terminate_batch; }\n'
     code += dispatch + enqueue + SESSION + '\nnamespace stream::session {\n' + update + '\n}\n' + TESTS
@@ -158,7 +173,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix='guide-permissions-') as temp:
         cpp, binary = Path(temp) / 'test.cpp', Path(temp) / 'test'
         cpp.write_text(code)
-        subprocess.run(['c++', '-I', str(ROOT), '-std=c++20', '-Wall', '-Wextra', '-Wno-sign-compare', '-Wno-missing-field-initializers', str(cpp), '-o', str(binary)], check=True)
+        subprocess.run(['c++', '-I', str(ROOT), '-I', str(ROOT / 'third-party'), '-std=c++20', '-Wall',
+                        '-Wextra', '-Wno-sign-compare', '-Wno-missing-field-initializers', str(cpp),
+                        str(ROOT / 'src/input_validation_policy.cpp'), '-o', str(binary)], check=True)
         for case in cases:
             result = subprocess.run([str(binary), case], capture_output=True, text=True)
             print(f'{"PASS" if result.returncode == 0 else "FAIL"}: {case}', flush=True)

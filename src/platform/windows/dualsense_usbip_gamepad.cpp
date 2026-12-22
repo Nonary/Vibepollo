@@ -72,22 +72,12 @@ namespace platf {
       bool pending_accel_request = false;
       bool pending_gyro_request = false;
 
-      bool publish_latest(gamepad_feedback_msg_t message) {
-        const auto type = message.type;
-        return feedback_queue->raise_latest(std::move(message), [index = client_index, type](const gamepad_feedback_msg_t &pending) {
-          return pending.id == index && pending.type == type;
-        });
-      }
-
       void flush_output() {
         if (!active || !feedback_queue) {
           return;
         }
         const auto request_motion = [this](std::uint8_t type) {
-          return feedback_queue->raise_latest(gamepad_feedback_msg_t::make_motion_event_state(client_index, type, 100), [index = client_index, type](const gamepad_feedback_msg_t &pending) {
-            return pending.id == index && pending.type == gamepad_feedback_e::set_motion_event_state &&
-                   pending.data.motion_event_state.motion_type == type;
-          });
+          return raise_gamepad_feedback(*feedback_queue, gamepad_feedback_msg_t::make_motion_event_state(client_index, type, 100));
         };
         if (pending_accel_request && request_motion(LI_MOTION_TYPE_ACCEL)) {
           pending_accel_request = false;
@@ -95,10 +85,10 @@ namespace platf {
         if (pending_gyro_request && request_motion(LI_MOTION_TYPE_GYRO)) {
           pending_gyro_request = false;
         }
-        if (pending_rumble && publish_latest(gamepad_feedback_msg_t::make_rumble(client_index, last_output.low_frequency, last_output.high_frequency))) {
+        if (pending_rumble && raise_gamepad_feedback(*feedback_queue, gamepad_feedback_msg_t::make_rumble(client_index, last_output.low_frequency, last_output.high_frequency))) {
           pending_rumble = false;
         }
-        if (pending_rgb && publish_latest(gamepad_feedback_msg_t::make_rgb_led(client_index, last_output.red, last_output.green, last_output.blue))) {
+        if (pending_rgb && raise_gamepad_feedback(*feedback_queue, gamepad_feedback_msg_t::make_rgb_led(client_index, last_output.red, last_output.green, last_output.blue))) {
           pending_rgb = false;
         }
         // Coalesced admission keyed by the enable set (left, right, both): a later
@@ -513,6 +503,11 @@ namespace platf {
                                                                [weak](std::span<std::uint8_t> pcm) {
                                                                  if (const auto alive = weak.lock()) {
                                                                    std::ignore = alive->mic_buffer.read_stereo_pcm(pcm);
+                                                                 }
+                                                               },
+                                                               [weak](bool muted) {
+                                                                 if (const auto alive = weak.lock()) {
+                                                                   alive->mic_buffer.set_usb_muted(muted);
                                                                  }
                                                                }});
     if (!controller) {

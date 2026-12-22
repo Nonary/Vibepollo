@@ -33,11 +33,30 @@ PRELUDE = r'''
 #include <stdexcept>
 #include "src/utility.h"
 #include "src/controller_speaker_pcm.h"
+#include "src/dualsense_controls_protocol.h"
+#include "src/dualsense_mic_audio.h"
+#include "src/input_validation_policy.h"
 extern "C" {
 #include <moonlight-common-c/src/Input.h>
 #include <moonlight-common-c/src/Limelight.h>
 }
 #include "src/steam_controller_protocol.h"
+namespace platf {
+  struct gamepad_id_t { int global; std::uint8_t client; };
+  struct gamepad_audio_status_t { gamepad_id_t id; std::uint8_t flags; };
+  struct gamepad_mic_audio_t {
+    gamepad_id_t id;
+    std::uint32_t sequence;
+    std::uint16_t sample_count;
+    std::vector<std::uint8_t> opus_payload;
+  };
+  std::uint8_t status = 0;
+  std::vector<std::uint32_t> delivered;
+  void gamepad_audio_status(int, const gamepad_audio_status_t &event) { status = event.flags; }
+  void gamepad_mic_audio(int, const gamepad_mic_audio_t &event) {
+    if (!(status & dualsense_controls::audio_mic_muted)) delivered.push_back(event.sequence);
+  }
+}
 namespace config { struct { bool controller = true; } input; }
 struct worker_t {
   std::deque<std::function<void()>> tasks;
@@ -54,15 +73,23 @@ struct worker_t {
   }
 } task_pool;
 namespace input {
+  constexpr int MAX_GAMEPADS = 16;
+  int platf_input;
   using bytes_t = std::vector<std::uint8_t>;
   std::vector<bytes_t> dispatched;
   @QUEUED_PACKET@
   struct input_t {
     std::list<queued_input_packet_t> input_queue;
     std::mutex input_queue_lock;
-    std::atomic_bool input_queue_task_scheduled {true};
+    std::atomic_bool input_queue_task_scheduled {false};
     std::atomic_uint64_t guide_permission_state {1};
-    struct gamepad_t { int id = -1; bool guide_key_down = false; };
+    bool input_closed = false;
+    struct gamepad_t {
+      int id = -1;
+      bool guide_key_down = false;
+      bool alloc_failed = false;
+      std::optional<std::uint8_t> pending_audio_status;
+    };
     std::vector<gamepad_t> gamepads {16};
     struct bindings_t {
       template<class Predicate> void bind(const bytes_t &, Predicate) {
@@ -73,6 +100,10 @@ namespace input {
   void send_gamepad_state(const input_t::gamepad_t &) {}
   void refresh_input_geometry(const std::shared_ptr<input_t> &) {}
   void print(void *) {}
+  namespace geometry {
+    bool request_serialized_worker_wake(std::atomic_bool &scheduled) { return !scheduled.exchange(true); }
+  }
+  auto validate_packet(const bytes_t &data) { return validation::validate_packet(data).packet; }
   // Only the OS/platform edge is replaced. Capture the exact packet passed by
   // the production switch, including its size, magic, and network byte order.
   template<class Packet>
@@ -88,6 +119,14 @@ namespace input {
 
 TESTS = r'''
 } // namespace input
+#if TEST_CONTROLLER_MIC
+struct session_t {
+  std::shared_ptr<input::input_t> input;
+  struct { int controlProtocolType; std::uint32_t mlFeatureFlags; } config;
+  crypto::PERM permission = crypto::PERM::input_controller;
+};
+const auto dispatch_mic = @MIC_HANDLER@;
+#endif
 using namespace input;
 int failures = 0;
 void check(bool condition, const std::string &message) {
@@ -214,10 +253,79 @@ void queue_tests() {
                {bytes(button(true)), bytes(button(true)), bytes(button(false))}, "nonbatchable messages");
   expect_queue({}, {}, "empty queue");
 }
+
+#if TEST_CONTROLLER_MIC
+void audio_queue_tests() {
+  const auto controller = crypto::PERM::input_controller;
+  const auto extended = dualsense_controls::session_feature;
+  const auto microphone = dualsense_mic_audio::session_feature;
+  const auto muted = dualsense_controls::audio_mic_muted;
+  auto context = std::make_shared<input_t>();
+  const auto status = [&](std::uint8_t flags, std::uint32_t features, crypto::PERM permission) {
+    passthrough(context, {0, 0, 0, 8, 0x0a, 0, 0, 0x55, 0, flags, 0, 0}, permission@FEATURES@);
+    (void) features;
+  };
+  const auto mic = [&](std::uint8_t seq) {
+    const std::array<std::uint8_t, 13> wire {1, 1, 0, 0, seq, 0, 0, 0, 0xc0, 3, 1, 0, 0xaa};
+    passthrough_controller_mic(context, wire, controller);
+  };
+
+  status(muted, 0, controller);
+  task_pool.drain();
+  check(!context->gamepads[0].pending_audio_status, "unnegotiated status never reaches a waiting slot");
+  context->gamepads[0].id = 5;
+  status(muted, 0, controller);
+  task_pool.drain();
+  check(platf::status == 0, "a live slot needs negotiation");
+  platf::status = 0;
+  status(muted, extended, crypto::PERM::input_mouse);
+  task_pool.drain();
+  check(platf::status == 0, "a live slot needs controller permission");
+  status(1, extended, controller);
+  task_pool.drain();
+  check(platf::status == 1, "negotiated extended controls deliver jack status");
+
+  status(0, microphone, controller);
+  status(muted, microphone, controller);
+  mic(1);
+  task_pool.drain();
+  check(platf::status == muted && platf::delivered.empty(), "earlier mute drops the microphone frame despite backlog");
+  platf::delivered.clear();
+  status(muted, microphone, controller);
+  status(0, microphone, controller);
+  mic(2);
+  task_pool.drain();
+  check(platf::delivered == std::vector<std::uint32_t>{2}, "earlier unmute allows the first fresh microphone frame");
+
+  platf::delivered.clear();
+  session_t session {context, {1, microphone}};
+  const std::array<std::uint8_t, 13> wire {1, 1, 0, 0, 3, 0, 0, 0, 0xc0, 3, 1, 0, 0xaa};
+  const std::string_view payload {reinterpret_cast<const char *>(wire.data()), wire.size()};
+  dispatch_mic(&session, payload);
+  task_pool.drain();
+  check(platf::delivered.empty(), "legacy control protocol rejects microphone audio");
+  platf::delivered.clear();
+  dispatched.clear();
+  passthrough(context, bytes(packet<NV_MULTI_CONTROLLER_PACKET>(MULTI_CONTROLLER_MAGIC_GEN5)), controller@LEGACY_FEATURES@);
+  task_pool.drain();
+  check(dispatched.size() == 1, "legacy controller input is still dispatched");
+  session.config.controlProtocolType = 13;
+  dispatch_mic(&session, payload);
+  task_pool.drain();
+  check(platf::delivered == std::vector<std::uint32_t>{3}, "negotiated protocol 13 dispatches the microphone packet");
+  context->input_closed = true;
+  mic(4);
+  task_pool.drain();
+  check(platf::delivered == std::vector<std::uint32_t>{3}, "closed contexts discard microphone packets");
+}
+#endif
 int main() {
   static_assert(sizeof(short) == 2);
   arithmetic_tests();
   queue_tests();
+#if TEST_CONTROLLER_MIC
+  audio_queue_tests();
+#endif
   if (failures) { std::cerr << failures << " batching checks failed\n"; return 1; }
   std::cout << "Production input batching and dispatch checks passed\n";
 }
@@ -227,6 +335,7 @@ int main() {
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source-file', type=Path, default=ROOT / 'src/input.cpp')
+    parser.add_argument('--stream-source', type=Path, default=ROOT / 'src/stream.cpp')
     parser.add_argument('--moonlight-root', type=Path, default=ROOT / 'third-party')
     parser.add_argument('--compiler', default='g++')
     parser.add_argument('--json-include', default='', help='Semicolon-separated CMake JSON dependency include paths')
@@ -246,19 +355,33 @@ def main():
         '  batch_result_e batch(PSS_CONTROLLER_MOTION_PACKET',
         '  batch_result_e batch(PNV_INPUT_HEADER',
         '  void passthrough_next_message(std::shared_ptr<input_t> input)',
+        '  void queue_input(',
+        '  void passthrough(std::shared_ptr<input_t> &input, std::vector<std::uint8_t> &&input_data',
+        '  void passthrough_controller_mic(',
     )
-    bodies = [function(source, signature) for signature in signatures]
-    prelude = PRELUDE.replace('@QUEUED_PACKET@', function(source, '  struct queued_input_packet_t {') + ';')
+    bodies = [function(source, signature) for signature in signatures if signature in source]
+    parser_source = (ROOT / 'src/dualsense_mic_audio.cpp').read_text(encoding='utf-8')
+    mic_parser = parser_source[parser_source.index('namespace dualsense_mic_audio {'):parser_source.index('  slot_buffer::slot_buffer()')] + '}\n'
+    stream = args.stream_source.read_text(encoding='utf-8')
+    handler_marker = 'server->map(dualsense_mic_audio::packet_type, '
+    test_mic = 'void passthrough_controller_mic(' in source and handler_marker in stream
+    mic_handler = function(stream, handler_marker).removeprefix(handler_marker) if test_mic else ''
+    has_features = 'std::uint32_t features)' in source
+    tests = TESTS.replace('@MIC_HANDLER@', mic_handler).replace('@FEATURES@', ', features' if has_features else '')
+    tests = tests.replace('@LEGACY_FEATURES@', ', 0' if has_features else '')
+    prelude = PRELUDE.replace('namespace platf {', mic_parser + '\nnamespace platf {', 1)
+    prelude = prelude.replace('@QUEUED_PACKET@', function(source, '  struct queued_input_packet_t {') + ';')
     bodies[0] += ';'
     with tempfile.TemporaryDirectory(prefix='input-batching-') as temporary:
         build = Path(temporary)
         cpp, executable = build / 'test.cpp', build / 'test'
-        cpp.write_text(prelude + '\n'.join(bodies) + TESTS, encoding='utf-8')
+        cpp.write_text(prelude + '\n'.join(bodies) + tests, encoding='utf-8')
         flags = ['-fsanitize=address,undefined', '-fno-omit-frame-pointer'] if args.sanitize else []
         includes = [flag for directory in args.json_include.split(';') if directory for flag in ('-I', directory)]
         subprocess.run([args.compiler, '-std=c++23', '-O0', '-g', '-Wall', '-Wextra', '-Werror',
+                        '-Wno-missing-field-initializers', f'-DTEST_CONTROLLER_MIC={int(test_mic)}',
                         *flags, *includes, '-I', str(ROOT), '-I', str(args.moonlight_root),
-                        str(cpp), '-o', str(executable)], check=True)
+                        str(cpp), str(ROOT / 'src/input_validation_policy.cpp'), '-o', str(executable)], check=True)
         subprocess.run([str(executable)], check=True, timeout=30)
 
 

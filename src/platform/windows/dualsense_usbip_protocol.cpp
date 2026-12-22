@@ -469,6 +469,9 @@ namespace platf::dualsense_usbip {
       header(3);
       device_record();
       imported_ = true;
+      if (callbacks_.mic_mute) {
+        callbacks_.mic_mute(false);
+      }
       // usbip-win2 can consume configuration/interface selection locally.
       // Its first endpoint URB is authoritative until it forwards an explicit
       // SET_CONFIGURATION/SET_INTERFACE request.
@@ -657,6 +660,9 @@ namespace platf::dualsense_usbip {
         std::vector<std::uint8_t> mic(size, 0);
         if (callbacks_.mic_pcm && !mic.empty()) {
           callbacks_.mic_pcm(mic);
+        }
+        if (mute_[1]) {
+          std::fill(mic.begin(), mic.end(), 0);
         }
         reply(request, 0, mic);
       } else {
@@ -941,6 +947,9 @@ namespace platf::dualsense_usbip {
       }
       if (!input && code == 1 && length == 1) {
         mute_[control_index] = request.data[0] != 0;
+        if (unit == 5 && callbacks_.mic_mute) {
+          callbacks_.mic_mute(mute_[1] != 0);
+        }
         accept();
         return;
       }

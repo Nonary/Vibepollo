@@ -23,6 +23,7 @@ namespace platf::dualsense_usbip {
     // Stereo signed 16-bit little-endian PCM, 48 kHz, microphone capture endpoint 0x82.
     // Callback fills the provided zero-initialized span with PCM bytes to return to the host.
     std::function<void(std::span<std::uint8_t>)> mic_pcm;
+    std::function<void(bool)> mic_mute;
   };
 
   // Portable USB/IP 1.1.1 device endpoint. Except set_input_report(), methods

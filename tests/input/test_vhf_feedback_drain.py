@@ -51,6 +51,7 @@ code = r'''
 #include <thread>
 #include <vector>
 #include "thread_safe_test.h"
+#include "dualsense_controls_protocol.h"
 #include "controller_speaker_pcm.h"
 #include "platform/windows/vhf_keyboard_mouse_policy.h"
 namespace vhf_keyboard_mouse = platf::vhf_keyboard_mouse;

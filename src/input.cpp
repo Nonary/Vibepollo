@@ -236,9 +236,16 @@ namespace input {
   // Admission metadata is retained with queued packets. Permission changes
   // invalidate older Guide presses without changing other input permissions.
   struct queued_input_packet_t {
+    struct controller_mic_t {
+      std::uint8_t controller_index;
+      std::uint32_t sequence;
+      std::uint16_t sample_count;
+    };
+
     std::vector<uint8_t> data;
     uint64_t guide_permission_state = 1;
     bool guide_press_allowed = true;
+    std::optional<controller_mic_t> controller_mic {};
   };
 
   struct input_t {
@@ -2077,10 +2084,10 @@ namespace input {
 
       // Try to batch with remaining items on the queue
       auto i = input->input_queue.begin();
-      while (!entry.data.empty() && i != input->input_queue.end()) {
+      while (!entry.controller_mic && !entry.data.empty() && i != input->input_queue.end()) {
         const auto &batchable_entry = *i;
-        // Empty entries are ordered Guide neutralization after revocation.
-        if (batchable_entry.data.empty()) {
+        // Keep microphone and Guide events in order with controller input.
+        if (batchable_entry.controller_mic || batchable_entry.data.empty()) {
           break;
         }
         auto batchable_payload = (PNV_INPUT_HEADER) batchable_entry.data.data();
@@ -2099,7 +2106,17 @@ namespace input {
       }
     }
 
-    if (entry.data.empty()) {
+    if (entry.controller_mic) {
+      const auto [controller, sequence, sample_count] = *entry.controller_mic;
+      if (controller < input->gamepads.size() && input->gamepads[controller].id >= 0) {
+        platf::gamepad_mic_audio(platf_input, {
+          {input->gamepads[controller].id, controller},
+          sequence,
+          sample_count,
+          std::move(entry.data),
+        });
+      }
+    } else if (entry.data.empty()) {
       // Keep the consumed press latch until key-up. Native HOME and Back timer
       // state belong to the controller and survive retiring only this binding.
       for (auto &gamepad : input->gamepads) {
@@ -2254,37 +2271,38 @@ namespace input {
     task_pool.pushDelayed(input_geometry_refresh_tick, 50ms, std::weak_ptr<input_t> {input});
   }
 
-  /**
-   * @brief Called on the control stream thread to queue an input message.
-   * @param input The input context pointer.
-   * @param input_data The input message.
-   */
-  void passthrough(std::shared_ptr<input_t> &input, std::vector<std::uint8_t> &&input_data, const crypto::PERM &permission) {
+  void queue_input(const std::shared_ptr<input_t> &input, queued_input_packet_t entry) {
     bool schedule_input_task = false;
-    // No input permissions at all
-    if (!(permission & crypto::PERM::_all_inputs)) {
-      return;
-    }
-
-    const auto packet = validate_packet(input_data);
-    if (!packet || !validation::packet_permitted(packet->magic, permission)) {
-      return;
-    }
     {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
       if (input->input_closed) {
         return;
       }
-      input->input_queue.push_back({
-        std::move(input_data),
-        input->guide_permission_state.load(std::memory_order_acquire),
-        (permission & crypto::PERM::input_controller) != crypto::PERM::_no,
-      });
+      entry.guide_permission_state = input->guide_permission_state.load(std::memory_order_acquire);
+      input->input_queue.push_back(std::move(entry));
       schedule_input_task = geometry::request_serialized_worker_wake(input->input_queue_task_scheduled);
     }
     if (schedule_input_task) {
       task_pool.push(passthrough_next_message, input);
     }
+  }
+
+  void passthrough(std::shared_ptr<input_t> &input, std::vector<std::uint8_t> &&input_data, const crypto::PERM &permission, std::uint32_t features) {
+    if (!(permission & crypto::PERM::_all_inputs)) {
+      return;
+    }
+    const auto packet = validate_packet(input_data);
+    if (!packet || !validation::packet_permitted(packet->magic, permission)) {
+      return;
+    }
+    if (packet->magic == dualsense_controls::audio_status_magic &&
+        !(features & (dualsense_controls::session_feature | dualsense_mic_audio::session_feature))) {
+      return;
+    }
+    queue_input(input, {
+      .data = std::move(input_data),
+      .guide_press_allowed = (permission & crypto::PERM::input_controller) != crypto::PERM::_no,
+    });
   }
 
   void passthrough_controller_mic(std::shared_ptr<input_t> &input, std::span<const std::uint8_t> packet, const crypto::PERM &permission) {
@@ -2297,32 +2315,11 @@ namespace input {
       return;
     }
 
-    {
-      std::lock_guard<std::mutex> lg(input->input_queue_lock);
-      if (input->input_closed) {
-        return;
-      }
-    }
-
-    std::vector<std::uint8_t> payload(parsed->opus_payload.begin(), parsed->opus_payload.end());
-    const auto controller_index = static_cast<std::uint8_t>(parsed->controller_number);
-    const auto sequence = parsed->sequence;
-    const auto sample_count = parsed->sample_count;
-
-    task_pool.push([input, controller_index, sequence, sample_count, payload = std::move(payload)]() mutable {
-      if (controller_index >= input->gamepads.size()) {
-        return;
-      }
-      auto &gamepad = input->gamepads[controller_index];
-      if (gamepad.id < 0) {
-        return;
-      }
-      platf::gamepad_mic_audio(platf_input, {
-        {gamepad.id, controller_index},
-        sequence,
-        sample_count,
-        std::move(payload),
-      });
+    queue_input(input, {
+      .data = {parsed->opus_payload.begin(), parsed->opus_payload.end()},
+      .controller_mic = queued_input_packet_t::controller_mic_t {
+        static_cast<std::uint8_t>(parsed->controller_number), parsed->sequence, parsed->sample_count,
+      },
     });
   }
 

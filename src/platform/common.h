@@ -280,10 +280,10 @@ namespace platf {
   static_assert(sizeof(gamepad_feedback_msg_t::data.steam_haptic.report) == STEAM_HAPTIC_REPORT_MAX);
   static_assert(sizeof(gamepad_feedback_msg_t::data.steam_settings.triples) == STEAM_SETTINGS_PAYLOAD_SIZE);
 
-  // Per controller: seven raw haptic states/stops plus eight conventional
-  // state keys. Keep at most 32 ordinary events and 16 settings chunks, even
-  // if state capacity is idle. Haptic bursts must not split a settings write.
-  inline constexpr std::uint32_t GAMEPAD_FEEDBACK_QUEUE_CAPACITY = 256;
+  // Per controller: seven raw haptic states/stops, eight conventional states,
+  // and one DualSense output state. Reserve another 16 slots for settings.
+  // Ordinary events can use spare capacity, up to their own limit of 32.
+  inline constexpr std::uint32_t GAMEPAD_FEEDBACK_QUEUE_CAPACITY = 16 * 16 + 16;
 
   // Return a stop key including both report family and actuator mask.
   // Keep families distinct: do not assume their hardware stop effects are interchangeable.
@@ -326,8 +326,7 @@ namespace platf {
         break;
       }
       case gamepad_feedback_e::dualsense_output:
-        subkey = msg.data.dualsense_output.valid_mask & dualsense_controls::out_all_mask;
-        if (subkey == 0) return 0;
+        if ((msg.data.dualsense_output.valid_mask & dualsense_controls::out_all_mask) == 0) return 0;
         break;
       default: return 0;
     }
@@ -337,8 +336,21 @@ namespace platf {
   inline bool raise_gamepad_feedback(safe::queue_t<gamepad_feedback_msg_t> &queue, gamepad_feedback_msg_t msg) {
     const auto key = gamepad_feedback_state_key(msg);
     const auto id = msg.id;
-    return queue.raise_latest_classed(std::move(msg), [key, id](const auto &pending) {
-      return key != 0 && pending.id == id && gamepad_feedback_state_key(pending) == key;
+    return queue.raise_latest_classed(std::move(msg), [key, id](auto &latest, const auto &pending) {
+      if (key == 0 || pending.id != id || gamepad_feedback_state_key(pending) != key) return false;
+      if (latest.type == gamepad_feedback_e::dualsense_output) {
+        using namespace dualsense_controls;
+        auto &out = latest.data.dualsense_output;
+        const auto &prev = pending.data.dualsense_output;
+        const auto missing = prev.valid_mask & ~out.valid_mask;
+        if (missing & out_player_leds) out.player_leds = prev.player_leds;
+        if (missing & out_led_brightness) out.led_brightness = prev.led_brightness;
+        if (missing & out_mic_led) out.mic_led = prev.mic_led;
+        if (missing & out_speaker_volume) out.speaker_volume = prev.speaker_volume;
+        if (missing & out_headphone_volume) out.headphone_volume = prev.headphone_volume;
+        out.valid_mask |= prev.valid_mask;
+      }
+      return true;
     }, [](const auto &pending) { return gamepad_feedback_state_key(pending) != 0; }, 32,
       [](const auto &pending) { return pending.type == gamepad_feedback_e::steam_settings; }, 16);
   }
@@ -379,8 +391,8 @@ namespace platf {
    *          `last` is updated only once the mailbox accepted it: a rejected message leaves the
    *          cache stale, so the next callback with the same value is not suppressed as already
    *          delivered. With every producer coalesced, each (controller, state key) is pending at
-   *          most once, and the 240 state keys plus the 16 reserved settings chunks fit the
-   *          256-slot mailbox, so a state message is only ever rejected by a stopped mailbox.
+   *          most once, and all 256 state keys plus 16 reserved settings chunks fit the
+   *          mailbox, so a state message is only ever rejected by a stopped mailbox.
    * @return Whether the message is pending or was already delivered.
    */
   inline bool raise_gamepad_feedback_deduped(safe::queue_t<gamepad_feedback_msg_t> &queue, const gamepad_feedback_msg_t &msg, gamepad_feedback_msg_t &last) {

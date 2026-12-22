@@ -12,6 +12,10 @@ import tempfile
 from test_delayed_mouse_release import ROOT, production_prelude, function
 
 EXTRA = r'''
+#include "src/dualsense_controls_protocol.h"
+#include "src/dualsense_mic_audio.h"
+#include "src/input_validation_policy.h"
+namespace validation = input::validation;
 using namespace std::literals;
 struct controller_packet {
   short controllerNumber;
@@ -41,6 +45,8 @@ namespace platf {
   };
   int alloc_result = 0, alloc_calls = 0;
   std::vector<gamepad_id_t> allocated_gamepads;
+  struct gamepad_audio_status_t { gamepad_id_t id; std::uint8_t flags; };
+  void gamepad_audio_status(input_t &, const gamepad_audio_status_t &) {}
   int alloc_gamepad(int, gamepad_id_t id, gamepad_arrival_t, int) {
     ++alloc_calls;
     if (alloc_result == 0) {
@@ -325,17 +331,23 @@ int main(int argc, char **argv) {
     // and no failure flag yet. Another controller's inventory still retires it.
     a->gamepads[1].pending_steam_attributes = 111;
     a->gamepads[2].pending_steam_attributes = 222;
+    a->gamepads[1].pending_audio_status = 4;
+    a->gamepads[2].pending_audio_status = 1;
     controller_packet p {0, 5}; passthrough(a, &p);
     assert(!a->gamepads[1].pending_steam_attributes);
     assert(a->gamepads[2].pending_steam_attributes == 222);
+    assert(!a->gamepads[1].pending_audio_status && a->gamepads[2].pending_audio_status == 1);
     assert(platf::freed_gamepads.empty());
     p.activeGamepadMask = 1; passthrough(a, &p);
     assert(!a->gamepads[2].pending_steam_attributes);
+    assert(!a->gamepads[2].pending_audio_status);
   } else if (test == "legacy_exhausted_ids_retire_attributes") {
     a->gamepads[0].pending_steam_attributes = 123;
+    a->gamepads[0].pending_audio_status = 4;
     gamepadMask.set();
     controller_packet p {0, 1}; passthrough(a, &p);
     assert(a->gamepads[0].alloc_failed && !a->gamepads[0].pending_steam_attributes);
+    assert(!a->gamepads[0].pending_audio_status);
     gamepadMask.reset(9); passthrough(a, &p);
     assert(platf::alloc_calls == 0 && a->gamepads[0].id < 0);
     p.activeGamepadMask = 0; passthrough(a, &p);
@@ -344,10 +356,12 @@ int main(int argc, char **argv) {
     assert(platf::alloc_calls == 1 && a->gamepads[0].id == 9);
   } else if (test == "failed_allocation_not_retried_per_packet") {
     a->gamepads[0].pending_steam_attributes = 123;
+    a->gamepads[0].pending_audio_status = 4;
     platf::alloc_result = -1;
     controller_packet p {0, 1}; passthrough(a, &p); passthrough(a, &p); passthrough(a, &p);
     assert(platf::alloc_calls == 1 && a->gamepads[0].id == -1 && a->gamepads[0].alloc_failed);
     assert(!a->gamepads[0].pending_steam_attributes);
+    assert(!a->gamepads[0].pending_audio_status);
     p.activeGamepadMask = 0; passthrough(a, &p);
     assert(!a->gamepads[0].alloc_failed && platf::alloc_calls == 1);
     platf::alloc_result = 0; p.activeGamepadMask = 1; passthrough(a, &p);
@@ -570,9 +584,6 @@ def main():
                               'template<class F, class... A> void push(F f, A... a) { tasks.push_back([=] { f(a...); }); }')
     prelude = prelude.replace('constexpr int KEY_UP_EVENT_MAGIC = 2;', 'constexpr int KEY_UP_EVENT_MAGIC = 0x04;')
     prelude = prelude.replace('constexpr int MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5 = 1;', 'constexpr int MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5 = 0x09;')
-    crypto_source = (ROOT / 'src/crypto.h').read_text()
-    permissions = crypto_source[crypto_source.index('  enum class PERM :'):crypto_source.index('  struct command_entry_t')]
-    prelude += '\nnamespace crypto {\n' + permissions + '\n}\n'
     signatures = (
         'void send_gamepad_state(const gamepad_t &gamepad)',
         'short map_keycode(short keycode)',
@@ -590,24 +601,27 @@ def main():
         'void reset_gamepad(gamepad_t &gamepad)',
         'void passthrough(std::shared_ptr<input_t> &input, PSS_CONTROLLER_ARRIVAL_PACKET packet)',
         'void passthrough(std::shared_ptr<input_t> &input, PNV_MULTI_CONTROLLER_PACKET packet)',
-        'void passthrough(std::shared_ptr<input_t> &input, std::vector<std::uint8_t> &&input_data, const crypto::PERM &permission)',
+        'void queue_input(',
+        'void passthrough(std::shared_ptr<input_t> &input, std::vector<std::uint8_t> &&input_data, const crypto::PERM &permission',
         'void reset(std::shared_ptr<input_t> &input)',
     )
     handlers = '\n'.join(function(source, signature) for signature in signatures if signature in source)
+    handlers = handlers.replace('std::uint32_t features)', 'std::uint32_t features = 0)', 1)
     import re
     cases = list(dict.fromkeys(re.findall(r'test == "([^"]+)"', TESTS)))
     failed = []
     with tempfile.TemporaryDirectory(prefix='input-disconnect-') as temp:
         cpp, binary = Path(temp) / 'test.cpp', Path(temp) / ('test.exe' if os.name == 'nt' else 'test')
         cpp.write_text(prelude + EXTRA + handlers + TESTS)
+        validator = str(ROOT / 'src/input_validation_policy.cpp')
         if args.compiler == 'msvc':
-            command = ['cl', '/nologo', '/std:c++20', '/EHsc', f'/I{ROOT}',
-                       str(cpp), f'/Fe:{binary}', f'/Fo:{Path(temp) / "test.obj"}']
+            command = ['cl', '/nologo', '/std:c++20', '/EHsc', f'/I{ROOT}', f'/I{ROOT / "third-party"}',
+                       str(cpp), validator, f'/Fe:{binary}']
         else:
-            command = ['c++', '-I', str(ROOT), '-std=c++20', '-Wall', '-Wextra', '-Wno-sign-compare',
+            command = ['c++', '-I', str(ROOT), '-I', str(ROOT / 'third-party'), '-std=c++20', '-Wall', '-Wextra', '-Wno-sign-compare',
                        '-Wno-unused-const-variable', '-Wno-missing-field-initializers',
-                       str(cpp), '-o', str(binary)]
-        subprocess.run(command, check=True)
+                       str(cpp), validator, '-o', str(binary)]
+        subprocess.run(command, cwd=temp, check=True)
         for case in cases:
             result = subprocess.run([str(binary), case], capture_output=True, text=True)
             print(f'{"PASS" if result.returncode == 0 else "FAIL"}: {case}')
