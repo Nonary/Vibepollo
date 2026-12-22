@@ -243,6 +243,7 @@ struct Mail {
     bool captured = false;
     template<class T> Mail *event(int) { return this; }
     void view() {}
+    bool peek() const { return false; }
 };
 using mail_t = std::shared_ptr<Mail>;
 }

@@ -1049,6 +1049,7 @@ namespace proc {
       rtsp_pause(std::exchange(other.rtsp_pause, rtsp_pause_e::unstreamed)),
       _app_id(other._app_id.load(std::memory_order_acquire)),
       _app_instance(other._app_instance.exchange(0, std::memory_order_acq_rel)),
+      _app_metadata(other._app_metadata.exchange(nullptr)),
       _env(std::move(other._env)),
       _pending_catalog_environment(std::move(other._pending_catalog_environment)),
       _stream_owned_environment_keys(std::move(other._stream_owned_environment_keys)),
@@ -1410,9 +1411,9 @@ namespace proc {
   void proc_t::launch_input_only() {
     rtsp_pause = initial_rtsp_pause_state();
     _app_id = input_only_app_id;
-    publish_app_instance();
     _app_name = "Remote Input";
     _app.uuid = REMOTE_INPUT_UUID;
+    publish_app_instance();
     _app.terminate_on_pause = true;
     allow_client_commands = false;
     placebo = true;
@@ -1471,6 +1472,7 @@ namespace proc {
     rtsp_pause = initial_rtsp_pause_state();
     _app = app;
     _app_id = util::from_view(app.id);
+    _app_name = app.name;
     publish_app_instance();
     audio::app_started();
 #ifdef _WIN32
@@ -1479,7 +1481,6 @@ namespace proc {
     // restore deferred by the previous app must not fire at this session's end.
     clear_deferred_display_revert();
 #endif
-    _app_name = app.name;
     _launch_session = launch_session;
     _active_client_uuid = launch_session ? launch_session->client_uuid : std::string();
     _active_client_vdd_identity_token = launch_session ? launch_session->normal_vdd_identity_token : 0;
@@ -3367,7 +3368,12 @@ namespace proc {
 
   void proc_t::publish_app_instance() {
     static std::atomic_uint64_t next_instance {1};
+    _app_metadata.store(std::make_shared<const app_metadata_t>(_app_id.load(), _app_name, _app.uuid), std::memory_order_release);
     _app_instance.store(next_instance.fetch_add(1, std::memory_order_relaxed), std::memory_order_release);
+  }
+
+  std::shared_ptr<const app_metadata_t> proc_t::current_app_metadata() const {
+    return _app_metadata.load(std::memory_order_acquire);
   }
 
   std::uint64_t proc_t::current_app_instance() const {
@@ -3679,6 +3685,7 @@ namespace proc {
     _active_client_vdd_identity_token = 0;
     _app_launch_time = {};
     _app_id = -1;
+    _app_metadata.store(nullptr, std::memory_order_release);
 #ifdef _WIN32
     // A suspended application owns its limiter independently of RTSP/WebRTC.
     // Drop that lifetime under the stream lifecycle gate before restoring config;
@@ -3804,11 +3811,13 @@ namespace proc {
   }
 
   std::string proc_t::get_last_run_app_name() {
-    return _app_name;
+    auto app = current_app_metadata();
+    return app ? app->name : std::string {};
   }
 
   std::string proc_t::get_running_app_uuid() {
-    return _app.uuid;
+    auto app = current_app_metadata();
+    return app ? app->uuid : std::string {};
   }
 
   bp::environment proc_t::get_env() {

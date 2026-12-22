@@ -5,10 +5,12 @@
 #include "src/platform/linux/display_helper_process.h"
 
 #include <algorithm>
+#include <bitset>
 #include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <functional>
+#include <future>
 #include <gio/gio.h>
 #include <iostream>
 #include <map>
@@ -29,6 +31,11 @@ namespace fixture_std {
       static time_point now() { return current; }
     };
   }  // namespace chrono
+  namespace this_thread {
+    [[maybe_unused]] void sleep_until(chrono::steady_clock::time_point deadline) {
+      chrono::steady_clock::current = deadline;
+    }
+  }
 }  // namespace fixture_std
 
 namespace platf {
@@ -91,14 +98,18 @@ namespace platf {
       unsigned ownership_failures = 0;
       unsigned ownership_reads = 0;
       unsigned ownership_delay_ms = 0;
+      fixture_std::chrono::steady_clock::time_point ownership_available_at {};
       unsigned first_ownership_delay_ms = 0;
       bool only_first_ownership_reply = false;
       bool numeric_details_unavailable = false;
       bool targeted_index_unavailable = false;
+      bool replace_numeric_before_write = false;
       unsigned targeted_index_reads = 0;
       unsigned targeted_delay_ms = 0;
       unsigned restore_write_delay_ms = 0;
       unsigned terminal_delay_ms = 0;
+      unsigned startup_delay_ms = 0;
+      std::function<void()> first_startup_query;
       bool delay_write_ack_only = false;
       std::string effective = hdmi;
       std::string captured_sink;
@@ -253,6 +264,11 @@ namespace platf {
         const bool assignment = desktop.default_writes.empty();
         desktop.default_writes.push_back(command[1]);
         const auto sink = command[1] == "42" ? "headset" : command[1];
+        if (desktop.replace_numeric_before_write) {
+          // pactl would resolve the reused index to a different device.
+          if (command[1] == "42") desktop.effective = "other-speaker";
+          return {1, {}, "Original sink disappeared"};
+        }
         if (sink == "99" || sink == "auto_null" || (sink == hdmi && !desktop.hdmi_present)) {
           return {1, {}, "No such entity"};
         }
@@ -326,6 +342,10 @@ namespace platf {
       std::vector<std::string> command;
       for (auto arg = argv + 1; *arg; ++arg) command.emplace_back(*arg);
       unsigned delay = desktop.terminal_delay_ms;
+      if (desktop.startup_delay_ms && command[0] != "audio-remove-null") {
+        delay = desktop.startup_delay_ms;
+        if (desktop.first_startup_query) std::exchange(desktop.first_startup_query, {})();
+      }
       if (command[0] == "audio-remove-null") {
         ++desktop.unload_attempts;
         if (desktop.stall_stereo_unload && command[1] == "101") {
@@ -400,6 +420,10 @@ namespace platf {
           const auto delay = desktop.ownership_reads == 1 && desktop.first_ownership_delay_ms ?
             desktop.first_ownership_delay_ms : desktop.ownership_delay_ms;
           clock::current = std::min(deadline, clock::now() + std::chrono::milliseconds {delay});
+          if (clock::now() < desktop.ownership_available_at) {
+            clock::current = std::min(deadline, clock::now() + std::chrono::milliseconds {15});
+            return {false, {}};
+          }
         }
         if (desktop.slow_snapshot && desktop.default_writes.empty()) {
           clock::current += std::chrono::milliseconds {160};
@@ -441,6 +465,7 @@ namespace platf {
         if (args[1] == "audio-sink-info") {
           clock::current += std::chrono::milliseconds {desktop.targeted_delay_ms};
         }
+        clock::current += std::chrono::milliseconds {desktop.startup_delay_ms};
         clock::current = std::min(deadline, clock::now() + std::chrono::milliseconds {desktop.terminal_delay_ms});
         if (clock::now() >= deadline) {
           return {false, {}};
@@ -450,7 +475,9 @@ namespace platf {
       }
 
       template<class Query, class Warn>
-      void inspect_session_capture(Query &&, Warn &&) {}
+      void inspect_session_capture(Query &&, Warn &&) {
+        if (desktop.startup_delay_ms) fixture_std::chrono::steady_clock::current += query_budget;
+      }
     }
 
     [[maybe_unused]] void warn_silent_capture_sink(const std::string &, bool, bool) {}
@@ -491,10 +518,80 @@ void check(bool condition, const char *message) {
   }
 }
 
+namespace capture_fixture {
+  using namespace audio;
+  using namespace std::literals;
+  namespace mail { constexpr int shutdown = 0; }
+  namespace safe {
+    struct mail_state_t {
+      bool disconnected = false;
+      template<class T> mail_state_t *event(int) { return this; }
+      bool peek() const { return disconnected; }
+      void view() const { check(disconnected, "unexpected wait for disconnect"); }
+    };
+    using mail_t = std::shared_ptr<mail_state_t>;
+  }
+  struct config_t {
+    enum { HIGH_QUALITY, CUSTOM_SURROUND_PARAMS, HOST_AUDIO, CONTINUOUS_AUDIO };
+    std::bitset<4> flags;
+    bool input_only = false;
+    int channels = 2;
+    int customStreamParams = 0;
+    int packetDuration = 10;
+  };
+  const struct { const std::uint8_t *mapping; int channelCount, sampleRate; }
+    stream_configs[] {{nullptr, 2, 48000}};
+  int map_stream(int, bool) { return 0; }
+  void apply_surround_params(auto &, int) {}
+  namespace config { struct { std::string sink, virtual_sink; } audio; }
+  namespace policy {
+    struct sink_catalog_t { std::optional<std::string> host, stereo, surround51, surround71; };
+    std::string select_stream_sink(const sink_catalog_t &sinks, const std::string &sink, const std::string &, int, bool host_audio) {
+      return host_audio ? sink : *sinks.stereo;
+    }
+  }
+  context_manager_t &context_manager() {
+    static context_manager_t manager {{
+      [] { return std::make_unique<platf::session_audio_control_t>(); },
+      [] { return false; },
+      [] { return std::string {}; },
+      [](std::string_view) {}
+    }};
+    return manager;
+  }
+  void audio_owner_acquired() { context_manager().owner_acquired(); }
+  void audio_owner_released() { context_manager().owner_released(); }
+#include "capture_audio_startup.inc"
+
+  void early_disconnect(bool numeric) {
+    using clock = fixture_std::chrono::steady_clock;
+    auto &desktop = platf::desktop;
+    desktop.startup_delay_ms = numeric ? 1100 : 1190;
+    auto mail = std::make_shared<safe::mail_state_t>();
+    desktop.first_startup_query = [&] { mail->disconnected = true; };
+    config_t cfg;
+    cfg.flags[config_t::HOST_AUDIO] = numeric;
+    config::audio.sink = "42";
+    std::shared_ptr<void> hold;
+    const auto started = clock::now();
+    auto video = std::thread([] {});
+    auto audio = std::thread([&] { capture(mail, cfg, nullptr, true, &hold); });
+    join_rtsp_capture(hold, video, audio, [] {}, [&]() -> std::shared_ptr<void> {
+      return std::shared_ptr<void>(nullptr, [&](void *) {
+        check(clock::now() - started < 10s, "a disconnect during slow startup exceeded the join deadline");
+        check(desktop.unload_attempts == 0, "module cleanup must follow the watchdog");
+      });
+    }, [](join_stage_e) {});
+    check(desktop.default_writes.empty() && desktop.captured_sink.empty() && desktop.unloaded == 3,
+          "a disconnected capture must skip routing and release its modules");
+  }
+}
+
 namespace close_app_fixture {
   struct response_t {
     bool ok = false;
     bool sent = false;
+    nlohmann::json body;
   };
   using resp_https_t = std::shared_ptr<response_t>;
   using req_https_t = std::shared_ptr<int>;
@@ -511,6 +608,7 @@ namespace close_app_fixture {
   void send_response(resp_https_t response, const nlohmann::json &body) {
     response->ok = body.at("status").get<bool>();
     response->sent = true;
+    response->body = body;
   }
 
   namespace nvhttp {
@@ -521,15 +619,34 @@ namespace close_app_fixture {
   }
 
   namespace proc {
+#include "app_metadata_type.inc"
     struct proc_t {
       std::function<void()> cleanup;
+      std::function<void()> after_app_id_read;
       int app_id = 0;
       int terminated = 0;
       std::atomic_uint64_t _app_instance {0};
+      std::atomic_int _app_id {0};
+      std::string _app_name;
+      struct { std::string uuid; } _app;
+#ifdef FIXTURE_APP_METADATA
+      std::atomic<std::shared_ptr<const app_metadata_t>> _app_metadata;
+      std::shared_ptr<const app_metadata_t> current_app_metadata() const;
+#endif
+      int current_app_id() {
+        const int id = _app_id.load();
+        if (after_app_id_read) after_app_id_read();
+        return id;
+      }
+      std::string get_last_run_app_name();
+      std::string get_running_app_uuid();
 
       void launch(int id) {
         std::lock_guard lock {nvhttp::stream_lifecycle_mutex()};
         app_id = id;
+        _app_id = id;
+        _app_name = "Game";
+        _app.uuid = "game-uuid";
 #ifdef FIXTURE_APP_INSTANCE
         publish_app_instance();
 #endif
@@ -541,6 +658,7 @@ namespace close_app_fixture {
         terminated = std::exchange(app_id, 0);
         _app_instance.store(0);
         if (cleanup) cleanup();
+#include "clear_app_metadata.inc"
       }
 
       void publish_app_instance();
@@ -549,6 +667,7 @@ namespace close_app_fixture {
     } proc;
 
 #include "close_app_instance.inc"
+#include "app_metadata_getters.inc"
   }
 
   namespace thread_pool_util {
@@ -561,6 +680,59 @@ namespace close_app_fixture {
   }
 
 #include "close_app.inc"
+
+  namespace rtsp_stream { int session_count_no_cleanup() { return 0; } }
+  namespace webrtc_stream { int active_session_count() { return 0; } }
+  namespace video { bool last_encoder_probe_failed() { return false; } }
+#include "app_polling.inc"
+
+  void close_while_polling() {
+    auto &app = proc::proc;
+    app.launch(42);
+    std::promise<void> cleaning, finish, cleaned;
+    auto proceed = finish.get_future();
+    auto completion = cleaned.get_future();
+    app.cleanup = [&] {
+      cleaning.set_value();
+      proceed.wait();
+    };
+    thread_pool_util::ThreadPool pool;
+    auto close = std::make_shared<response_t>();
+    auto request = std::make_shared<int>();
+    closeApp(close, request, pool);
+    auto worker = std::thread([&] {
+      pool.tasks.front()();
+      cleaned.set_value();
+    });
+    cleaning.get_future().wait();
+    nlohmann::json apps;
+    add_current_app(apps);
+    check(apps.at("current_app") == "game-uuid", "apps polling must complete during cleanup");
+    // Interleave termination with the old handler's separate ID and name reads.
+    app.after_app_id_read = [&] {
+      finish.set_value();
+      completion.wait();
+    };
+    auto status = std::make_shared<response_t>();
+    getSessionStatus(status, request);
+    check(status->body.at("appRunning") == true && status->body.at("appName") == "Game",
+          "session status must report one consistent app snapshot during cleanup");
+    app.after_app_id_read = {};
+    finish.set_value();
+    while (completion.wait_for(std::chrono::seconds::zero()) != std::future_status::ready) {
+      getSessionStatus(status, request);
+      add_current_app(apps);
+      const bool running = status->body.at("appRunning").get<bool>();
+      check(status->body.at("appName") == (running ? "Game" : "") &&
+            (apps.at("current_app") == "game-uuid" || apps.at("current_app") == ""),
+            "polling during final release must see complete metadata");
+    }
+    worker.join();
+    getSessionStatus(status, request);
+    add_current_app(apps);
+    check(close->ok && status->body.at("appRunning") == false && status->body.at("appName") == "" &&
+          apps.at("current_app") == "", "polling must observe the app release after close completes");
+  }
 
   void close_while_serving_requests(const std::function<void()> &restore_audio, unsigned expected_writes,
                                     int replacement = 0, bool nightly_busy = false) {
@@ -621,6 +793,14 @@ int main(int argc, char **argv) {
   const std::string_view scenario {argv[1]};
   using namespace platf;
 
+  if (scenario.starts_with("startup-disconnect-")) {
+    capture_fixture::early_disconnect(scenario.ends_with("-numeric"));
+    return 0;
+  }
+  if (scenario == "close-polling") {
+    close_app_fixture::close_while_polling();
+    return 0;
+  }
   if (scenario == "close-replacement" || scenario == "close-relaunch" || scenario == "close-nightly-busy") {
     close_app_fixture::close_while_serving_requests([] {}, 0,
       scenario == "close-relaunch" ? 42 : scenario == "close-replacement" ? 43 : 0, true);
@@ -728,11 +908,16 @@ int main(int argc, char **argv) {
   const bool older_numeric_lookup = scenario == "numeric-noinfo-old-slow";
   const bool slow_short_inventory = scenario.starts_with("numeric-short-slow");
   const bool numeric_missing = scenario == "numeric-missing" || scenario == "numeric-short-slow-missing";
-  const bool slow_numeric_lookup = slow_short_inventory ||
+  const bool numeric_reused = scenario == "numeric-slow-reused";
+  const bool numeric_late = scenario == "numeric-noinfo-all-slow" || numeric_reused;
+  const bool numeric_late_details = scenario == "numeric-noinfo-details-1900-slow";
+  const bool numeric_late_targeted = scenario == "numeric-noinfo-targeted-1900-slow";
+  const bool slow_numeric_lookup = (numeric_late && !numeric_reused) || slow_short_inventory ||
     (numeric_noinfo && (scenario.ends_with("-slow") || scenario.ends_with("-slower")));
   const bool numeric_unverified = scenario == "numeric-noinfo-unverified";
   const bool numeric_new = scenario.starts_with("numeric-new-output") || scenario.starts_with("numeric-noinfo-new");
   const bool late_ack = scenario.starts_with("persistent-late-ack");
+  const bool transient_outage = scenario.starts_with("transient-ownership-outage");
   const bool late_ack_recheck = scenario.starts_with("persistent-late-ack-recheck");
   const bool worker_signal = scenario.starts_with("worker-signal");
   const bool lost_ack = scenario.starts_with("lost-ack") || late_ack || worker_signal;
@@ -750,7 +935,7 @@ int main(int argc, char **argv) {
   const bool stale_virtual = scenario.starts_with("stale-virtual");
   const bool absent_host = scenario == "stale-virtual-no-host" || scenario == "stale-auto-null-no-host";
   const bool preexisting_virtual = scenario == "preexisting-virtual" || scenario == "retry-double-owned-virtual" ||
-    delete_fault || scenario == "fallback-persistent-virtual" ||
+    delete_fault || scenario == "fallback-persistent-virtual" || transient_outage ||
     (fallback && scenario.ends_with("-virtual")) || late_ack || restore_write_failure || restore_stall || worker_signal ||
     slow_restore_write ||
     scenario.starts_with("persistent-restore-delay") || scenario == "fallback-persistent-noinfo" ||
@@ -760,7 +945,7 @@ int main(int argc, char **argv) {
     scenario == "lost-ack-applied-then-new-preference" || scenario == "lost-ack-deferred-new-preference" ||
     scenario == "stale-virtual-new-preference" || newer_after_snapshot;
   const bool expects_assignment = scenario != "assignment-failed" && !unapplied && !deferred_ack && !late_ack_recheck &&
-    scenario != "lost-ack-new-preference" && !numeric_missing && !numeric_unverified;
+    scenario != "lost-ack-new-preference" && !numeric_missing && !numeric_unverified && !numeric_reused;
   std::string target = streaming_sink;
   if (numeric) {
     target = numeric_missing ? "99" : "42";
@@ -786,11 +971,17 @@ int main(int argc, char **argv) {
     desktop.detailed_inventory_delay_ms = 1900;
     desktop.targeted_delay_ms = scenario.ends_with("-older") ? 0 : 1900;
   } else if (slow_numeric_lookup) {
-    const unsigned delay = older_numeric_lookup ? 750 : scenario.find("-1600") != std::string_view::npos ? 1600 :
+    const unsigned delay = numeric_late_details || numeric_late_targeted ? 1900 :
+      older_numeric_lookup ? 750 : scenario.find("-1600") != std::string_view::npos ? 1600 :
       scenario.ends_with("-slower") ? 1250 : 1050;
-    desktop.detailed_inventory_delay_ms = delay;
+    desktop.detailed_inventory_delay_ms = numeric_late_targeted ? 0 : delay;
     desktop.targeted_delay_ms = delay;
   }
+  if (numeric_late) {
+    desktop.short_inventory_delay_ms = 1500;
+    desktop.detailed_inventory_delay_ms = desktop.targeted_delay_ms = 1900;
+  }
+  desktop.replace_numeric_before_write = numeric_reused;
   desktop.numeric_details_unavailable = numeric_unverified || scenario.starts_with("numeric-noinfo-targeted") ||
     scenario.starts_with("numeric-noinfo-new-targeted");
   desktop.targeted_index_unavailable = numeric_unverified || older_numeric_lookup || (slow_short_inventory && scenario.ends_with("-older"));
@@ -890,7 +1081,7 @@ int main(int argc, char **argv) {
     manager.owner_released();
   }
   if (scenario.starts_with("retry-")) {
-    desktop.ownership_failures = scenario == "retry-unavailable" ? 3 : scenario.starts_with("retry-double-") ? 2 : 1;
+    desktop.ownership_failures = scenario == "retry-unavailable" ? 100 : scenario.starts_with("retry-double-") ? 2 : 1;
   }
   if (deferred_ack) {
     check(assignment_result == -1 && desktop.ownership_reads == 2,
@@ -1024,6 +1215,11 @@ int main(int argc, char **argv) {
   const bool uniform_close_delay = scenario == "fallback-close-uniform";
   if (terminal_join || uniform_close_delay) desktop.terminal_delay_ms = 800;
   const auto cleanup_started = fixture_std::chrono::steady_clock::now();
+  if (transient_outage) {
+    desktop.ownership_available_at = cleanup_started + std::chrono::milliseconds {150};
+    if (scenario.ends_with("-newer")) desktop.configure("headset");
+    desktop.rescan();
+  }
   const auto restore_audio = [&] {
     app_active = false;
     manager.app_termination_requested();
@@ -1169,6 +1365,12 @@ int main(int argc, char **argv) {
       check(desktop.ownership_reads == expected_reads && fixture_std::chrono::steady_clock::now() - cleanup_started <= budget,
             "ownership recovery must use the first usable reply within the cleanup budget");
     }
+  } else if (transient_outage) {
+    const bool newer = scenario.ends_with("-newer");
+    check(desktop.preference == (newer ? "headset" : hdmi) && desktop.effective == desktop.preference,
+          "restore must wait for metadata to recover and honor the current preference");
+    check(desktop.preference_writes == (newer ? 0u : 1u),
+          "restore must write only while it still owns the streaming route");
   } else if (scenario == "retry-double-owned-virtual") {
     check(desktop.effective == hdmi && desktop.preference == hdmi,
           "terminal cleanup must move audio off the persistent virtual sink");
@@ -1188,6 +1390,9 @@ int main(int argc, char **argv) {
     check(desktop.effective == hdmi, "terminal cleanup lost the available HDMI output");
   } else if (scenario == "pulse-new-output") {
     check(desktop.effective == "headset", "restore overwrote a newer PulseAudio output");
+  } else if (numeric_reused) {
+    check(desktop.default_writes == std::vector<std::string> {"headset"} && desktop.effective == hdmi,
+          "a newly reused index must never receive the assignment");
   } else if (numeric_missing) {
     check(desktop.default_writes.empty() && desktop.preference_writes == 0,
           "an absent index must not change the output");
@@ -1207,10 +1412,11 @@ int main(int argc, char **argv) {
 
   check(assignment_result == (expects_assignment ? 0 : -1), "unexpected sink assignment result");
   if (scenario.starts_with("retry-")) {
-    const unsigned expected_reads = scenario.starts_with("retry-double-") || scenario == "retry-unavailable" ? 3 : 2;
+    const unsigned expected_reads = scenario.starts_with("retry-double-") ? 3 : 2;
     const auto budget = std::chrono::milliseconds {scenario == "retry-timeout" ? 2500 : 900};
-    check(desktop.ownership_reads == expected_reads &&
-          fixture_std::chrono::steady_clock::now() - cleanup_started <= budget,
+    check(scenario == "retry-unavailable" ?
+            desktop.ownership_reads >= 3 && fixture_std::chrono::steady_clock::now() - cleanup_started <= std::chrono::milliseconds {2500} :
+            desktop.ownership_reads == expected_reads && fixture_std::chrono::steady_clock::now() - cleanup_started <= budget,
           "ownership recovery must remain bounded");
   }
   if (snapshot_fault) {

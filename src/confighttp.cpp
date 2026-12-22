@@ -3771,10 +3771,11 @@ namespace confighttp {
     // blocking every Web UI request while stream teardown waits after resume.
     // The RTSP and control loops own cleanup; report their current snapshots.
     const int active = rtsp_stream::session_count_no_cleanup() + static_cast<int>(webrtc_stream::active_session_count());
-    const bool app_running = proc::proc.current_app_id() > 0;
+    const auto app = proc::proc.current_app_metadata();
+    const bool app_running = app && app->id > 0;
     output_tree["activeSessions"] = active;
     output_tree["appRunning"] = app_running;
-    output_tree["appName"] = app_running ? proc::proc.get_last_run_app_name() : "";
+    output_tree["appName"] = app_running ? app->name : "";
     output_tree["paused"] = app_running && active == 0;
     output_tree["lastEncoderProbeFailed"] = video::last_encoder_probe_failed();
     output_tree["status"] = true;

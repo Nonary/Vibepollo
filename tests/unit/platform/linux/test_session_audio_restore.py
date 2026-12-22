@@ -29,19 +29,45 @@ class SessionAudioRestore(unittest.TestCase):
         cls.addClassCleanup(temporary.cleanup)
         build = Path(temporary.name)
         (build / "session_audio_control.inc").write_text(production)
-        capture = (source_root / "src/audio.cpp").read_text().split("  void capture(", 1)[1]
+        capture = "  void capture(" + (source_root / "src/audio.cpp").read_text().split("  void capture(", 1)[1]
         acquire_ref = next(line for line in capture.splitlines() if line.strip().startswith("auto ref ="))
         (build / "capture_audio_ref.inc").write_text(acquire_ref + "\n")
+        (build / "capture_audio_startup.inc").write_text(
+            capture.split("    // Capture takes place on this thread", 1)[0] + "    (void) channel_data;\n  }\n"
+        )
         process = (source_root / "src/process.cpp").read_text()
         instance_start = process.find("  void proc_t::publish_app_instance(")
         instance_end = process.index("  void proc_t::terminate(")
         (build / "close_app_instance.inc").write_text(
             "" if instance_start == -1 else process[instance_start:instance_end]
         )
+        def function(source, start):
+            begin = source.index(start)
+            return source[begin:source.index("\n  }", begin) + len("\n  }")]
+
+        process_header = (source_root / "src/process.h").read_text()
+        has_app_metadata = "struct app_metadata_t" in process_header
+        (build / "app_metadata_type.inc").write_text(
+            function(process_header, "  struct app_metadata_t") + ";\n" if has_app_metadata else ""
+        )
+        (build / "app_metadata_getters.inc").write_text(
+            function(process, "  std::string proc_t::get_last_run_app_name(") + "\n" +
+            function(process, "  std::string proc_t::get_running_app_uuid(") + "\n"
+        )
+        (build / "clear_app_metadata.inc").write_text("\n".join(
+            line for line in process.splitlines()
+            if line.strip() in ("_app_id = -1;", "_app_name.clear();", "_app = {};") or
+            "_app_metadata.store(nullptr" in line
+        ))
         config_http = Path(os.environ.get("VIBEPOLLO_TEST_CONFIG_HTTP_SOURCE", source_root / "src/confighttp.cpp")).read_text()
         close_app_start = config_http.index("  void closeApp(")
         close_app_end = config_http.index("\n  }", close_app_start) + len("\n  }")
         (build / "close_app.inc").write_text(config_http[close_app_start:close_app_end])
+        (build / "app_polling.inc").write_text(
+            function(config_http, "  void getSessionStatus(") + "\n" +
+            "void add_current_app(nlohmann::json &file_tree) {\n" +
+            next(line for line in config_http.splitlines() if 'file_tree["current_app"] =' in line) + "\n}\n"
+        )
         pools_start = config_http.index("    thread_pool_util::ThreadPool blocking_route_pool;")
         pools_end = config_http.index("    clear_token_route_catalog();", pools_start)
         routes_start = config_http.index("    auto register_api_route =", pools_end)
@@ -58,6 +84,8 @@ class SessionAudioRestore(unittest.TestCase):
         flags = ["-std=c++23", "-pthread", "-Wall", "-Wextra", "-Werror"]
         if instance_start != -1:
             flags += ["-DFIXTURE_APP_INSTANCE"]
+        if has_app_metadata:
+            flags += ["-DFIXTURE_APP_METADATA"]
         if include := os.environ.get("AUDIO_SNAPSHOT_JSON_INCLUDE_DIR"):
             flags += ["-I", include]
         gio = subprocess.check_output(["pkg-config", "--cflags", "--libs", "gio-2.0"], text=True).split()
@@ -115,6 +143,10 @@ class SessionAudioRestore(unittest.TestCase):
         self.scenario("retry-double-owned-virtual")
         self.scenario("retry-double-owned-pulse")
         self.scenario("retry-double-new-preference")
+
+    def test_transient_ownership_outage(self):
+        self.scenario("transient-ownership-outage")
+        self.scenario("transient-ownership-outage-newer")
 
     def test_slow_ownership_read_restores_only_the_owned_route(self):
         self.scenario("restore-delay")
@@ -196,6 +228,12 @@ class SessionAudioRestore(unittest.TestCase):
     def test_uniformly_slow_numeric_lookup_resolves_before_capture(self):
         self.scenario("numeric-noinfo-targeted-1600-slow")
         self.scenario("numeric-noinfo-new-targeted-1600-slow")
+
+    def test_slow_numeric_sink(self):
+        self.scenario("numeric-noinfo-all-slow")
+        self.scenario("numeric-noinfo-details-1900-slow")
+        self.scenario("numeric-noinfo-targeted-1900-slow")
+        self.scenario("numeric-slow-reused")
 
     def test_numeric_sink_preserves_newer_output(self):
         self.scenario("numeric-new-output")
@@ -299,6 +337,10 @@ class SessionAudioRestore(unittest.TestCase):
         self.scenario("fallback-join-stalled")
         self.scenario("join-unload-stall")
 
+    def test_early_disconnect_during_audio_setup(self):
+        self.scenario("startup-disconnect-virtual")
+        self.scenario("startup-disconnect-numeric")
+
     def test_direct_audio_final_release_stays_under_rtsp_watchdog(self):
         self.scenario("direct-join-healthy")
         self.scenario("direct-join-server-loss")
@@ -306,6 +348,9 @@ class SessionAudioRestore(unittest.TestCase):
     def test_queued_close_does_not_terminate_a_replacement(self):
         self.scenario("close-replacement")
         self.scenario("close-relaunch")
+
+    def test_close_while_polling_apps_and_status(self):
+        self.scenario("close-polling")
 
     def test_close_app_keeps_other_requests_responsive_during_audio_cleanup(self):
         self.scenario("fallback-close-fast-virtual")

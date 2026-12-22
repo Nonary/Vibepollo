@@ -338,13 +338,16 @@ namespace audio {
       shutdown_event->view();
       return;
     }
+    if (shutdown_event->peek()) {
+      return;
+    }
     auto stream = stream_configs[map_stream(config.channels, config.flags[config_t::HIGH_QUALITY])];
     if (config.flags[config_t::CUSTOM_SURROUND_PARAMS]) {
       apply_surround_params(stream, config.customStreamParams);
     }
 
     auto ref = context_manager().acquire(join_hold);
-    if (!ref) {
+    if (!ref || shutdown_event->peek()) {
       return;
     }
 
@@ -392,6 +395,11 @@ namespace audio {
     capture_only = policy::capture_sink_without_routing(config::audio.sink_capture_only, config::audio.sink, config::audio.virtual_sink, sink);
 #endif
     if (context_manager().assign(*ref.get(), sink, capture_only)) return;
+
+    if (shutdown_event->peek()) {
+      init_failure_fg.disable();
+      return;
+    }
 
     auto frame_size = config.packetDuration * stream.sampleRate / 1000;
     bool host_audio = config.flags[config_t::HOST_AUDIO];

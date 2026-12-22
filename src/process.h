@@ -13,6 +13,7 @@
 // standard includes
 #include <atomic>
 #include <chrono>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -90,6 +91,12 @@ namespace proc {
 
   enum class rtsp_pause_e { unstreamed, ready, deferred, terminating };
 
+  struct app_metadata_t {
+    int id;
+    std::string name;
+    std::string uuid;
+  };
+
   class proc_t {
   public:
     proc_t() = default;
@@ -146,6 +153,8 @@ namespace proc {
     std::optional<ctx_t> resolve_app(const std::string &appid, const std::string &appuuid = "") const;
     std::optional<ctx_t> resolve_app(int app_id) const;
     std::optional<ctx_t> active_app_snapshot() const;
+    // Published independently of the lifecycle lock for status polling.
+    std::shared_ptr<const app_metadata_t> current_app_metadata() const;
     // Caller holds the stream lifecycle lock.
     std::optional<std::string> active_app_config_override(int app_id, const std::string &key) const;
     // Caller holds the stream lifecycle lock and has committed the app's resume.
@@ -203,6 +212,7 @@ namespace proc {
 
     std::atomic<int> _app_id {0};
     std::atomic_uint64_t _app_instance {0};
+    std::atomic<std::shared_ptr<const app_metadata_t>> _app_metadata;
     std::atomic_bool _tracked_app_exiting {false};
     std::string _app_name;
 

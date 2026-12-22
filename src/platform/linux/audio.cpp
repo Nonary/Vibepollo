@@ -177,6 +177,10 @@ namespace platf {
     // for the broker to relay completion after the desktop worker replies.
     constexpr auto session_preference_budget = std::chrono::milliseconds {2200};
     constexpr auto session_sink_info_budget = std::chrono::milliseconds {1800};
+    constexpr auto session_index_lookup_budget = std::chrono::milliseconds {2200};
+    constexpr auto session_index_resolution_budget =
+      session_routing_first_attempt + session_inventory_final_attempt + 2 * session_sink_info_budget;
+    constexpr auto session_ownership_retry_interval = std::chrono::milliseconds {50};
 
     auto session_routing_deadline(bool retry = false) {
       // The broker can poll for another 200 ms after draining a worker's output.
@@ -224,12 +228,19 @@ namespace platf {
     std::optional<std::string> current_session_sink(bool configured, bool confirmed_assignment = false) {
       auto deadline = std::chrono::steady_clock::now() + (configured ? session_preference_budget : session_ownership_read_budget);
       const auto retry_deadline = deadline + session_routing_first_attempt;
-      const int max_attempts = confirmed_assignment ? 3 : 2;
       // Allow a slow first reply to finish and keep a separate window for a
-      // fresh observation if it times out.
-      for (int attempt = 0; attempt < max_attempts && std::chrono::steady_clock::now() < deadline; ++attempt) {
+      // fresh observation if it times out. After a confirmed write, give a
+      // briefly unavailable server time to recover within the same budget.
+      for (int attempt = 0; std::chrono::steady_clock::now() < deadline; ++attempt) {
         if (auto sink = observe_session_sink(configured, deadline)) {
           return sink;
+        }
+        if (!confirmed_assignment && attempt == 1) {
+          break;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (confirmed_assignment && now < deadline) {
+          std::this_thread::sleep_until(std::min(now + session_ownership_retry_interval, retry_deadline));
         }
         deadline = retry_deadline;
       }
@@ -338,8 +349,8 @@ namespace platf {
       bool available;
     };
 
-    std::optional<session_sink_info_t> query_session_sink_info(const std::string &kind, const std::string &selector) {
-      const auto deadline = std::chrono::steady_clock::now() + session_sink_info_budget;
+    std::optional<session_sink_info_t> query_session_sink_info(const std::string &kind, const std::string &selector,
+                                                              std::chrono::steady_clock::time_point deadline) {
       const auto result = query_session_audio({"audio-sink-info", kind, selector}, deadline);
       if (!result.success) {
         return std::nullopt;
@@ -356,7 +367,7 @@ namespace platf {
       const auto route = session_sink_route(session_sink_inventory(), sink);
       if (route == sink_route_e::unknown) {
         // A targeted read can verify the port when the full inventory fails.
-        const auto info = query_session_sink_info("name", sink);
+        const auto info = query_session_sink_info("name", sink, std::chrono::steady_clock::now() + session_sink_info_budget);
         return info && info->name == sink && info->available;
       }
       return route == sink_route_e::available;
@@ -373,6 +384,9 @@ namespace platf {
         return std::nullopt;
       }
 
+      // Allow longer individual reads without extending the total startup
+      // budget when several broker queries time out in succession.
+      const auto deadline = std::chrono::steady_clock::now() + session_index_resolution_budget;
       auto inventory = query_session_audio({"audio-list-sinks"}, session_routing_deadline());
       if (!inventory.success) {
         inventory = query_session_audio({"audio-list-sinks"}, std::chrono::steady_clock::now() + session_inventory_final_attempt);
@@ -381,7 +395,7 @@ namespace platf {
         // Resolve to a name before writing if the broker can still return a
         // detailed list. A later index-to-name lookup could see a reused index.
         const auto details = query_session_audio(
-          {"audio-list-sinks", "details"}, std::chrono::steady_clock::now() + session_sink_info_budget
+          {"audio-list-sinks", "details"}, std::min(deadline, std::chrono::steady_clock::now() + session_index_lookup_budget)
         );
         if (details.success) {
           const auto sinks = nlohmann::json::parse(details.stdout_text, nullptr, false);
@@ -389,15 +403,20 @@ namespace platf {
             for (const auto &entry : sinks) {
               if (entry.contains("index") && entry["index"].is_number_unsigned() &&
                   entry["index"].get<std::uint64_t>() == index &&
-                  entry.contains("name") && entry["name"].is_string() && entry["name"] != "") {
-                return entry["name"].get<std::string>();
+                  entry.contains("name") && entry["name"].is_string()) {
+                auto name = entry["name"].get<std::string>();
+                return name.find_first_not_of("0123456789") == std::string::npos ?
+                  std::nullopt : std::optional<std::string> {std::move(name)};
               }
             }
+            return std::nullopt;
           }
         }
         // Query by index before assigning by name. After the write the
         // index could already refer to a different sink.
-        if (auto info = query_session_sink_info("index", std::to_string(index));
+        if (auto info = query_session_sink_info(
+              "index", std::to_string(index), std::min(deadline, std::chrono::steady_clock::now() + session_index_lookup_budget)
+            );
             info && info->name.find_first_not_of("0123456789") != std::string::npos) {
           return std::move(info->name);
         }
@@ -409,7 +428,10 @@ namespace platf {
         if (line.starts_with(prefix)) {
           const auto name_end = line.find('\t', prefix.size());
           if (name_end != std::string::npos && name_end != prefix.size()) {
-            return line.substr(prefix.size(), name_end - prefix.size());
+            auto name = line.substr(prefix.size(), name_end - prefix.size());
+            if (name.find_first_not_of("0123456789") != std::string::npos) {
+              return name;
+            }
           }
         }
       }
