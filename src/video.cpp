@@ -1731,11 +1731,15 @@ namespace video {
       // qualifying arrival time even if another frame replaces its image.
       auto wait_after_sequence = last_consumed_sequence;
       if (!wait_after_sequence && last_rejected_vaapi_presentation) {
-        if (last_rejected_vaapi_presentation->first == crtc_id) {
-          wait_after_sequence = last_rejected_vaapi_presentation->second.sequence;
+        const auto &[rejected_crtc_id, rejected] = *last_rejected_vaapi_presentation;
+        // A recreated DRM device can reuse the CRTC ID with a restarted counter.
+        const bool counter_restarted = initial_presentation_sequence != 0 &&
+                                       initial_presentation_sequence < rejected.sequence;
+        if (rejected_crtc_id == crtc_id && !counter_restarted) {
+          wait_after_sequence = rejected.sequence;
         } else {
           // The first delivery can already be newer than the completed
-          // presentation observed when the replacement CRTC opened.
+          // presentation observed when the replacement capture opened.
           if (!first_replacement_sequence) {
             first_replacement_sequence = initial_presentation_sequence ? initial_presentation_sequence : img->presentation_sequence;
           }

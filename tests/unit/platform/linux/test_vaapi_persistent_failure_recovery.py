@@ -233,14 +233,14 @@ struct KmsSource {
   int crtc_id = 1;
   std::uint32_t capture_crtc_id = 7;
   std::uint64_t initial_presentation_sequence = 0;
+  std::uint64_t sequence_at_reinit = 0;
   struct {
     bool requires_presentation_events() const { return true; }
   } card;
   enum class frame_export_e { ready };
   capture_e wait_for_presentation(std::chrono::milliseconds) { return capture_e::ok; }
   frame_export_e dequeue_presentation_frame() {
-    presentation_sequence = 1;
-    retained_timestamp = Clock::time_point {1ms};
+    presentation_sequence = sequence_at_reinit;
     return frame_export_e::ready;
   }
   @INITIALIZE_PRESENTATION@
@@ -573,18 +573,16 @@ struct Capture {
           if (capture.reexport_on_reinit == Reexport::new_crtc) {
             ++capture.producer_display->capture_crtc_id;
             capture.kms.capture_crtc_id = capture.producer_display->capture_crtc_id;
-            if (capture.restart_presentation_sequence) {
-              capture.kms.initialize_presentation_events();
-            }
           }
-          if (capture.reexport_on_reinit == Reexport::new_timestamp) {
+          if (capture.reexport_on_reinit == Reexport::new_timestamp || capture.kms.sequence_at_reinit) {
             capture.kms.retained_timestamp = reinit_at;
           }
-          if (capture.coalesce_first_presentation) {
-            capture.kms.present_next_frame();
-          } else {
-            capture.kms.export_presentation();
+          if (capture.kms.sequence_at_reinit) {
+            capture.kms.initialize_presentation_events();
+            capture.kms.presentation_sequence += capture.coalesced_presentations;
+            capture.kms.retained_timestamp += capture.coalesced_presentations * 1ms;
           }
+          capture.kms.export_presentation();
         }
         if (capture.switch_output) {
           capture.producer_display->capture_output_id = "card0:DP-2";
@@ -682,8 +680,7 @@ struct Capture {
   Queue queue;
   int attempts = 0, frame_nr = 1;
   bool switch_output = false;
-  bool restart_presentation_sequence = false;
-  bool coalesce_first_presentation = false;
+  int coalesced_presentations = 0;
   Reexport reexport_on_reinit = Reexport::none;
   bool inspect_replacement = false, immediate_replacement = false, replacement_ready = false;
   std::chrono::milliseconds slow_init_time {110ms};
@@ -834,19 +831,25 @@ int main(int argc, char **argv) {
     capture.shutdown.reinit_attempt = 2;
     capture.reexport_on_reinit = Capture::Reexport::retained;
   }
-  if (mode.starts_with("kms-reassigned-crtc") || mode == "kms-reused-sequence") {
+  const bool reassigned_crtc = mode.starts_with("kms-reassigned-crtc");
+  const bool recycled_crtc = mode.starts_with("kms-recycled-crtc-");
+  const bool live_crtc = mode == "kms-live-crtc";
+  if (reassigned_crtc || recycled_crtc || live_crtc || mode == "kms-reused-sequence") {
     capture.shutdown.reinit_attempt = 2;
-    capture.reexport_on_reinit = mode == "kms-reused-sequence" ? Capture::Reexport::new_timestamp : Capture::Reexport::new_crtc;
+    capture.reexport_on_reinit = reassigned_crtc ? Capture::Reexport::new_crtc :
+      mode == "kms-reused-sequence" ? Capture::Reexport::new_timestamp : Capture::Reexport::retained;
     capture.shutdown.cancel_at = Clock::time_point {800ms};
   }
-  if (mode.starts_with("kms-reassigned-crtc-")) {
+  if (mode.starts_with("kms-reassigned-crtc-") || recycled_crtc || live_crtc) {
     capture.kms.presentation_sequence = 10;
-    capture.restart_presentation_sequence = true;
-    capture.coalesce_first_presentation = mode == "kms-reassigned-crtc-coalesced";
-  }
-  if (mode == "kms-reassigned-crtc-fresh") {
-    capture.shutdown.fresh_at = Clock::time_point {125ms};
-    capture.shutdown.replacement_at = Clock::time_point {135ms};
+    capture.kms.retained_timestamp = Clock::time_point {10ms};
+    capture.kms.sequence_at_reinit = live_crtc ? 12 : 1;
+    if (mode.ends_with("-coalesced")) capture.coalesced_presentations = 1;
+    if (mode.ends_with("-equal")) capture.coalesced_presentations = 10;
+    if (mode.ends_with("-fresh")) {
+      capture.shutdown.fresh_at = Clock::time_point {125ms};
+      capture.shutdown.replacement_at = Clock::time_point {135ms};
+    }
   }
   if (mode == "kms-cancel") capture.shutdown.cancel_at = Clock::time_point {800ms};
   if (mode == "kms-reinit") capture.shutdown.reinit_attempt = 3;
@@ -1260,16 +1263,20 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
 
     def test_fresh_frames_on_reassigned_crtc_survive_failed_rebuild(self):
         for failure, pts in (("import", 1), ("submit", 3)):
-            # The old CRTC rejects sequence 11 twice. The replacement observes sequence 1
-            # during KMS initialization. Capture timestamps in ms mirror its sequence numbers.
-            for delivery, expected in (
-                ("fresh", (4, [100, 10], [pts], [3])),  # Publish 1, 2 and 3.
-                ("coalesced", (4, [100, 10], [pts], [2])),  # Publish only 2.
-                ("retained", (3, [100, 10], [], [])),  # Publish only 1.
+            # Reject sequence 11 twice. A replacement observes 1 at 110 ms.
+            for mode, expected in (
+                ("kms-reassigned-crtc-fresh", (4, [100, 10], [pts], [112])),  # Publish 1, 2 and 3.
+                ("kms-reassigned-crtc-coalesced", (4, [100, 10], [pts], [111])),  # Publish only 2.
+                ("kms-reassigned-crtc-retained", (3, [100, 10], [], [])),  # Publish only 1.
+                ("kms-recycled-crtc-fresh", (4, [100, 10], [pts], [112])),
+                ("kms-recycled-crtc-coalesced", (4, [100, 10], [pts], [111])),
+                ("kms-recycled-crtc-equal", (4, [100, 10], [pts], [120])),  # Publish the new sequence 11.
+                ("kms-recycled-crtc-retained", (3, [100, 10, 200], [], [])),
+                ("kms-live-crtc", (4, [100, 10], [pts], [110])),  # Observe and publish sequence 12.
             ):
-                with self.subTest(failure=failure, delivery=delivery):
+                with self.subTest(failure=failure, mode=mode):
                     attempts, waits, packets, _, _, capture_times = self.run_fixture(
-                        f"kms-reassigned-crtc-{delivery}", f"moving-{failure}", f"idle-{failure}", "slow-init", "idle-frame",
+                        mode, f"moving-{failure}", f"idle-{failure}", "slow-init", "idle-frame",
                     )
                     self.assertEqual(
                         (int(attempts), list(map(int, waits.split())), list(map(int, packets.split())),
