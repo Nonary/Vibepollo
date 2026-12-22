@@ -7489,7 +7489,7 @@ namespace nvhttp {
       pending.deadline = now + clipboard_release_timeout;
       deferred_.push_back(std::move(pending));
       pending_bytes_ += bytes;
-      schedule_expiry(io, permission == PERM::clipboard_set ? recovery_->deferred_retry_deadline : std::nullopt);
+      schedule_expiry(io, recovery_->deferred_retry_deadline);
     }
 
     // The I/O thread has joined and the server still owns its context.
@@ -7626,35 +7626,39 @@ namespace nvhttp {
           return;
         }
       }
-      while (!retry_request_ && !deferred_.empty()) {
-        auto pending = pop_deferred();
+      for (auto next = deferred_.begin(); !retry_request_ && next != deferred_.end();) {
+        auto &pending = *next;
         const auto status = eligibility(pending.request, pending.permission, pending.sessions);
+        const auto bytes = pending.request->content.size();
+        pending_bytes_ -= bytes;
+        const auto now = clock_t::now();
         if (status != status_t::success_ok) {
           reject(pending.response, status);
-          continue;
-        }
-        const auto now = clock_t::now();
-        if (now >= pending.deadline) {
+        } else if (now >= pending.deadline) {
           reject(pending.response, status_t::server_error_service_unavailable);
-          continue;
-        }
-
-        // Share one grace period across reads waiting for this recovery slot.
-        // Leave time for later requests before their queue deadlines.
-        const auto retry_deadline = recovery_ ?
-          recovery_->deferred_retry_deadline.value_or(std::min(now + request_timeout, pending.deadline - request_timeout)) : now;
-        const bool paste_waiting = recovery_ && std::any_of(deferred_.begin(), deferred_.end(), [](const auto &queued) {
-          return queued.permission == PERM::clipboard_set;
-        });
-        if (!execute(io, pending, /*defer_retry=*/!paste_waiting || now < retry_deadline)) {
-          recovery_->deferred_retry_deadline = retry_deadline;
-          pending_bytes_ += pending.request->content.size();
-          deferred_.push_front(std::move(pending));
-          if (paste_waiting) {
-            schedule_expiry(io, retry_deadline);
+        } else {
+          // Share one grace period across reads waiting for this recovery slot.
+          // Leave time for later requests before their queue deadlines.
+          const auto retry_deadline = recovery_ ?
+            recovery_->deferred_retry_deadline.value_or(std::min(now + request_timeout, pending.deadline - request_timeout)) : now;
+          const bool paste_waiting = recovery_ && std::any_of(next, deferred_.end(), [](const auto &queued) {
+            return queued.permission == PERM::clipboard_set;
+          });
+          if (!execute(io, pending, /*defer_retry=*/!paste_waiting || now < retry_deadline)) {
+            recovery_->deferred_retry_deadline = retry_deadline;
+            pending_bytes_ += bytes;
+            ++next;
+            if (now >= retry_deadline) {
+              // Only reads remain. Keep this miss queued and try later reads once.
+              continue;
+            }
+            if (next != deferred_.end()) {
+              schedule_expiry(io, retry_deadline);
+            }
+            return;
           }
-          return;
         }
+        next = deferred_.erase(next);
       }
     }
 

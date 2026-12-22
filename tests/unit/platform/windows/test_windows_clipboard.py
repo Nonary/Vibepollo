@@ -58,6 +58,7 @@ const std::wstring unicode_text = L"caf\u00e9 \u6c34\r\n";
 const std::string utf8_text = "caf\xc3\xa9 \xe6\xb0\xb4\r\n";
 std::wstring text = unicode_text;
 bool system_user = true, deny_direct_read = false, has_text = true;
+unsigned deny_next_direct_reads = 0;
 bool deny_direct_open = false, delay_token_query = false, delay_retry_read = false;
 bool delay_second_token_query = false;
 bool slow_token_query = false;
@@ -140,7 +141,12 @@ HANDLE GetClipboardData(unsigned format) {
     }
   }
   ticks += read_duration_ms;
-  if (deny_direct_read && (!impersonating || repeat_read_error)) {
+  bool fail_read = deny_direct_read && (!impersonating || repeat_read_error);
+  if (!impersonating && deny_next_direct_reads != 0) {
+    --deny_next_direct_reads;
+    fail_read = true;
+  }
+  if (fail_read) {
     if (direct_error != ERROR_SUCCESS) {
       last_error = direct_error;
     }
@@ -560,8 +566,9 @@ DISPATCH_CHECKS = r"""
   }
   if (mode.starts_with("chained-")) {
     const bool late_paste = mode == "chained-lookup-late-paste";
+    const bool reads_only = mode == "chained-lookup-reads-only";
     const bool stalled_followup = mode == "chained-lookup-stalled" || late_paste;
-    const bool retry_followup = mode == "chained-lookup-retry" || stalled_followup;
+    const bool retry_followup = mode == "chained-lookup-retry" || stalled_followup || reads_only;
     clipboard_clock_t::elapsed += clipboard_clock_t::duration {300ms}.count();
     assert(take(clipboard).content.empty());
     auto read = send("GET");
@@ -570,7 +577,7 @@ DISPATCH_CHECKS = r"""
       followup = send("GET");
     }
     std::future<reply_t> write;
-    if (!late_paste) {
+    if (!late_paste && !reads_only) {
       write = send("POST");
     }
     auto unrelated = send("GET", "^/other$");
@@ -587,6 +594,37 @@ DISPATCH_CHECKS = r"""
     assert(expired.status == StatusCode::success_ok && expired.content.empty());
     unrelated = send("GET", "^/other$");
     take(unrelated);
+    if (reads_only) {
+      assert(!opened && followup.wait_for(0s) == std::future_status::timeout);
+      // At the grace deadline the first two reads will miss, but the last can read directly.
+      deny_direct_read = false;
+      deny_next_direct_reads = 2;
+      auto needs_retry = send("GET");
+      auto fresh = send("GET");
+      unrelated = send("GET", "^/other$");
+      take(unrelated);
+      clipboard_clock_t::elapsed += clipboard_clock_t::duration {251ms}.count();
+      if (fresh.wait_for(1s) != std::future_status::ready) {
+        std::cerr << "The readable GET waited past the short grace period during a stalled token lookup.\n";
+        stop_server();
+        release_second_recovery.set_value();
+        assert(recovery_cleaned_up.get_future().wait_for(1s) == std::future_status::ready);
+        return 1;
+      }
+      const auto direct = take(fresh);
+      assert(direct.status == StatusCode::success_ok && direct.content == utf8_text);
+      assert(followup.wait_for(0s) == std::future_status::timeout);
+      assert(needs_retry.wait_for(0s) == std::future_status::timeout);
+      deny_direct_read = true;
+      release_second_recovery.set_value();
+      for (auto *pending : {&followup, &needs_retry}) {
+        const auto recovered = take(*pending);
+        assert(recovered.status == StatusCode::success_ok && recovered.content == utf8_text);
+      }
+      stop_server();
+      assert(token_queries == 4 && impersonations == 3 && writes == 0 && !opened && !token_open);
+      return 0;
+    }
     if (delay_second_token_query && !retry_followup) {
       const bool completed = followup.wait_for(0s) == std::future_status::ready &&
                              write.wait_for(0s) == std::future_status::ready;
@@ -1070,6 +1108,9 @@ int check_dispatch(std::string_view mode) {
 
     def test_queued_read_can_retry_after_stalled_second_lookup_returns(self):
         self.run_scenario("chained-lookup-retry")
+
+    def test_readable_get_can_pass_misses_during_stalled_lookup(self):
+        self.run_scenario("chained-lookup-reads-only")
 
     def test_queued_paste_survives_a_stalled_lookup_and_failed_read(self):
         for mode in ("chained-lookup-stalled", "chained-lookup-late-paste"):
