@@ -107,7 +107,14 @@ struct packet_raw_avcodec {
 using packet_t = std::unique_ptr<packet_raw_avcodec>;
 struct Queue {
   std::vector<int64_t> output;
-  void raise(packet_t packet) { output.push_back(packet->av_packet->pts); }
+  std::vector<int64_t> capture_times;
+  void raise(packet_t packet) {
+    output.push_back(packet->av_packet->pts);
+    if (packet->capture_timestamp) {
+      capture_times.push_back(std::chrono::duration_cast<std::chrono::milliseconds>(
+        packet->capture_timestamp->time_since_epoch()).count());
+    }
+  }
 };
 namespace safe {
   struct mail_raw_t { template<class T> using queue_t = Queue *; };
@@ -476,6 +483,7 @@ encode_run_result_e attempt(
       step.remove_suffix(std::string_view("-with-fresh").size());
       kms.present_next_frame();  // Capture publishes while the rejected input is in flight.
     }
+    frame_timestamp = capture_timestamp = img->frame_timestamp;
     driver_session.avcodec_ctx->step = step;
     [[maybe_unused]] const bool placeholder_input = step == "buffer-placeholder";
     img->step = step;
@@ -550,6 +558,11 @@ struct Capture {
         if (capture.reexport_on_reinit != Reexport::none && capture.reexport_on_reinit != Reexport::discard_old_frame) {
           if (capture.reexport_on_reinit == Reexport::new_crtc) {
             ++capture.producer_display->capture_crtc_id;
+            capture.kms.capture_crtc_id = capture.producer_display->capture_crtc_id;
+            if (capture.restart_presentation_sequence) {
+              capture.kms.presentation_sequence = 1;
+              capture.kms.retained_timestamp = Clock::time_point {1ms};
+            }
           }
           if (capture.reexport_on_reinit == Reexport::new_timestamp) {
             capture.kms.retained_timestamp = reinit_at;
@@ -652,6 +665,7 @@ struct Capture {
   Queue queue;
   int attempts = 0, frame_nr = 1;
   bool switch_output = false;
+  bool restart_presentation_sequence = false;
   Reexport reexport_on_reinit = Reexport::none;
   bool inspect_replacement = false, immediate_replacement = false, replacement_ready = false;
   std::chrono::milliseconds slow_init_time {110ms};
@@ -719,7 +733,8 @@ int main(int argc, char **argv) {
   }
   if (mode == "kms-peer-later") capture.shutdown.peer_joins[1] = Clock::time_point {1800ms};
   if (mode == "kms-startup-peer-failure") capture.shutdown.peer_joins[0] = Clock::time_point {4000ms};
-  if (mode.starts_with("kms-startup-teardown-") || mode.starts_with("kms-startup-reinit-")) {
+  if (mode.starts_with("kms-startup-teardown-") || mode.starts_with("kms-startup-reinit-") ||
+      mode.starts_with("kms-startup-reassigned-")) {
     // The third retained rejection starts the startup wait at 300 ms.
     capture.shutdown.fresh_at = Clock::time_point {mode.ends_with("-late-only") ? 5305ms : 5295ms};
     if (mode.ends_with("-replaced")) capture.shutdown.replacement_at = Clock::time_point {5305ms};
@@ -729,7 +744,8 @@ int main(int argc, char **argv) {
     } else {
       capture.shutdown.reinit_attempt = 3;
       capture.shutdown.reinit_after = 4900ms;
-      capture.reexport_on_reinit = Capture::Reexport::discard_old_frame;
+      capture.reexport_on_reinit = mode.starts_with("kms-startup-reassigned-") ?
+        Capture::Reexport::new_crtc : Capture::Reexport::discard_old_frame;
       capture.observe_replacement_at = Clock::time_point {5310ms};
     }
   }
@@ -800,10 +816,16 @@ int main(int argc, char **argv) {
     capture.shutdown.reinit_attempt = 2;
     capture.reexport_on_reinit = Capture::Reexport::retained;
   }
-  if (mode == "kms-reassigned-crtc" || mode == "kms-reused-sequence") {
+  if (mode.starts_with("kms-reassigned-crtc") || mode == "kms-reused-sequence") {
     capture.shutdown.reinit_attempt = 2;
-    capture.reexport_on_reinit = mode == "kms-reassigned-crtc" ? Capture::Reexport::new_crtc : Capture::Reexport::new_timestamp;
+    capture.reexport_on_reinit = mode == "kms-reused-sequence" ? Capture::Reexport::new_timestamp : Capture::Reexport::new_crtc;
     capture.shutdown.cancel_at = Clock::time_point {800ms};
+  }
+  if (mode == "kms-reassigned-crtc-fresh") {
+    capture.kms.presentation_sequence = 10;
+    capture.restart_presentation_sequence = true;
+    capture.shutdown.fresh_at = Clock::time_point {125ms};
+    capture.shutdown.replacement_at = Clock::time_point {135ms};
   }
   if (mode == "kms-cancel") capture.shutdown.cancel_at = Clock::time_point {800ms};
   if (mode == "kms-reinit") capture.shutdown.reinit_attempt = 3;
@@ -864,6 +886,8 @@ int main(int argc, char **argv) {
   std::cout << '\n' << capture.shutdown.leases_at_reinit << ' '
             << capture.kms.refreshes << ' ' << capture.kms.idle_callbacks << '\n';
   for (auto texture : capture.textures) std::cout << texture << ' ';
+  std::cout << '\n';
+  for (auto time : capture.queue.capture_times) std::cout << time << ' ';
   std::cout << '\n';
 }
 """
@@ -928,7 +952,7 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
         subprocess.run([os.environ.get("CXX", "c++"), *flags, "-I", root, cpp, "-o", cls.binary], check=True)
 
     def run_with_metrics(self, *steps, mode="vaapi"):
-        attempts, delays, packets, metrics, _ = self.run_fixture(mode, *steps)
+        attempts, delays, packets, metrics, _, _ = self.run_fixture(mode, *steps)
         output = int(attempts), list(map(int, delays.split())), list(map(int, packets.split()))
         return output, tuple(map(int, metrics.split()))
 
@@ -1202,13 +1226,38 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
                     (4, [100, 200], []),
                 )
 
-    def test_failed_rebuild_requires_a_newer_frame_on_the_same_crtc(self):
+    def test_failed_rebuild_requires_a_newer_frame_in_the_current_capture(self):
         for second, mode, waits in (
             ("idle-import", "kms-retained-reinit", [100, 10, 200]),
             ("idle-import-with-fresh", "kms-reassigned-crtc", [100, 10]),
         ):
             with self.subTest(mode=mode):
                 self.assertEqual(self.run_script("moving-import", second, "init", "idle-frame", mode=mode), (3, waits, []))
+
+    def test_fresh_frames_on_reassigned_crtc_survive_failed_rebuild(self):
+        for failure, pts in (("import", 1), ("submit", 3)):
+            with self.subTest(failure=failure):
+                # The old CRTC rejects sequence 11 twice. On the replacement,
+                # sequence 1 is queued first, then 2 and 3 arrive during initialization.
+                attempts, waits, packets, _, _, capture_times = self.run_fixture(
+                    "kms-reassigned-crtc-fresh", f"moving-{failure}", f"idle-{failure}", "slow-init", "idle-frame",
+                )
+                self.assertEqual(
+                    (int(attempts), list(map(int, waits.split())), list(map(int, packets.split())),
+                     list(map(int, capture_times.split()))),
+                    (4, [100, 10], [pts], [3]),
+                )
+
+    def test_reassigned_crtc_progress_keeps_startup_deadline(self):
+        for timing, packets in (("replaced", [1]), ("late-only", [])):
+            with self.subTest(timing=timing):
+                self.assertEqual(
+                    self.run_script(
+                        "moving-import", "idle-import", "idle-import", "init", "idle-frame",
+                        mode=f"kms-startup-reassigned-{timing}",
+                    ),
+                    (5 if packets else 4, [100, 200, 4900], packets),
+                )
 
     def test_queued_fresh_frame_does_not_bypass_gap_handoff_after_failed_rebuild(self):
         steps = ("moving-import", "idle-import-with-fresh", "init-gap", "idle-frame")
@@ -1381,7 +1430,7 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
         ):
             for timing in ("late", "ready"):
                 with self.subTest(delay=delay, replacement=timing):
-                    _, waits, _, metrics, textures = self.run_fixture(f"reinit-{delay}-{timing}", *steps)
+                    _, waits, _, metrics, textures, _ = self.run_fixture(f"reinit-{delay}-{timing}", *steps)
                     self.assertEqual(list(map(int, waits.split())), delays)
                     self.assertEqual(int(metrics.split()[0]), 1)
                     self.assertEqual(list(map(int, textures.split())), list(range(1, 11)))

@@ -99,6 +99,7 @@ int active = 0, peak_active = 0, generations = 0;
 DXGI_RATIONAL desktop_refresh {0, 1};
 int desktop_refresh_rounded = 0;
 struct display_t {
+  std::uint32_t capture_crtc_id = 0;
   int client_frame_rate = 0;
   DXGI_RATIONAL client_frame_rate_strict {0, 0};
   DXGI_RATIONAL display_refresh_rate {0, 1};

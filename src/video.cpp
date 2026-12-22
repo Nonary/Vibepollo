@@ -1717,7 +1717,7 @@ namespace video {
     // Zero means no request. Other values carry the observed image generation plus one.
     std::atomic_uint64_t refresh_requested {0};
 
-    void raise(const std::shared_ptr<platf::img_t> &img) {
+    void raise(const std::shared_ptr<platf::img_t> &img, std::uint32_t crtc_id) {
       if (!img || img->presentation_sequence == 0) {
         img_event_t::element_type::raise(img);
         return;
@@ -1731,7 +1731,16 @@ namespace video {
       // qualifying arrival time even if another frame replaces its image.
       auto wait_after_sequence = last_consumed_sequence;
       if (!wait_after_sequence && last_rejected_vaapi_presentation) {
-        wait_after_sequence = last_rejected_vaapi_presentation->second.sequence;
+        if (last_rejected_vaapi_presentation->first == crtc_id) {
+          wait_after_sequence = last_rejected_vaapi_presentation->second.sequence;
+        } else {
+          // A replacement CRTC has its own sequence. Its first export
+          // establishes the baseline and may be a retained presentation.
+          if (!first_replacement_sequence) {
+            first_replacement_sequence = img->presentation_sequence;
+          }
+          wait_after_sequence = first_replacement_sequence;
+        }
       }
       if (wait_after_sequence && img->presentation_sequence > wait_after_sequence && !first_newer_frame_at) {
         first_newer_frame_at = published_at;
@@ -1767,9 +1776,9 @@ namespace video {
     void discard() {
       std::lock_guard lock {publication_mutex};
       img_event_t::element_type::discard();
-      // Invalidate the old capture's publications here. Until the replacement
-      // supplies an encoder input, track arrivals against the last rejection.
+      // Invalidate the old capture's publications before the new capture starts.
       last_consumed_sequence = 0;
+      first_replacement_sequence = 0;
       first_newer_frame_at.reset();
     }
 
@@ -1800,6 +1809,7 @@ namespace video {
   private:
     std::mutex publication_mutex;
     std::uint64_t last_consumed_sequence = 0;
+    std::uint64_t first_replacement_sequence = 0;
     std::optional<std::chrono::steady_clock::time_point> first_newer_frame_at;
   };
 
@@ -3768,7 +3778,7 @@ namespace video {
           }
 
           if (frame_captured) {
-            capture_ctx->images->raise(img);
+            capture_ctx->images->raise(img, disp->capture_crtc_id);
           } else {
             // A newer frame satisfies the request even if the encoder already
             // consumed it before this idle callback.
@@ -7363,21 +7373,22 @@ namespace video {
         if (failures >= capture_images_t::vaapi_failure_limit) {
           if (rejected_sequence == 0 || images->distinct_vaapi_failures >= capture_images_t::vaapi_failure_limit) {
             const auto &last_rejected = images->last_rejected_vaapi_presentation;
-            const bool wait_for_newer_frame = encode_result == encode_run_result_e::initialization_failed &&
+            const bool can_retry_queued_frame = encode_result == encode_run_result_e::initialization_failed &&
                 images->distinct_vaapi_failures < capture_images_t::vaapi_failure_limit &&
-                crtc_id != 0 && last_rejected && last_rejected->first == crtc_id;
-            // Initialization leaves the pending frame in the queue. Give a
-            // newer presentation on this CRTC one retry interval to arrive.
+                crtc_id != 0 && last_rejected;
+            // Give the same CRTC one retry interval. A replacement CRTC
+            // can retry if capture already published a newer presentation.
+            const auto frame_wait = can_retry_queued_frame && last_rejected->first == crtc_id ? 200ms : 0ms;
             const auto wait_started = std::chrono::steady_clock::now();
-            const auto frame_deadline = wait_for_newer_frame ?
-              std::min(wait_started + 200ms, images->vaapi_startup_recovery_deadline.value_or(std::chrono::steady_clock::time_point::max())) :
-              wait_started;
+            const auto frame_deadline = std::min(
+              wait_started + frame_wait, images->vaapi_startup_recovery_deadline.value_or(std::chrono::steady_clock::time_point::max())
+            );
             bool retry_queued_frame = false;
             while (!capture_interrupted()) {
               // Sample time before inspecting progress so a timeout sees any
               // timely publication or gap that arrived while this thread paused.
               const auto now = std::chrono::steady_clock::now();
-              const bool frame_ready = wait_for_newer_frame && images->vaapi_frame_published_by(frame_deadline);
+              const bool frame_ready = can_retry_queued_frame && images->vaapi_frame_published_by(frame_deadline);
               auto deadline = frame_deadline;
               const auto last_observation = framebuffer_gap ? framebuffer_gap->load(std::memory_order_relaxed) :
                                                               std::chrono::steady_clock::time_point::min();
