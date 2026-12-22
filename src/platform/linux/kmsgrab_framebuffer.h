@@ -14,7 +14,6 @@
 #include <memory>
 #include <optional>
 #include <span>
-#include <utility>
 
 #include <string>
 
@@ -142,16 +141,21 @@ namespace platf::kms {
      * only a framebuffer that capture read ends the gap as `recovered`.
      */
     step_e observe(frame_e frame, clock::time_point now) {
-      if (frame == frame_e::acquired) {
-        return std::exchange(start, std::nullopt) ? step_e::recovered : step_e::capture;
-      }
       if (!start) {
+        if (frame == frame_e::acquired) {
+          return step_e::capture;
+        }
         if (frame == frame_e::unreadable) {
           return step_e::skip;
         }
         start = now;
-        holding_for_reinit->store(true, std::memory_order_relaxed);
+        last_observation->store(now, std::memory_order_relaxed);
         return step_e::started;
+      }
+      last_observation->store(now, std::memory_order_relaxed);
+      if (frame == frame_e::acquired) {
+        start.reset();
+        return step_e::recovered;
       }
       if (now - *start >= limit) {
         start.reset();
@@ -168,16 +172,19 @@ namespace platf::kms {
     }
 
     void begin_capture() {
-      holding_for_reinit->store(active(), std::memory_order_relaxed);
+      if (!active()) {
+        last_observation->store(clock::time_point::min(), std::memory_order_relaxed);
+      }
     }
 
     // Keep the hold visible through the handoff to capture reinitialization.
-    [[nodiscard]] std::shared_ptr<const std::atomic_bool> hold_state() const {
-      return holding_for_reinit;
+    [[nodiscard]] std::shared_ptr<const std::atomic<clock::time_point>> progress() const {
+      return last_observation;
     }
 
   private:
     std::optional<clock::time_point> start;
-    std::shared_ptr<std::atomic_bool> holding_for_reinit = std::make_shared<std::atomic_bool>(false);
+    std::shared_ptr<std::atomic<clock::time_point>> last_observation =
+      std::make_shared<std::atomic<clock::time_point>>(clock::time_point::min());
   };
 }  // namespace platf::kms

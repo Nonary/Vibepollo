@@ -279,17 +279,20 @@ namespace {
     // output geometry. A returned framebuffer of the same size does not show
     // that they are unchanged, so it ends the capture generation.
     gap_t gap;
-    const auto hold = gap.hold_state();
+    const auto progress = gap.progress();
 
-    EXPECT_FALSE(hold->load());
+    EXPECT_EQ(progress->load(), gap_t::clock::time_point::min());
     EXPECT_EQ(gap.observe(frame_e::missing, start), step_e::started);
-    EXPECT_TRUE(hold->load());
+    EXPECT_EQ(progress->load(), start);
+    EXPECT_EQ(gap.observe(frame_e::missing, start + 8ms), step_e::holding);
+    EXPECT_EQ(progress->load(), start + 8ms);
     EXPECT_EQ(gap.observe(frame_e::acquired, start + 16ms), step_e::recovered);
     EXPECT_FALSE(gap.active());
-    EXPECT_TRUE(hold->load());
+    EXPECT_EQ(progress->load(), start + 16ms);
     gap.begin_capture();
-    EXPECT_FALSE(hold->load());
+    EXPECT_EQ(progress->load(), gap_t::clock::time_point::min());
     EXPECT_EQ(gap.observe(frame_e::acquired, start + 32ms), step_e::capture);
+    EXPECT_EQ(progress->load(), gap_t::clock::time_point::min());
   }
 
   TEST(KmsFramebufferGap, FailedLookupDoesNotEndTheGap) {

@@ -7267,7 +7267,7 @@ namespace video {
           ++images->distinct_vaapi_failures;
           images->last_rejected_vaapi_presentation = presentation;
         }
-        const auto framebuffer_gap = display->framebuffer_gap_state();
+        const auto framebuffer_gap = display->framebuffer_gap_progress();
         // encode_run has torn down the encoder. Drop our display lease before
         // waiting so the shared capture worker can finish a concurrent reinit.
         display.reset();
@@ -7276,12 +7276,19 @@ namespace video {
             // A queued frame can fail during a KMS modeset. Give an active
             // framebuffer hold time to hand off to capture reinitialization,
             // even if the rejected frame has no presentation sequence.
-            if (framebuffer_gap && framebuffer_gap->load(std::memory_order_relaxed)) {
-              const auto gap_deadline = std::chrono::steady_clock::now() + 5s;
+            if (framebuffer_gap) {
+              const auto gap_wait_started = std::chrono::steady_clock::now();
               const auto capture_interrupted = [&]() {
                 return initialization_cancelled() || source_ctx.reinit_event.generation() != reinit_generation;
               };
-              while (!capture_interrupted() && framebuffer_gap->load(std::memory_order_relaxed)) {
+              while (!capture_interrupted()) {
+                const auto last_observation = framebuffer_gap->load(std::memory_order_relaxed);
+                if (last_observation == std::chrono::steady_clock::time_point::min()) {
+                  break;
+                }
+                // KMS owns the gap limit and may observe recovery or expiry
+                // after its next scheduled snapshot. Bound capture inactivity.
+                const auto gap_deadline = std::max(gap_wait_started, last_observation) + 5s;
                 const auto remaining = gap_deadline - std::chrono::steady_clock::now();
                 if (remaining <= std::chrono::steady_clock::duration::zero()) {
                   break;
@@ -7321,7 +7328,8 @@ namespace video {
             const auto remaining = deadline - now;
             if (remaining > std::chrono::steady_clock::duration::zero()) {
               shutdown_event->view(std::min<std::chrono::steady_clock::duration>(remaining, 10ms));
-            } else if (framebuffer_gap && framebuffer_gap->load(std::memory_order_relaxed)) {
+            } else if (framebuffer_gap &&
+                       framebuffer_gap->load(std::memory_order_relaxed) != std::chrono::steady_clock::time_point::min()) {
               // KMS will reinitialize when the framebuffer returns or its gap expires.
               shutdown_event->view(10ms);
             } else {

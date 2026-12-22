@@ -1153,8 +1153,8 @@ namespace platf {
         return presentation_mode.event_capture_enabled();
       }
 
-      [[nodiscard]] std::shared_ptr<const std::atomic_bool> framebuffer_gap_state() const override {
-        return framebuffer_gap.hold_state();
+      [[nodiscard]] std::shared_ptr<const std::atomic<std::chrono::steady_clock::time_point>> framebuffer_gap_progress() const override {
+        return framebuffer_gap.progress();
       }
 
       // Unlike is_hdr(), this predicate never treats unknown or unsupported

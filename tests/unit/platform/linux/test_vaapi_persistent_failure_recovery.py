@@ -205,6 +205,7 @@ struct KmsSource {
   std::barrier<> *deactivation = nullptr;
   using framebuffer_gap_t = platf::kms::framebuffer_gap_t;
   framebuffer_gap_t framebuffer_gap;
+  std::chrono::milliseconds queued_conversion_time {};
   Clock::time_point next_gap_topology_check {};
   int crtc_id = 1;
   bool gap_topology_changed() { return false; }
@@ -277,6 +278,7 @@ struct KmsSource {
       framebuffer_status(framebuffer_gap_t::frame_e::missing);
       ++idle_callbacks;
       tick({}, false);
+      retry_now += queued_conversion_time;
     }
     for (int i = 0; i < 100 && !images.peek(); ++i) {
       if (presentation_pending) {
@@ -464,6 +466,7 @@ struct Capture {
     bool stopping = false, stop_on_wait = false;
     Stamp fresh_at, cancel_at, gap_at;
     Clock::time_point restore_at {};
+    std::chrono::nanoseconds gap_poll_interval {};
     std::array<Stamp, 2> peer_joins;
     std::array<KmsSource::capture_images_t, 2> peers;
     int reinit_attempt = 0, leases_at_reinit = 0;
@@ -523,21 +526,26 @@ struct Capture {
         ++capture.kms.presentation_sequence;
         capture.kms.export_presentation();
       }
-      retry_now = wait_end;
-      if (gap_at && retry_now >= *gap_at && capture.kms.framebuffer_status(
-            retry_now >= restore_at ? KmsSource::framebuffer_gap_t::frame_e::acquired :
-                                      KmsSource::framebuffer_gap_t::frame_e::missing
-          ) == capture_e::reinit) {
+      while (gap_at && wait_end >= *gap_at) {
+        retry_now = gap_poll_interval == 0ns ? wait_end : *gap_at;
+        const auto frame = retry_now >= restore_at ? KmsSource::framebuffer_gap_t::frame_e::acquired :
+                                                   KmsSource::framebuffer_gap_t::frame_e::missing;
+        if (capture.kms.framebuffer_status(frame) != capture_e::reinit) {
+          if (gap_poll_interval == 0ns) break;
+          *gap_at += gap_poll_interval;
+          continue;
+        }
         leases_at_reinit = capture.producer_display.use_count();
         ++capture.source_ctx.reinit_event.changes;
         capture.kms.framebuffer_gap = {};
         capture.producer_display = std::make_shared<Display>(
-          capture.producer_display->capture_output_id, capture.kms.framebuffer_gap.hold_state()
+          capture.producer_display->capture_output_id, capture.kms.framebuffer_gap.progress()
         );
         capture.kms.presentation_sequence = 1;
         capture.kms.export_presentation();
         gap_at.reset();
       }
+      retry_now = wait_end;
       delays.back() = std::chrono::duration_cast<std::chrono::milliseconds>(retry_now - wait_start).count();
       stopping = cancel_at && retry_now >= *cancel_at;
     }
@@ -546,11 +554,11 @@ struct Capture {
 
   struct Display {
     std::string capture_output_id;
-    std::shared_ptr<const std::atomic_bool> gap;
-    auto framebuffer_gap_state() const { return gap; }
+    std::shared_ptr<const std::atomic<Clock::time_point>> gap;
+    auto framebuffer_gap_progress() const { return gap; }
   };
   KmsSource kms;
-  std::shared_ptr<Display> producer_display = std::make_shared<Display>("card0:DP-1", kms.framebuffer_gap.hold_state());
+  std::shared_ptr<Display> producer_display = std::make_shared<Display>("card0:DP-1", kms.framebuffer_gap.progress());
   Queue queue;
   int attempts = 0, frame_nr = 1;
   bool switch_output = false;
@@ -622,6 +630,16 @@ int main(int argc, char **argv) {
   }
   if (mode.ends_with("-gap-recover")) {
     capture.shutdown.gap_at = capture.shutdown.restore_at = Clock::time_point {450ms};
+  }
+  if (mode.starts_with("fixed-gap-poll-")) {
+    // The gap starts after the first two retry waits. The queued third image
+    // fails shortly after that snapshot, and KMS checks on its own cadence.
+    const auto gap_started = Clock::time_point {300ms};
+    capture.shutdown.gap_poll_interval = platf::kms::pacing::interval_from_frame_rate(60000, 1001);
+    capture.shutdown.gap_at = gap_started + capture.shutdown.gap_poll_interval;
+    capture.shutdown.restore_at = mode == "fixed-gap-poll-expired" ? Clock::time_point::max() :
+      gap_started + (mode == "fixed-gap-poll-early" ? 4800ms : 4999ms);
+    capture.kms.queued_conversion_time = mode == "fixed-gap-poll-later-failure" ? 10ms : 1ms;
   }
   if (mode.ends_with("-gap-cancel")) capture.shutdown.cancel_at = Clock::time_point {370ms};
   if (mode == "drain") return drain_captured_frame();
@@ -860,6 +878,21 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
                         mode=f"{mode}-gap-recover",
                     )
                     self.assertEqual((output, leases), ((4, [100, 200, 150], [1, pts]), 1))
+
+    def test_fixed_rate_framebuffer_poll_can_recover_after_encoder_deadline(self):
+        for scenario, wait in (("boundary", 5010), ("early", 4810), ("later-failure", 5000)):
+            with self.subTest(scenario=scenario):
+                output, (leases, _, _) = self.run_with_metrics(
+                    "moving-frame,moving-import", "moving-import", "gap-import", "idle-frame",
+                    mode=f"fixed-gap-poll-{scenario}",
+                )
+                self.assertEqual((output, leases), ((4, [100, 200, wait], [1, 2]), 1))
+
+    def test_fixed_rate_gap_expiry_hands_off_to_capture(self):
+        output, (leases, _, _) = self.run_with_metrics(
+            "moving-frame,moving-import", "moving-import", "gap-import", mode="fixed-gap-poll-expired",
+        )
+        self.assertEqual((output, leases), ((3, [100, 200, 5010], [1]), 1))
 
     def test_same_output_rebuild_after_gap_keeps_failure_budget(self):
         for mode in ("kms", "fixed"):

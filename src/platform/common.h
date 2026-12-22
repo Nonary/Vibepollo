@@ -895,8 +895,9 @@ namespace platf {
       return false;
     }
 
-    // The capture backend can share its gap state without keeping the display alive.
-    [[nodiscard]] virtual std::shared_ptr<const std::atomic_bool> framebuffer_gap_state() const {
+    // The last observation of a framebuffer gap, shared without keeping the
+    // display alive. A minimum time point means there is no hold.
+    [[nodiscard]] virtual std::shared_ptr<const std::atomic<std::chrono::steady_clock::time_point>> framebuffer_gap_progress() const {
       return {};
     }
 
