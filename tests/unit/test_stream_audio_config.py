@@ -62,6 +62,8 @@ def fixture():
                         "#ifdef _WIN32\n    if (retained_recovery_pending)")
     admission = admission.replace("\n#endif\n", "\n", 1)
     capture = between(audio, "  void capture(safe::mail_t", "    auto stream =")
+    capture_declaration = matching_lines(read("audio.h"), "void capture(safe::mail_t")
+    rtsp_capture = between(stream, '    BOOST_LOG(debug) << "Start capturing Audio"sv;\n', "\n  }").split("\n", 1)[1]
     request_setting = matching_lines(http, "request_stream_audio = config::stream_audio_for_session(")
     session_setting = matching_lines(http, "launch_session->stream_audio = *request_stream_audio")
     inherited_setting = matching_lines(http, "launch_session->stream_audio_inherited =").splitlines()
@@ -246,8 +248,10 @@ using mail_t = std::shared_ptr<Mail>;
 }
 namespace audio {
 struct config_t { bool input_only = false; };
+''' + capture_declaration + r'''
 ''' + capture + r'''
     (void) channel_data;
+    if (mail->captured) std::abort();
     mail->captured = true;
 }
 }
@@ -256,9 +260,10 @@ struct Stream {
     std::thread audioThread;
     struct { audio::config_t audio; } config;
     safe::mail_t mail = std::make_shared<safe::Mail>();
+''' + matching_lines(stream, "std::shared_ptr<void> audio_context_guard;") + r'''
 };
 void audioThread(Stream *session) {
-''' + matching_lines(stream, "audio::capture(session->mail") + r'''
+''' + rtsp_capture + r'''
 }
 bool starts_capture(const Launch &pending) {
     auto snapshot = pending.clone();

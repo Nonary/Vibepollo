@@ -126,8 +126,9 @@ class SessionAudioRestore(unittest.TestCase):
 
     def test_uniformly_slow_ownership_read_preserves_newer_choices(self):
         for mode in ("", "-pulse"):
-            self.scenario(f"persistent-restore-delay-1250{mode}")
-            self.scenario(f"persistent-restore-delay-1250{mode}-new")
+            for delay in (1250, 1600):
+                self.scenario(f"persistent-restore-delay-{delay}{mode}")
+                self.scenario(f"persistent-restore-delay-{delay}{mode}-new")
 
     def test_terminal_ownership_read_has_a_retry_after_a_timeout(self):
         self.scenario("persistent-restore-delay-first-timeout")
@@ -158,6 +159,8 @@ class SessionAudioRestore(unittest.TestCase):
 
     def test_slow_numeric_inventory_does_not_prevent_assignment(self):
         self.scenario("numeric-delay")
+        self.scenario("numeric-short-slow")
+        self.scenario("numeric-short-slow-older")
 
     def test_numeric_assignment_can_use_detailed_inventory_after_short_list_times_out(self):
         self.scenario("numeric-noinfo")
@@ -283,6 +286,7 @@ class SessionAudioRestore(unittest.TestCase):
         self.scenario("fallback-join-success")
         self.scenario("fallback-join-rejected")
         self.scenario("fallback-join-stalled")
+        self.scenario("join-unload-stall")
 
     def test_queued_close_does_not_terminate_a_replacement(self):
         self.scenario("close-replacement")
@@ -300,6 +304,9 @@ class SessionAudioRestore(unittest.TestCase):
         self.scenario("fallback-inventory-timeout-virtual")
         self.scenario("fallback-persistent-noinfo")
         self.scenario("fallback-persistent-slow")
+        self.scenario("fallback-inventory-slow-details-virtual")
+        self.scenario("fallback-inventory-slow-details-new-virtual")
+        self.scenario("fallback-inventory-slow-details-disconnected-virtual")
 
     def test_rejected_final_metadata_write_requires_ownership_for_fallback(self):
         self.scenario("persistent-restore-write-rejected")
@@ -317,6 +324,8 @@ class SessionAudioRestore(unittest.TestCase):
         self.scenario("persistent-slow-write")
         self.scenario("persistent-slow-write-ack")
         self.scenario("persistent-slow-write-new")
+        self.scenario("persistent-slow-write-1600")
+        self.scenario("persistent-slow-write-1600-new")
 
     def test_stalled_metadata_write_releases_terminal_cleanup_without_replay(self):
         self.scenario("persistent-restore-stall")

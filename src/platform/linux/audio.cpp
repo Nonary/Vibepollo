@@ -171,7 +171,8 @@ namespace platf {
 
     constexpr auto session_routing_first_attempt = std::chrono::milliseconds {300};
     constexpr auto session_routing_retry = std::chrono::milliseconds {600};
-    constexpr auto session_ownership_read_budget = std::chrono::milliseconds {1500};
+    constexpr auto session_inventory_final_attempt = std::chrono::milliseconds {900};
+    constexpr auto session_ownership_read_budget = std::chrono::milliseconds {1800};
     constexpr auto session_sink_info_budget = std::chrono::milliseconds {1800};
 
     auto session_routing_deadline(bool retry = false) {
@@ -221,8 +222,8 @@ namespace platf {
       auto deadline = std::chrono::steady_clock::now() + session_ownership_read_budget;
       const auto retry_deadline = deadline + session_routing_first_attempt;
       const int max_attempts = confirmed_assignment ? 3 : 2;
-      // Keep the full window for a slow reply and reserve time for a fresh
-      // observation if it times out.
+      // Allow a slow first reply to finish and keep a separate window for a
+      // fresh observation if it times out.
       for (int attempt = 0; attempt < max_attempts && std::chrono::steady_clock::now() < deadline; ++attempt) {
         if (auto sink = observe_session_sink(configured, deadline)) {
           return sink;
@@ -319,7 +320,9 @@ namespace platf {
 
     nlohmann::json session_sink_inventory() {
       for (int attempt = 0; attempt < 3; ++attempt) {
-        const auto result = query_session_audio({"audio-list-sinks", "details"}, session_routing_deadline(attempt != 0));
+        const auto deadline = attempt == 2 ? std::chrono::steady_clock::now() + session_inventory_final_attempt :
+                                            session_routing_deadline(attempt != 0);
+        const auto result = query_session_audio({"audio-list-sinks", "details"}, deadline);
         if (result.success) {
           return nlohmann::json::parse(result.stdout_text, nullptr, false);
         }
@@ -369,7 +372,7 @@ namespace platf {
 
       auto inventory = query_session_audio({"audio-list-sinks"}, session_routing_deadline());
       if (!inventory.success) {
-        inventory = query_session_audio({"audio-list-sinks"}, session_routing_deadline(true));
+        inventory = query_session_audio({"audio-list-sinks"}, std::chrono::steady_clock::now() + session_inventory_final_attempt);
       }
       if (!inventory.success) {
         // Resolve to a name before writing if the broker can still return a
@@ -555,7 +558,7 @@ namespace platf {
         }
 
         if (!configured_before_) {
-          return write_default_sink(sink, session_restore_deadline()).success ? 0 : -1;
+          return write_default_sink(sink, session_cleanup_command_deadline()).success ? 0 : -1;
         }
 
         const auto &target = restore_host_first ? sink : original;
@@ -577,7 +580,7 @@ namespace platf {
           if (current != restore_if_current_) {
             return 0;
           }
-          restored = write_default_sink(target.empty() ? "@NONE@" : target, session_restore_deadline());
+          restored = write_default_sink(target.empty() ? "@NONE@" : target, session_cleanup_command_deadline());
           if (restored.timed_out || (!restored.success && !restored.completion_unknown)) {
             return -1;
           }
@@ -701,12 +704,12 @@ namespace platf {
       bool assignment_confirmed_ {false};
       std::string host_sink_;
 
-      static std::chrono::steady_clock::time_point session_restore_deadline() {
-        return std::chrono::steady_clock::now() + std::chrono::milliseconds {1500};
+      static std::chrono::steady_clock::time_point session_cleanup_command_deadline() {
+        return std::chrono::steady_clock::now() + std::chrono::milliseconds {1800};
       }
 
       session_command_result_t write_configured_sink(const std::string &sink) {
-        auto result = run_session_command({"audio-default-preference", sink}, session_restore_deadline());
+        auto result = run_session_command({"audio-default-preference", sink}, session_cleanup_command_deadline());
         if (result.completion_unknown) {
           BOOST_LOG(warning) << "Couldn't confirm the session's configured audio output: " << result.stderr_text;
         } else if (!result.success) {
@@ -774,7 +777,10 @@ namespace platf {
         if (!index) {
           return;
         }
-        (void) run_session_command({"audio-remove-null", std::to_string(*index)});
+        const auto result = run_session_command({"audio-remove-null", std::to_string(*index)}, session_cleanup_command_deadline());
+        if (!result.success) {
+          BOOST_LOG(warning) << "Couldn't confirm removal of session audio module [" << *index << "]: " << result.stderr_text;
+        }
       }
     };
   }  // namespace
