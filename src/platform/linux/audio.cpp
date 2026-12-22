@@ -172,6 +172,7 @@ namespace platf {
     constexpr auto session_routing_first_attempt = std::chrono::milliseconds {300};
     constexpr auto session_routing_retry = std::chrono::milliseconds {600};
     constexpr auto session_routing_read_budget = session_routing_first_attempt + session_routing_retry;
+    constexpr auto session_sink_info_budget = std::chrono::milliseconds {1200};
 
     auto session_routing_deadline(bool retry = false) {
       // The broker can poll for another 200 ms after draining a worker's output.
@@ -217,14 +218,16 @@ namespace platf {
     }
 
     std::optional<std::string> current_session_sink(bool configured, bool confirmed_assignment = false) {
-      const auto deadline = std::chrono::steady_clock::now() + session_routing_read_budget;
+      auto deadline = std::chrono::steady_clock::now() + session_routing_read_budget;
+      const auto retry_deadline = deadline + session_routing_first_attempt;
       const int max_attempts = confirmed_assignment ? 3 : 2;
-      // A slow observation gets the full remaining budget. Retry only when a
-      // failure leaves time, and accept an observed unset preference as a reply.
+      // Keep the full window for a slow reply and reserve time for a fresh
+      // observation if it times out.
       for (int attempt = 0; attempt < max_attempts && std::chrono::steady_clock::now() < deadline; ++attempt) {
         if (auto sink = observe_session_sink(configured, deadline)) {
           return sink;
         }
+        deadline = retry_deadline;
       }
       return std::nullopt;
     }
@@ -330,7 +333,7 @@ namespace platf {
     };
 
     std::optional<session_sink_info_t> query_session_sink_info(const std::string &kind, const std::string &selector) {
-      const auto deadline = std::chrono::steady_clock::now() + session_routing_read_budget;
+      const auto deadline = std::chrono::steady_clock::now() + session_sink_info_budget;
       const auto result = query_session_audio({"audio-sink-info", kind, selector}, deadline);
       if (!result.success) {
         return std::nullopt;

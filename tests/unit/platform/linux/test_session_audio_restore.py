@@ -93,7 +93,13 @@ class SessionAudioRestore(unittest.TestCase):
         self.scenario("persistent-restore-delay-new")
         self.scenario("persistent-restore-delay-700")
         self.scenario("persistent-restore-delay-700-new")
+        self.scenario("persistent-restore-delay-800")
+        self.scenario("persistent-restore-delay-800-new")
         self.scenario("persistent-restore-delay-first-only")
+
+    def test_terminal_ownership_read_has_a_retry_after_a_timeout(self):
+        self.scenario("persistent-restore-delay-first-timeout")
+        self.scenario("persistent-restore-delay-first-timeout-new")
 
     def test_clear_default_uses_the_configured_preference_for_ownership(self):
         self.scenario("wire-clear")

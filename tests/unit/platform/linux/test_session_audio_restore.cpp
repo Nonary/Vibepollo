@@ -81,11 +81,13 @@ namespace platf {
       std::vector<std::string_view> preferred_enumerated_ports;
       bool slow_inventory = false;
       unsigned inventory_delay_ms = 0;
+      unsigned short_inventory_delay_ms = 0;
       unsigned inventory_failures = 0;
       unsigned inventory_reads = 0;
       unsigned ownership_failures = 0;
       unsigned ownership_reads = 0;
       unsigned ownership_delay_ms = 0;
+      unsigned first_ownership_delay_ms = 0;
       bool only_first_ownership_reply = false;
       bool numeric_details_unavailable = false;
       bool targeted_index_unavailable = false;
@@ -93,6 +95,7 @@ namespace platf {
       unsigned targeted_delay_ms = 0;
       unsigned restore_write_delay_ms = 0;
       std::string effective = hdmi;
+      std::string captured_sink;
       std::string preference = hdmi;
       std::string existing_virtual;
       std::vector<std::string> history;
@@ -185,6 +188,10 @@ namespace platf {
       }
       if (verb == "audio-get-default") {
         return {0, desktop.effective + '\n', {}};
+      }
+      if (verb == "audio-capture") {
+        desktop.captured_sink = desktop.effective;
+        return {};
       }
       if (verb == "audio-sink-info" && command[1] == "index") {
         ++desktop.targeted_index_reads;
@@ -373,7 +380,9 @@ namespace platf {
             (args[1] == "audio-get-default" || (args[1] == "audio-default-preference" && args.size() == 2))) {
           ++desktop.ownership_reads;
           if (desktop.only_first_ownership_reply && desktop.ownership_reads > 1) return {false, {}};
-          clock::current = std::min(deadline, clock::now() + std::chrono::milliseconds {desktop.ownership_delay_ms});
+          const auto delay = desktop.ownership_reads == 1 && desktop.first_ownership_delay_ms ?
+            desktop.first_ownership_delay_ms : desktop.ownership_delay_ms;
+          clock::current = std::min(deadline, clock::now() + std::chrono::milliseconds {delay});
         }
         if (desktop.slow_snapshot && desktop.default_writes.empty()) {
           clock::current += std::chrono::milliseconds {160};
@@ -398,7 +407,8 @@ namespace platf {
             if (desktop.slow_inventory && desktop.inventory_reads == 1) {
               clock::current += std::chrono::milliseconds {450};
             }
-            if (args.size() == 2) clock::current += std::chrono::milliseconds {desktop.inventory_delay_ms};
+            const auto delay = args.size() == 2 ? desktop.inventory_delay_ms : desktop.short_inventory_delay_ms;
+            clock::current += std::chrono::milliseconds {delay};
           } else {
             ++desktop.restore_inventory_reads;
             if (desktop.restore_inventory_failures) {
@@ -432,7 +442,7 @@ namespace platf {
 
     class session_mic_t final: public mic_t {
     public:
-      explicit session_mic_t(GSubprocess *) {}
+      explicit session_mic_t(GSubprocess *process) { fixture_unref(process); }
       capture_e sample(std::vector<float> &) override { return capture_e::error; }
     };
 
@@ -495,6 +505,7 @@ int main(int argc, char **argv) {
   const bool host_write_rejected = scenario.starts_with("fallback-host-write-reject-");
   const bool numeric = scenario.starts_with("numeric");
   const bool numeric_noinfo = scenario.starts_with("numeric-noinfo");
+  const bool slow_numeric_lookup = numeric_noinfo && scenario.ends_with("-slow");
   const bool numeric_unverified = scenario == "numeric-noinfo-unverified";
   const bool numeric_new = scenario.starts_with("numeric-new-output") || scenario.starts_with("numeric-noinfo-new");
   const bool late_ack = scenario.starts_with("persistent-late-ack");
@@ -505,6 +516,7 @@ int main(int argc, char **argv) {
   const bool unapplied = scenario == "lost-ack-unapplied" || scenario == "lost-ack-deferred-unapplied" ||
     scenario == "persistent-late-ack-unapplied" || scenario == "worker-signal-unapplied-later";
   const bool restore_delay = scenario.starts_with("persistent-restore-delay") || scenario == "restore-delay";
+  const bool first_ownership_timeout = scenario.starts_with("persistent-restore-delay-first-timeout");
   const bool restore_stall = scenario.starts_with("persistent-restore-stall") || scenario == "fallback-stall-virtual";
   const bool restore_write_failure = scenario.starts_with("persistent-restore-write-") ||
     scenario == "stale-auto-null-reject-virtual";
@@ -543,9 +555,10 @@ int main(int argc, char **argv) {
   desktop.slow_inventory = scenario == "numeric-inventory-timeout";
   if (scenario == "numeric-delay") desktop.inventory_delay_ms = 450;
   if (numeric_noinfo) desktop.inventory_delay_ms = 750;
-  if (numeric_noinfo && scenario.ends_with("-slow")) {
-    desktop.inventory_delay_ms = 700;
-    desktop.targeted_delay_ms = 700;
+  if (slow_numeric_lookup) {
+    desktop.short_inventory_delay_ms = 1050;
+    desktop.inventory_delay_ms = 1050;
+    desktop.targeted_delay_ms = 1050;
   }
   desktop.numeric_details_unavailable = numeric_unverified || scenario.starts_with("numeric-noinfo-targeted") ||
     scenario.starts_with("numeric-noinfo-new-targeted");
@@ -613,6 +626,12 @@ int main(int argc, char **argv) {
     auto owner = manager.acquire();
     manager.owner_acquired();
     assignment_result = manager.assign(*owner.get(), target, false);
+    if (slow_numeric_lookup) {
+      check(assignment_result == 0, "a slow index lookup must allow assignment");
+      const auto mic = owner->control->microphone(speaker::map_stereo, 2, 48000, 480, false, true);
+      check(mic && desktop.captured_sink == (numeric_new ? "other-speaker" : "headset"),
+            "a slow index lookup must allow capture from the selected monitor");
+    }
     manager.owner_released();
   }
   check(desktop.unloaded == 0, "a resumable disconnect must retain the audio control");
@@ -654,7 +673,12 @@ int main(int argc, char **argv) {
     desktop.rescan();
   }
   desktop.ownership_delay_ms = restore_delay ? 450 : scenario == "retry-timeout" ? 1000 : 0;
+  if (scenario.starts_with("persistent-restore-delay-800")) desktop.ownership_delay_ms = 800;
   if (scenario.starts_with("persistent-restore-delay-700")) desktop.ownership_delay_ms = 700;
+  if (first_ownership_timeout) {
+    desktop.first_ownership_delay_ms = 1100;
+    desktop.ownership_delay_ms = 0;
+  }
   if (scenario == "persistent-restore-delay-first-only") {
     desktop.ownership_delay_ms = 210;
     desktop.only_first_ownership_reply = true;
@@ -706,8 +730,8 @@ int main(int argc, char **argv) {
   desktop.slow_restore_inventory = scenario.starts_with("fallback-inventory-timeout");
   if (scenario == "fallback-persistent-slow") desktop.restore_inventory_delay_ms = 450;
   if (slow_host_lookup) {
-    desktop.restore_inventory_delay_ms = 700;
-    desktop.targeted_delay_ms = 700;
+    desktop.restore_inventory_delay_ms = 1050;
+    desktop.targeted_delay_ms = 1050;
   }
   desktop.malformed_restore_inventory = scenario == "fallback-inventory-malformed";
   if (scenario == "fallback-host-absent") desktop.hdmi_present = false;
@@ -820,9 +844,10 @@ int main(int argc, char **argv) {
       check(desktop.preference_writes == 1 && desktop.default_writes.size() == (expected == hdmi ? 2u : 1u),
             "only a definite rejection with verified ownership may fall back to pactl");
     } else if (restore_delay) {
-      check(desktop.ownership_reads == 1 &&
-            fixture_std::chrono::steady_clock::now() - cleanup_started <= std::chrono::milliseconds {900},
-            "the first usable ownership reply must complete within the cleanup budget");
+      const unsigned expected_reads = first_ownership_timeout ? 2 : 1;
+      const auto budget = std::chrono::milliseconds {first_ownership_timeout ? 1200 : 900};
+      check(desktop.ownership_reads == expected_reads && fixture_std::chrono::steady_clock::now() - cleanup_started <= budget,
+            "ownership recovery must use the first usable reply within the cleanup budget");
     }
   } else if (scenario == "retry-double-owned-virtual") {
     check(desktop.effective == hdmi && desktop.preference == hdmi,
@@ -862,10 +887,10 @@ int main(int argc, char **argv) {
 
   check(assignment_result == (expects_assignment ? 0 : -1), "unexpected sink assignment result");
   if (scenario.starts_with("retry-")) {
-    const unsigned expected_reads = scenario.starts_with("retry-double-") || scenario == "retry-unavailable" ? 3 :
-      scenario == "retry-timeout" ? 1 : 2;
+    const unsigned expected_reads = scenario.starts_with("retry-double-") || scenario == "retry-unavailable" ? 3 : 2;
+    const auto budget = std::chrono::milliseconds {scenario == "retry-timeout" ? 1200 : 900};
     check(desktop.ownership_reads == expected_reads &&
-          fixture_std::chrono::steady_clock::now() - cleanup_started <= std::chrono::milliseconds {900},
+          fixture_std::chrono::steady_clock::now() - cleanup_started <= budget,
           "ownership recovery must remain bounded");
   }
   if (snapshot_fault) {
