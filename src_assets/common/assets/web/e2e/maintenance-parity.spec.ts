@@ -261,12 +261,24 @@ test('Windows maintenance exposes every crash part and recovers a failed part', 
 });
 
 test('a stalled Steam status leaves Windows integrations usable and can be retried', async ({ page }) => {
+  await page.clock.install();
+  await page.addInitScript(() => {
+    // Drive the native timeout through the fake clock's setTimeout.
+    AbortSignal.timeout = (delay) => {
+      const controller = new AbortController();
+      setTimeout(
+        () => controller.abort(new DOMException('The operation timed out', 'TimeoutError')),
+        delay,
+      );
+      return controller.signal;
+    };
+  });
   await setupHost(page);
   await localRoute(page, '**/api/metadata', (route) => route.fulfill({
     json: { platform: 'windows', providers: { steam: true } },
   }));
   let stallSteamStatus = true;
-  await localRoute(page, '**/api/steam/status', async (route) => {
+  await localRoute(page, '**/api/steam/status?include_games=1', async (route) => {
     if (stallSteamStatus) return;
     await route.fallback();
   });
@@ -275,7 +287,8 @@ test('a stalled Steam status leaves Windows integrations usable and can be retri
   const steam = page.getByRole('article', { name: 'Steam', exact: true });
   await expect(steam.getByText('Loading...', { exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Launch Playnite' })).toBeEnabled();
-  await expect(steam.getByText(/This check timed out/)).toBeVisible({ timeout: 8000 });
+  await page.clock.fastForward(15_000);
+  await expect(steam.getByText(/This check timed out/)).toBeVisible();
 
   stallSteamStatus = false;
   await page.getByRole('button', { name: 'Refresh status' }).click();
