@@ -28,6 +28,16 @@ class SessionAudioRestore(unittest.TestCase):
         cls.addClassCleanup(temporary.cleanup)
         build = Path(temporary.name)
         (build / "session_audio_control.inc").write_text(production)
+        config_http = Path(os.environ.get("VIBEPOLLO_TEST_CONFIG_HTTP_SOURCE", root / "src/confighttp.cpp")).read_text()
+        close_app_start = config_http.index("  void closeApp(")
+        close_app_end = config_http.index("\n  }", close_app_start) + len("\n  }")
+        (build / "close_app.inc").write_text(config_http[close_app_start:close_app_end])
+        routes_start = config_http.index("    auto register_api_route =")
+        routes_end = config_http.index('    register_api_route("^/api/pin$', routes_start)
+        close_routes = [line for line in config_http.splitlines() if '"^/api/apps/close$"' in line]
+        (build / "close_app_routes.inc").write_text(
+            config_http[routes_start:routes_end] + "    (void) register_blocking_api_route;\n" + "\n".join(close_routes)
+        )
         cls.binary = build / "session-audio-restore"
         flags = ["-std=c++23", "-pthread", "-Wall", "-Wextra", "-Werror"]
         if include := os.environ.get("AUDIO_SNAPSHOT_JSON_INCLUDE_DIR"):
@@ -95,6 +105,8 @@ class SessionAudioRestore(unittest.TestCase):
         self.scenario("persistent-restore-delay-700-new")
         self.scenario("persistent-restore-delay-800")
         self.scenario("persistent-restore-delay-800-new")
+        self.scenario("persistent-restore-delay-980")
+        self.scenario("persistent-restore-delay-980-new")
         self.scenario("persistent-restore-delay-first-only")
 
     def test_terminal_ownership_read_has_a_retry_after_a_timeout(self):
@@ -142,6 +154,9 @@ class SessionAudioRestore(unittest.TestCase):
     def test_slow_targeted_index_lookup_resolves_before_writing(self):
         self.scenario("numeric-noinfo-targeted-slow")
         self.scenario("numeric-noinfo-new-targeted-slow")
+        self.scenario("numeric-noinfo-targeted-slower")
+        self.scenario("numeric-noinfo-new-targeted-slower")
+        self.scenario("numeric-noinfo-old-slow")
 
     def test_numeric_sink_preserves_newer_output(self):
         self.scenario("numeric-new-output")
@@ -230,6 +245,14 @@ class SessionAudioRestore(unittest.TestCase):
     def test_slow_targeted_host_lookup_preserves_fallback_and_newer_choice(self):
         self.scenario("fallback-inventory-slow-targeted-virtual")
         self.scenario("fallback-inventory-slow-targeted-new-virtual")
+        self.scenario("fallback-inventory-slow-targeted-1250-virtual")
+        self.scenario("fallback-inventory-slow-targeted-1250-new-virtual")
+        self.scenario("fallback-inventory-slow-targeted-1250-disconnected-virtual")
+
+    def test_close_app_keeps_other_requests_responsive_during_audio_cleanup(self):
+        self.scenario("fallback-close-fast-virtual")
+        self.scenario("fallback-close-delayed-virtual")
+        self.scenario("fallback-close-delayed-new-virtual")
 
     def test_terminal_inventory_retries_failure_and_timeout(self):
         self.scenario("fallback-inventory-retry-headset")

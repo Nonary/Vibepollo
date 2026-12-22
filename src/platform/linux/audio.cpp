@@ -171,8 +171,8 @@ namespace platf {
 
     constexpr auto session_routing_first_attempt = std::chrono::milliseconds {300};
     constexpr auto session_routing_retry = std::chrono::milliseconds {600};
-    constexpr auto session_routing_read_budget = session_routing_first_attempt + session_routing_retry;
-    constexpr auto session_sink_info_budget = std::chrono::milliseconds {1200};
+    constexpr auto session_ownership_read_budget = std::chrono::milliseconds {1200};
+    constexpr auto session_sink_info_budget = std::chrono::milliseconds {1500};
 
     auto session_routing_deadline(bool retry = false) {
       // The broker can poll for another 200 ms after draining a worker's output.
@@ -218,7 +218,7 @@ namespace platf {
     }
 
     std::optional<std::string> current_session_sink(bool configured, bool confirmed_assignment = false) {
-      auto deadline = std::chrono::steady_clock::now() + session_routing_read_budget;
+      auto deadline = std::chrono::steady_clock::now() + session_ownership_read_budget;
       const auto retry_deadline = deadline + session_routing_first_attempt;
       const int max_attempts = confirmed_assignment ? 3 : 2;
       // Keep the full window for a slow reply and reserve time for a fresh
@@ -374,7 +374,9 @@ namespace platf {
       if (!inventory.success) {
         // Resolve to a name before writing if the broker can still return a
         // detailed list. A later index-to-name lookup could see a reused index.
-        const auto details = query_session_audio({"audio-list-sinks", "details"}, session_routing_deadline(true));
+        const auto details = query_session_audio(
+          {"audio-list-sinks", "details"}, std::chrono::steady_clock::now() + session_sink_info_budget
+        );
         if (details.success) {
           const auto sinks = nlohmann::json::parse(details.stdout_text, nullptr, false);
           if (sinks.is_array()) {

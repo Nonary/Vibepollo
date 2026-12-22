@@ -1,13 +1,17 @@
 #include "packaging/linux/vibepollo-session-protocol.h"
+#include "src/app_audio_termination.h"
 #include "src/audio_context.h"
+#include "src/host_stream_control.h"
 #include "src/platform/linux/display_helper_process.h"
 
 #include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <cstdlib>
+#include <functional>
 #include <gio/gio.h>
 #include <iostream>
+#include <map>
 #include <nlohmann/json.hpp>
 #include <regex>
 #include <sstream>
@@ -473,6 +477,70 @@ void check(bool condition, const char *message) {
   }
 }
 
+namespace close_app_fixture {
+  struct response_t {
+    bool ok = false;
+  };
+  using resp_https_t = std::shared_ptr<response_t>;
+  using req_https_t = std::shared_ptr<int>;
+  using handler_t = std::function<void(resp_https_t, req_https_t)>;
+
+  bool authenticate(resp_https_t, req_https_t) { return true; }
+  bool validateContentType(resp_https_t, req_https_t, const char *) { return true; }
+  int get_client_id(req_https_t) { return 1; }
+  bool validate_csrf_token(resp_https_t, req_https_t, int) { return true; }
+  void print_req(req_https_t) {}
+  const char *normalize_route_pattern(const char *pattern) { return pattern; }
+  void record_token_route(const char *, const char *) {}
+  void bad_request(resp_https_t, req_https_t, const char *) { check(false, "unexpected request error"); }
+  void send_response(resp_https_t response, const nlohmann::json &body) {
+    response->ok = body.at("status").get<bool>();
+  }
+
+  namespace proc {
+    struct {
+      std::function<void()> terminate;
+    } proc;
+  }
+
+  namespace thread_pool_util {
+    struct ThreadPool {
+      std::vector<std::function<void()>> tasks;
+      void push(std::function<void()> task) { tasks.push_back(std::move(task)); }
+    };
+  }
+
+#include "close_app.inc"
+
+  void close_while_serving_requests(const std::function<void()> &restore_audio, unsigned expected_writes) {
+    struct {
+      std::map<std::string, std::map<std::string, handler_t>> resource;
+    } server;
+    thread_pool_util::ThreadPool blocking_route_pool;
+#include "close_app_routes.inc"
+    register_api_route("^/lightweight$", "GET", [](resp_https_t response, req_https_t) { response->ok = true; });
+
+    struct metadata_t { std::shared_ptr<void> audio_context_guard; };
+    unsigned display_teardowns = 0;
+    proc::proc.terminate = [&] {
+      audio::begin_app_audio_termination(std::shared_ptr<metadata_t> {}, restore_audio);
+      check(platf::desktop.preference_writes == expected_writes,
+            "audio restoration decisions must finish before display teardown");
+      ++display_teardowns;
+    };
+    const auto close = std::make_shared<response_t>();
+    const auto lightweight = std::make_shared<response_t>();
+    const auto request = std::make_shared<int>();
+    server.resource.at("^/api/apps/close$").at("POST")(close, request);
+    server.resource.at("^/lightweight$").at("GET")(lightweight, request);
+    check(lightweight->ok && !close->ok && display_teardowns == 0 && blocking_route_pool.tasks.size() == 1,
+          "an unrelated request must complete while the app close is pending on the worker");
+    blocking_route_pool.tasks.front()();
+    check(close->ok && display_teardowns == 1, "the queued close must finish cleanup once before responding");
+    proc::proc.terminate = {};
+  }
+}  // namespace close_app_fixture
+
 int main(int argc, char **argv) {
   if (argc != 2) return 2;
   const std::string_view scenario {argv[1]};
@@ -486,6 +554,7 @@ int main(int argc, char **argv) {
     (snapshot_fault && !automatic && !newer_after_snapshot);
   const bool stale_auto_null = scenario.starts_with("stale-auto-null");
   const bool fallback = scenario.starts_with("fallback-");
+  const bool close_app = scenario.starts_with("fallback-close-");
   const bool enumerated_preferred_usable = scenario == "fallback-enumerated-preferred-available" ||
     scenario == "fallback-enumerated-preferred-unknown";
   const bool enumerated_host_disconnected = scenario == "fallback-enumerated-host-disconnected";
@@ -493,11 +562,14 @@ int main(int argc, char **argv) {
     scenario.starts_with("fallback-returns-");
   const bool fallback_temporary = scenario.starts_with("fallback-temporary");
   const bool slow_host_lookup = scenario.starts_with("fallback-inventory-slow-targeted");
-  const bool fallback_new = scenario == "fallback-new-virtual" || scenario == "fallback-inventory-slow-targeted-new-virtual";
+  const bool slow_host_disconnected = slow_host_lookup && scenario.ends_with("-disconnected-virtual");
+  const bool fallback_new = scenario == "fallback-new-virtual" ||
+    ((slow_host_lookup || close_app) && scenario.ends_with("-new-virtual"));
   const bool fallback_newer = scenario == "fallback-newer" || scenario == "fallback-host-unknown-newer" ||
     scenario == "fallback-inventory-unavailable-newer" ||
     scenario == "fallback-enumerated-host-newer" || scenario == "fallback-temporary-newer";
-  const bool fallback_unverified = scenario == "fallback-host-absent" || scenario == "fallback-inventory-unavailable-disconnected" ||
+  const bool fallback_unverified = scenario == "fallback-host-absent" || slow_host_disconnected ||
+    scenario == "fallback-inventory-unavailable-disconnected" ||
     scenario == "fallback-host-disconnected" || scenario == "fallback-host-port-missing" ||
     scenario == "fallback-host-port-malformed" || enumerated_host_disconnected ||
     scenario == "fallback-enumerated-host-malformed";
@@ -505,7 +577,8 @@ int main(int argc, char **argv) {
   const bool host_write_rejected = scenario.starts_with("fallback-host-write-reject-");
   const bool numeric = scenario.starts_with("numeric");
   const bool numeric_noinfo = scenario.starts_with("numeric-noinfo");
-  const bool slow_numeric_lookup = numeric_noinfo && scenario.ends_with("-slow");
+  const bool older_numeric_lookup = scenario == "numeric-noinfo-old-slow";
+  const bool slow_numeric_lookup = numeric_noinfo && (scenario.ends_with("-slow") || scenario.ends_with("-slower"));
   const bool numeric_unverified = scenario == "numeric-noinfo-unverified";
   const bool numeric_new = scenario.starts_with("numeric-new-output") || scenario.starts_with("numeric-noinfo-new");
   const bool late_ack = scenario.starts_with("persistent-late-ack");
@@ -556,13 +629,14 @@ int main(int argc, char **argv) {
   if (scenario == "numeric-delay") desktop.inventory_delay_ms = 450;
   if (numeric_noinfo) desktop.inventory_delay_ms = 750;
   if (slow_numeric_lookup) {
-    desktop.short_inventory_delay_ms = 1050;
-    desktop.inventory_delay_ms = 1050;
-    desktop.targeted_delay_ms = 1050;
+    const unsigned delay = older_numeric_lookup ? 750 : scenario.ends_with("-slower") ? 1250 : 1050;
+    desktop.short_inventory_delay_ms = delay;
+    desktop.inventory_delay_ms = delay;
+    desktop.targeted_delay_ms = delay;
   }
   desktop.numeric_details_unavailable = numeric_unverified || scenario.starts_with("numeric-noinfo-targeted") ||
     scenario.starts_with("numeric-noinfo-new-targeted");
-  desktop.targeted_index_unavailable = numeric_unverified;
+  desktop.targeted_index_unavailable = numeric_unverified || older_numeric_lookup;
   if (scenario.starts_with("numeric-noinfo-new")) desktop.immediate_selection = "other-speaker";
   desktop.inventory_failures = scenario == "numeric-inventory-transient" ? 1 : 0;
   if (stale_virtual || preexisting_virtual) {
@@ -672,12 +746,13 @@ int main(int argc, char **argv) {
     desktop.configure(streaming_sink);
     desktop.rescan();
   }
-  desktop.ownership_delay_ms = restore_delay ? 450 : scenario == "retry-timeout" ? 1000 : 0;
+  desktop.ownership_delay_ms = restore_delay ? 450 : scenario == "retry-timeout" ? 1600 : 0;
   if (scenario.starts_with("persistent-restore-delay-800")) desktop.ownership_delay_ms = 800;
   if (scenario.starts_with("persistent-restore-delay-700")) desktop.ownership_delay_ms = 700;
+  if (scenario.starts_with("persistent-restore-delay-980")) desktop.ownership_delay_ms = 980;
   if (first_ownership_timeout) {
-    desktop.first_ownership_delay_ms = 1100;
-    desktop.ownership_delay_ms = 0;
+    desktop.first_ownership_delay_ms = 1300;
+    desktop.ownership_delay_ms = 210;
   }
   if (scenario == "persistent-restore-delay-first-only") {
     desktop.ownership_delay_ms = 210;
@@ -730,8 +805,15 @@ int main(int argc, char **argv) {
   desktop.slow_restore_inventory = scenario.starts_with("fallback-inventory-timeout");
   if (scenario == "fallback-persistent-slow") desktop.restore_inventory_delay_ms = 450;
   if (slow_host_lookup) {
-    desktop.restore_inventory_delay_ms = 1050;
-    desktop.targeted_delay_ms = 1050;
+    const unsigned delay = scenario.starts_with("fallback-inventory-slow-targeted-1250") ? 1250 : 1050;
+    desktop.restore_inventory_delay_ms = delay;
+    desktop.targeted_delay_ms = delay;
+    if (slow_host_disconnected) desktop.hdmi_port_availability = "not available";
+  }
+  if (scenario.starts_with("fallback-close-delayed")) {
+    desktop.restore_inventory_delay_ms = 750;
+    desktop.ownership_delay_ms = 750;
+    desktop.restore_write_delay_ms = 750;
   }
   desktop.malformed_restore_inventory = scenario == "fallback-inventory-malformed";
   if (scenario == "fallback-host-absent") desktop.hdmi_present = false;
@@ -750,8 +832,15 @@ int main(int argc, char **argv) {
     }
   }
   const auto cleanup_started = fixture_std::chrono::steady_clock::now();
-  app_active = false;
-  manager.app_termination_requested();
+  const auto restore_audio = [&] {
+    app_active = false;
+    manager.app_termination_requested();
+  };
+  if (close_app) {
+    close_app_fixture::close_while_serving_requests(restore_audio, fallback_new ? 0 : 2);
+  } else {
+    restore_audio();
+  }
   check(desktop.unloaded == (preexisting_virtual ? 2u : 3u),
         "terminal cleanup must unload only its own virtual sinks");
   if (delayed_hdmi || scenario == "empty-effective") {
@@ -790,6 +879,7 @@ int main(int argc, char **argv) {
     check(desktop.preference == preferred && desktop.preference_writes == 1,
           "cleanup must make only the original preference write when the fallback is unavailable or unverified");
     if (scenario == "fallback-host-disconnected" || enumerated_host_disconnected ||
+        slow_host_disconnected ||
         scenario == "fallback-inventory-unavailable-disconnected") {
       check(desktop.effective == target, "cleanup must leave the streaming target selected when the host is disconnected");
     }
@@ -845,7 +935,7 @@ int main(int argc, char **argv) {
             "only a definite rejection with verified ownership may fall back to pactl");
     } else if (restore_delay) {
       const unsigned expected_reads = first_ownership_timeout ? 2 : 1;
-      const auto budget = std::chrono::milliseconds {first_ownership_timeout ? 1200 : 900};
+      const auto budget = std::chrono::milliseconds {first_ownership_timeout ? 1500 : 1200};
       check(desktop.ownership_reads == expected_reads && fixture_std::chrono::steady_clock::now() - cleanup_started <= budget,
             "ownership recovery must use the first usable reply within the cleanup budget");
     }
@@ -888,7 +978,7 @@ int main(int argc, char **argv) {
   check(assignment_result == (expects_assignment ? 0 : -1), "unexpected sink assignment result");
   if (scenario.starts_with("retry-")) {
     const unsigned expected_reads = scenario.starts_with("retry-double-") || scenario == "retry-unavailable" ? 3 : 2;
-    const auto budget = std::chrono::milliseconds {scenario == "retry-timeout" ? 1200 : 900};
+    const auto budget = std::chrono::milliseconds {scenario == "retry-timeout" ? 1500 : 900};
     check(desktop.ownership_reads == expected_reads &&
           fixture_std::chrono::steady_clock::now() - cleanup_started <= budget,
           "ownership recovery must remain bounded");
@@ -921,5 +1011,8 @@ int main(int argc, char **argv) {
   }
   if (desktop.numeric_details_unavailable) {
     check(desktop.targeted_index_reads == 1, "resolve the index before assigning and never look it up again");
+  }
+  if (older_numeric_lookup) {
+    check(desktop.targeted_index_reads == 0, "a slow detailed list must resolve the sink on an older broker");
   }
 }
