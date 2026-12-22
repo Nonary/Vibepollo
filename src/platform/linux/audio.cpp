@@ -171,6 +171,7 @@ namespace platf {
 
     constexpr auto session_routing_first_attempt = std::chrono::milliseconds {300};
     constexpr auto session_routing_retry = std::chrono::milliseconds {600};
+    constexpr auto session_routing_read_budget = session_routing_first_attempt + session_routing_retry;
 
     auto session_routing_deadline(bool retry = false) {
       // The broker can poll for another 200 ms after draining a worker's output.
@@ -216,18 +217,16 @@ namespace platf {
     }
 
     std::optional<std::string> current_session_sink(bool configured, bool confirmed_assignment = false) {
-      const auto first_deadline = session_routing_deadline();
-      const auto deadline = first_deadline + session_routing_retry;
-      // An observed choice, including an unset preference, answers the ownership question.
-      if (auto sink = observe_session_sink(configured, first_deadline)) {
-        return sink;
+      const auto deadline = std::chrono::steady_clock::now() + session_routing_read_budget;
+      const int max_attempts = confirmed_assignment ? 3 : 2;
+      // A slow observation gets the full remaining budget. Retry only when a
+      // failure leaves time, and accept an observed unset preference as a reply.
+      for (int attempt = 0; attempt < max_attempts && std::chrono::steady_clock::now() < deadline; ++attempt) {
+        if (auto sink = observe_session_sink(configured, deadline)) {
+          return sink;
+        }
       }
-      auto sink = observe_session_sink(configured, std::min(deadline, session_routing_deadline(true)));
-      if (!sink && confirmed_assignment && std::chrono::steady_clock::now() < deadline) {
-        // Two fast failures can leave time for another read within the original budget.
-        return observe_session_sink(configured, deadline);
-      }
-      return sink;
+      return std::nullopt;
     }
 
     bool session_inventory_contains(const std::string &inventory, const std::string &sink) {
@@ -331,7 +330,8 @@ namespace platf {
     };
 
     std::optional<session_sink_info_t> query_session_sink_info(const std::string &kind, const std::string &selector) {
-      const auto result = query_session_audio({"audio-sink-info", kind, selector}, session_routing_deadline(true));
+      const auto deadline = std::chrono::steady_clock::now() + session_routing_read_budget;
+      const auto result = query_session_audio({"audio-sink-info", kind, selector}, deadline);
       if (!result.success) {
         return std::nullopt;
       }
@@ -478,16 +478,20 @@ namespace platf {
         if (server.success && server.stdout_text.find("\nServer Name: PulseAudio (on PipeWire ") != std::string::npos) {
           // The configured output can survive a display transition even when
           // the effective default has already changed to auto_null.
-          preference = current_session_sink(true);
+          const auto first_deadline = session_routing_deadline();
+          preference = configured_session_sink(first_deadline);
+          if (!preference) {
+            preference = configured_session_sink(std::min(first_deadline + session_routing_retry, session_routing_deadline(true)));
+          }
         }
 
-        const auto result = write_default_sink(*target);
         const bool clearing = *target == "@NONE@";
         if (clearing && !preference) {
-          // An effective-default read cannot prove who selected the output
-          // after clearing a native PulseAudio default.
-          return result.success ? 0 : -1;
+          // With only the effective default, a policy-selected output and a
+          // newer user choice look identical. Keep the current route for capture.
+          return 0;
         }
+        const auto result = write_default_sink(*target);
         auto expected = clearing ? std::string {} : std::move(*target);
         if (!result.success && !result.completion_unknown) {
           return -1;

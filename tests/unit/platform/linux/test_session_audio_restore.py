@@ -91,12 +91,20 @@ class SessionAudioRestore(unittest.TestCase):
         self.scenario("restore-delay")
         self.scenario("persistent-restore-delay")
         self.scenario("persistent-restore-delay-new")
+        self.scenario("persistent-restore-delay-700")
+        self.scenario("persistent-restore-delay-700-new")
+        self.scenario("persistent-restore-delay-first-only")
 
     def test_clear_default_uses_the_configured_preference_for_ownership(self):
         self.scenario("wire-clear")
         self.scenario("wire-clear-new")
         self.scenario("wire-clear-immediate")
+
+    def test_untrackable_clear_preserves_host_and_newer_choices(self):
+        self.scenario("pulse-clear")
+        self.scenario("pulse-clear-new")
         self.scenario("pulse-clear-immediate")
+        self.scenario("wire-clear-no-metadata")
 
     def test_numeric_sink_is_restored_by_resolved_name(self):
         self.scenario("numeric-owned")
@@ -124,6 +132,10 @@ class SessionAudioRestore(unittest.TestCase):
         self.scenario("numeric-noinfo-new-targeted")
         self.scenario("numeric-noinfo-new-targeted-pulse")
         self.scenario("numeric-noinfo-unverified")
+
+    def test_slow_targeted_index_lookup_resolves_before_writing(self):
+        self.scenario("numeric-noinfo-targeted-slow")
+        self.scenario("numeric-noinfo-new-targeted-slow")
 
     def test_numeric_sink_preserves_newer_output(self):
         self.scenario("numeric-new-output")
@@ -208,6 +220,10 @@ class SessionAudioRestore(unittest.TestCase):
         self.scenario("fallback-inventory-unavailable-newer")
         self.scenario("fallback-inventory-malformed")
         self.scenario("fallback-host-write-reject-noinfo-virtual")
+
+    def test_slow_targeted_host_lookup_preserves_fallback_and_newer_choice(self):
+        self.scenario("fallback-inventory-slow-targeted-virtual")
+        self.scenario("fallback-inventory-slow-targeted-new-virtual")
 
     def test_terminal_inventory_retries_failure_and_timeout(self):
         self.scenario("fallback-inventory-retry-headset")
