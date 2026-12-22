@@ -1469,7 +1469,7 @@ static int execute_request(int argc, char **argv,
   if (argc < 2) return 2;
   enum operation {
     DISPLAY_QUERY, DISPLAY_APPLY, DISPLAY_OBSERVE, DISPLAY_POWER, DISPLAY_WAKE, DISPLAY_INHIBIT, DISPLAY_RETAIN, TOUCH_MAP, AUDIO_GET_DEFAULT, AUDIO_LIST_SINKS, AUDIO_SET_DEFAULT,
-    AUDIO_SERVER_INFO, AUDIO_DEFAULT_PREFERENCE, AUDIO_CREATE_NULL, AUDIO_REMOVE_NULL, AUDIO_CAPTURE, STEAM, STEAM_BIG_PICTURE, STEAM_DIRECT, GLOBAL_LIMITER, LUTRIS, LUTRIS_WAYLAND_HDR, MANAGED_FOCUS,
+    AUDIO_SERVER_INFO, AUDIO_DEFAULT_PREFERENCE, AUDIO_SINK_INFO, AUDIO_CREATE_NULL, AUDIO_REMOVE_NULL, AUDIO_CAPTURE, STEAM, STEAM_BIG_PICTURE, STEAM_DIRECT, GLOBAL_LIMITER, LUTRIS, LUTRIS_WAYLAND_HDR, MANAGED_FOCUS,
     PROVIDER_STEAM_SCAN, PROVIDER_LUTRIS_SCAN, PROVIDER_STEAM_ARTWORK, PROVIDER_LUTRIS_ARTWORK, RTX_HDR_FOREGROUND, APP, APP_WAYLAND_HDR,
     APP_ELEVATED, KWIN_CAPTURE
   } operation;
@@ -1505,6 +1505,9 @@ static int execute_request(int argc, char **argv,
            (argc == 2 || (argc == 3 && (!argv[2][0] || sink_name_is_safe(argv[2]))))) operation = AUDIO_DEFAULT_PREFERENCE;
   else if (!strcmp(argv[1], "audio-list-sinks") &&
            (argc == 2 || (argc == 3 && !strcmp(argv[2], "details")))) operation = AUDIO_LIST_SINKS;
+  else if (!strcmp(argv[1], "audio-sink-info") && argc == 4 &&
+           ((!strcmp(argv[2], "name") && sink_name_is_safe(argv[3])) ||
+            (!strcmp(argv[2], "index") && parse_number(argv[3], 0, UINT32_MAX - 1, &first_number)))) operation = AUDIO_SINK_INFO;
   else if (!strcmp(argv[1], "audio-set-default") && argc == 3 && sink_name_is_safe(argv[2])) operation = AUDIO_SET_DEFAULT;
   else if (!strcmp(argv[1], "audio-create-null") && argc == 4 &&
            (audio_channel_count = layout_channel_count(argv[2])) &&
@@ -1657,6 +1660,11 @@ static int execute_request(int argc, char **argv,
       char *const arguments[] = {"pactl", argc == 3 ? "--format=json" : "list",
                                  argc == 3 ? "list" : "short", "sinks", NULL};
       execv("/usr/bin/pactl", arguments);
+      break;
+    }
+    case AUDIO_SINK_INFO: {
+      char *const arguments[] = {"vibepollo-session-audio-query", argv[2], argv[3], NULL};
+      execv("/usr/libexec/vibeshine/vibepollo-session-audio-query", arguments);
       break;
     }
     case AUDIO_SET_DEFAULT: {

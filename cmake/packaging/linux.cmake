@@ -114,6 +114,11 @@ else()
         set_target_properties(vibepollo_session_broker PROPERTIES OUTPUT_NAME "vibepollo-session-broker")
         target_include_directories(vibepollo_session_broker PRIVATE "${LIBCAP_INCLUDE_DIRS}")
         target_link_libraries(vibepollo_session_broker PRIVATE "${LIBCAP_LIBRARIES}")
+        pkg_check_modules(SESSION_AUDIO_PULSE REQUIRED IMPORTED_TARGET libpulse)
+        add_executable(vibepollo_session_audio_query
+                "${CMAKE_SOURCE_DIR}/packaging/linux/vibepollo-session-audio-query.c")
+        set_target_properties(vibepollo_session_audio_query PROPERTIES OUTPUT_NAME "vibepollo-session-audio-query")
+        target_link_libraries(vibepollo_session_audio_query PRIVATE PkgConfig::SESSION_AUDIO_PULSE)
         add_executable(vibepollo_touch_map
                 "${CMAKE_SOURCE_DIR}/packaging/linux/vibepollo-touch-map.c")
         set_target_properties(vibepollo_touch_map PROPERTIES OUTPUT_NAME "vibepollo-touch-map")
@@ -245,7 +250,7 @@ else()
                         DESTINATION "/usr/lib/systemd/user/${_kwin_unit}.service.d")
             endforeach()
         endif()
-        install(TARGETS vibepollo_session_exec vibepollo_app_supervisor
+        install(TARGETS vibepollo_session_exec vibepollo_app_supervisor vibepollo_session_audio_query
                 vibepollo_profile_import vibepollo_kwin_session_environment
                 vibepollo_provider_scan vibepollo_steam_launch vibepollo_display_power vibepollo_app_focus vibepollo_touch_map
                 RUNTIME DESTINATION "${VIBESHINE_PRIVILEGED_LIBEXEC_INSTALL_DIR}")
@@ -387,6 +392,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             "%attr(0755,root,root) ${CMAKE_INSTALL_FULL_BINDIR}/vibepollo"
             "%attr(0755,root,root) ${VIBESHINE_PRIVILEGED_LIBEXEC_INSTALL_DIR}/vibepollo-session-exec"
             "%attr(0700,root,root) %caps(cap_kill,cap_setgid,cap_setuid+p) ${VIBESHINE_PRIVILEGED_LIBEXEC_INSTALL_DIR}/vibepollo-session-broker"
+            "%attr(0755,root,root) ${VIBESHINE_PRIVILEGED_LIBEXEC_INSTALL_DIR}/vibepollo-session-audio-query"
             "%attr(0755,root,root) ${VIBESHINE_PRIVILEGED_LIBEXEC_INSTALL_DIR}/vibepollo-app-supervisor"
             "%attr(0755,root,root) ${VIBESHINE_PRIVILEGED_LIBEXEC_INSTALL_DIR}/vibepollo-touch-map"
             "%attr(0755,root,root) ${VIBESHINE_PRIVILEGED_LIBEXEC_INSTALL_DIR}/vibepollo-steam-launch"

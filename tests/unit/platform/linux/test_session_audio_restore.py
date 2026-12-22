@@ -51,6 +51,11 @@ class SessionAudioRestore(unittest.TestCase):
     def test_automatic_policy_is_restored(self):
         self.scenario("automatic")
 
+    def test_rejected_automatic_restore_requires_ownership_for_fallback(self):
+        self.scenario("automatic-delete-rejected")
+        self.scenario("automatic-delete-newer")
+        self.scenario("automatic-delete-unknown")
+
     def test_preference_is_restored_without_effective_default(self):
         self.scenario("empty-effective")
 
@@ -75,6 +80,12 @@ class SessionAudioRestore(unittest.TestCase):
 
     def test_persistently_unavailable_ownership_is_bounded(self):
         self.scenario("retry-unavailable")
+        self.scenario("retry-timeout")
+
+    def test_confirmed_assignment_recovers_after_two_fast_ownership_failures(self):
+        self.scenario("retry-double-owned-virtual")
+        self.scenario("retry-double-owned-pulse")
+        self.scenario("retry-double-new-preference")
 
     def test_slow_ownership_read_restores_only_the_owned_route(self):
         self.scenario("restore-delay")
@@ -106,6 +117,12 @@ class SessionAudioRestore(unittest.TestCase):
         self.scenario("numeric-noinfo-pulse")
         self.scenario("numeric-noinfo-new")
         self.scenario("numeric-noinfo-new-pulse")
+
+    def test_targeted_numeric_lookup_survives_bulk_inventory_failure(self):
+        self.scenario("numeric-noinfo-targeted")
+        self.scenario("numeric-noinfo-targeted-pulse")
+        self.scenario("numeric-noinfo-new-targeted")
+        self.scenario("numeric-noinfo-new-targeted-pulse")
         self.scenario("numeric-noinfo-unverified")
 
     def test_numeric_sink_preserves_newer_output(self):
@@ -183,7 +200,14 @@ class SessionAudioRestore(unittest.TestCase):
 
     def test_restore_promotes_only_an_observed_host_fallback(self):
         self.scenario("fallback-host-absent")
+
+    def test_targeted_host_route_lookup_survives_bulk_inventory_failure(self):
         self.scenario("fallback-inventory-unavailable")
+        self.scenario("fallback-inventory-unavailable-virtual")
+        self.scenario("fallback-inventory-unavailable-disconnected")
+        self.scenario("fallback-inventory-unavailable-newer")
+        self.scenario("fallback-inventory-malformed")
+        self.scenario("fallback-host-write-reject-noinfo-virtual")
 
     def test_terminal_inventory_retries_failure_and_timeout(self):
         self.scenario("fallback-inventory-retry-headset")
@@ -222,7 +246,6 @@ class SessionAudioRestore(unittest.TestCase):
         self.scenario("fallback-host-disconnected")
         self.scenario("fallback-host-port-missing")
         self.scenario("fallback-host-port-malformed")
-        self.scenario("fallback-inventory-malformed")
 
     def test_enumerated_host_ports_can_restore_fallback(self):
         self.scenario("fallback-enumerated-host-available")
