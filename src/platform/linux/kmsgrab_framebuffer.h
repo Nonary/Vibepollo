@@ -7,9 +7,11 @@
 
 #include "kmsgrab_managed_connector.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <utility>
@@ -148,6 +150,7 @@ namespace platf::kms {
           return step_e::skip;
         }
         start = now;
+        holding_for_reinit->store(true, std::memory_order_relaxed);
         return step_e::started;
       }
       if (now - *start >= limit) {
@@ -164,7 +167,17 @@ namespace platf::kms {
       return start.has_value();
     }
 
+    void begin_capture() {
+      holding_for_reinit->store(active(), std::memory_order_relaxed);
+    }
+
+    // Keep the hold visible through the handoff to capture reinitialization.
+    [[nodiscard]] std::shared_ptr<const std::atomic_bool> hold_state() const {
+      return holding_for_reinit;
+    }
+
   private:
     std::optional<clock::time_point> start;
+    std::shared_ptr<std::atomic_bool> holding_for_reinit = std::make_shared<std::atomic_bool>(false);
   };
 }  // namespace platf::kms

@@ -163,6 +163,7 @@ namespace platf {
     std::atomic<std::shared_ptr<capture_qualification_t>> input_geometry_owner;
     std::uint64_t recovery_capture_instance = 0;
     std::string captured_connector;
+    std::string capture_output_id;
     virtual ~display_t() = default;
     virtual bool is_hdr() = 0;
     virtual bool get_hdr_metadata(SS_HDR_METADATA&) = 0;
@@ -231,6 +232,7 @@ namespace platf {
       struct { void reset() {} } presentation_rate_limiter;
       display_probe_t() { probe::initial_phase=true; initialize(); probe::initial_phase=false; }
       void initialize() {
+        const std::string filestring = "card4";
 @@KMS_INITIALIZE@@
       }
 @@KMS_STRICT@@

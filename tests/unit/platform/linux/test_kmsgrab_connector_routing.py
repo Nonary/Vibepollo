@@ -83,6 +83,7 @@ program += """
 };
 struct capture {
   card_t card;
+  std::string filestring = "card2", capture_output_id;
   bool qualified_connector = false, pending_exported_frame = false;
   unsigned crtc_id = 7, plane_id = 2;
   std::optional<unsigned> connector_id;
@@ -112,6 +113,9 @@ int main() {
   assert(lost.open(true) == -1);
   capture mirrored; mirrored.card.ports.push_back(mirrored.card.replacement);
   assert(mirrored.open(true) == 0 && mirrored.connector_id == mirrored.card.original.connector_id);
+  assert(mirrored.capture_output_id == "card2:DP-1");
+  capture switched; switched.card.ports = mirrored.card.ports;
+  assert(switched.open(true, "HDMI-A-1") == 0 && switched.capture_output_id == "card2:HDMI-A-1");
   auto check_private_connector = [](const std::filesystem::path &card, unsigned id, bool events, bool recognized, bool owns_geometry) {
     capture managed;
     managed.card.sysfs_card = card;

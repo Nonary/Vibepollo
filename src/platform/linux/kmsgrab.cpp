@@ -1035,6 +1035,7 @@ namespace platf {
                 BOOST_LOG(info) << "Found connector ID ["sv << connector.connector_id << ']';
 
                 connector_id = connector.connector_id;
+                capture_output_id = filestring + ':' + connector.name;
                 if (selected_monitor && connector.connected && card.requires_presentation_events()) {
                   const auto source = find_managed_connector(connector.name);
                   if (source && source->connector_id == *connector_id && card.matches_sysfs_card(source->sysfs_card)) {
@@ -1150,6 +1151,10 @@ namespace platf {
 
       [[nodiscard]] bool is_event_driven_capture() const override {
         return presentation_mode.event_capture_enabled();
+      }
+
+      [[nodiscard]] std::shared_ptr<const std::atomic_bool> framebuffer_gap_state() const override {
+        return framebuffer_gap.hold_state();
       }
 
       // Unlike is_hdr(), this predicate never treats unknown or unsupported
@@ -2040,6 +2045,7 @@ namespace platf {
         const pull_free_image_cb_t &pull_free_image_cb,
         bool *cursor
       ) {
+        framebuffer_gap.begin_capture();
         while (presentation_mode.event_capture_enabled()) {
           if (presentation_pending) {
             const auto decision_timestamp = std::chrono::steady_clock::now();

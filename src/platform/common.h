@@ -895,6 +895,11 @@ namespace platf {
       return false;
     }
 
+    // The capture backend can share its gap state without keeping the display alive.
+    [[nodiscard]] virtual std::shared_ptr<const std::atomic_bool> framebuffer_gap_state() const {
+      return {};
+    }
+
     virtual bool get_hdr_metadata(SS_HDR_METADATA &metadata) {
       std::memset(&metadata, 0, sizeof(metadata));
       return false;
@@ -929,6 +934,8 @@ namespace platf {
     int width, height;
     int logical_width, logical_height;
     std::string input_output_name;
+    // Identity of the selected output, stable across rebuilds of that output.
+    std::string capture_output_id;
 #ifdef __linux__
     // Connector actually opened, used to verify explicit switches before delivering frames.
     std::string captured_connector;

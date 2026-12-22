@@ -1695,17 +1695,30 @@ namespace video {
 
   // Each subscription survives encoder rebuilds and has its own retry budget.
   struct capture_images_t: img_event_t::element_type {
+    static constexpr int vaapi_failure_limit = 3;
+
     // VAAPI retry state is accessed only by the encoder thread.
     int consecutive_vaapi_failures = 0;
     int distinct_vaapi_failures = 0;
     bool vaapi_has_captured_output = false;
+    std::string vaapi_capture_output;
     std::uint64_t rejected_vaapi_presentation = 0;
     // Capture reinit generation and DRM sequence of the last failure.
     std::pair<std::uint64_t, std::uint64_t> last_rejected_vaapi_presentation {};
-    bool vaapi_retried_refreshed_presentation = false;
     std::optional<std::chrono::steady_clock::time_point> vaapi_startup_recovery_deadline;
     // Zero means no request. Other values carry the observed image generation plus one.
     std::atomic_uint64_t refresh_requested {0};
+
+    void set_vaapi_capture_output(const std::string &output) {
+      if (vaapi_capture_output == output) {
+        return;
+      }
+      vaapi_capture_output = output;
+      consecutive_vaapi_failures = 0;
+      distinct_vaapi_failures = 0;
+      last_rejected_vaapi_presentation = {};
+      vaapi_startup_recovery_deadline.reset();
+    }
   };
 
   struct capture_ctx_t {
@@ -3472,7 +3485,18 @@ namespace video {
       return;
     }
 
-    display_wp = disp;
+    auto publish_display = [&]() {
+#ifdef __linux__
+      if (disp->capture_output_id.empty()) {
+        disp->capture_output_id = disp->captured_connector;
+      }
+#endif
+      if (disp->capture_output_id.empty() && display_p >= 0 && static_cast<std::size_t>(display_p) < display_names.size()) {
+        disp->capture_output_id = display_names[display_p];
+      }
+      display_wp = disp;
+    };
+    publish_display();
 
     constexpr auto capture_buffer_size = 12;
     std::list<std::shared_ptr<platf::img_t>> imgs(capture_buffer_size);
@@ -3898,7 +3922,7 @@ namespace video {
               return;
             }
 
-            display_wp = disp;
+            publish_display();
 
             reinit_event.reset();
             continue;
@@ -5748,9 +5772,10 @@ namespace video {
       }
     }
 
-    // An idle source may have already delivered the frame that failed.
-    // The capture owner decides whether it needs to refresh.
-    if (vaapi_session && images->consecutive_vaapi_failures > 0) {
+    // Only the initial retries can request another export. After that,
+    // a sparse source must publish a frame independently.
+    if (vaapi_session && images->consecutive_vaapi_failures > 0 &&
+        images->consecutive_vaapi_failures < capture_images_t::vaapi_failure_limit) {
       const auto generation = images->generation();
       if (!images->peek()) {
         images->refresh_requested.store(generation + 1, std::memory_order_relaxed);
@@ -7194,6 +7219,9 @@ namespace video {
         return;
       }
       auto &session_encoder = *enc_ptr;
+      if (session_encoder.platform_formats->dev_type == platf::mem_type_e::vaapi) {
+        images->set_vaapi_capture_output(display->capture_output_id);
+      }
 
       // absolute mouse coordinates require that the dimensions of the screen are known
       publish_touch_port(touch_port_event, make_port(display.get(), config));
@@ -7238,19 +7266,19 @@ namespace video {
         if (failures == 1 || rejected_sequence == 0 || presentation != images->last_rejected_vaapi_presentation) {
           ++images->distinct_vaapi_failures;
           images->last_rejected_vaapi_presentation = presentation;
-          images->vaapi_retried_refreshed_presentation = false;
         }
+        const auto framebuffer_gap = display->framebuffer_gap_state();
         // encode_run has torn down the encoder. Drop our display lease before
         // waiting so the shared capture worker can finish a concurrent reinit.
         display.reset();
-        if (failures >= 3) {
-          if (rejected_sequence == 0 || images->distinct_vaapi_failures >= 3) {
+        if (failures >= capture_images_t::vaapi_failure_limit) {
+          if (rejected_sequence == 0 || images->distinct_vaapi_failures >= capture_images_t::vaapi_failure_limit) {
             BOOST_LOG(error) << "VAAPI: ending stream after " << failures << " consecutive failures without captured video output"sv;
             return;
           }
           // Two retries can re-export the same retained framebuffer. Wait for
-          // fresh input before creating another encoder. Give startup the same
-          // recovery window as a KMS framebuffer gap, even if a refresh fails.
+          // fresh input before creating another encoder. Bound the startup
+          // wait even if no refresh is published.
           const auto wait_started = std::chrono::steady_clock::now();
           if (!images->vaapi_has_captured_output && !images->vaapi_startup_recovery_deadline) {
             images->vaapi_startup_recovery_deadline = wait_started + 5s;
@@ -7266,19 +7294,21 @@ namespace video {
               }
               // The failed export has already been popped. A peer can publish
               // another export of the same presentation without desktop motion.
-              // Give a newer presentation time to arrive, then try one refresh.
-              if (pending->presentation_sequence == rejected_sequence && now >= allow_refresh_at &&
-                  !images->vaapi_retried_refreshed_presentation) {
-                images->vaapi_retried_refreshed_presentation = true;
+              // Rate-limit these retries and leave the startup deadline fixed.
+              if (pending->presentation_sequence == rejected_sequence && now >= allow_refresh_at && now < deadline) {
                 break;
               }
             }
             const auto remaining = deadline - now;
-            if (remaining <= std::chrono::steady_clock::duration::zero()) {
+            if (remaining > std::chrono::steady_clock::duration::zero()) {
+              shutdown_event->view(std::min<std::chrono::steady_clock::duration>(remaining, 10ms));
+            } else if (framebuffer_gap && framebuffer_gap->load(std::memory_order_relaxed)) {
+              // KMS will reinitialize when the framebuffer returns or its gap expires.
+              shutdown_event->view(10ms);
+            } else {
               BOOST_LOG(error) << "VAAPI: timed out waiting for a usable KMS frame at stream startup"sv;
               return;
             }
-            shutdown_event->view(std::min<std::chrono::steady_clock::duration>(remaining, 10ms));
           }
           continue;
         }
