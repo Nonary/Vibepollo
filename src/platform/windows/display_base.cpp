@@ -1226,9 +1226,15 @@ namespace platf::dxgi {
       return -1;
     }
 
+    auto hdr_settle_until = std::chrono::steady_clock::time_point {};
+    if (preserve_capture_for_input_geometry && captured_hdr_state &&
+        config.virtual_display_hdr_settle_until > std::chrono::steady_clock::now() &&
+        VDISPLAY::is_sunshine_virtual_display_output(utf_utils::to_utf8(captured_output_desc.DeviceName))) {
+      hdr_settle_until = config.virtual_display_hdr_settle_until;
+    }
     output_monitor = std::make_unique<display_output_monitor_t>(captured_adapter_luid, captured_output_desc,
       captured_hdr_state_valid, captured_hdr_state, offset_x, offset_y, env_width, env_height,
-      preserve_capture_for_input_geometry);
+      preserve_capture_for_input_geometry, hdr_settle_until);
 
     return 0;
   }

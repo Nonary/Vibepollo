@@ -283,15 +283,18 @@ enum { SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCR
 namespace fake {
   std::atomic_bool hdr {false}, hdr_valid {true}, available {true}, fail_next {false}, event_subscription {false};
   std::atomic_int revision {0}, samples {0}, width {1920}, clock_offset_ms {0}, monitor_id {1}, rotation {0}, right {1920};
-  std::atomic_bool attached {true};
+  std::atomic_bool attached {true}, manual_clock {false};
   void reset(bool initial_hdr) {
     hdr = initial_hdr; hdr_valid = available = true; revision = samples = 0; width = 1920;
     fail_next = false; event_subscription = false; clock_offset_ms = 0;
-    monitor_id = 1; rotation = 0; right = 1920; attached = true;
+    monitor_id = 1; rotation = 0; right = 1920; attached = true; manual_clock = false;
   }
 }
 struct MonitorClock {
   static auto now() {
+    if (fake::manual_clock) {
+      return std::chrono::steady_clock::time_point(10s) + std::chrono::milliseconds(fake::clock_offset_ms.load());
+    }
     return std::chrono::steady_clock::now() + std::chrono::milliseconds(fake::clock_offset_ms.load());
   }
 };
@@ -338,6 +341,66 @@ template<class Predicate> void await(Predicate predicate) {
 }
 int main() {
   using platf::dxgi::display_output_monitor_t;
+  for (bool subscribed : {false, true}) {
+    fake::reset(true);
+    fake::event_subscription = subscribed;
+    fake::manual_clock = true;
+    display_output_monitor_t monitor({}, {}, true, true, 0, 0, 1920, 1080, true, MonitorClock::now() + 5s);
+    await([] { return fake::samples == 1; });
+    fake::hdr = false;
+    fake::clock_offset_ms = 1200;
+    await([] { return fake::samples >= 2; });
+    // No new event or factory invalidation is needed to resample the transient SDR state.
+    fake::clock_offset_ms = 2100;
+    await([&] { return fake::samples >= 3 || monitor.reinit_requested(); });
+    assert(!monitor.reinit_requested());
+    fake::hdr = true;
+    fake::clock_offset_ms = 2650;
+    await([] { return fake::samples >= 4; });
+    assert(!monitor.reinit_requested());
+
+    // A later, persistent SDR transition gets a new confirmation interval.
+    fake::clock_offset_ms = 2800;
+    fake::hdr = false; ++fake::revision;
+    await([] { return fake::samples >= 5; });
+    fake::clock_offset_ms = 4750;
+    await([] { return fake::samples >= 6; });
+    assert(!monitor.reinit_requested());
+    fake::clock_offset_ms = 4850;
+    await([&] { return monitor.reinit_requested(); });
+  }
+  // The same grace period does not mask a different capture target.
+  fake::reset(true); fake::manual_clock = true;
+  {
+    display_output_monitor_t monitor({}, {}, true, true, 0, 0, 1920, 1080, true, MonitorClock::now() + 5s);
+    await([] { return fake::samples == 1; });
+    fake::hdr = false; fake::monitor_id = 2; ++fake::revision;
+    await([&] { return monitor.reinit_requested(); });
+  }
+  // The startup deadline bounds confirmation even for a late SDR change.
+  fake::reset(true); fake::manual_clock = true;
+  {
+    display_output_monitor_t monitor({}, {}, true, true, 0, 0, 1920, 1080, true, MonitorClock::now() + 5s);
+    await([] { return fake::samples == 1; });
+    fake::hdr = false;
+    fake::clock_offset_ms = 4900;
+    await([] { return fake::samples >= 2; });
+    fake::clock_offset_ms = 5000;
+    await([&] { return monitor.reinit_requested(); });
+  }
+  // Publish new absolute-input geometry only after capture color is verified again.
+  fake::reset(true); fake::manual_clock = true;
+  {
+    display_output_monitor_t monitor({}, {}, true, true, 0, 0, 1920, 1080, true, MonitorClock::now() + 5s);
+    await([&] { return monitor.input_geometry_snapshot()->valid; });
+    fake::hdr = false;
+    fake::width = 2560;
+    await([&] { return !monitor.input_geometry_snapshot()->valid; });
+    assert(!monitor.reinit_requested());
+    fake::hdr = true;
+    await([&] { return monitor.input_geometry_snapshot()->valid; });
+    assert(monitor.input_geometry_snapshot()->desktop_width == 2560);
+  }
   // Both directions follow the real display state, including 10-bit SDR sources.
   for (bool initial_hdr : {false, true}) {
     fake::reset(initial_hdr);
