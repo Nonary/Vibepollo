@@ -7469,12 +7469,12 @@ namespace nvhttp {
       const auto now = clock_t::now();
       pending_t pending {std::move(response), std::move(request), permission, std::move(sessions), now + request_timeout};
       if (!recovery_) {
-        execute(io, std::move(pending));
+        execute(io, pending);
         return;
       }
       std::unique_lock lock {recovery_->clipboard_access, std::try_to_lock};
       if (lock && deferred_.empty()) {
-        execute(io, std::move(pending));
+        execute(io, pending);
         return;
       }
 
@@ -7527,23 +7527,28 @@ namespace nvhttp {
       return bytes != 0 && (pending_bytes_ > max_pending_bytes || bytes > max_pending_bytes - pending_bytes_);
     }
 
-    void execute(SimpleWeb::io_context &io, pending_t pending) {
+    bool execute(SimpleWeb::io_context &io, pending_t &pending, bool defer_retry = false) {
       if (pending.permission == PERM::clipboard_set) {
         write_clipboard_text(pending.response, pending.request);
-        return;
+        return true;
       }
-      pending.deadline = std::min(pending.deadline, clock_t::now() + request_timeout);
+      const auto deadline = std::min(pending.deadline, clock_t::now() + request_timeout);
       auto read = platf::begin_clipboard_read();
       if (const auto *content = std::get_if<std::string>(&read)) {
         pending.response->write(*content);
-        return;
+        return true;
+      }
+      if (recovery_ && defer_retry) {
+        return false;
       }
       auto retry = std::get<platf::clipboard_retry_t>(std::move(read));
-      if (recovery_ || clock_t::now() >= pending.deadline || exceeds_pending_bytes(pending.request->content.size())) {
+      if (recovery_ || clock_t::now() >= deadline || exceeds_pending_bytes(pending.request->content.size())) {
         pending.response->write(platf::finish_clipboard_retry({{}, std::move(retry.first_warning)}));
-        return;
+        return true;
       }
+      pending.deadline = deadline;
       start_retry(io, std::move(pending), std::move(retry));
+      return true;
     }
 
     pending_t pop_deferred() {
@@ -7582,6 +7587,7 @@ namespace nvhttp {
         if (!ec) {
           timer_pending_ = false;
           expire_requests();
+          drain_deferred(io);
           schedule_expiry(io);
         }
       });
@@ -7601,15 +7607,33 @@ namespace nvhttp {
         }
       }
       recovery_.reset();
-      while (!recovery_ && !deferred_.empty()) {
+      drain_deferred(io);
+    }
+
+    void drain_deferred(SimpleWeb::io_context &io) {
+      if (retry_request_ || deferred_.empty()) {
+        return;
+      }
+      // An expired recovery can still be rendering clipboard data.
+      std::unique_lock<std::mutex> lock;
+      if (recovery_) {
+        lock = std::unique_lock {recovery_->clipboard_access, std::try_to_lock};
+        if (!lock) {
+          return;
+        }
+      }
+      while (!retry_request_ && !deferred_.empty()) {
         auto pending = pop_deferred();
         const auto status = eligibility(pending.request, pending.permission, pending.sessions);
         if (status != status_t::success_ok) {
           reject(pending.response, status);
         } else if (clock_t::now() >= pending.deadline) {
           reject(pending.response, status_t::server_error_service_unavailable);
-        } else {
-          execute(io, std::move(pending));
+        } else if (!execute(io, pending, /*defer_retry=*/true)) {
+          // Keep the original queue deadline and order until the retry slot is free.
+          pending_bytes_ += pending.request->content.size();
+          deferred_.push_front(std::move(pending));
+          return;
         }
       }
     }
