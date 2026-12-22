@@ -258,12 +258,23 @@ monitor_methods = monitor_source[monitor_source.index("  display_output_monitor_
 # stop token and reinit flag so transient faults exercise production behavior.
 monitor_methods = monitor_methods.replace("std::chrono::steady_clock::now()", "MonitorClock::now()")
 monitor_methods = monitor_methods.replace("bool subscribed = false;", "bool subscribed = fake::event_subscription;")
+monitor_methods = monitor_methods.replace(
+    "      const auto now = MonitorClock::now();",
+    "      if (!fake::begin_iteration(stop)) break;\n      const auto now = MonitorClock::now();",
+)
+monitor_methods = monitor_methods.replace(
+    "      std::unique_lock lock(notifications_->mutex);",
+    "      if (fake::manual_clock) { ++fake::completed_iterations; continue; }\n"
+    "      std::unique_lock lock(notifications_->mutex);",
+)
 monitor_program = r'''
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <condition_variable>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <thread>
 #include "src/platform/windows/wgc_capture_policy.h"
@@ -283,15 +294,35 @@ enum { SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCR
 namespace fake {
   std::atomic_bool hdr {false}, hdr_valid {true}, available {true}, fail_next {false}, event_subscription {false};
   std::atomic_int revision {0}, samples {0}, width {1920}, clock_offset_ms {0}, monitor_id {1}, rotation {0}, right {1920};
-  std::atomic_bool attached {true};
+  std::atomic_bool attached {true}, manual_clock {false};
+  std::atomic_int completed_iterations {0};
+  std::mutex iteration_mutex;
+  std::condition_variable_any iteration_cv;
+  bool iteration_requested = false;
+  int sample_delay_ms = 0;
+  std::optional<int> width_during_sample;
+
+  bool begin_iteration(std::stop_token stop) {
+    if (!manual_clock) return true;
+    std::unique_lock lock(iteration_mutex);
+    if (!iteration_cv.wait(lock, stop, [] { return iteration_requested; })) return false;
+    iteration_requested = false;
+    return true;
+  }
+
   void reset(bool initial_hdr) {
     hdr = initial_hdr; hdr_valid = available = true; revision = samples = 0; width = 1920;
     fail_next = false; event_subscription = false; clock_offset_ms = 0;
-    monitor_id = 1; rotation = 0; right = 1920; attached = true;
+    monitor_id = 1; rotation = 0; right = 1920; attached = true; manual_clock = false;
+    completed_iterations = 0; iteration_requested = false;
+    sample_delay_ms = 0; width_during_sample.reset();
   }
 }
 struct MonitorClock {
   static auto now() {
+    if (fake::manual_clock) {
+      return std::chrono::steady_clock::time_point(10s) + std::chrono::milliseconds(fake::clock_offset_ms.load());
+    }
     return std::chrono::steady_clock::now() + std::chrono::milliseconds(fake::clock_offset_ms.load());
   }
 };
@@ -318,6 +349,10 @@ namespace {
     bool hdr_valid = true, hdr = false;
   };
   std::optional<output_sample_t> sample_output(LUID luid, const wchar_t *) {
+    if (fake::manual_clock) {
+      fake::clock_offset_ms += fake::sample_delay_ms;
+      if (fake::width_during_sample) fake::width = *fake::width_during_sample;
+    }
     std::optional<output_sample_t> result;
     if (fake::available && !fake::fail_next.exchange(false)) {
       result = output_sample_t {std::make_shared<Factory>(Factory {fake::revision}), luid, {}, fake::hdr_valid, fake::hdr};
@@ -336,8 +371,128 @@ template<class Predicate> void await(Predicate predicate) {
   while (!predicate() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(1ms);
   assert(predicate());
 }
+using platf::dxgi::display_output_monitor_t;
+
+void observe(display_output_monitor_t &monitor, int time_ms, int delay_ms = 0,
+             std::optional<int> width_during_sample = std::nullopt) {
+  const auto completed = fake::completed_iterations.load();
+  const auto samples = fake::samples.load();
+  {
+    std::lock_guard lock(fake::iteration_mutex);
+    fake::clock_offset_ms = time_ms;
+    fake::sample_delay_ms = delay_ms;
+    fake::width_during_sample = width_during_sample;
+    fake::iteration_requested = true;
+  }
+  fake::iteration_cv.notify_one();
+  await([&] { return fake::completed_iterations > completed || monitor.reinit_requested(); });
+  assert(fake::samples == samples + 1);
+}
+
+void transient_and_persistent_sdr() {
+  for (bool subscribed : {false, true}) {
+    fake::reset(true);
+    fake::event_subscription = subscribed;
+    fake::manual_clock = true;
+    display_output_monitor_t monitor({}, {}, true, true, 0, 0, 1920, 1080, true, MonitorClock::now() + 5s);
+    observe(monitor, 0);
+    fake::hdr = false;
+    observe(monitor, 1000, 800);
+    // No new event or factory invalidation is needed to resample the transient SDR state.
+    observe(monitor, 3000);
+    assert(!monitor.reinit_requested());
+    fake::hdr = true;
+    observe(monitor, 3200);
+    assert(!monitor.reinit_requested());
+    assert(monitor.input_geometry_snapshot()->valid);
+
+    // A later, persistent SDR transition gets a new confirmation interval.
+    fake::hdr = false; ++fake::revision;
+    observe(monitor, 3400);
+    observe(monitor, 4900);
+    assert(!monitor.reinit_requested());
+    observe(monitor, 5000);
+    assert(monitor.reinit_requested());
+  }
+}
+
+void sdr_confirmation_and_deadline() {
+  fake::reset(true); fake::manual_clock = true;
+  {
+    display_output_monitor_t monitor({}, {}, true, true, 0, 0, 1920, 1080, true, MonitorClock::now() + 5s);
+    observe(monitor, 0);
+    fake::hdr = false;
+    observe(monitor, 1000);
+    observe(monitor, 2900);
+    assert(!monitor.reinit_requested());
+    observe(monitor, 3000);
+    assert(monitor.reinit_requested());
+  }
+  // The same grace period does not mask a different capture target.
+  fake::reset(true); fake::manual_clock = true;
+  {
+    display_output_monitor_t monitor({}, {}, true, true, 0, 0, 1920, 1080, true, MonitorClock::now() + 5s);
+    observe(monitor, 0);
+    fake::hdr = false; fake::monitor_id = 2; ++fake::revision;
+    observe(monitor, 100);
+    assert(monitor.reinit_requested());
+  }
+  // An SDR sample completing beyond the startup deadline restarts capture immediately.
+  fake::reset(true); fake::manual_clock = true;
+  {
+    display_output_monitor_t monitor({}, {}, true, true, 0, 0, 1920, 1080, true, MonitorClock::now() + 5s);
+    observe(monitor, 0);
+    fake::hdr = false;
+    observe(monitor, 4900, 200);
+    assert(monitor.reinit_requested());
+  }
+}
+
+void geometry_during_sdr_confirmation() {
+  fake::reset(true); fake::manual_clock = true;
+  {
+    display_output_monitor_t monitor({}, {}, true, true, 0, 0, 1920, 1080, true, MonitorClock::now() + 5s);
+    observe(monitor, 0);
+    fake::hdr = false;
+    observe(monitor, 1000);
+    assert(monitor.input_geometry_snapshot()->valid);
+    assert(monitor.input_geometry_snapshot()->desktop_width == 1920);
+
+    // The desktop changes between the before and after samples.
+    observe(monitor, 1100, 0, 2560);
+    assert(!monitor.input_geometry_snapshot()->valid);
+    observe(monitor, 1200);
+    assert(!monitor.input_geometry_snapshot()->valid);
+    assert(!monitor.reinit_requested());
+
+    fake::hdr = true;
+    observe(monitor, 1300);
+    assert(monitor.input_geometry_snapshot()->valid);
+    assert(monitor.input_geometry_snapshot()->desktop_width == 2560);
+  }
+}
+
+void geometry_timeout_during_sdr_confirmation() {
+  fake::reset(true); fake::manual_clock = true;
+  display_output_monitor_t monitor({}, {}, true, true, 0, 0, 1920, 1080, true, MonitorClock::now() + 5s);
+  observe(monitor, 0);
+  fake::width = 0;
+  observe(monitor, 100);
+  assert(!monitor.input_geometry_snapshot()->valid);
+  fake::hdr = false;
+  observe(monitor, 1900);
+  fake::hdr = true;
+  observe(monitor, 2000);
+  assert(!monitor.reinit_requested());
+  observe(monitor, 2100);
+  assert(monitor.reinit_requested());
+}
+
 int main() {
-  using platf::dxgi::display_output_monitor_t;
+  transient_and_persistent_sdr();
+  sdr_confirmation_and_deadline();
+  geometry_during_sdr_confirmation();
+  geometry_timeout_during_sdr_confirmation();
   // Both directions follow the real display state, including 10-bit SDR sources.
   for (bool initial_hdr : {false, true}) {
     fake::reset(initial_hdr);
@@ -425,9 +580,10 @@ with tempfile.TemporaryDirectory(prefix="vibeshine-color-monitor-") as temp:
     binary = path / "monitor"
     fixture.write_text(monitor_program)
     subprocess.run([compiler, "-std=c++23", "-pthread", "-I", str(root), str(fixture), "-o", str(binary)], check=True)
-    result = subprocess.run([str(binary)], check=True, capture_output=True, text=True)
-    for diagnostic in ("reason=observation-timeout", "reason=input-geometry", "reason=output-state",
+    result = subprocess.run([str(binary)], capture_output=True, text=True)
+    print(result.stderr, end="")
+    result.check_returncode()
+    for diagnostic in ("reason=observation-timeout", "reason=geometry-observation-timeout", "reason=input-geometry", "reason=output-state",
                        "monitor_changed=1", "rotation=0->1", "attached=0", "hdr_valid=1->0", "hdr=0->1"):
         assert diagnostic in result.stderr, diagnostic
-    print(result.stderr, end="")
 print("Display monitor HDR/SDR reinitialization scenarios passed")

@@ -2989,6 +2989,16 @@ namespace rtsp_stream {
           // The original pending launch owns this layout. Transfer it once to
           // the admitted encoder while holding the lifecycle lock.
           config.monitor.capture_qualification = std::move(session->capture_qualification);
+#ifdef _WIN32
+          if (session->virtual_display && session->virtual_display_needs_resume_apply &&
+              session->virtual_display_mode_override.value_or(config::video.virtual_display_mode) ==
+                config::video_t::virtual_display_mode_e::per_client &&
+              config.monitor.dynamicRange > 0 && !config.monitor.force_sdr &&
+              !config.monitor.prefer_sdr_10bit && !config.monitor.rtx_hdr_active) {
+            // Use one startup deadline across any capture reopen.
+            config.monitor.virtual_display_hdr_settle_until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+          }
+#endif
           try {
             stream_session = stream::session::alloc(config, *launch_session);
             const auto result = stream::session::start(*stream_session, remote_address);

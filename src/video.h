@@ -16,6 +16,7 @@
 // standard includes
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <optional>
 #include <functional>
 #include <string>
@@ -102,6 +103,8 @@ namespace video {
     int pyrowave_link_bitrate_limit_kbps = 0;
     // Permission for this negotiated encoder to qualify the pending display transaction.
     std::shared_ptr<platf::capture_qualification_t> capture_qualification;
+    // Short capture startup window after refreshing a retained Windows virtual display.
+    std::chrono::steady_clock::time_point virtual_display_hdr_settle_until {};
   };
 
   platf::mem_type_e map_base_dev_type(AVHWDeviceType type);

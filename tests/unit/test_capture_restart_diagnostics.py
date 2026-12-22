@@ -102,14 +102,15 @@ struct Sender {
   bool fail = false;
   ColorInfo GetAdvancedColorInfo() const { if (fail) throw 1; return {kind}; }
 };
-auto make_callback(std::shared_ptr<Notifications> notifications, bool captured_hdr) {
+auto make_callback(std::shared_ptr<Notifications> notifications, bool captured_hdr,
+                   std::chrono::steady_clock::time_point hdr_settle_until = {}) {
   const std::uint64_t observation_id = 7;
 '''
-program += block(monitor, "const auto color_changed =") + "; return color_changed; }\n"
-program += "void initial_color(std::shared_ptr<Notifications> notifications, bool captured_hdr, Kind initial_kind) {\n"
+program += block(monitor, "const auto color_changed =").replace("std::chrono::steady_clock::now()", "fake_now") + "; return color_changed; }\n"
+program += "void initial_color(std::shared_ptr<Notifications> notifications, bool captured_hdr, Kind initial_kind, std::chrono::steady_clock::time_point hdr_settle_until = {}) {\n"
 program += "const bool initial_hdr = initial_kind == Kind::HighDynamicRange;\n"
 program += "const std::uint64_t observation_id = 7;\n"
-program += block(monitor, "if (initial_hdr != captured_hdr") + "\n}\n"
+program += block(monitor, "if (initial_hdr != captured_hdr").replace("std::chrono::steady_clock::now()", "fake_now") + "\n}\n"
 program += r'''
 enum class capture_e { ok, timeout, reinit, error, interrupted };
 namespace platf { using ::capture_e; }
@@ -202,6 +203,18 @@ int main() {
   notifications = std::make_shared<Notifications>();
   initial_color(notifications, false, Kind::HighDynamicRange);
   assert(notifications->reinit && contains("reason=winrt-initial-color"));
+
+  notifications = std::make_shared<Notifications>();
+  const auto settle_until = fake_now + std::chrono::seconds(5);
+  auto resume_callback = make_callback(notifications, true, settle_until);
+  initial_color(notifications, true, Kind::StandardDynamicRange, settle_until);
+  assert(!notifications->reinit);
+  resume_callback(Sender {Kind::StandardDynamicRange});
+  assert(!notifications->reinit && notifications->dirty);
+  fake_now = settle_until;
+  resume_callback(Sender {Kind::StandardDynamicRange});
+  assert(notifications->reinit);
+  fake_now = {};
 
   WinEventPump pump;
   user_data = reinterpret_cast<LONG_PTR>(&pump);
