@@ -24,6 +24,7 @@ HARNESS = r"""
 #include <cstdint>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string_view>
 #include <thread>
@@ -489,7 +490,8 @@ struct Capture {
   struct Shutdown {
     Capture &capture;
     bool stopping = false, stop_on_wait = false;
-    Stamp fresh_at, cancel_at, gap_at;
+    Stamp fresh_at, replacement_at, cancel_at, gap_at;
+    Stamp oversleep_at;
     Clock::time_point restore_at {};
     std::chrono::nanoseconds gap_poll_interval {};
     std::array<Stamp, 2> peer_joins;
@@ -541,7 +543,11 @@ struct Capture {
           capture.kms.queue_after_rejected_import = true;
         }
       }
-      const auto wait_end = retry_now + delay;
+      const auto wait_begin = retry_now;
+      auto wait_end = wait_begin + delay;
+      if (oversleep_at == wait_end) {
+        wait_end += 6ms;
+      }
       // A peer can refresh the retained frame while this consumer waits.
       if (fresh_at == Clock::time_point {800ms} &&
           retry_now < Clock::time_point {400ms} && wait_end >= Clock::time_point {400ms}) {
@@ -549,15 +555,19 @@ struct Capture {
       }
       for (std::size_t i = 0; i < peer_joins.size(); ++i) {
         const auto at = peer_joins[i];
-        if (at && retry_now < *at && wait_end >= *at) {
+        if (at && wait_begin < *at && wait_end >= *at) {
+          retry_now = *at;
           capture.kms.tick({}, false, KmsSource::Context {&peers[i]});
           if (capture.kms.presentation_pending) {
             capture.kms.deliver_pending_presentation();
           }
         }
       }
-      if (fresh_at && retry_now < *fresh_at && wait_end >= *fresh_at) {
-        capture.kms.present_next_frame();
+      for (const auto at : {fresh_at, replacement_at}) {
+        if (at && wait_begin < *at && wait_end >= *at) {
+          retry_now = *at;
+          capture.kms.present_next_frame();
+        }
       }
       while (gap_at && wait_end >= *gap_at) {
         retry_now = *gap_at;
@@ -662,6 +672,17 @@ int main(int argc, char **argv) {
       capture.shutdown.fresh_at = Clock::time_point {310ms};
     }
     if (mode == "kms-failed-rebuild-stale") capture.shutdown.peer_joins[1] = Clock::time_point {250ms};
+    if (mode.starts_with("kms-failed-rebuild-deadline-")) {
+      // The final rebuild wait starts at 300 ms and the 500 ms wake runs at 506 ms.
+      capture.shutdown.oversleep_at = Clock::time_point {500ms};
+      if (mode.ends_with("-stale")) {
+        capture.shutdown.peer_joins[1] = Clock::time_point {495ms};
+      } else {
+        capture.shutdown.fresh_at = Clock::time_point {mode.ends_with("-late") ? 505ms : 495ms};
+        if (mode.ends_with("-replaced")) capture.shutdown.replacement_at = Clock::time_point {505ms};
+        if (mode.ends_with("-cancel")) capture.shutdown.cancel_at = Clock::time_point {505ms};
+      }
+    }
     if (mode == "kms-failed-rebuild-cancel") capture.shutdown.cancel_at = Clock::time_point {330ms};
     if (mode == "kms-failed-rebuild-reinit") capture.shutdown.reinit_attempt = 3;
     if (mode == "kms-failed-rebuild-gap") {
@@ -768,7 +789,9 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
         vaapi = (root / "src/platform/linux/vaapi.cpp").read_text().split("class va_vram_t:", 1)[1]
         reinit = source[source.index("auto status = disp->capture("):].split("case platf::capture_e::reinit:", 1)[1]
         snippets = {
-            "CAPTURE_IMAGES": between(source, "  struct capture_images_t:", "  struct capture_ctx_t {"),
+            "CAPTURE_IMAGES": between(source, "  struct capture_images_t:", "  struct capture_ctx_t {").replace(
+                "std::chrono::steady_clock::now()", "retry_now",
+            ),
             "VAAPI_IMPORT": between(vaapi, "      if (descriptor.sequence == 0)", "      sws.load_vram("),
             "DRAIN_OLD_IMAGES": reinit.split("            release_image_pool();", 1)[1].split("#ifdef _WIN32\n            // Every encoder", 1)[0],
             "KMS_CAPTURE": between(kms, "      capture_e capture(", "      bool commit_pending_capture_metadata").replace(" override", ""),
@@ -989,6 +1012,18 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
                             mode=f"kms-failed-rebuild-{timing}",
                         ),
                         (4, [100, 200, *extra_wait], [1, pts]),
+                    )
+
+            for timing, should_retry in (
+                ("timely", True), ("replaced", True), ("late", False), ("stale", False), ("cancel", False),
+            ):
+                with self.subTest(failure=failure, deadline_publication=timing):
+                    self.assertEqual(
+                        self.run_script(
+                            f"moving-frame,moving-{failure}", f"idle-{failure}", "init", "idle-frame",
+                            mode=f"kms-failed-rebuild-deadline-{timing}",
+                        ),
+                        (4 if should_retry else 3, [100, 200, 206], [1, pts] if should_retry else [1]),
                     )
 
     def test_failed_rebuild_frame_wait_is_interruptible(self):

@@ -1716,6 +1716,45 @@ namespace video {
     // Zero means no request. Other values carry the observed image generation plus one.
     std::atomic_uint64_t refresh_requested {0};
 
+    void raise(const std::shared_ptr<platf::img_t> &img) {
+      if (!img || img->presentation_sequence == 0) {
+        img_event_t::element_type::raise(img);
+        return;
+      }
+
+      // Timestamp admission to the slot under the same lock the retry uses.
+      std::lock_guard lock {publication_mutex};
+      last_published_at = std::chrono::steady_clock::now();
+      img_event_t::element_type::raise(img);
+      // The image slot keeps only the latest publication. Keep the first
+      // qualifying arrival time even if another frame replaces its image.
+      if (wait_after_sequence && img->presentation_sequence > wait_after_sequence && !first_newer_frame_at) {
+        first_newer_frame_at = last_published_at;
+      }
+    }
+
+    std::chrono::steady_clock::time_point begin_vaapi_frame_wait(std::uint64_t rejected_sequence) {
+      std::lock_guard lock {publication_mutex};
+      wait_after_sequence = rejected_sequence;
+      std::uint64_t observed_generation = 0;
+      const auto pending = view_if_newer(observed_generation);
+      if (pending && pending->presentation_sequence > rejected_sequence) {
+        first_newer_frame_at = last_published_at;
+      }
+      return std::chrono::steady_clock::now();
+    }
+
+    bool vaapi_frame_published_by(std::chrono::steady_clock::time_point deadline) {
+      std::lock_guard lock {publication_mutex};
+      return first_newer_frame_at && *first_newer_frame_at <= deadline;
+    }
+
+    void end_vaapi_frame_wait() {
+      std::lock_guard lock {publication_mutex};
+      wait_after_sequence = 0;
+      first_newer_frame_at.reset();
+    }
+
     void reset_vaapi_failures() {
       consecutive_vaapi_failures = 0;
       distinct_vaapi_failures = 0;
@@ -1730,6 +1769,12 @@ namespace video {
       vaapi_capture_output = output;
       reset_vaapi_failures();
     }
+
+  private:
+    std::mutex publication_mutex;
+    std::chrono::steady_clock::time_point last_published_at {};
+    std::uint64_t wait_after_sequence = 0;
+    std::optional<std::chrono::steady_clock::time_point> first_newer_frame_at;
   };
 
   struct capture_ctx_t {
@@ -7296,32 +7341,32 @@ namespace video {
             };
             // Initialization leaves the pending frame in the queue. Give a
             // newer presentation on this CRTC one retry interval to arrive.
-            const auto wait_started = std::chrono::steady_clock::now();
+            const auto wait_started = wait_for_newer_frame ?
+              images->begin_vaapi_frame_wait(last_rejected->second.sequence) : std::chrono::steady_clock::now();
             const auto frame_deadline = wait_for_newer_frame ?
               std::min(wait_started + 200ms, images->vaapi_startup_recovery_deadline.value_or(std::chrono::steady_clock::time_point::max())) :
               wait_started;
-            std::uint64_t observed_generation = 0;
             bool retry_queued_frame = false;
             while (!capture_interrupted()) {
-              const auto now = std::chrono::steady_clock::now();
-              auto remaining = frame_deadline - now;
+              auto deadline = frame_deadline;
               const auto last_observation = framebuffer_gap ? framebuffer_gap->load(std::memory_order_relaxed) :
                                                               std::chrono::steady_clock::time_point::min();
               if (last_observation != std::chrono::steady_clock::time_point::min()) {
                 // KMS owns the gap limit and may observe recovery or expiry
                 // after its next scheduled snapshot. Bound capture inactivity.
-                remaining = std::max(wait_started, last_observation) + 5s - now;
-              } else if (wait_for_newer_frame && now <= frame_deadline) {
-                const auto pending = images->view_if_newer(observed_generation);
-                if (pending && pending->presentation_sequence > last_rejected->second.sequence) {
-                  retry_queued_frame = true;
-                  break;
-                }
+                deadline = std::max(wait_started, last_observation) + 5s;
+              } else if (wait_for_newer_frame && images->vaapi_frame_published_by(frame_deadline)) {
+                retry_queued_frame = true;
+                break;
               }
+              const auto remaining = deadline - std::chrono::steady_clock::now();
               if (remaining <= std::chrono::steady_clock::duration::zero()) {
                 break;
               }
               shutdown_event->view(std::min<std::chrono::steady_clock::duration>(remaining, 10ms));
+            }
+            if (wait_for_newer_frame) {
+              images->end_vaapi_frame_wait();
             }
             if (capture_interrupted() || retry_queued_frame) {
               continue;
