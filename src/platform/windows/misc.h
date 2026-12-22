@@ -9,10 +9,12 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <variant>
 #include <vector>
 
 // lib includes
@@ -26,6 +28,22 @@
 #include "utf_utils.h"
 
 namespace platf {
+  struct clipboard_retry_result_t {
+    std::wstring text;
+    std::string warning;
+  };
+
+  struct clipboard_retry_t {
+    std::string first_warning;
+    std::function<clipboard_retry_result_t(std::mutex &, const std::function<bool()> &)> run;
+  };
+  using clipboard_read_t = std::variant<clipboard_retry_result_t, clipboard_retry_t>;
+
+  /// Read text directly or return eligible recovery work for a blocking worker.
+  /// A worker repeating an eligible SYSTEM read can reuse the caller's account check.
+  clipboard_read_t begin_clipboard_read(bool known_system_user = false);
+  std::string finish_clipboard_retry(clipboard_retry_result_t result);
+
   /// Interface resolved by routed_link_bps(), for diagnostics.
   struct routed_link_info_t {
     std::uint64_t luid = 0;

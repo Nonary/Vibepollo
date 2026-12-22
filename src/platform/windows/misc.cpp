@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <csignal>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -20,6 +21,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 // lib includes
@@ -221,7 +223,6 @@ namespace {
 namespace bp = boost_process_shim;
 
 static std::string ensureCrLf(const std::string &utf8Str);
-static std::wstring getClipboardData();
 static int setClipboardData(const std::wstring &utf16Str);
 
 using namespace std::literals;
@@ -3667,8 +3668,12 @@ namespace platf {
 
   std::string
     get_clipboard() {
-    std::string currentClipboard = utf_utils::to_utf8(getClipboardData());
-    return currentClipboard;
+    auto read = begin_clipboard_read();
+    if (auto *retry = std::get_if<clipboard_retry_t>(&read)) {
+      std::mutex clipboard_access;
+      return finish_clipboard_retry(retry->run(clipboard_access, [] { return true; }));
+    }
+    return finish_clipboard_retry(std::get<clipboard_retry_result_t>(std::move(read)));
   }
 
   bool
@@ -3723,32 +3728,122 @@ static std::string ensureCrLf(const std::string &utf8Str) {
   return result;
 }
 
-static std::wstring getClipboardData() {
-  if (!OpenClipboard(nullptr)) {
-    BOOST_LOG(warning) << "Failed to open clipboard.";
-    return L"";
+platf::clipboard_read_t platf::begin_clipboard_read(bool known_system_user) {
+  struct read_failure_t {
+    std::string_view operation;
+    DWORD code;
+  };
+
+  const auto read_text = [](read_failure_t &failure) -> std::optional<std::wstring> {
+    SetLastError(ERROR_SUCCESS);
+    if (!OpenClipboard(nullptr)) {
+      failure = {"OpenClipboard", GetLastError()};
+      return std::nullopt;
+    }
+    auto close_clipboard = util::fail_guard([] {
+      CloseClipboard();
+    });
+
+    SetLastError(ERROR_SUCCESS);
+    HANDLE data = GetClipboardData(CF_UNICODETEXT);
+    if (!data) {
+      failure = {"GetClipboardData(CF_UNICODETEXT)", GetLastError()};
+      return std::nullopt;
+    }
+
+    SetLastError(ERROR_SUCCESS);
+    const auto *text = static_cast<const wchar_t *>(GlobalLock(data));
+    if (!text) {
+      failure = {"GlobalLock for clipboard text", GetLastError()};
+      return std::nullopt;
+    }
+    auto unlock_data = util::fail_guard([data] {
+      GlobalUnlock(data);
+    });
+    return std::wstring {text};
+  };
+
+  // Retry only prompt failures, since GetClipboardData can fail without a timeout code.
+  constexpr auto retry_budget_ms = 50ULL;
+  const auto started = GetTickCount64();
+  const auto retry_budget_exhausted = [started] {
+    return GetTickCount64() - started >= retry_budget_ms;
+  };
+
+  read_failure_t failure {};
+  if (auto text = read_text(failure)) {
+    return clipboard_retry_result_t {std::move(*text), {}};
+  }
+  const auto first_warning = std::string {failure.operation} + " failed: " + std::to_string(failure.code);
+  if (failure.code == ERROR_TIMEOUT || failure.code == WAIT_TIMEOUT ||
+      retry_budget_exhausted() || (!known_system_user && !platf::is_running_as_system())) {
+    return clipboard_retry_result_t {{}, first_warning};
   }
 
-  HANDLE hData = GetClipboardData(CF_UNICODETEXT);
-  if (hData == nullptr) {
-    BOOST_LOG(warning) << "No text data in clipboard or failed to get data.";
-    CloseClipboard();
-    return L"";
+  // Carry diagnostics and UTF-16 text back to the caller so the worker can
+  // finish after HTTPS shutdown without using the process logger.
+  auto retry = [failure, read_text, first_warning, retry_budget_exhausted](std::mutex &clipboard_access, const std::function<bool()> &can_retry) -> clipboard_retry_result_t {
+    if (retry_budget_exhausted() || !can_retry()) {
+      return {{}, first_warning};
+    }
+
+    // The installer service runs this process as SYSTEM in the console session.
+    // Retry as that session's user, even if the active console has since changed.
+    DWORD session_id;
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &session_id)) {
+      const auto winerr = GetLastError();
+      return {{}, first_warning + ". Could not determine the host session for clipboard read: " + std::to_string(winerr)};
+    }
+    if (session_id == 0) {
+      return {{}, first_warning};
+    }
+
+    HANDLE user_token;
+    if (!WTSQueryUserToken(session_id, &user_token)) {
+      const auto winerr = GetLastError();
+      return {{}, first_warning + ". Could not get the host session user for clipboard read: " + std::to_string(winerr)};
+    }
+    auto close_token = util::fail_guard([user_token] {
+      CloseHandle(user_token);
+    });
+    if (retry_budget_exhausted() || !can_retry()) {
+      return {{}, first_warning};
+    }
+
+    if (!ImpersonateLoggedOnUser(user_token)) {
+      const auto winerr = GetLastError();
+      return {{}, first_warning + ". Could not impersonate the host session user for clipboard read: " + std::to_string(winerr)};
+    }
+    auto revert_user = util::fail_guard([] {
+      if (!RevertToSelf()) {
+        const auto message = "Failed to revert impersonation after clipboard read: " + std::to_string(GetLastError()) + '\n';
+        OutputDebugStringA(message.c_str());
+        std::terminate();
+      }
+    });
+
+    // Token lookup and impersonation do not own the clipboard.
+    std::lock_guard lock {clipboard_access};
+    if (can_retry() && !retry_budget_exhausted()) {
+      read_failure_t retry_failure {};
+      if (auto text = read_text(retry_failure)) {
+        return {std::move(*text), {}};
+      }
+      if (retry_failure.operation != failure.operation || retry_failure.code != failure.code) {
+        return {{}, first_warning + ". Clipboard retry: " + std::string {retry_failure.operation} +
+                      " failed: " + std::to_string(retry_failure.code)};
+      }
+    }
+    return {{}, first_warning};
+  };
+  return clipboard_retry_t {first_warning, std::move(retry)};
+}
+
+std::string platf::finish_clipboard_retry(clipboard_retry_result_t result) {
+  if (!result.warning.empty()) {
+    BOOST_LOG(warning) << result.warning;
   }
-
-  wchar_t *pszText = static_cast<wchar_t *>(GlobalLock(hData));
-  if (pszText == nullptr) {
-    BOOST_LOG(warning) << "Failed to lock clipboard data.";
-    CloseClipboard();
-    return L"";
-  }
-
-  std::wstring ret = pszText;
-
-  GlobalUnlock(hData);
-  CloseClipboard();
-
-  return ret;
+  return utf_utils::to_utf8(result.text);
 }
 
 static int setClipboardData(const std::wstring &utf16Str) {

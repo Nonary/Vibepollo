@@ -31,10 +31,63 @@ namespace nvhttp {
     }
   };
 
-  class SunshineHTTPSServer: public SimpleWeb::ServerBase<SunshineHTTPS> {
+}  // namespace nvhttp
+
+namespace SimpleWeb {
+  // ServerBase grants the server specialization access to the request's transport.
+  template<>
+  class Server<nvhttp::SunshineHTTPS>: public ServerBase<nvhttp::SunshineHTTPS> {
+  public:
+    using ServerBase::ServerBase;
+
+    // Called on the HTTPS I/O thread. Check the deadline even if the timer callback has yet to run.
+    static bool request_content_expired(const Request &request) {
+      const auto connection = request.connection.lock();
+      return !connection || (connection->timer && connection->timer->expiry() <= asio::steady_timer::clock_type::now());
+    }
+
+    // The HTTPS I/O thread still owns the pending response, so no HTTP read or write is in flight.
+    static bool request_transport_available(const Request &request) {
+      const auto connection = request.connection.lock();
+      if (!connection) {
+        return false;
+      }
+
+      auto &next_request = *request.streambuf;
+      if (next_request.size() == next_request.max_size()) {
+        return false;
+      }
+      const auto buffer = next_request.prepare(1);
+
+      auto &tls = *connection->socket;
+      auto &socket = tls.next_layer();
+      const bool was_nonblocking = socket.non_blocking();
+      error_code ec;
+      if (!was_nonblocking) {
+        socket.non_blocking(true, ec);
+        if (ec) {
+          return false;
+        }
+      }
+
+      // Let TLS process close_notify. Preserve any byte read for the next HTTP request.
+      const auto received = tls.read_some(buffer, ec);
+      next_request.commit(received);
+      error_code restore_ec;
+      if (!was_nonblocking) {
+        socket.non_blocking(false, restore_ec);
+      }
+      return !restore_ec && ((!ec && received != 0) || ec == asio::error::would_block || ec == asio::error::try_again);
+    }
+  };
+}  // namespace SimpleWeb
+
+namespace nvhttp {
+
+  class SunshineHTTPSServer: public SimpleWeb::Server<SunshineHTTPS> {
   public:
     SunshineHTTPSServer(const std::string &certification_file, const std::string &private_key_file):
-        ServerBase<SunshineHTTPS>::ServerBase(443),
+        SimpleWeb::Server<SunshineHTTPS>(443),
         context(boost::asio::ssl::context::tls_server) {
       // Disabling TLS 1.0 and 1.1 (see RFC 8996)
       context.set_options(boost::asio::ssl::context::no_tlsv1);

@@ -410,6 +410,9 @@ namespace rtsp_stream {
   std::vector<std::shared_ptr<stream::session_t>>
     get_sessions_snapshot();
 
+  // Observe running sessions for the exact device UUID without extending their lifetime.
+  std::vector<std::weak_ptr<stream::session_t>> get_running_session_refs(std::string_view uuid);
+
   /**
    * @brief Terminates all running streaming sessions.
    */
