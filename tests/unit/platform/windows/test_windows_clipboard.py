@@ -559,7 +559,9 @@ DISPATCH_CHECKS = r"""
     return 0;
   }
   if (mode.starts_with("chained-")) {
-    const bool retry_followup = mode == "chained-lookup-retry";
+    const bool late_paste = mode == "chained-lookup-late-paste";
+    const bool stalled_followup = mode == "chained-lookup-stalled" || late_paste;
+    const bool retry_followup = mode == "chained-lookup-retry" || stalled_followup;
     clipboard_clock_t::elapsed += clipboard_clock_t::duration {300ms}.count();
     assert(take(clipboard).content.empty());
     auto read = send("GET");
@@ -567,7 +569,10 @@ DISPATCH_CHECKS = r"""
     if (delay_second_token_query) {
       followup = send("GET");
     }
-    auto write = send("POST");
+    std::future<reply_t> write;
+    if (!late_paste) {
+      write = send("POST");
+    }
     auto unrelated = send("GET", "^/other$");
     assert(take(unrelated).content == "other response");
     clipboard_clock_t::elapsed += clipboard_clock_t::duration {350ms}.count();
@@ -603,10 +608,35 @@ DISPATCH_CHECKS = r"""
       assert(token_queries == 2 && impersonations == 1 && !opened && !token_open);
       return success ? 0 : 1;
     }
+    if (late_paste) {
+      write = send("POST");
+      unrelated = send("GET", "^/other$");
+      take(unrelated);
+    }
     assert(opened == !delay_second_token_query);
     assert(write.wait_for(0s) == std::future_status::timeout && writes == 0);
     if (retry_followup) {
       assert(followup.wait_for(0s) == std::future_status::timeout);
+    }
+    if (stalled_followup) {
+      clipboard_clock_t::elapsed += clipboard_clock_t::duration {300ms}.count();
+      const bool completed = write.wait_for(1s) == std::future_status::ready;
+      if (!completed) {
+        clipboard_clock_t::elapsed += clipboard_clock_t::duration {30s}.count();
+      }
+      const auto next = take(followup);
+      const auto written = take(write);
+      const bool success = completed && next.status == StatusCode::success_ok && next.content.empty() &&
+                           written.status == StatusCode::success_ok && writes == 1;
+      if (!success) {
+        std::cerr << "While token lookup was blocked, queued GET returned " << static_cast<int>(next.status)
+                  << " and POST returned " << static_cast<int>(written.status) << " with " << writes << " clipboard writes.\n";
+      }
+      release_second_recovery.set_value();
+      assert(recovery_cleaned_up.get_future().wait_for(1s) == std::future_status::ready);
+      stop_server();
+      assert(token_queries == 2 && impersonations == 1 && !opened && !token_open);
+      return success ? 0 : 1;
     }
     release_second_recovery.set_value();
     if (retry_followup) {
@@ -916,7 +946,8 @@ int check_dispatch(std::string_view mode) {
   delay_second_token_query = mode.starts_with("chained-lookup");
   delay_retry_read = !delay_token_query;
   shutting_down = mode.starts_with("shutdown-");
-  observe_worker_exit = mode.ends_with("-expire") || mode.starts_with("fresh-") || mode.starts_with("early-") || mode == "chained-lookup";
+  observe_worker_exit = mode.ends_with("-expire") || mode.starts_with("fresh-") || mode.starts_with("early-") ||
+                        (delay_second_token_query && mode != "chained-lookup-retry");
   if (mode == "stream-survives") {
     rtsp_stream::sessions.push_back(std::make_shared<stream::session_t>());
   }
@@ -1039,6 +1070,11 @@ int check_dispatch(std::string_view mode) {
 
     def test_queued_read_can_retry_after_stalled_second_lookup_returns(self):
         self.run_scenario("chained-lookup-retry")
+
+    def test_queued_paste_survives_a_stalled_lookup_and_failed_read(self):
+        for mode in ("chained-lookup-stalled", "chained-lookup-late-paste"):
+            with self.subTest(mode=mode):
+                self.run_scenario(mode)
 
     def test_follow_up_wait_is_bounded_when_rendering_stalls(self):
         self.run_scenario("fresh-write-stalled")
