@@ -91,7 +91,7 @@ namespace dualsense_mic_audio {
     has_sequence_ = false;
     expected_sequence_ = 0;
     last_frame_samples_ = 960;
-    last_push_ = {};
+    last_receive_ = {};
     if (decoder_) {
       opus_decoder_ctl(decoder_, OPUS_RESET_STATE);
     }
@@ -136,17 +136,20 @@ namespace dualsense_mic_audio {
     std::uint32_t sequence,
     std::uint16_t sample_count,
     std::span<const std::uint8_t> opus_payload,
-    std::chrono::steady_clock::time_point now
+    std::chrono::steady_clock::time_point received_at,
+    std::optional<std::chrono::steady_clock::time_point> now
   ) {
     if (opus_payload.empty() || opus_payload.size() > max_payload || sample_count == 0 || sample_count > max_samples) {
       return 0;
     }
 
     std::lock_guard lock {mutex_};
-    if (muted_ || usb_muted_) {
+    const auto dispatch_time = now ? *now : std::chrono::steady_clock::now();
+    if (muted_ || usb_muted_ || (usb_unmuted_at_ && received_at <= *usb_unmuted_at_) ||
+        dispatch_time - received_at > idle_timeout) {
       return 0;
     }
-    if (has_sequence_ && now - last_push_ > idle_timeout) {
+    if (has_sequence_ && dispatch_time - last_receive_ > idle_timeout) {
       reset_stream_state_locked();
     }
     if (!ensure_decoder_locked()) {
@@ -198,7 +201,7 @@ namespace dualsense_mic_audio {
     last_frame_samples_ = static_cast<std::uint16_t>(decoded);
     expected_sequence_ = sequence + 1;
     has_sequence_ = true;
-    last_push_ = now;
+    last_receive_ = received_at;
     return total_samples;
   }
 
@@ -215,7 +218,7 @@ namespace dualsense_mic_audio {
     if (muted_ || usb_muted_) {
       return 0;
     }
-    if (has_sequence_ && now - last_push_ > idle_timeout) {
+    if (has_sequence_ && now - last_receive_ > idle_timeout) {
       reset_stream_state_locked();
       return 0;
     }
@@ -253,10 +256,13 @@ namespace dualsense_mic_audio {
     return muted_ || usb_muted_;
   }
 
-  void slot_buffer::set_usb_muted(bool muted) {
+  void slot_buffer::set_usb_muted(bool muted, std::optional<std::chrono::steady_clock::time_point> now) {
     std::lock_guard lock {mutex_};
     if (usb_muted_ != muted) {
       usb_muted_ = muted;
+      if (!muted) {
+        usb_unmuted_at_ = now ? *now : std::chrono::steady_clock::now();
+      }
       reset_stream_state_locked();
     }
   }

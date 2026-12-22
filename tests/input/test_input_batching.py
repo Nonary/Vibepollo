@@ -49,11 +49,15 @@ namespace platf {
     std::uint32_t sequence;
     std::uint16_t sample_count;
     std::vector<std::uint8_t> opus_payload;
+    std::chrono::steady_clock::time_point received_at;
   };
   std::uint8_t status = 0;
   std::vector<std::uint32_t> delivered;
+  std::chrono::steady_clock::time_point mic_receive_clock;
+  std::chrono::steady_clock::time_point received_at;
   void gamepad_audio_status(int, const gamepad_audio_status_t &event) { status = event.flags; }
   void gamepad_mic_audio(int, const gamepad_mic_audio_t &event) {
+    received_at = event.received_at;
     if (!(status & dualsense_controls::audio_mic_muted)) delivered.push_back(event.sequence);
   }
 }
@@ -293,9 +297,13 @@ void audio_queue_tests() {
   platf::delivered.clear();
   status(muted, microphone, controller);
   status(0, microphone, controller);
+  const auto fresh_received_at = std::chrono::steady_clock::time_point {std::chrono::seconds(1)};
+  platf::mic_receive_clock = fresh_received_at;
   mic(2);
+  platf::mic_receive_clock += std::chrono::milliseconds(220);
   task_pool.drain();
   check(platf::delivered == std::vector<std::uint32_t>{2}, "earlier unmute allows the first fresh microphone frame");
+  check(platf::received_at == fresh_received_at, "dispatch retains the control thread's receive time through a worker stall");
 
   platf::delivered.clear();
   session_t session {context, {1, microphone}};
@@ -360,6 +368,8 @@ def main():
         '  void passthrough_controller_mic(',
     )
     bodies = [function(source, signature) for signature in signatures if signature in source]
+    if signatures[-1] in source:
+        bodies[-1] = bodies[-1].replace('std::chrono::steady_clock::now()', 'platf::mic_receive_clock')
     parser_source = (ROOT / 'src/dualsense_mic_audio.cpp').read_text(encoding='utf-8')
     mic_parser = parser_source[parser_source.index('namespace dualsense_mic_audio {'):parser_source.index('  slot_buffer::slot_buffer()')] + '}\n'
     stream = args.stream_source.read_text(encoding='utf-8')

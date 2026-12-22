@@ -64,13 +64,16 @@ namespace dualsense_mic_audio {
 
     /**
      * @brief Decode one incoming Opus frame (with PLC on 1-2 lost sequences) and enqueue stereo PCM.
-     * @return Number of decoded mono samples appended (0 on invalid input or late/duplicate packet).
+     * @param received_at When the control thread received the frame.
+     * @param now Optional clock override for tests. The live clock is sampled under the buffer lock.
+     * @return Number of mono samples appended, including concealment.
      */
     std::size_t push_opus(
       std::uint32_t sequence,
       std::uint16_t sample_count,
       std::span<const std::uint8_t> opus_payload,
-      std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()
+      std::chrono::steady_clock::time_point received_at,
+      std::optional<std::chrono::steady_clock::time_point> now = std::nullopt
     );
 
     /**
@@ -83,7 +86,7 @@ namespace dualsense_mic_audio {
     );
 
     void set_muted(bool muted);
-    void set_usb_muted(bool muted);
+    void set_usb_muted(bool muted, std::optional<std::chrono::steady_clock::time_point> now = std::nullopt);
     bool is_muted() const;
     void reset();
     std::size_t buffered_frames() const;
@@ -102,10 +105,11 @@ namespace dualsense_mic_audio {
     std::size_t count_bytes_ = 0;
     bool muted_ = false;
     bool usb_muted_ = false;
+    std::optional<std::chrono::steady_clock::time_point> usb_unmuted_at_;
     bool has_sequence_ = false;
     std::uint32_t expected_sequence_ = 0;
     std::uint16_t last_frame_samples_ = 960;
     bool primed_ = false;
-    std::chrono::steady_clock::time_point last_push_ {};
+    std::chrono::steady_clock::time_point last_receive_ {};
   };
 }  // namespace dualsense_mic_audio

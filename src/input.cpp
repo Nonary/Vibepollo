@@ -240,6 +240,7 @@ namespace input {
       std::uint8_t controller_index;
       std::uint32_t sequence;
       std::uint16_t sample_count;
+      std::chrono::steady_clock::time_point received_at;
     };
 
     std::vector<uint8_t> data;
@@ -2107,13 +2108,14 @@ namespace input {
     }
 
     if (entry.controller_mic) {
-      const auto [controller, sequence, sample_count] = *entry.controller_mic;
+      const auto [controller, sequence, sample_count, received_at] = *entry.controller_mic;
       if (controller < input->gamepads.size() && input->gamepads[controller].id >= 0) {
         platf::gamepad_mic_audio(platf_input, {
           {input->gamepads[controller].id, controller},
           sequence,
           sample_count,
           std::move(entry.data),
+          received_at,
         });
       }
     } else if (entry.data.empty()) {
@@ -2306,6 +2308,7 @@ namespace input {
   }
 
   void passthrough_controller_mic(std::shared_ptr<input_t> &input, std::span<const std::uint8_t> packet, const crypto::PERM &permission) {
+    const auto received_at = std::chrono::steady_clock::now();
     if (!input || !config::input.controller || !(permission & crypto::PERM::input_controller)) {
       return;
     }
@@ -2318,7 +2321,7 @@ namespace input {
     queue_input(input, {
       .data = {parsed->opus_payload.begin(), parsed->opus_payload.end()},
       .controller_mic = queued_input_packet_t::controller_mic_t {
-        static_cast<std::uint8_t>(parsed->controller_number), parsed->sequence, parsed->sample_count,
+        static_cast<std::uint8_t>(parsed->controller_number), parsed->sequence, parsed->sample_count, received_at,
       },
     });
   }

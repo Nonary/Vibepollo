@@ -516,6 +516,96 @@ TEST_F(DualSenseUsbipGamepadTests, RumbleStopReplacesPendingOutputAndSurvivesReb
   EXPECT_EQ(messages[0].data.rumble.highfreq, 80 << 8);
 }
 
+TEST_F(DualSenseUsbipGamepadTests, ReusedIndexKeepsOnlyNewExtendedOutputs) {
+  using namespace dualsense_controls;
+  platf::usbip_gamepad_t backend;
+  lvg::driver::ds5_output_report volume {};
+  volume.report_id = 2;
+  volume.valid_flag0 = platf::dualsense_usbip_gamepad::output_state::k_ds5_flag0_speaker_volume;
+  volume.reserved0[1] = 80;
+  lvg::driver::ds5_output_report leds {};
+  leds.report_id = 2;
+  leds.valid_flag1 = lvg::driver::k_ds5_flag1_player_indicator;
+  leds.player_leds = 4;
+
+  for (const bool failed_enumeration : {false, true}) {
+    SCOPED_TRACE(failed_enumeration);
+    auto feedback = queue();
+    ASSERT_EQ(backend.alloc({1, 5}, arrival(), feedback), 0);
+    fake_transport::current[1]->hid(volume);
+    feedback->raise(platf::gamepad_feedback_msg_t::make_rumble(3, 0, 0));
+    if (failed_enumeration) {
+      fake_transport::enumeration_succeeds[0] = false;
+      fake_transport::before_ready[0] = [&] { fake_transport::current[0]->hid(volume); };
+      EXPECT_EQ(backend.alloc({0, 3}, arrival(), feedback), -1);
+      fake_transport::enumeration_succeeds[0] = true;
+      fake_transport::before_ready[0] = {};
+    } else {
+      ASSERT_EQ(backend.alloc({0, 3}, arrival(), feedback), 0);
+      fake_transport::current[0]->hid(volume);
+      backend.free(0, false);
+    }
+    ASSERT_EQ(backend.alloc({0, 3}, arrival(), feedback), 0);
+    fake_transport::current[0]->hid(leds);
+    const auto pending = drain(feedback);
+    ASSERT_EQ(pending.size(), 3u);
+    EXPECT_EQ(pending[0].id, 5);
+    EXPECT_EQ(pending[0].type, platf::gamepad_feedback_e::dualsense_output);
+    EXPECT_EQ(pending[1].id, 3);
+    EXPECT_EQ(pending[1].type, platf::gamepad_feedback_e::rumble);
+    EXPECT_EQ(pending[2].id, 3);
+    ASSERT_EQ(pending[2].type, platf::gamepad_feedback_e::dualsense_output);
+    EXPECT_EQ(pending[2].data.dualsense_output.valid_mask, out_player_leds);
+    EXPECT_EQ(pending[2].data.dualsense_output.player_leds, 4);
+    backend.free(0, false);
+    backend.free(1, false);
+  }
+}
+
+TEST_F(DualSenseUsbipGamepadTests, RetainedDeviceReplaysItsExtendedOutputSnapshot) {
+  using namespace dualsense_controls;
+  sessions::set_application_active(true);
+  platf::usbip_gamepad_t backend;
+  auto feedback = queue();
+  auto metadata = arrival();
+  metadata.persist_after_disconnect = true;
+  ASSERT_EQ(backend.alloc({0, 3}, metadata, feedback), 0);
+  auto endpoint = fake_transport::current[0];
+  lvg::driver::ds5_output_report report {};
+  report.report_id = 2;
+  report.valid_flag0 = platf::dualsense_usbip_gamepad::output_state::k_ds5_flag0_speaker_volume;
+  report.reserved0[1] = 80;
+  endpoint->hid(report);
+  report.valid_flag0 = 0;
+  report.valid_flag1 = lvg::driver::k_ds5_flag1_player_indicator;
+  report.player_leds = 4;
+  endpoint->hid(report);
+  const auto check_snapshot = [](const auto &message) {
+    ASSERT_EQ(message.type, platf::gamepad_feedback_e::dualsense_output);
+    EXPECT_EQ(message.data.dualsense_output.valid_mask, out_player_leds | out_speaker_volume);
+    EXPECT_EQ(message.data.dualsense_output.speaker_volume, 80);
+    EXPECT_EQ(message.data.dualsense_output.player_leds, 4);
+  };
+  const auto pending = drain(feedback);
+  ASSERT_EQ(pending.size(), 1u);
+  check_snapshot(pending.front());
+  report.player_leds = 5;
+  endpoint->hid(report);
+  backend.free(0);
+  EXPECT_TRUE(drain(feedback).empty());
+  // The retained device still receives HID output while no client is bound.
+  report.player_leds = 4;
+  endpoint->hid(report);
+  auto resumed = queue();
+  ASSERT_EQ(backend.alloc({0, 4}, metadata, resumed), 0);
+  ASSERT_EQ(fake_transport::current[0], endpoint);
+  const auto replay = drain(resumed);
+  ASSERT_EQ(replay.size(), 2u);
+  EXPECT_EQ(replay.back().id, 4);
+  check_snapshot(replay.back());
+  backend.free(0, false);
+}
+
 TEST_F(DualSenseUsbipGamepadTests, IndependentTriggerCommandsKeepEnablesAndOrderAcrossQueueStalls) {
   platf::usbip_gamepad_t backend;
   auto feedback = queue(2);
@@ -963,8 +1053,8 @@ TEST_F(DualSenseUsbipGamepadTests, VirtualMicrophoneHonorsReportedMuteAndDiscard
   const auto f1 = encode_frame(1);
   const auto f2 = encode_frame(2);
   const auto f3 = encode_frame(3);
-  backend.mic_audio(0, {{0, 0}, 0, 960, f0});
-  backend.mic_audio(0, {{0, 0}, 1, 960, f1});
+  backend.mic_audio(0, {{0, 0}, 0, 960, f0, std::chrono::steady_clock::now()});
+  backend.mic_audio(0, {{0, 0}, 1, 960, f1, std::chrono::steady_clock::now()});
 
   std::vector<std::uint8_t> captured(960 * 4, 0);
   endpoint->handlers.mic_pcm(captured);
@@ -980,7 +1070,7 @@ TEST_F(DualSenseUsbipGamepadTests, VirtualMicrophoneHonorsReportedMuteAndDiscard
   EXPECT_TRUE(std::all_of(captured.begin(), captured.end(), [](std::uint8_t b) { return b == 0; }));
 
   // Audio arriving while muted is dropped and never buffered for later delivery.
-  backend.mic_audio(0, {{0, 0}, 2, 960, f2});
+  backend.mic_audio(0, {{0, 0}, 2, 960, f2, std::chrono::steady_clock::now()});
   std::fill(captured.begin(), captured.end(), 0xAA);
   endpoint->handlers.mic_pcm(captured);
   EXPECT_TRUE(std::all_of(captured.begin(), captured.end(), [](std::uint8_t b) { return b == 0; }));
@@ -993,7 +1083,18 @@ TEST_F(DualSenseUsbipGamepadTests, VirtualMicrophoneHonorsReportedMuteAndDiscard
   endpoint->handlers.mic_pcm(captured);
   EXPECT_TRUE(std::all_of(captured.begin(), captured.end(), [](std::uint8_t b) { return b == 0; }));
 
-  backend.mic_audio(0, {{0, 0}, 3, 960, f3});
+  backend.mic_audio(0, {{0, 0}, 3, 960, f3, std::chrono::steady_clock::now() - 220ms});
+  endpoint->handlers.mic_pcm(captured);
+  EXPECT_TRUE(std::all_of(captured.begin(), captured.end(), [](std::uint8_t b) { return b == 0; }));
+
+  endpoint->handlers.mic_mute(true);
+  const auto received_while_muted = std::chrono::steady_clock::now();
+  endpoint->handlers.mic_mute(false);
+  backend.mic_audio(0, {{0, 0}, 3, 960, f3, received_while_muted});
+  endpoint->handlers.mic_pcm(captured);
+  EXPECT_TRUE(std::all_of(captured.begin(), captured.end(), [](std::uint8_t b) { return b == 0; }));
+
+  backend.mic_audio(0, {{0, 0}, 3, 960, f3, std::chrono::steady_clock::now()});
   endpoint->handlers.mic_pcm(captured);
   EXPECT_TRUE(std::any_of(captured.begin(), captured.end(), [](std::uint8_t b) { return b != 0; }));
 

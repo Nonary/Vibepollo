@@ -33,6 +33,11 @@ def block(text, start):
 
 common = read('src/platform/common.h')
 types = common[common.index('  enum class gamepad_feedback_e'):common.index('  using feedback_queue_t')]
+capacity = next(line for line in common.splitlines() if 'constexpr std::uint32_t GAMEPAD_FEEDBACK_QUEUE_CAPACITY' in line)
+webrtc_mailbox = next(line for line in read('src/webrtc_stream.cpp').splitlines()
+                      if 'webrtc_capture.feedback_queue = mail->queue<' in line)
+input_mailbox = next(line.strip().removesuffix(',') for line in read('src/input.cpp').splitlines()
+                     if 'mail->queue<platf::gamepad_feedback_msg_t>' in line)
 helpers = '\n'.join(block(common, common.index(n)) for n in (
     'inline unsigned steam_haptic_stop_key', '  inline unsigned gamepad_feedback_state_key', '  inline bool raise_gamepad_feedback('))
 usbip = read('src/platform/windows/dualsense_usbip_gamepad.cpp')
@@ -58,6 +63,11 @@ code = r'''
 using namespace std::literals;
 constexpr int LI_MOTION_TYPE_ACCEL = 1, LI_MOTION_TYPE_GYRO = 2;
 @TYPES@
+namespace platf {
+    using ::gamepad_feedback_msg_t;
+    @CAPACITY@
+}
+namespace mail { constexpr auto gamepad_feedback = "gamepad-feedback"; }
 @HELPERS@
 @OUTCOME@
 @OBSERVATION@
@@ -163,6 +173,31 @@ int main() {
     }
     check(stopped && !pad.pending_rumble, "an unqueued USB/IP stop survives a stalled consumer's extended output backlog");
 
+    const auto mail = std::make_shared<safe::mail_raw_t>();
+    struct { safe::mail_raw_t::queue_t<gamepad_feedback_msg_t> feedback_queue; } webrtc_capture;
+    @WEBRTC_MAILBOX@
+    auto input_queue = @INPUT_MAILBOX@;
+    check(input_queue == webrtc_capture.feedback_queue, "browser input shares the capture feedback mailbox");
+    usb_slot browser_pad;
+    browser_pad.feedback_queue = input_queue;
+    for (std::uint16_t id = 0; id < 8; ++id) {
+        browser_pad.client_index = id;
+        browser_pad.pending_rgb = true;
+        browser_pad.pending_triggers = 0x04;
+        browser_pad.pending_ds_controls = dualsense_controls::out_player_leds;
+        browser_pad.flush_output();
+        browser_pad.pending_triggers = 0x08;
+        browser_pad.flush_output();
+    }
+    browser_pad.pending_rumble = true;
+    browser_pad.flush_output();
+    bool browser_stop = false;
+    while (const auto msg = webrtc_capture.feedback_queue->pop(0ms)) {
+        browser_stop |= msg->id == 7 && msg->type == gamepad_feedback_e::rumble &&
+                        msg->data.rumble.lowfreq == 0 && msg->data.rumble.highfreq == 0;
+    }
+    check(browser_stop && !browser_pad.pending_rumble, "a WebRTC rumble stop reaches the first drain after extended output stalls");
+
     // A stopped mailbox refuses: the enables stay pending for the next flush.
     queue->stop();
     pad.pending_triggers = 0x04; pad.flush_output();
@@ -172,6 +207,7 @@ int main() {
 }
 '''.replace('@TYPES@', types).replace('@HELPERS@', helpers).replace('@OUTCOME@', outcome).replace('@OBSERVATION@', observation).replace(
     '@DISPATCH@', dispatch).replace('@PUBLISH@', publish).replace('@FLUSH@', flush)
+code = code.replace('@CAPACITY@', capacity).replace('@WEBRTC_MAILBOX@', webrtc_mailbox).replace('@INPUT_MAILBOX@', input_mailbox)
 
 with tempfile.TemporaryDirectory(prefix='usbip-triggers-') as directory:
     work = Path(directory)

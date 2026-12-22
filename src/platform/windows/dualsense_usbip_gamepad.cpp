@@ -146,6 +146,13 @@ namespace platf {
       void clear_pcm();
       void clear_actuators();
       void clear_speaker();
+      void discard_ds_controls() {
+        if (feedback_queue) {
+          feedback_queue->discard_if([index = client_index](const gamepad_feedback_msg_t &msg) {
+            return msg.type == gamepad_feedback_e::dualsense_output && msg.id == index;
+          });
+        }
+      }
       void speaker_pcm(std::span<const std::uint8_t> bytes, std::uint64_t incarnation);
     };
 
@@ -471,6 +478,8 @@ namespace platf {
         slot->advance_speaker_incarnation();
         slot->active = false;
         slot->clear_pcm();
+        slot->discard_ds_controls();
+        slot->feedback_queue.reset();
         controller = std::move(slot->controller);
       }
       // Complete detach before another controller can reserve this index.
@@ -574,6 +583,7 @@ namespace platf {
       slot->advance_speaker_incarnation();
       slot->active = false;
       slot->clear_pcm();
+      slot->discard_ds_controls();
       slot->feedback_queue.reset();
       slot->state.reset();
       slot->contacts.clear();
@@ -710,6 +720,6 @@ namespace platf {
     if (!slot->active || (slot->audio_status & dualsense_controls::audio_mic_muted) != 0) {
       return;
     }
-    std::ignore = slot->mic_buffer.push_opus(event.sequence, event.sample_count, event.opus_payload);
+    std::ignore = slot->mic_buffer.push_opus(event.sequence, event.sample_count, event.opus_payload, event.received_at);
   }
 }  // namespace platf

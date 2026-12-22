@@ -37,6 +37,7 @@ namespace platf {
     std::uint32_t sequence;
     std::uint16_t sample_count;
     std::vector<std::uint8_t> opus_payload;
+    std::chrono::steady_clock::time_point received_at;
   };
   void gamepad_mic_audio(input_t &, const mic_event &) {}
 }
