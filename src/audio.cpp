@@ -394,10 +394,14 @@ namespace audio {
 #ifdef _WIN32
     capture_only = policy::capture_sink_without_routing(config::audio.sink_capture_only, config::audio.sink, config::audio.virtual_sink, sink);
 #endif
-    if (context_manager().assign(*ref.get(), sink, capture_only)) return;
-
+    const auto assignment = context_manager().assign(*ref.get(), sink, capture_only, [&] {
+      return shutdown_event->peek();
+    });
     if (shutdown_event->peek()) {
       init_failure_fg.disable();
+      return;
+    }
+    if (assignment) {
       return;
     }
 

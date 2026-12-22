@@ -42,18 +42,30 @@ namespace audio {
     return std::make_shared<audio_ctx_ref_t>(std::move(ref));
   }
 
-  int context_manager_t::assign(audio_ctx_t &ctx, const std::string &sink, bool capture_only) {
+  int context_manager_t::assign(audio_ctx_t &ctx, const std::string &sink, bool capture_only, const std::function<bool()> &cancelled) {
     if (!ctx.control) {
       return -1;
     }
-    if (ctx.sink_flag->exchange(true, std::memory_order_acquire)) {
+    if (ctx.sink_flag->load(std::memory_order_acquire) || (cancelled && cancelled())) {
       return 0;
     }
+    const auto claim = [&] {
+      return (!cancelled || !cancelled()) && !ctx.sink_flag->exchange(true, std::memory_order_acquire);
+    };
     if (capture_only) {
-      return ctx.control->set_capture_sink(sink);
+      return claim() ? ctx.control->set_capture_sink(sink) : 0;
     }
-    ctx.restore_sink = ctx.sink.host != sink;
-    return ctx.restore_sink ? ctx.control->set_sink(sink) : 0;
+    if (ctx.sink.host == sink) {
+      claim();
+      return 0;
+    }
+    return ctx.control->set_sink_when(sink, [&] {
+      if (!claim()) {
+        return false;
+      }
+      ctx.restore_sink = true;
+      return true;
+    });
   }
 
   int context_manager_t::start(audio_ctx_t &ctx) {

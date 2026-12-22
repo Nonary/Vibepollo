@@ -170,6 +170,10 @@ class SessionAudioRestore(unittest.TestCase):
         self.scenario("persistent-restore-delay-1900")
         self.scenario("persistent-restore-delay-1900-new")
 
+    def test_slow_pulse_ownership_read_restores_only_owned_output(self):
+        self.scenario("persistent-restore-delay-1900-pulse")
+        self.scenario("persistent-restore-delay-1900-pulse-new")
+
     def test_terminal_ownership_read_has_a_retry_after_a_timeout(self):
         self.scenario("persistent-restore-delay-first-timeout")
         self.scenario("persistent-restore-delay-first-timeout-new")
@@ -340,6 +344,16 @@ class SessionAudioRestore(unittest.TestCase):
     def test_early_disconnect_during_audio_setup(self):
         self.scenario("startup-disconnect-virtual")
         self.scenario("startup-disconnect-numeric")
+
+    def test_disconnect_during_numeric_resolution_skips_assignment(self):
+        self.scenario("disconnect-during-index-resolution")
+
+    def test_retained_shutdown_restores_routing_and_removes_modules_in_budget(self):
+        self.scenario("fallback-temporary-shutdown-fast")
+        self.scenario("fallback-temporary-shutdown-slow")
+
+    def test_retained_shutdown_reserves_time_for_unloads_when_routing_times_out(self):
+        self.scenario("fallback-temporary-shutdown-budget-exhausted")
 
     def test_direct_audio_final_release_stays_under_rtsp_watchdog(self):
         self.scenario("direct-join-healthy")

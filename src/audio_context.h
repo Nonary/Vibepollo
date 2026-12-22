@@ -42,7 +42,7 @@ namespace audio {
     std::shared_ptr<void> before_display_change(bool audio_enabled, bool input_only) {
       return input_only ? std::shared_ptr<void> {} : before_display_change(audio_enabled);
     }
-    int assign(audio_ctx_t &ctx, const std::string &sink, bool capture_only);
+    int assign(audio_ctx_t &ctx, const std::string &sink, bool capture_only, const std::function<bool()> &cancelled = {});
     void app_started();
     void app_termination_requested();
     void owner_acquired();

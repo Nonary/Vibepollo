@@ -109,7 +109,9 @@ namespace platf {
       unsigned restore_write_delay_ms = 0;
       unsigned terminal_delay_ms = 0;
       unsigned startup_delay_ms = 0;
+      unsigned assignment_delay_ms = 0;
       std::function<void()> first_startup_query;
+      std::function<void()> first_numeric_query;
       bool delay_write_ack_only = false;
       std::string effective = hdmi;
       std::string captured_sink;
@@ -121,6 +123,7 @@ namespace platf {
       bool stall_stereo_unload = false;
       unsigned unload_attempts = 0;
       unsigned unloaded = 0;
+      std::vector<std::string> removed_modules;
 
       bool available(const std::string &sink) const {
         return (sink == hdmi && hdmi_present && hdmi_port_availability != "not available") ||
@@ -161,6 +164,7 @@ namespace platf {
       std::string stderr_text;
       unsigned delay_ms = 0;
       std::vector<std::string> pending_write {};
+      fixture_std::chrono::steady_clock::time_point started_at = fixture_std::chrono::steady_clock::now();
     };
 
     std::string sink_with_port(std::string_view name, std::string_view availability, bool malformed = false) {
@@ -253,6 +257,7 @@ namespace platf {
       }
       if (verb == "audio-remove-null") {
         ++desktop.unloaded;
+        desktop.removed_modules.push_back(command[1]);
         if (command[1] == "101") {
           if (desktop.reject_stereo_unload) return {1, {}, "Module unload rejected"};
           desktop.streaming_sink_present = false;
@@ -349,8 +354,12 @@ namespace platf {
       if (command[0] == "audio-remove-null") {
         ++desktop.unload_attempts;
         if (desktop.stall_stereo_unload && command[1] == "101") {
-          return reinterpret_cast<GSubprocess *>(new broker_reply_t {0, {}, {}, 12000, std::move(command)});
+          delay = 12000;
         }
+        return reinterpret_cast<GSubprocess *>(new broker_reply_t {0, {}, {}, delay, std::move(command)});
+      }
+      if (command[0] == "audio-set-default" && desktop.default_writes.empty() && desktop.assignment_delay_ms) {
+        delay = desktop.assignment_delay_ms;
       }
       if (command[0] == "audio-default-preference" && command.size() == 2) {
         ++desktop.preference_writes;
@@ -391,12 +400,12 @@ namespace platf {
     [[maybe_unused]] result_t fixture_communicate_until(GSubprocess *process, std::chrono::steady_clock::time_point deadline, bool) {
       using clock = fixture_std::chrono::steady_clock;
       auto &reply = *reinterpret_cast<broker_reply_t *>(process);
-      const auto finish = clock::now() + std::chrono::milliseconds {reply.delay_ms};
+      const auto finish = reply.started_at + std::chrono::milliseconds {reply.delay_ms};
       if (finish >= deadline) {
         clock::current = deadline;
         return {false, true, true, {}, "Worker reply timed out"};
       }
-      clock::current = finish;
+      clock::current = std::max(clock::now(), finish);
       if (!reply.pending_write.empty()) reply = broker_reply(reply.pending_write);
       return {reply.status == 0, false, reply.status == VIBEPOLLO_SESSION_COMPLETION_UNKNOWN,
               reply.stdout_text, reply.stderr_text};
@@ -441,6 +450,7 @@ namespace platf {
           if (desktop.default_writes.empty()) {
             // Count numeric resolution separately from inventory at cleanup.
             ++desktop.inventory_reads;
+            if (desktop.first_numeric_query) std::exchange(desktop.first_numeric_query, {})();
             if (desktop.inventory_failures) {
               --desktop.inventory_failures;
               return {false, {}};
@@ -563,16 +573,26 @@ namespace capture_fixture {
   void audio_owner_released() { context_manager().owner_released(); }
 #include "capture_audio_startup.inc"
 
-  void early_disconnect(bool numeric) {
+  void early_disconnect(bool numeric, bool during_resolution = false) {
     using clock = fixture_std::chrono::steady_clock;
     auto &desktop = platf::desktop;
-    desktop.startup_delay_ms = numeric ? 1100 : 1190;
     auto mail = std::make_shared<safe::mail_state_t>();
-    desktop.first_startup_query = [&] { mail->disconnected = true; };
+    if (during_resolution) {
+      desktop.short_inventory_delay_ms = 1500;
+      desktop.detailed_inventory_delay_ms = 2400;
+      desktop.targeted_delay_ms = 1300;
+      desktop.assignment_delay_ms = 5500;
+      desktop.first_numeric_query = [&] { mail->disconnected = true; };
+    } else {
+      desktop.startup_delay_ms = numeric ? 1100 : 1190;
+      desktop.first_startup_query = [&] { mail->disconnected = true; };
+    }
     config_t cfg;
     cfg.flags[config_t::HOST_AUDIO] = numeric;
     config::audio.sink = "42";
     std::shared_ptr<void> hold;
+    // Keep the shared context alive to verify another capture can still claim it.
+    auto pending = during_resolution ? context_manager().acquire() : audio_ctx_ref_t {};
     const auto started = clock::now();
     auto video = std::thread([] {});
     auto audio = std::thread([&] { capture(mail, cfg, nullptr, true, &hold); });
@@ -582,8 +602,18 @@ namespace capture_fixture {
         check(desktop.unload_attempts == 0, "module cleanup must follow the watchdog");
       });
     }, [](join_stage_e) {});
-    check(desktop.default_writes.empty() && desktop.captured_sink.empty() && desktop.unloaded == 3,
-          "a disconnected capture must skip routing and release its modules");
+    check(desktop.default_writes.empty() && desktop.captured_sink.empty(),
+          "a disconnected capture must skip routing and capture");
+    if (during_resolution) {
+      check(mail->disconnected && desktop.inventory_reads > 0, "disconnect must arrive during index resolution");
+      desktop.short_inventory_delay_ms = desktop.assignment_delay_ms = 0;
+      check(context_manager().assign(*pending.get(), "42", false) == 0 &&
+            desktop.default_writes == std::vector<std::string> {"headset"},
+            "the next owner must be able to assign the resolved name");
+      pending.release();
+      check(desktop.effective == platf::hdmi, "releasing the next owner must restore HDMI");
+    }
+    check(desktop.unloaded == 3, "terminal release must remove all owned modules");
   }
 }
 
@@ -795,6 +825,10 @@ int main(int argc, char **argv) {
 
   if (scenario.starts_with("startup-disconnect-")) {
     capture_fixture::early_disconnect(scenario.ends_with("-numeric"));
+    return 0;
+  }
+  if (scenario == "disconnect-during-index-resolution") {
+    capture_fixture::early_disconnect(true, true);
     return 0;
   }
   if (scenario == "close-polling") {
@@ -1213,7 +1247,14 @@ int main(int argc, char **argv) {
     desktop.rescan();
   }
   const bool uniform_close_delay = scenario == "fallback-close-uniform";
+  const bool retained_shutdown = scenario.starts_with("fallback-temporary-shutdown-");
+  const bool shutdown_budget_exhausted = scenario == "fallback-temporary-shutdown-budget-exhausted";
   if (terminal_join || uniform_close_delay) desktop.terminal_delay_ms = 800;
+  if (scenario == "fallback-temporary-shutdown-slow" || shutdown_budget_exhausted) desktop.terminal_delay_ms = 1700;
+  if (shutdown_budget_exhausted) {
+    desktop.ownership_delay_ms = 400;
+    desktop.restore_write_delay_ms = 2100;
+  }
   const auto cleanup_started = fixture_std::chrono::steady_clock::now();
   if (transient_outage) {
     desktop.ownership_available_at = cleanup_started + std::chrono::milliseconds {150};
@@ -1261,6 +1302,22 @@ int main(int argc, char **argv) {
   }
   check(desktop.unloaded == (preexisting_virtual ? 2u : 3u),
         "terminal cleanup must unload only its own virtual sinks");
+  if (retained_shutdown) {
+    using namespace std::chrono_literals;
+    check(fixture_std::chrono::steady_clock::now() - cleanup_started < 15s,
+          "retained audio cleanup must leave time before the host shutdown deadline");
+    std::ranges::sort(desktop.removed_modules);
+    check(desktop.removed_modules == std::vector<std::string> {"101", "102", "103"},
+          "retained audio cleanup must remove all three owned modules");
+    if (shutdown_budget_exhausted) {
+      check(fixture_std::chrono::steady_clock::now() - cleanup_started <= 13s,
+            "individual routing operations must share the terminal cleanup budget");
+      check(desktop.preference == hdmi && desktop.effective == hdmi &&
+            desktop.preference_writes == 2 && desktop.default_writes.size() == 1,
+            "a timed-out final preference write must leave the verified host route without replay");
+      return 0;
+    }
+  }
   if (delayed_hdmi || scenario == "empty-effective") {
     check(desktop.preference == hdmi, "terminal cleanup lost the original HDMI preference");
     check(desktop.effective == "controller", "the fake policy should use a fallback while HDMI is absent");
@@ -1364,6 +1421,10 @@ int main(int argc, char **argv) {
         desktop.ownership_delay_ms == 1900 ? 2200 : 1800};
       check(desktop.ownership_reads == expected_reads && fixture_std::chrono::steady_clock::now() - cleanup_started <= budget,
             "ownership recovery must use the first usable reply within the cleanup budget");
+      if (!desktop.pipewire) {
+        check(desktop.default_writes.size() == (newer ? 1u : 2u),
+              "a newer PulseAudio output must prevent a restorative write");
+      }
     }
   } else if (transient_outage) {
     const bool newer = scenario.ends_with("-newer");
