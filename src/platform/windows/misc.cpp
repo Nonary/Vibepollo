@@ -3670,7 +3670,8 @@ namespace platf {
     get_clipboard() {
     auto read = begin_clipboard_read();
     if (auto *retry = std::get_if<clipboard_retry_t>(&read)) {
-      return (*retry)();
+      std::mutex clipboard_access;
+      return finish_clipboard_retry((*retry)(clipboard_access));
     }
     return std::get<std::string>(std::move(read));
   }
@@ -3773,18 +3774,17 @@ platf::clipboard_read_t platf::begin_clipboard_read() {
   if (auto text = read_text(failure)) {
     return utf_utils::to_utf8(*text);
   }
-  const auto warn_read_failure = [failure]() -> std::string {
-    BOOST_LOG(warning) << failure.operation << " failed: " << failure.code;
-    return {};
-  };
+  const auto first_warning = std::string {failure.operation} + " failed: " + std::to_string(failure.code);
   if (failure.code == ERROR_TIMEOUT || failure.code == WAIT_TIMEOUT ||
       retry_budget_exhausted() || !platf::is_running_as_system()) {
-    return warn_read_failure();
+    return platf::finish_clipboard_retry({{}, first_warning});
   }
 
-  return clipboard_retry_t {[failure, read_text, warn_read_failure, retry_budget_exhausted]() -> std::string {
+  // Carry diagnostics and UTF-16 text back to the caller so the worker can
+  // finish after HTTPS shutdown without using the process logger.
+  return clipboard_retry_t {[failure, read_text, first_warning, retry_budget_exhausted](std::mutex &clipboard_access) -> clipboard_retry_result_t {
     if (retry_budget_exhausted()) {
-      return warn_read_failure();
+      return {{}, first_warning};
     }
 
     // The installer service runs this process as SYSTEM in the console session.
@@ -3792,55 +3792,57 @@ platf::clipboard_read_t platf::begin_clipboard_read() {
     DWORD session_id;
     if (!ProcessIdToSessionId(GetCurrentProcessId(), &session_id)) {
       const auto winerr = GetLastError();
-      BOOST_LOG(warning) << failure.operation << " failed: " << failure.code
-                         << ". Could not determine the host session for clipboard read: " << winerr;
-      return {};
+      return {{}, first_warning + ". Could not determine the host session for clipboard read: " + std::to_string(winerr)};
     }
     if (session_id == 0) {
-      return warn_read_failure();
+      return {{}, first_warning};
     }
 
     HANDLE user_token;
     if (!WTSQueryUserToken(session_id, &user_token)) {
       const auto winerr = GetLastError();
-      BOOST_LOG(warning) << failure.operation << " failed: " << failure.code
-                         << ". Could not get the host session user for clipboard read: " << winerr;
-      return {};
+      return {{}, first_warning + ". Could not get the host session user for clipboard read: " + std::to_string(winerr)};
     }
     auto close_token = util::fail_guard([user_token] {
       CloseHandle(user_token);
     });
     if (retry_budget_exhausted()) {
-      return warn_read_failure();
+      return {{}, first_warning};
     }
 
     if (!ImpersonateLoggedOnUser(user_token)) {
       const auto winerr = GetLastError();
-      BOOST_LOG(warning) << failure.operation << " failed: " << failure.code
-                         << ". Could not impersonate the host session user for clipboard read: " << winerr;
-      return {};
+      return {{}, first_warning + ". Could not impersonate the host session user for clipboard read: " + std::to_string(winerr)};
     }
     auto revert_user = util::fail_guard([] {
       if (!RevertToSelf()) {
-        const auto winerr = GetLastError();
-        BOOST_LOG(fatal) << "Failed to revert impersonation after clipboard read: " << winerr;
+        const auto message = "Failed to revert impersonation after clipboard read: " + std::to_string(GetLastError()) + '\n';
+        OutputDebugStringA(message.c_str());
         std::terminate();
       }
     });
 
+    // Token lookup and impersonation do not own the clipboard.
+    std::lock_guard lock {clipboard_access};
     if (!retry_budget_exhausted()) {
       read_failure_t retry_failure {};
       if (auto text = read_text(retry_failure)) {
-        return utf_utils::to_utf8(*text);
+        return {std::move(*text), {}};
       }
       if (retry_failure.operation != failure.operation || retry_failure.code != failure.code) {
-        BOOST_LOG(warning) << failure.operation << " failed: " << failure.code
-                           << ". Clipboard retry: " << retry_failure.operation << " failed: " << retry_failure.code;
-        return {};
+        return {{}, first_warning + ". Clipboard retry: " + std::string {retry_failure.operation} +
+                      " failed: " + std::to_string(retry_failure.code)};
       }
     }
-    return warn_read_failure();
+    return {{}, first_warning};
   }};
+}
+
+std::string platf::finish_clipboard_retry(clipboard_retry_result_t result) {
+  if (!result.warning.empty()) {
+    BOOST_LOG(warning) << result.warning;
+  }
+  return utf_utils::to_utf8(result.text);
 }
 
 static int setClipboardData(const std::wstring &utf16Str) {

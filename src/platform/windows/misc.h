@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -27,11 +28,17 @@
 #include "utf_utils.h"
 
 namespace platf {
-  using clipboard_retry_t = std::function<std::string()>;
+  struct clipboard_retry_result_t {
+    std::wstring text;
+    std::string warning;
+  };
+
+  using clipboard_retry_t = std::function<clipboard_retry_result_t(std::mutex &)>;
   using clipboard_read_t = std::variant<std::string, clipboard_retry_t>;
 
   /// Read text directly or return eligible recovery work for a blocking worker.
   clipboard_read_t begin_clipboard_read();
+  std::string finish_clipboard_retry(clipboard_retry_result_t result);
 
   /// Interface resolved by routed_link_bps(), for diagnostics.
   struct routed_link_info_t {

@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <format>
 #include <functional>
@@ -24,6 +25,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
@@ -35,6 +37,7 @@
 #include <boost/algorithm/string.hpp>
 #include <boost/algorithm/string/predicate.hpp>
 #include <boost/algorithm/string/trim.hpp>
+#include <boost/asio/post.hpp>
 #include <boost/asio/ssl/context.hpp>
 #include <boost/asio/ssl/context_base.hpp>
 #include <boost/property_tree/json_parser.hpp>
@@ -7311,11 +7314,11 @@ namespace nvhttp {
   }
 
 #ifdef _WIN32
-  template<class TryRetry>
+  template<class Read>
 #endif
   void getClipboard(resp_https_t response, req_https_t request
 #ifdef _WIN32
-                    , TryRetry try_retry
+                    , Read read
 #endif
   ) {
     print_req<SunshineHTTPS>(request);
@@ -7359,22 +7362,20 @@ namespace nvhttp {
     }
 
 #ifdef _WIN32
-    auto read = platf::begin_clipboard_read();
-    if (const auto *content = std::get_if<std::string>(&read)) {
-      response->write(*content);
-      return;
-    }
-    if (!try_retry([response, retry = std::get<platf::clipboard_retry_t>(std::move(read))] {
-          response->write(retry());
-        })) {
-      response->write(std::string {});
-    }
+    read(std::move(response));
 #else
     response->write(platf::get_clipboard());
 #endif
   }
 
-  void setClipboard(resp_https_t response, req_https_t request) {
+#ifdef _WIN32
+  template<class Dispatch>
+#endif
+  void setClipboard(resp_https_t response, req_https_t request
+#ifdef _WIN32
+                    , Dispatch dispatch
+#endif
+  ) {
     print_req<SunshineHTTPS>(request);
 
     auto verified_client = get_verified_cert(request);
@@ -7415,20 +7416,117 @@ namespace nvhttp {
       return;
     }
 
-    std::string content = request->content.string();
+    auto write = [response = std::move(response), content = request->content.string()] {
+      bool success = platf::set_clipboard(content);
 
-    bool success = platf::set_clipboard(content);
+      if (!success) {
+        BOOST_LOG(debug) << "Setting clipboard failed!";
 
-    if (!success) {
-      BOOST_LOG(debug) << "Setting clipboard failed!";
+        response->write(SimpleWeb::StatusCode::server_error_internal_server_error);
+        response->close_connection_after_response = true;
+      }
 
-      response->write(SimpleWeb::StatusCode::server_error_internal_server_error);
-      response->close_connection_after_response = true;
+      response->write();
+    };
+#ifdef _WIN32
+    dispatch(std::move(write));
+#else
+    write();
+#endif
+  }
+
+#ifdef _WIN32
+  // Requests and responses belong to the HTTPS thread until it has joined.
+  class clipboard_routes_t {
+    struct recovery_t {
+      std::mutex clipboard_access;
+      std::mutex completion_mutex;
+      std::function<void(platf::clipboard_retry_result_t)> publish;
+    };
+
+  public:
+    void access(std::function<void()> operation) {
+      if (!recovery_) {
+        operation();
+        return;
+      }
+      std::unique_lock lock {recovery_->clipboard_access, std::try_to_lock};
+      if (lock && deferred_.empty()) {
+        operation();
+      } else {
+        deferred_.push_back(std::move(operation));
+      }
     }
 
-    response->write();
-    return;
-  }
+    void read(SimpleWeb::io_context &io, resp_https_t response) {
+      access([this, &io, response = std::move(response)] {
+        auto read = platf::begin_clipboard_read();
+        if (const auto *content = std::get_if<std::string>(&read)) {
+          response->write(*content);
+        } else if (recovery_) {
+          response->write(std::string {});
+        } else {
+          start_retry(io, response, std::get<platf::clipboard_retry_t>(std::move(read)));
+        }
+      });
+    }
+
+    // The I/O thread has joined and the server still owns its context.
+    void stop() {
+      if (auto recovery = std::exchange(recovery_, {})) {
+        std::lock_guard lock {recovery->completion_mutex};
+        recovery->publish = {};
+      }
+      response_.reset();
+      deferred_.clear();
+    }
+
+  private:
+    void start_retry(SimpleWeb::io_context &io, resp_https_t response, platf::clipboard_retry_t retry) {
+      auto recovery = std::make_shared<recovery_t>();
+      recovery->publish = [this, &io](platf::clipboard_retry_result_t result) {
+        boost::asio::post(io, [this, result = std::move(result)]() mutable {
+          auto response = std::move(response_);
+          recovery_.reset();
+          response->write(platf::finish_clipboard_retry(std::move(result)));
+          auto deferred = std::exchange(deferred_, {});
+          for (auto &operation : deferred) {
+            access(std::move(operation));
+          }
+        });
+      };
+
+      // GetClipboardData can wait for the owner to render text. Keep that
+      // wait outside shutdown and hold server state only behind publish.
+      try {
+        std::thread([recovery, retry = std::move(retry)] {
+          platf::clipboard_retry_result_t result;
+          try {
+            result = retry(recovery->clipboard_access);
+          } catch (const std::exception &e) {
+            result.warning = std::string {"Clipboard retry failed: "} + e.what();
+          } catch (...) {
+            result.warning = "Clipboard retry failed with an unknown exception";
+          }
+          std::lock_guard lock {recovery->completion_mutex};
+          if (recovery->publish) {
+            recovery->publish(std::move(result));
+          }
+        }).detach();
+      } catch (const std::system_error &e) {
+        BOOST_LOG(warning) << "Could not start clipboard retry: " << e.what();
+        response->write(std::string {});
+        return;
+      }
+      recovery_ = std::move(recovery);
+      response_ = std::move(response);
+    }
+
+    std::shared_ptr<recovery_t> recovery_;
+    resp_https_t response_;
+    std::deque<std::function<void()>> deferred_;
+  };
+#endif
 
   void setBitrate(resp_https_t response, req_https_t request, const verified_client_t &verified_client) {
     print_req<SunshineHTTPS>(request);
@@ -7715,10 +7813,7 @@ namespace nvhttp {
     metrics_route_pool.start(1);
     auto metrics_busy = std::make_shared<std::atomic_bool>(false);
 #ifdef _WIN32
-    // Delayed clipboard rendering can tie up a worker. Admit only one
-    // recovery and keep discovery and stream operations on their own workers.
-    thread_pool_util::ThreadPool clipboard_retry_pool {1};
-    single_flight::admission_t clipboard_retry_admission;
+    clipboard_routes_t clipboard_routes;
 #endif
 
     // Verify certificates after establishing connection
@@ -8033,17 +8128,20 @@ namespace nvhttp {
       });
     };
 #ifdef _WIN32
-    https_server.resource["^/actions/clipboard$"]["GET"] = [&clipboard_retry_pool, &clipboard_retry_admission, run_on_blocking_pool](auto resp, auto req) {
-      getClipboard(std::move(resp), std::move(req), [&](auto retry) {
-        return clipboard_retry_admission.try_submit([&](auto admitted) {
-          run_on_blocking_pool(clipboard_retry_pool, std::move(admitted));
-        }, std::move(retry));
+    https_server.resource["^/actions/clipboard$"]["GET"] = [&](auto resp, auto req) {
+      getClipboard(std::move(resp), std::move(req), [&](auto response) {
+        clipboard_routes.read(*https_server.io_service, std::move(response));
+      });
+    };
+    https_server.resource["^/actions/clipboard$"]["POST"] = [&](auto resp, auto req) {
+      setClipboard(std::move(resp), std::move(req), [&](auto write) {
+        clipboard_routes.access(std::move(write));
       });
     };
 #else
     https_server.resource["^/actions/clipboard$"]["GET"] = getClipboard;
-#endif
     https_server.resource["^/actions/clipboard$"]["POST"] = setClipboard;
+#endif
     https_server.resource["^/bitrate$"]["GET"] = [run_blocking_nvhttp](auto response, auto request) {
       bitrate_policy::run(
         response, request,
@@ -8159,8 +8257,7 @@ namespace nvhttp {
     metrics_route_pool.stop();
     metrics_route_pool.join();
 #ifdef _WIN32
-    clipboard_retry_pool.stop();
-    clipboard_retry_pool.join();
+    clipboard_routes.stop();
 #endif
     webrtc_stream::shutdown_all_sessions();
     rtsp_stream::terminate_sessions(false);
