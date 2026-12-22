@@ -66,6 +66,7 @@ bool locked = false, token_open = false;
 thread_local bool impersonating = false;
 unsigned open_attempts = 0, reads = 0, closes = 0, token_queries = 0, impersonations = 0;
 unsigned writes = 0;
+std::size_t paste_bytes = 0;
 bool shutting_down = false, observe_worker_exit = false;
 thread_local DWORD last_error = ERROR_SUCCESS;
 std::promise<void> recovery_entered, release_recovery, recovery_cleaned_up;
@@ -96,6 +97,10 @@ namespace utf_utils {
     return value.empty() ? std::string {} : utf8_text;
   }
   std::wstring from_utf8(const std::string &value) {
+    if (paste_bytes) {
+      assert(value == std::string(paste_bytes, 'x'));
+      return std::wstring(paste_bytes, L'x');
+    }
     assert(value == "write request\r\n");
     return L"write request\r\n";
   }
@@ -211,7 +216,7 @@ void GlobalFree(HGLOBAL handle) {
 }
 HANDLE SetClipboardData(unsigned format, HGLOBAL handle) {
   assert(opened && !locked && format == CF_UNICODETEXT && handle == &write_buffer);
-  const std::wstring expected = L"write request\r\n";
+  const auto expected = paste_bytes ? std::wstring(paste_bytes, L'x') : std::wstring {L"write request\r\n"};
   // The production copy uses the Win32 byte count, including on this Linux fixture.
   assert(write_buffer.size() == (expected.size() + 1) * 2);
   assert(std::memcmp(write_buffer.data(), expected.c_str(), write_buffer.size()) == 0);
@@ -303,10 +308,13 @@ DISPATCH_SETUP = r"""
   const auto send = [&](const char *method, const char *path = "^/actions/clipboard$", std::size_t bytes = 0) {
     auto response = std::make_shared<response_t>();
     auto result = response->body.get_future();
-    boost::asio::post(*https_server.io_service, [handler = https_server.resource.at(path).at(method), response, bytes] {
+    const bool reading = std::string_view {method} == "GET";
+    boost::asio::post(*https_server.io_service, [handler = https_server.resource.at(path).at(method), response, bytes, reading] {
       auto request = std::make_shared<request_t>();
       if (bytes) {
         request->content.value.assign(bytes, 'x');
+      } else if (reading) {
+        request->content.value.clear();
       }
       handler(response, std::move(request));
     });
@@ -342,6 +350,66 @@ DISPATCH_CHECKS = r"""
     assert(future.wait_for(1s) == std::future_status::ready);
     return future.get();
   };
+  if (mode.starts_with("fresh-")) {
+    clipboard_clock_t::elapsed += clipboard_clock_t::duration {250ms}.count();
+    const auto expired = take(clipboard);
+    assert(expired.status == StatusCode::success_ok && expired.content.empty() && opened);
+
+    deny_direct_open = false;
+    deny_direct_read = false;
+    const bool writing = mode.starts_with("fresh-write-");
+    auto fresh = send(writing ? "POST" : "GET");
+    auto unrelated = send("GET", "^/other$");
+    assert(take(unrelated).content == "other response");
+    assert(fresh.wait_for(0s) == std::future_status::timeout && opened);
+
+    // Keep the exclusive clipboard open beyond the fresh request's former deadline.
+    const bool stalled = mode == "fresh-write-stalled";
+    clipboard_clock_t::elapsed += clipboard_clock_t::duration {stalled ? 30s : 400ms}.count();
+    if (stalled) {
+      assert(take(fresh).status == StatusCode::server_error_service_unavailable && opened);
+      release_recovery.set_value();
+      assert(recovery_cleaned_up.get_future().wait_for(1s) == std::future_status::ready);
+      stop_server();
+      assert(writes == 0);
+      return 0;
+    }
+    release_recovery.set_value();
+    const auto reply = take(fresh);
+    assert(recovery_cleaned_up.get_future().wait_for(1s) == std::future_status::ready);
+    stop_server();
+    if (reply.status != StatusCode::success_ok) {
+      std::cerr << "Fresh request returned " << static_cast<int>(reply.status) << " with " << writes << " clipboard writes.\n";
+      return 1;
+    }
+    assert(reply.content == (writing ? std::string {} : utf8_text));
+    assert(writes == (writing ? 1u : 0u));
+    return 0;
+  }
+  if (mode.starts_with("paste-")) {
+    paste_bytes = 1024 * 1024 + (mode == "paste-over-limit");
+    auto write = send("POST", "^/actions/clipboard$", paste_bytes);
+    auto extra = send("POST");
+    auto unrelated = send("GET", "^/other$");
+    assert(take(unrelated).content == "other response");
+    if (write.wait_for(0s) == std::future_status::ready) {
+      std::cerr << "Solitary paste returned " << static_cast<int>(write.get().status) << " before recovery released the clipboard.\n";
+      paste_bytes = 0;
+      release_recovery.set_value();
+      take(clipboard);
+      stop_server();
+      return 1;
+    }
+    assert(take(extra).status == StatusCode::server_error_service_unavailable);
+
+    release_recovery.set_value();
+    const auto retried = take(clipboard);
+    assert(retried.status == StatusCode::success_ok && retried.content == utf8_text);
+    const auto written = take(write);
+    stop_server();
+    assert(written.status == StatusCode::success_ok && writes == 1);
+    return 0;
+  }
   if (mode.ends_with("-expire")) {
     std::vector<std::future<reply_t>> writes_waiting;
     std::future<reply_t> queued_read, large_write;
@@ -463,7 +531,8 @@ CHECKS = r"""
 int main(int argc, char **argv) {
   assert(argc == 2);
   const std::string_view mode = argv[1];
-  if (mode.starts_with("delayed-") || mode.starts_with("overlap-") || mode.starts_with("shutdown-") || mode.starts_with("lookup-")) {
+  if (mode.starts_with("delayed-") || mode.starts_with("overlap-") || mode.starts_with("shutdown-") ||
+      mode.starts_with("lookup-") || mode.starts_with("fresh-") || mode.starts_with("paste-")) {
     const auto result = check_dispatch(mode);
     if (shutting_down && result == 0) {
       // The server and its route state have both been destroyed.
@@ -585,7 +654,7 @@ int check_dispatch(std::string_view mode) {
   delay_token_query = slow_token_query || mode.starts_with("lookup-");
   delay_retry_read = !delay_token_query;
   shutting_down = mode.starts_with("shutdown-");
-  observe_worker_exit = mode.ends_with("-expire");
+  observe_worker_exit = mode.ends_with("-expire") || mode.starts_with("fresh-");
   struct {
     std::map<std::string, std::map<std::string, std::function<void(resp_https_t, req_https_t)>>> resource;
     std::shared_ptr<SimpleWeb::io_context> io_service = std::make_shared<SimpleWeb::io_context>();
@@ -665,6 +734,20 @@ int check_dispatch(std::string_view mode) {
 
     def test_pending_clipboard_requests_expire_and_reject_excess_work(self):
         for mode in ("lookup-expire", "overlap-expire"):
+            with self.subTest(mode=mode):
+                self.run_scenario(mode)
+
+    def test_fresh_requests_survive_slow_rendering_after_get_expiry(self):
+        for method in ("read", "write"):
+            for failure in ("busy", "denied"):
+                with self.subTest(method=method, failure=failure):
+                    self.run_scenario(f"fresh-{method}-{failure}")
+
+    def test_follow_up_wait_is_bounded_when_rendering_stalls(self):
+        self.run_scenario("fresh-write-stalled")
+
+    def test_solitary_paste_can_exceed_pending_byte_budget(self):
+        for mode in ("paste-at-limit", "paste-over-limit"):
             with self.subTest(mode=mode):
                 self.run_scenario(mode)
 

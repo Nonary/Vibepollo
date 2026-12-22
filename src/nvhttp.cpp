@@ -7431,6 +7431,7 @@ namespace nvhttp {
     using clock_t = timer_t::clock_type;
     using status_t = SimpleWeb::StatusCode;
     static constexpr auto request_timeout = std::chrono::milliseconds {250};
+    static constexpr auto clipboard_release_timeout = std::chrono::seconds {30};
     static constexpr std::size_t max_deferred_requests = 16;
     static constexpr std::size_t max_pending_bytes = 1024 * 1024;
 
@@ -7450,7 +7451,8 @@ namespace nvhttp {
 
   public:
     void access(SimpleWeb::io_context &io, resp_https_t response, req_https_t request, PERM permission) {
-      pending_t pending {std::move(response), std::move(request), permission, clock_t::now() + request_timeout};
+      const auto now = clock_t::now();
+      pending_t pending {std::move(response), std::move(request), permission, now + request_timeout};
       if (!recovery_) {
         execute(io, std::move(pending));
         return;
@@ -7462,9 +7464,15 @@ namespace nvhttp {
       }
 
       const auto bytes = pending.request->content.size();
-      if (deferred_.size() >= max_deferred_requests || bytes > max_pending_bytes - pending_bytes_) {
+      // A single paste can use the HTTPS server's request size limit.
+      const bool solitary_write = permission == PERM::clipboard_set && deferred_.empty();
+      if (deferred_.size() >= max_deferred_requests || (!solitary_write && exceeds_pending_bytes(bytes))) {
         reject(pending.response, status_t::server_error_service_unavailable);
         return;
+      }
+      // The recovery worker can still hold the clipboard after its GET expires.
+      if (!retry_request_ || retry_request_->deadline <= now) {
+        pending.deadline = now + clipboard_release_timeout;
       }
       deferred_.push_back(std::move(pending));
       pending_bytes_ += bytes;
@@ -7496,6 +7504,10 @@ namespace nvhttp {
       response->write(status);
     }
 
+    bool exceeds_pending_bytes(std::size_t bytes) const {
+      return pending_bytes_ > max_pending_bytes || bytes > max_pending_bytes - pending_bytes_;
+    }
+
     void execute(SimpleWeb::io_context &io, pending_t pending) {
       if (pending.permission == PERM::clipboard_set) {
         write_clipboard_text(pending.response, pending.request);
@@ -7507,7 +7519,7 @@ namespace nvhttp {
         return;
       }
       auto retry = std::get<platf::clipboard_retry_t>(std::move(read));
-      if (recovery_ || clock_t::now() >= pending.deadline || pending.request->content.size() > max_pending_bytes - pending_bytes_) {
+      if (recovery_ || clock_t::now() >= pending.deadline || exceeds_pending_bytes(pending.request->content.size())) {
         pending.response->write(platf::finish_clipboard_retry({{}, std::move(retry.first_warning)}));
         return;
       }
@@ -7534,18 +7546,21 @@ namespace nvhttp {
     }
 
     void schedule_expiry(SimpleWeb::io_context &io) {
-      // An armed timer can only precede a newly admitted request's deadline.
-      if (timer_pending_ || (!retry_request_ && deferred_.empty())) {
+      if (!retry_request_ && deferred_.empty()) {
+        return;
+      }
+      const auto deadline = retry_request_ ? retry_request_->deadline : deferred_.front().deadline;
+      if (timer_pending_ && timer_->expiry() <= deadline) {
         return;
       }
       if (!timer_) {
         timer_.emplace(io);
       }
       timer_pending_ = true;
-      timer_->expires_at(retry_request_ ? retry_request_->deadline : deferred_.front().deadline);
+      timer_->expires_at(deadline);
       timer_->async_wait([this, &io](const SimpleWeb::error_code &ec) {
-        timer_pending_ = false;
         if (!ec) {
+          timer_pending_ = false;
           expire_requests();
           schedule_expiry(io);
         }
@@ -7566,6 +7581,12 @@ namespace nvhttp {
         }
       }
       recovery_.reset();
+      // Once the clipboard is released, restore the ordinary retry budget and
+      // keep these deadlines ahead of any requests admitted during a new retry.
+      const auto deadline = clock_t::now() + request_timeout;
+      for (auto &pending : deferred_) {
+        pending.deadline = std::min(pending.deadline, deadline);
+      }
       while (!recovery_ && !deferred_.empty()) {
         auto pending = pop_deferred();
         const auto status = eligibility(pending.request, pending.permission);
