@@ -12,6 +12,7 @@
 
   #include "nvenc_api.h"
   #include "src/logging.h"
+  #include "src/platform/linux/cuda_interop.h"
 
 namespace nvenc {
 
@@ -230,13 +231,13 @@ namespace nvenc {
     }
 
     if (!cuda_input_buffer) {
-      const auto allocation_height = encoder_params.height + (encoder_params.height / 2);
-      if (cuda_functions->cuMemAllocPitch(
+      if (cuda::allocate_yuv420(
+            *cuda_functions,
             &cuda_input_buffer,
             &cuda_input_pitch,
-            static_cast<std::size_t>(encoder_params.width) * bytes_per_sample,
-            allocation_height,
-            16
+            encoder_params.width,
+            encoder_params.height,
+            bytes_per_sample
           ) != CUDA_SUCCESS) {
         BOOST_LOG(error) << "NvEnc: couldn't allocate the CUDA input surface";
         cuda_input_buffer = {};
