@@ -1702,6 +1702,8 @@ namespace video {
     std::uint64_t rejected_vaapi_presentation = 0;
     // Capture reinit generation and DRM sequence of the last failure.
     std::pair<std::uint64_t, std::uint64_t> last_rejected_vaapi_presentation {};
+    bool vaapi_retried_refreshed_presentation = false;
+    std::optional<std::chrono::steady_clock::time_point> vaapi_startup_recovery_deadline;
     // Zero means no request. Other values carry the observed image generation plus one.
     std::atomic_uint64_t refresh_requested {0};
   };
@@ -6052,6 +6054,7 @@ namespace video {
         images->consecutive_vaapi_failures = 0;
         images->distinct_vaapi_failures = 0;
         images->vaapi_has_captured_output = true;
+        images->vaapi_startup_recovery_deadline.reset();
       }
       if (encode_error) {
         BOOST_LOG(error) << "Could not encode video packet"sv;
@@ -7235,6 +7238,7 @@ namespace video {
         if (failures == 1 || rejected_sequence == 0 || presentation != images->last_rejected_vaapi_presentation) {
           ++images->distinct_vaapi_failures;
           images->last_rejected_vaapi_presentation = presentation;
+          images->vaapi_retried_refreshed_presentation = false;
         }
         // encode_run has torn down the encoder. Drop our display lease before
         // waiting so the shared capture worker can finish a concurrent reinit.
@@ -7245,18 +7249,33 @@ namespace video {
             return;
           }
           // Two retries can re-export the same retained framebuffer. Wait for
-          // fresh input before creating another encoder. Bound the wait at startup.
-          const auto deadline = images->vaapi_has_captured_output ?
-                                  std::chrono::steady_clock::time_point::max() :
-                                  std::chrono::steady_clock::now() + 1s;
-          BOOST_LOG(warning) << "VAAPI: waiting for a new KMS presentation"sv;
+          // fresh input before creating another encoder. Give startup the same
+          // recovery window as a KMS framebuffer gap, even if a refresh fails.
+          const auto wait_started = std::chrono::steady_clock::now();
+          if (!images->vaapi_has_captured_output && !images->vaapi_startup_recovery_deadline) {
+            images->vaapi_startup_recovery_deadline = wait_started + 5s;
+          }
+          const auto deadline = images->vaapi_startup_recovery_deadline.value_or(std::chrono::steady_clock::time_point::max());
+          const auto allow_refresh_at = wait_started + 500ms;
+          BOOST_LOG(warning) << "VAAPI: waiting for a usable KMS frame"sv;
           while (!initialization_cancelled() && source_ctx.reinit_event.generation() == reinit_generation) {
-            if (const auto pending = images->view(0ms); pending && pending->presentation_sequence > rejected_sequence) {
-              break;
+            const auto now = std::chrono::steady_clock::now();
+            if (const auto pending = images->view(0ms)) {
+              if (pending->presentation_sequence > rejected_sequence) {
+                break;
+              }
+              // The failed export has already been popped. A peer can publish
+              // another export of the same presentation without desktop motion.
+              // Give a newer presentation time to arrive, then try one refresh.
+              if (pending->presentation_sequence == rejected_sequence && now >= allow_refresh_at &&
+                  !images->vaapi_retried_refreshed_presentation) {
+                images->vaapi_retried_refreshed_presentation = true;
+                break;
+              }
             }
-            const auto remaining = deadline - std::chrono::steady_clock::now();
+            const auto remaining = deadline - now;
             if (remaining <= std::chrono::steady_clock::duration::zero()) {
-              BOOST_LOG(error) << "VAAPI: timed out waiting for a new KMS presentation at stream startup"sv;
+              BOOST_LOG(error) << "VAAPI: timed out waiting for a usable KMS frame at stream startup"sv;
               return;
             }
             shutdown_event->view(std::min<std::chrono::steady_clock::duration>(remaining, 10ms));

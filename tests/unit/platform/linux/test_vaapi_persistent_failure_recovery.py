@@ -220,7 +220,8 @@ struct KmsSource {
   struct Context { capture_images_t *images; };
   std::vector<Context> capture_ctxs {{&images}};
   struct ContextQueue {
-    std::optional<Context> pop(std::chrono::milliseconds) { return {}; }
+    std::optional<Context> pending;
+    auto pop(std::chrono::milliseconds) { return std::exchange(pending, std::nullopt); }
     bool running() const { return true; }
   };
 
@@ -230,9 +231,9 @@ struct KmsSource {
     @DRAIN_OLD_IMAGES@
   }
 
-  void tick(std::shared_ptr<platf::img_t> img, bool frame_captured) {
+  void tick(std::shared_ptr<platf::img_t> img, bool frame_captured, std::optional<Context> joining = {}) {
     const bool event_driven_capture = presentation_mode.event_capture_enabled();
-    ContextQueue contexts;
+    ContextQueue contexts {joining};
     auto *capture_ctx_queue = &contexts;
     auto *disp = this;
     auto callback = [&] {
@@ -250,6 +251,12 @@ struct KmsSource {
     tick(std::move(img), true);
   }
 
+  void deliver_pending_presentation() {
+    presentation_latch.mark_delivered(presentation_latch.capture_generation());
+    presentation_pending = presentation_latch.capture_ready();
+    export_presentation();
+  }
+
   auto next_image(bool moving) {
     if (moving) {
       ++presentation_sequence;
@@ -257,9 +264,7 @@ struct KmsSource {
     }
     for (int i = 0; i < 100 && !images.peek(); ++i) {
       if (presentation_pending) {
-        presentation_latch.mark_delivered(presentation_latch.capture_generation());
-        presentation_pending = presentation_latch.capture_ready();
-        export_presentation();
+        deliver_pending_presentation();
       } else {
         ++idle_callbacks;
         tick({}, false);
@@ -437,6 +442,8 @@ struct Capture {
     Capture &capture;
     bool stopping = false, stop_on_wait = false;
     std::optional<Clock::time_point> fresh_at, cancel_at;
+    std::array<Stamp, 2> peer_joins;
+    std::array<KmsSource::capture_images_t, 2> peers;
     int reinit_attempt = 0, leases_at_reinit = 0;
     std::vector<int> delays;
     std::chrono::steady_clock::time_point wait_start;
@@ -473,6 +480,15 @@ struct Capture {
       if (fresh_at == Clock::time_point {800ms} &&
           retry_now < Clock::time_point {400ms} && wait_end >= Clock::time_point {400ms}) {
         capture.kms.export_presentation();
+      }
+      for (std::size_t i = 0; i < peer_joins.size(); ++i) {
+        const auto at = peer_joins[i];
+        if (at && retry_now < *at && wait_end >= *at) {
+          capture.kms.tick({}, false, KmsSource::Context {&peers[i]});
+          if (capture.kms.presentation_pending) {
+            capture.kms.deliver_pending_presentation();
+          }
+        }
       }
       if (fresh_at && retry_now < *fresh_at && wait_end >= *fresh_at) {
         ++capture.kms.presentation_sequence;
@@ -532,6 +548,13 @@ int main(int argc, char **argv) {
   const Step mode = argv[1];
   capture.shutdown.stop_on_wait = mode == "stop";
   if (mode == "kms-fresh") capture.shutdown.fresh_at = Clock::time_point {800ms};
+  if (mode == "kms-late" || mode == "kms-peer-failure") capture.shutdown.fresh_at = Clock::time_point {2000ms};
+  if (mode.starts_with("kms-peer")) {
+    capture.shutdown.peer_joins[0] = Clock::time_point {mode == "kms-peer-early" ? 400ms : 800ms};
+    capture.shutdown.cancel_at = Clock::time_point {2500ms};
+  }
+  if (mode == "kms-peer-failure") capture.shutdown.peer_joins[1] = Clock::time_point {1400ms};
+  if (mode == "kms-startup-peer-failure") capture.shutdown.peer_joins[0] = Clock::time_point {4000ms};
   if (mode == "kms-two-rejected") capture.shutdown.fresh_at = Clock::time_point {400ms};
   if (mode == "kms-cancel") capture.shutdown.cancel_at = Clock::time_point {800ms};
   if (mode == "kms-reinit") capture.shutdown.reinit_attempt = 3;
@@ -705,6 +728,21 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
                 )
                 self.assertEqual((output, refreshes, idle_callbacks), ((4, [100, 200, 500], [1, pts]), 2, 2))
 
+    def test_independent_refresh(self):
+        for mode in ("kms-peer-early", "kms-peer"):
+            with self.subTest(mode=mode):
+                output, (_, refreshes, idle_callbacks) = self.run_with_metrics(
+                    "moving-frame,moving-import", "idle-import", "idle-import", "idle-frame", mode=mode,
+                )
+                self.assertEqual((output, refreshes, idle_callbacks), ((4, [100, 200, 500], [1, 2]), 3, 2))
+
+    def test_rejected_independent_refresh_waits_for_a_newer_presentation(self):
+        output, (_, refreshes, idle_callbacks) = self.run_with_metrics(
+            "moving-frame,moving-import", "idle-import", "idle-import", "idle-import", "idle-frame",
+            mode="kms-peer-failure",
+        )
+        self.assertEqual((output, refreshes, idle_callbacks), ((5, [100, 200, 500, 1200], [1, 2]), 4, 2))
+
     def test_two_rejected_presentations_then_fresh_presentation(self):
         for tail, packets in ((["idle-frame"], [1, 2]), (["idle-import", "moving-frame"], [1])):
             with self.subTest(tail=tail):
@@ -729,17 +767,27 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
         self.assertEqual((output, leases), ((4, [100, 200, 10], [1, 2]), 1))
 
     def test_startup_recovers_on_a_fresh_presentation(self):
-        for failure, pts in (("import", 1), ("submit", 4)):
-            with self.subTest(failure=failure):
-                output, (_, refreshes, idle_callbacks) = self.run_with_metrics(
-                    f"moving-{failure}", f"idle-{failure}", f"idle-{failure}", "idle-frame", mode="kms-fresh",
-                )
-                self.assertEqual((output, refreshes, idle_callbacks), ((4, [100, 200, 500], [pts]), 2, 2))
+        for mode, wait in (("kms-fresh", 500), ("kms-late", 1700)):
+            for failure, pts in (("import", 1), ("submit", 4)):
+                with self.subTest(mode=mode, failure=failure):
+                    output, (_, refreshes, idle_callbacks) = self.run_with_metrics(
+                        f"moving-{failure}", f"idle-{failure}", f"idle-{failure}", "idle-frame", mode=mode,
+                    )
+                    self.assertEqual((output, refreshes, idle_callbacks), ((4, [100, 200, wait], [pts]), 2, 2))
 
     def test_startup_wait_for_a_fresh_presentation_times_out(self):
         self.assertEqual(
             self.run_script("moving-import", "idle-import", "idle-import", "moving-frame", mode="kms"),
-            (3, [100, 200, 1000], []),
+            (3, [100, 200, 5000], []),
+        )
+
+    def test_rejected_independent_refresh_does_not_extend_startup_wait(self):
+        self.assertEqual(
+            self.run_script(
+                "moving-import", "idle-import", "idle-import", "idle-import", "moving-frame",
+                mode="kms-startup-peer-failure",
+            ),
+            (4, [100, 200, 3700, 1300], []),
         )
 
     def test_shutdown_interrupts_startup_wait_for_a_fresh_presentation(self):
