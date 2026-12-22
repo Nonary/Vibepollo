@@ -223,6 +223,7 @@ struct KmsSource {
   std::chrono::milliseconds queued_conversion_time {};
   Clock::time_point next_gap_topology_check {};
   int crtc_id = 1;
+  std::uint32_t capture_crtc_id = 7;
   bool gap_topology_changed() { return false; }
   @GAP_STATUS@
   bool is_event_driven_capture() const {
@@ -290,7 +291,7 @@ struct KmsSource {
     export_presentation();
   }
 
-  auto next_image(bool moving, bool start_gap) {
+  auto next_image(bool moving, bool start_gap, [[maybe_unused]] bool vaapi_session) {
     if (moving || start_gap) {
       present_next_frame();
     }
@@ -308,7 +309,11 @@ struct KmsSource {
         tick({}, false);
       }
     }
-    return images.pop(0ms);
+    [[maybe_unused]] const auto *disp = this;
+    auto *images = &this->images;
+    const auto image_wait_budget = 0ms;
+    @POP_CAPTURE_IMAGE@
+    return img;
   }
 
   void publish_frame(int sequence, Stamp timestamp = {}) {
@@ -455,7 +460,7 @@ encode_run_result_e attempt(
     std::shared_ptr<platf::img_t> img;
     if (retained) kms.export_presentation();  // A peer refreshes the retained frame.
     if (moving || queued || start_gap || retained || step.starts_with("idle-")) {
-      img = kms.next_image(moving, start_gap);
+      img = kms.next_image(moving, start_gap, vaapi_session);
       if (!img) {
         kms.capture_starved = true;
         return encode_run_result_e::completed;
@@ -507,6 +512,7 @@ struct Capture {
     std::array<Stamp, 2> peer_joins;
     std::array<KmsSource::capture_images_t, 2> peers;
     int reinit_attempt = 0, leases_at_reinit = 0;
+    std::chrono::milliseconds reinit_after {10ms};
     std::vector<int> delays;
     std::chrono::steady_clock::time_point wait_start;
     bool first_wait = true;
@@ -521,22 +527,20 @@ struct Capture {
         stopping = true;
         return;
       }
-      if (capture.attempts == reinit_attempt && retry_now < wait_start + 10ms &&
-          retry_now + delay >= wait_start + 10ms) {
+      const auto reinit_at = wait_start + reinit_after;
+      if (capture.attempts == reinit_attempt && retry_now < reinit_at && retry_now + delay >= reinit_at) {
         // Model reinit completing before the next poll once the only lease
         // belongs to the capture worker.
         leases_at_reinit = capture.producer_display.use_count();
         if (capture.reexport_on_reinit == Reexport::discard_old_frame) {
           capture.kms.present_next_frame();
-          std::weak_ptr old_display {capture.producer_display};
-          capture.kms.discard_replaced_images(&old_display);
           capture.kms.presentation_sequence = 1;
         }
+        if (capture.inspect_replacement) capture.kms.publish_frame(1000);
+        std::weak_ptr old_display {capture.producer_display};
+        capture.kms.discard_replaced_images(&old_display);
         ++capture.source_ctx.reinit_event.changes;
         if (capture.inspect_replacement) {
-          capture.kms.publish_frame(1000);
-          std::weak_ptr old_display {capture.producer_display};
-          capture.kms.discard_replaced_images(&old_display);
           if (capture.immediate_replacement) {
             capture.kms.publish_frame(1);
           }
@@ -548,7 +552,7 @@ struct Capture {
             ++capture.producer_display->capture_crtc_id;
           }
           if (capture.reexport_on_reinit == Reexport::new_timestamp) {
-            capture.kms.retained_timestamp = wait_start + 10ms;
+            capture.kms.retained_timestamp = reinit_at;
           }
           capture.kms.export_presentation();
         }
@@ -620,6 +624,8 @@ struct Capture {
           continue;
         }
         leases_at_reinit = capture.producer_display.use_count();
+        std::weak_ptr old_display {capture.producer_display};
+        capture.kms.discard_replaced_images(&old_display);
         ++capture.source_ctx.reinit_event.changes;
         capture.kms.framebuffer_gap = {};
         capture.producer_display = std::make_shared<Display>(
@@ -649,6 +655,8 @@ struct Capture {
   Reexport reexport_on_reinit = Reexport::none;
   bool inspect_replacement = false, immediate_replacement = false, replacement_ready = false;
   std::chrono::milliseconds slow_init_time {110ms};
+  std::chrono::milliseconds teardown_time {};
+  Stamp observe_replacement_at;
   std::vector<int> textures;
 
   void display_replaced() {
@@ -673,11 +681,18 @@ struct Capture {
     for (const auto &steps : script) {
       if (shutdown.stopping) return;
       if (replacement_ready) display_replaced();
+      if (source_ctx.reinit_event.changes && observe_replacement_at) {
+        shutdown.advance_capture(*std::exchange(observe_replacement_at, std::nullopt));
+      }
       auto display = producer_display;
       @CAPTURE_OUTPUT@
       if (steps.front() == "slow-init") shutdown.advance_capture(retry_now + slow_init_time);
       const auto encode_result = attempt(steps, &queue, frame_nr, vaapi, kms);
       ++attempts;
+      if (attempts == 4 && teardown_time != 0ms && encode_result == encode_run_result_e::vaapi_runtime_failed) {
+        // Model capture continuing during synchronous destruction of the failed encoder.
+        shutdown.advance_capture(retry_now + teardown_time);
+      }
       if (kms.capture_starved) return;
       shutdown.first_wait = true;
       const auto initialization_cancelled = [&]() {
@@ -704,6 +719,20 @@ int main(int argc, char **argv) {
   }
   if (mode == "kms-peer-later") capture.shutdown.peer_joins[1] = Clock::time_point {1800ms};
   if (mode == "kms-startup-peer-failure") capture.shutdown.peer_joins[0] = Clock::time_point {4000ms};
+  if (mode.starts_with("kms-startup-teardown-") || mode.starts_with("kms-startup-reinit-")) {
+    // The third retained rejection starts the startup wait at 300 ms.
+    capture.shutdown.fresh_at = Clock::time_point {mode.ends_with("-late-only") ? 5305ms : 5295ms};
+    if (mode.ends_with("-replaced")) capture.shutdown.replacement_at = Clock::time_point {5305ms};
+    if (mode.starts_with("kms-startup-teardown-")) {
+      capture.shutdown.peer_joins[0] = Clock::time_point {5200ms};
+      capture.teardown_time = 110ms;
+    } else {
+      capture.shutdown.reinit_attempt = 3;
+      capture.shutdown.reinit_after = 4900ms;
+      capture.reexport_on_reinit = Capture::Reexport::discard_old_frame;
+      capture.observe_replacement_at = Clock::time_point {5310ms};
+    }
+  }
   if (mode.starts_with("kms-failed-rebuild-")) {
     capture.shutdown.peer_joins[0] = Clock::time_point {50ms};
     if (mode == "kms-failed-rebuild-before") capture.shutdown.fresh_at = Clock::time_point {290ms};
@@ -877,6 +906,7 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
             "ENCODE": between(source, "  int encode(\n", "#ifdef SUNSHINE_ENABLE_NV_TRUEHDR"),
             "RESULT": between(source, "  enum class encode_run_result_e", "  encode_run_result_e encode_run("),
             "PROGRESS": between(run, "    std::optional<int64_t> first_vaapi_capture_pts;", "    encode_bootstrap_state_t bootstrap_state"),
+            "POP_CAPTURE_IMAGE": between(run, "        auto img = ", "        raise_touch_port_if_geometry_changed(touch_port_event"),
             "CONVERT_FAILURE": between(run, "          if (session->convert(*img))", "          // Direct WGC input"),
             "SUBMIT": submit[:submit.index("      // A dropped submission")],
             "CAPTURE_OUTPUT": between(outer, "      auto &session_encoder = *enc_ptr;\n", "      // absolute mouse coordinates").split("\n", 1)[1],
@@ -1139,6 +1169,30 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
                     ),
                     (4 + len(extra_steps), [100, 200, wait], []),
                 )
+
+    def test_startup_arrival_survives_failed_encoder_teardown(self):
+        for failure, pts in (("import", 1), ("submit", 5)):
+            for timing in ("timely", "replaced", "late-only"):
+                with self.subTest(failure=failure, timing=timing):
+                    packets = [] if timing == "late-only" else [pts]
+                    self.assertEqual(
+                        self.run_script(
+                            f"moving-{failure}", *[f"idle-{failure}"] * 3, "idle-frame",
+                            mode=f"kms-startup-teardown-{timing}",
+                        ),
+                        (5 if packets else 4, [100, 200, 4900], packets),
+                    )
+
+    def test_startup_arrival_survives_capture_reinit(self):
+        for timing in ("timely", "replaced", "late-only"):
+            with self.subTest(timing=timing):
+                # An old-generation frame arrives before discard in every case.
+                packets = [] if timing == "late-only" else [1]
+                output, (leases, _, _) = self.run_with_metrics(
+                    "moving-import", "idle-import", "idle-import", "init", "idle-frame",
+                    mode=f"kms-startup-reinit-{timing}",
+                )
+                self.assertEqual((output, leases), ((5 if packets else 4, [100, 200, 4900], packets), 1))
 
     def test_failed_rebuild_with_queued_frame_keeps_distinct_failure_limit(self):
         for third_failure in ("init", "idle-import"):
