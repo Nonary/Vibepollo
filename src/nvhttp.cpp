@@ -7663,6 +7663,8 @@ namespace nvhttp {
           reject(pending.response, status);
         } else if (now >= pending.deadline) {
           reject(pending.response, status_t::server_error_service_unavailable);
+        } else if (pending.permission == PERM::clipboard_set && !SunshineHTTPSServer::request_transport_available(*pending.request)) {
+          reject(pending.response, status_t::client_error_request_timeout);
         } else {
           // Share one grace period across reads waiting for this recovery slot.
           // Leave time for later requests before their queue deadlines.

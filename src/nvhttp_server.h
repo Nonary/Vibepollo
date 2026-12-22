@@ -47,6 +47,33 @@ namespace SimpleWeb {
       const auto connection = request.connection.lock();
       return !connection || (connection->timer && connection->timer->expiry() <= asio::steady_timer::clock_type::now());
     }
+
+    // The HTTPS I/O thread still owns the pending response, so no HTTP read or write is in flight.
+    static bool request_transport_available(const Request &request) {
+      const auto connection = request.connection.lock();
+      if (!connection) {
+        return false;
+      }
+
+      auto &socket = connection->socket->next_layer();
+      const bool was_nonblocking = socket.non_blocking();
+      error_code ec;
+      if (!was_nonblocking) {
+        socket.non_blocking(true, ec);
+        if (ec) {
+          return false;
+        }
+      }
+
+      // Peek at TCP so a silent peer does not block HTTPS and queued TLS bytes remain available.
+      char byte;
+      const auto received = socket.receive(asio::buffer(&byte, 1), asio::socket_base::message_peek, ec);
+      error_code restore_ec;
+      if (!was_nonblocking) {
+        socket.non_blocking(false, restore_ec);
+      }
+      return !restore_ec && (received != 0 || ec == asio::error::would_block || ec == asio::error::try_again);
+    }
   };
 }  // namespace SimpleWeb
 

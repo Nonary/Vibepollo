@@ -279,11 +279,34 @@ struct reply_t {
   bool close;
 };
 namespace SimpleWeb {
+  enum class clipboard_peer_t { silent, closed, readable };
+
   struct ClipboardTestSocket {
     io_context &io;
     std::shared_ptr<std::promise<void>> closed;
+    std::shared_ptr<clipboard_peer_t> peer;
+    bool nonblocking = false;
+
+    ~ClipboardTestSocket() { assert(!nonblocking); }
     auto get_executor() { return io.get_executor(); }
     auto &lowest_layer() { return *this; }
+    auto &next_layer() { return *this; }
+    bool non_blocking() const { return nonblocking; }
+    void non_blocking(bool mode, error_code &) { nonblocking = mode; }
+    std::size_t receive(const asio::mutable_buffer &buffer, asio::socket_base::message_flags flags, error_code &ec) {
+      assert(nonblocking && flags == asio::socket_base::message_peek);
+      if (peer && *peer == clipboard_peer_t::readable) {
+        assert(buffer.size() == 1);
+        *static_cast<char *>(buffer.data()) = 'x';
+        ec.clear();
+        return 1;
+      }
+      ec = asio::error::would_block;
+      if (peer && *peer == clipboard_peer_t::closed) {
+        ec = asio::error::eof;
+      }
+      return 0;
+    }
     void shutdown(asio::ip::tcp::socket::shutdown_type, error_code &) {
       if (closed) closed->set_value();
     }
@@ -295,9 +318,10 @@ namespace SimpleWeb {
   template<>
   class Server<ClipboardTestSocket>: public ServerBase<ClipboardTestSocket> {
   public:
-    // Request content deadline check from nvhttp_server.h.
-    static auto make_session(io_context &io, long timeout, std::shared_ptr<std::promise<void>> closed, const std::string &content) {
-      auto connection = std::make_shared<Connection>(std::make_shared<ScopeRunner>(), io, std::move(closed));
+    // Request transport checks from nvhttp_server.h.
+    static auto make_session(io_context &io, long timeout, std::shared_ptr<std::promise<void>> closed,
+                             std::shared_ptr<clipboard_peer_t> peer, const std::string &content) {
+      auto connection = std::make_shared<Connection>(std::make_shared<ScopeRunner>(), io, std::move(closed), std::move(peer));
       auto session = std::make_shared<Session>((std::numeric_limits<std::size_t>::max)(), connection);
       session->request->query_string = "type=text";
       std::ostream body {&session->request->content_streambuf};
@@ -381,15 +405,17 @@ DISPATCH_SETUP = r"""
   auto work = boost::asio::make_work_guard(*https_server.io_service);
   std::thread https_io([&] { https_server.io_service->run(); });
   const auto send = [&](const char *method, const char *path = "^/actions/clipboard$", std::size_t bytes = 0,
-                        long transport_timeout = 0, std::shared_ptr<std::promise<void>> closed = {}) {
+                        long transport_timeout = 0, std::shared_ptr<std::promise<void>> closed = {},
+                        std::shared_ptr<SimpleWeb::clipboard_peer_t> peer = {}) {
     std::promise<reply_t> reply;
     auto result = reply.get_future();
     const bool reading = std::string_view {method} == "GET";
     boost::asio::post(*https_server.io_service, [&, handler = https_server.resource.at(path).at(method),
-                                                  reply = std::move(reply), closed = std::move(closed), bytes, reading, transport_timeout]() mutable {
+                                                  reply = std::move(reply), closed = std::move(closed), peer = std::move(peer),
+                                                  bytes, reading, transport_timeout]() mutable {
       using Server = SimpleWeb::Server<SimpleWeb::ClipboardTestSocket>;
       const auto content = bytes ? std::string(bytes, 'x') : (reading ? "" : "write request\n");
-      auto session = Server::make_session(*https_server.io_service, transport_timeout, std::move(closed), content);
+      auto session = Server::make_session(*https_server.io_service, transport_timeout, std::move(closed), std::move(peer), content);
       auto request = session->request;
       handler(Server::make_response(std::move(session), std::move(reply)), std::move(request));
     });
@@ -590,22 +616,38 @@ DISPATCH_CHECKS = r"""
     return 0;
   }
   if (mode.starts_with("transport-")) {
+    using SimpleWeb::clipboard_peer_t;
     const bool expired = mode == "transport-expired";
+    const bool disconnected = mode == "transport-closed";
+    auto peer = std::make_shared<clipboard_peer_t>(mode == "transport-readable" ? clipboard_peer_t::readable : clipboard_peer_t::silent);
     auto closed = std::make_shared<std::promise<void>>();
     auto shutdown = closed->get_future();
-    auto write = send("POST", "^/actions/clipboard$", 0, expired ? 1 : 300, closed);
+    auto write = send("POST", "^/actions/clipboard$", 0, expired ? 1 : 300, closed, peer);
     auto unrelated = send("GET", "^/other$");
     assert(take(unrelated).content == "other response");
     assert(opened && write.wait_for(0s) == std::future_status::timeout);
     if (expired) {
       assert(shutdown.wait_for(2s) == std::future_status::ready);
     }
+    std::promise<void> resume_https;
+    if (disconnected) {
+      *peer = clipboard_peer_t::closed;
+      // Hold completion on HTTPS until the reader releases the clipboard and a local copy wins it.
+      boost::asio::post(*https_server.io_service, [resume = resume_https.get_future()] { resume.wait(); });
+    }
     release_recovery.set_value();
+    if (disconnected) {
+      assert(recovery_cleaned_up.get_future().wait_for(1s) == std::future_status::ready);
+      assert(!opened && shutdown.wait_for(0s) == std::future_status::timeout);
+      text = L"newer local copy";
+      resume_https.set_value();
+    }
     assert(take(clipboard).content == utf8_text);
     const auto reply = take(write);
     stop_server();
-    assert(writes == (expired ? 0u : 1u));
-    assert(reply.status == (expired ? StatusCode::client_error_request_timeout : StatusCode::success_ok));
+    assert((!disconnected || text == L"newer local copy") && "Deferred paste overwrote a newer local copy");
+    assert(writes == (expired || disconnected ? 0u : 1u));
+    assert(reply.status == (expired || disconnected ? StatusCode::client_error_request_timeout : StatusCode::success_ok));
     return 0;
   }
   if (mode.starts_with("chained-")) {
@@ -1038,7 +1080,7 @@ class WindowsClipboardTest(unittest.TestCase):
         server = (ROOT / "src/nvhttp_server.h").read_text()
         start = server.index("    static bool request_content_expired(")
         transport_guard = server[start:server.index("\n  };", start)]
-        http_fakes = HTTP_FAKES.replace("    // Request content deadline check from nvhttp_server.h.", transport_guard)
+        http_fakes = HTTP_FAKES.replace("    // Request transport checks from nvhttp_server.h.", transport_guard)
         rtsp = (ROOT / "src/rtsp.cpp").read_text()
         start = rtsp.index("    std::vector<std::shared_ptr<stream::session_t>>\n      get_sessions_snapshot()")
         registry_queries = rtsp[start:rtsp.index("\n  private:", start)] + "}\n"
@@ -1065,7 +1107,7 @@ int check_dispatch(std::string_view mode) {
   busy_followup = mode == "chained-lookup-repeat-open";
   delay_retry_read = !delay_token_query;
   shutting_down = mode.starts_with("shutdown-");
-  observe_worker_exit = mode.ends_with("-expire") || mode.starts_with("fresh-") || mode.starts_with("early-") ||
+  observe_worker_exit = mode == "transport-closed" || mode.ends_with("-expire") || mode.starts_with("fresh-") || mode.starts_with("early-") ||
                         (delay_second_token_query && mode != "chained-lookup-retry");
   if (mode == "stream-survives") {
     rtsp_stream::sessions.push_back(std::make_shared<stream::session_t>());
@@ -1185,7 +1227,7 @@ int check_dispatch(std::string_view mode) {
         self.run_scenario("chained-retry")
 
     def test_queued_paste_requires_live_transport(self):
-        for mode in ("transport-expired", "transport-live"):
+        for mode in ("transport-expired", "transport-closed", "transport-live", "transport-readable"):
             with self.subTest(mode=mode):
                 self.run_scenario(mode)
 
