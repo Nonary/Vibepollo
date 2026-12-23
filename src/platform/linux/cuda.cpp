@@ -545,17 +545,10 @@ namespace cuda {
 
       // Copy from the GL textures to the target CUDA frame
       for (int i = 0; i < 2; i++) {
-        CUDA_MEMCPY2D cpy = {};
-        cpy.srcMemoryType = CU_MEMORYTYPE_ARRAY;
-        CU_CHECK(cdf->cuGraphicsSubResourceGetMappedArray(&cpy.srcArray, resources[i], 0, 0), "Couldn't get mapped plane array");
+        CUarray plane;
+        CU_CHECK(cdf->cuGraphicsSubResourceGetMappedArray(&plane, resources[i], 0, 0), "Couldn't get mapped plane array");
 
-        cpy.dstMemoryType = CU_MEMORYTYPE_DEVICE;
-        cpy.dstDevice = (CUdeviceptr) frame->data[i];
-        cpy.dstPitch = frame->linesize[i];
-        cpy.WidthInBytes = (frame->width * fmt_desc->comp[i].step) >> (i ? fmt_desc->log2_chroma_w : 0);
-        cpy.Height = frame->height >> (i ? fmt_desc->log2_chroma_h : 0);
-
-        CU_CHECK(cdf->cuMemcpy2DAsync(&cpy, stream.get()), "Couldn't copy texture to CUDA frame");
+        CU_CHECK(copy_plane(*cdf, plane, (CUdeviceptr) frame->data[i], frame->linesize[i], frame->width, frame->height, fmt_desc->comp[i].step, i ? fmt_desc->log2_chroma_w : 0, i ? fmt_desc->log2_chroma_h : 0, stream.get()), "Couldn't copy texture to CUDA frame");
       }
 
       // Unmap the textures to allow modification from GL again
@@ -877,24 +870,28 @@ namespace cuda {
       const auto input_pitch = native_encoder->input_pitch();
 
       for (int plane = 0; plane < 2; ++plane) {
-        CUDA_MEMCPY2D copy {};
-        copy.srcMemoryType = CU_MEMORYTYPE_ARRAY;
+        CUarray source;
         CU_CHECK(cdf->cuGraphicsSubResourceGetMappedArray(
-                   &copy.srcArray,
+                   &source,
                    resources[plane],
                    0,
                    0
                  ),
                  "Couldn't get native NVENC mapped plane");
 
-        copy.dstMemoryType = CU_MEMORYTYPE_DEVICE;
-        copy.dstDevice = input_buffer + (plane == 0 ? 0 : input_pitch * native_height());
-        copy.dstPitch = input_pitch;
-        copy.WidthInBytes = (native_width() * format->comp[plane].step) >>
-                            (plane ? format->log2_chroma_w : 0);
-        copy.Height = native_height() >> (plane ? format->log2_chroma_h : 0);
-
-        CU_CHECK(cdf->cuMemcpy2DAsync(&copy, stream), "Couldn't copy converted frame into native NVENC input");
+        CU_CHECK(copy_plane(
+                   *cdf,
+                   source,
+                   input_buffer + (plane == 0 ? 0 : input_pitch * native_height()),
+                   input_pitch,
+                   native_width(),
+                   native_height(),
+                   format->comp[plane].step,
+                   plane ? format->log2_chroma_w : 0,
+                   plane ? format->log2_chroma_h : 0,
+                   stream
+                 ),
+                 "Couldn't copy converted frame into native NVENC input");
       }
 
       CU_CHECK(mapping.unmap(), "Couldn't unmap native NVENC GL textures from CUDA");
