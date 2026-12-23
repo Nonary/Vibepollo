@@ -1730,6 +1730,7 @@ namespace video {
       // The image slot keeps only the latest publication. Keep the first
       // qualifying arrival time even if another frame replaces its image.
       auto wait_after_sequence = last_consumed_sequence;
+      bool newer_at_reopen = false;
       if (!wait_after_sequence && last_rejected_vaapi_presentation) {
         const auto &[rejected_crtc_id, rejected] = *last_rejected_vaapi_presentation;
         // A recreated DRM device can reuse the CRTC ID with a restarted counter.
@@ -1737,6 +1738,11 @@ namespace video {
                                        initial_presentation_sequence < rejected.sequence;
         if (rejected_crtc_id == crtc_id && !counter_restarted) {
           wait_after_sequence = rejected.sequence;
+          // A reopened counter can already match the rejected sequence. The
+          // source timestamp distinguishes a new presentation from a re-export.
+          newer_at_reopen = initial_presentation_sequence == rejected.sequence &&
+                            img->presentation_sequence == rejected.sequence &&
+                            img->frame_timestamp && rejected.timestamp && *img->frame_timestamp > *rejected.timestamp;
         } else {
           // The first delivery can already be newer than the completed
           // presentation observed when the replacement capture opened.
@@ -1746,7 +1752,7 @@ namespace video {
           wait_after_sequence = first_replacement_sequence;
         }
       }
-      if (wait_after_sequence && img->presentation_sequence > wait_after_sequence && !first_newer_frame_at) {
+      if (!first_newer_frame_at && (newer_at_reopen || (wait_after_sequence && img->presentation_sequence > wait_after_sequence))) {
         first_newer_frame_at = published_at;
       }
     }
@@ -7380,19 +7386,19 @@ namespace video {
             const bool can_retry_queued_frame = encode_result == encode_run_result_e::initialization_failed &&
                 images->distinct_vaapi_failures < capture_images_t::vaapi_failure_limit &&
                 crtc_id != 0 && last_rejected;
-            // Give the same CRTC one retry interval. A replacement CRTC
-            // can retry if capture already published a newer presentation.
+            // Give the same CRTC one retry interval. For a different CRTC,
+            // check what capture has published when recovery inspects progress.
             const auto frame_wait = can_retry_queued_frame && last_rejected->first == crtc_id ? 200ms : 0ms;
             const auto wait_started = std::chrono::steady_clock::now();
-            const auto frame_deadline = std::min(
-              wait_started + frame_wait, images->vaapi_startup_recovery_deadline.value_or(std::chrono::steady_clock::time_point::max())
-            );
+            const auto startup_deadline = images->vaapi_startup_recovery_deadline.value_or(std::chrono::steady_clock::time_point::max());
+            const auto frame_deadline = std::min(wait_started + frame_wait, startup_deadline);
+            const auto publication_deadline = frame_wait == 0ms ? startup_deadline : frame_deadline;
             bool retry_queued_frame = false;
             while (!capture_interrupted()) {
               // Sample time before inspecting progress so a timeout sees any
               // timely publication or gap that arrived while this thread paused.
               const auto now = std::chrono::steady_clock::now();
-              const bool frame_ready = can_retry_queued_frame && images->vaapi_frame_published_by(frame_deadline);
+              const bool frame_ready = can_retry_queued_frame && images->vaapi_frame_published_by(publication_deadline);
               auto deadline = frame_deadline;
               const auto last_observation = framebuffer_gap ? framebuffer_gap->load(std::memory_order_relaxed) :
                                                               std::chrono::steady_clock::time_point::min();

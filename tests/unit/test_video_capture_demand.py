@@ -94,7 +94,11 @@ struct config_t {
   video::capture_source_e capture_source = video::capture_source_e::active_output;
 };
 namespace platf {
-struct img_t { int capture_id; std::uint64_t presentation_sequence = 0; };
+struct img_t {
+  int capture_id;
+  std::uint64_t presentation_sequence = 0;
+  std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
+};
 int active = 0, peak_active = 0, generations = 0;
 DXGI_RATIONAL desktop_refresh {0, 1};
 int desktop_refresh_rounded = 0;

@@ -574,7 +574,8 @@ struct Capture {
             ++capture.producer_display->capture_crtc_id;
             capture.kms.capture_crtc_id = capture.producer_display->capture_crtc_id;
           }
-          if (capture.reexport_on_reinit == Reexport::new_timestamp || capture.kms.sequence_at_reinit) {
+          if (capture.reexport_on_reinit == Reexport::new_timestamp ||
+              (capture.reexport_on_reinit == Reexport::new_crtc && capture.kms.sequence_at_reinit)) {
             capture.kms.retained_timestamp = reinit_at;
           }
           if (capture.kms.sequence_at_reinit) {
@@ -837,7 +838,8 @@ int main(int argc, char **argv) {
   if (reassigned_crtc || recycled_crtc || live_crtc || mode == "kms-reused-sequence") {
     capture.shutdown.reinit_attempt = 2;
     capture.reexport_on_reinit = reassigned_crtc ? Capture::Reexport::new_crtc :
-      mode == "kms-reused-sequence" ? Capture::Reexport::new_timestamp : Capture::Reexport::retained;
+      Capture::Reexport::new_timestamp;
+    if (mode == "kms-recycled-crtc-retained-at-open") capture.reexport_on_reinit = Capture::Reexport::retained;
     capture.shutdown.cancel_at = Clock::time_point {800ms};
   }
   if (mode.starts_with("kms-reassigned-crtc-") || recycled_crtc || live_crtc) {
@@ -846,6 +848,21 @@ int main(int argc, char **argv) {
     capture.kms.sequence_at_reinit = live_crtc ? 12 : 1;
     if (mode.ends_with("-coalesced")) capture.coalesced_presentations = 1;
     if (mode.ends_with("-equal")) capture.coalesced_presentations = 10;
+    if (mode == "kms-recycled-crtc-one-at-open") capture.kms.presentation_sequence = 0;
+    if (mode == "kms-recycled-crtc-equal-at-open" || mode == "kms-recycled-crtc-retained-at-open") {
+      capture.kms.sequence_at_reinit = 11;
+    }
+    if (mode.ends_with("-descheduled")) {
+      // Initialization fails at 130 ms. Publish while the encoder is paused
+      // before its first inspection of the replacement's progress at 146 ms.
+      capture.slow_init_time = 20ms;
+      capture.shutdown.fresh_at = Clock::time_point {145ms};
+      before_retry_clock_read = [&, recovery_clock_reads = 0]() mutable {
+        if (capture.attempts == 3 && ++recovery_clock_reads == 2) {
+          capture.shutdown.advance_capture(Clock::time_point {146ms});
+        }
+      };
+    }
     if (mode.ends_with("-fresh")) {
       capture.shutdown.fresh_at = Clock::time_point {125ms};
       capture.shutdown.replacement_at = Clock::time_point {135ms};
@@ -1263,14 +1280,19 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
 
     def test_fresh_frames_on_reassigned_crtc_survive_failed_rebuild(self):
         for failure, pts in (("import", 1), ("submit", 3)):
-            # Reject sequence 11 twice. A replacement observes 1 at 110 ms.
+            # Reject the same presentation twice. Reinitialize at 110 ms.
             for mode, expected in (
                 ("kms-reassigned-crtc-fresh", (4, [100, 10], [pts], [112])),  # Publish 1, 2 and 3.
                 ("kms-reassigned-crtc-coalesced", (4, [100, 10], [pts], [111])),  # Publish only 2.
+                ("kms-reassigned-crtc-descheduled", (4, [100, 10], [pts], [111])),
                 ("kms-reassigned-crtc-retained", (3, [100, 10], [], [])),  # Publish only 1.
                 ("kms-recycled-crtc-fresh", (4, [100, 10], [pts], [112])),
                 ("kms-recycled-crtc-coalesced", (4, [100, 10], [pts], [111])),
+                ("kms-recycled-crtc-descheduled", (4, [100, 10], [pts], [111])),
                 ("kms-recycled-crtc-equal", (4, [100, 10], [pts], [120])),  # Publish the new sequence 11.
+                ("kms-recycled-crtc-equal-at-open", (4, [100, 10], [pts], [110])),
+                ("kms-recycled-crtc-one-at-open", (4, [100, 10], [pts], [110])),
+                ("kms-recycled-crtc-retained-at-open", (3, [100, 10, 200], [], [])),
                 ("kms-recycled-crtc-retained", (3, [100, 10, 200], [], [])),
                 ("kms-live-crtc", (4, [100, 10], [pts], [110])),  # Observe and publish sequence 12.
             ):
