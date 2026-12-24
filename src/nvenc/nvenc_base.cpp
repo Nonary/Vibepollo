@@ -539,13 +539,12 @@ namespace nvenc {
       // each slice ... to the slice region", and also disables in-loop filtering
       // across slice boundaries, which removes the deblocking smear at the seam.
       //
-      // Eclipse: AUTOMATIC (-1, the default) ALSO MEANS ON FOR AN ECLIPSE CO-OP PANE. Co-op asks
-      // each host for ONE slice (its own pane), so the slice test alone left a fresh host
-      // unconstrained -- and the composite then shows blocky damage along the seam (register
-      // `nvenc_constrained`, measured 2026-08-18; the rig only worked because it set 1 by hand).
+      // Eclipse: AUTOMATIC (-1, the default) means on for an Eclipse co-op pane and for one slice per
+      // CTB row, and off for every ordinary stream, including one whose client asks for several slices.
+      // Without it the composite shows blocky damage along the seam (measured 2026-08-18).
       // An explicit 0 or 1 in sunshine.conf still wins.
       const bool want_constrained = config.constrained < 0
-                                        ? (client_config.slicesPerFrame > 1 || config.slice_rows || client_config.umbra_coop)
+                                        ? (config.slice_rows || client_config.umbra_coop)
                                         : (config.constrained != 0);
       if (want_constrained) {
         if (get_encoder_cap(NV_ENC_CAPS_SUPPORT_CONSTRAINED_ENCODING)) {

@@ -857,7 +857,6 @@ namespace config {
 
     2,  // min_threads
     0,  // gop_length -- stock infinite GOP
-    0,  // coop_top_pad -- 0 = stock, bars split evenly
     0,  // coop_pad_rows -- 0 = stock, no virtual-display inset
     {
       "superfast"s,  // preset
@@ -1831,7 +1830,6 @@ namespace config {
     bool pyrowave_high_priority = true;
     bool_f(vars, "pyrowave_high_priority", pyrowave_high_priority);
     int_f(vars, "min_threads", video.min_threads);
-    int_f(vars, "coop_top_pad", video.coop_top_pad);
     int_f(vars, "coop_pad_rows", video.coop_pad_rows);
     string_f(vars, "sw_preset", video.sw.sw_preset);
     if (!video.sw.sw_preset.empty()) {

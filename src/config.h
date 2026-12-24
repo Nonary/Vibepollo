@@ -76,27 +76,6 @@ namespace config {
     // could never be reached by this one.
     int gop_length;
 
-    // CO-OP SEAM GUARD, TOP EDGE. Rows of BLACK padding placed ABOVE the captured content
-    // instead of splitting the aspect-ratio bars evenly.
-    //
-    // WHY: in co-op the two panes are spliced into ONE picture on the client, so each host's
-    // pane boundary stops being a picture boundary. The encoder still predicts across it with
-    // EDGE EXTENSION (a motion vector past the edge, and the 6-tap sub-pel filter that reaches
-    // 3 samples further, both clamp to the last real row), while the composite puts the OTHER
-    // host's pixels there. Measured on the TV client 2026-09-04: the composite reproduces the
-    // peer's pane to ~0.9 luma everywhere except its seam edge, where it is 28.3 across all 60
-    // sampled columns, exact at an IRAP and never recovering afterwards.
-    //
-    // The existing guard adds rows BELOW the content (the capture simply starts at y=0 and asks
-    // for more), which protects the pane that sits ON TOP of the composite -- its downward
-    // vectors land in its own extra rows. The pane on the BOTTOM has its seam at its TOP edge
-    // and nothing above it. This puts black rows there, which the encoder codes ITSELF, so what
-    // the composite contains is what the encoder predicted from. Static black codes as zero-MV
-    // SKIP, so it costs almost no bitrate.
-    //
-    // 0 = stock behaviour, bars split evenly, byte-identical to every build before this.
-    int coop_top_pad;
-
     // CO-OP SEAM PADDING, expressed where it actually works: shrink the VIRTUAL DISPLAY by
     // 2 * coop_pad_rows and leave the ENCODE at the client's requested size, so Apollo's own
     // centring produces `coop_pad_rows` BLACK ROWS at the top and bottom of every encoded frame.

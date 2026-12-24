@@ -65,8 +65,8 @@ namespace nvenc {
     // slice counts do not work. Measured cost of the slicing itself: ~+17% bitrate.
     bool slice_rows = false;
 
-    // Constrained encoding: -1 = automatic (on whenever slicesPerFrame > 1, the shipped
-    // behaviour), 0 = force OFF, 1 = force ON. The override exists to MEASURE what it
+    // Constrained encoding: -1 = automatic (on for a co-op pane or slice_rows, off for ordinary
+    // streams), 0 = force OFF, 1 = force ON. The override exists to MEASURE what it
     // costs: it restricts inter prediction to the slice region, which is exactly right
     // when slice == pane but confines motion search to a 32px band when slice == one CTB
     // row. ffmpeg cannot answer this -- its -constrained-encoding arms the feature without

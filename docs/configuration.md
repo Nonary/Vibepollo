@@ -5395,6 +5395,10 @@ playnite_exclude_categories = ["Steam", {"id": "deck", "name": "Steam Deck"}]
 
 ## Advanced runtime and recovery options
 
+### amd_intra_refresh_mb
+
+Number of macroblocks per slot that the FFmpeg AMD encoder refreshes as intra, spread over successive frames. Leave unset to use the encoder default. Unset by default.
+
 ### amd_ltr_frames
 
 Sets the number of long-term reference frames used by the experimental native AMD encoder. Leave this at the automatic default unless a client or driver-specific recovery workflow requires a fixed value.
@@ -5415,6 +5419,10 @@ Controls the experimental native AMD encoder's low-latency mode. Use `auto` to l
 
 Controls high-motion quality boost for the experimental native AMD encoder. Use `auto` to leave the driver default unchanged.
 
+### coop_pad_rows
+
+Black rows at the top and bottom of each co-op pane, made by shortening the virtual display. Use a multiple of 16, or 0 to turn it off. Applies to Eclipse co-op sessions only, and not to the GPU HEVC co-op encoder. Default `0`.
+
 ### dd_paused_virtual_display_timeout_secs
 
 Sets how long a paused virtual display may remain ready before the display helper releases it. Set `0` to disable the timeout.
@@ -5431,9 +5439,29 @@ Enables the display-helper HDR-toggle workaround for display stacks that require
 
 Sets the delay, in milliseconds, used by the display-helper HDR-toggle workaround.
 
+### gop_length
+
+Frames between keyframes in Eclipse co-op sessions, from 0 to 600, for encoders that run through FFmpeg. 0 sends keyframes only when needed. Ordinary streams ignore this. Default `0`. The native NVENC encoder uses [nvenc_gop_length](#nvenc_gop_length) instead.
+
 ### lossless_scaling_legacy_auto_detect
 
 Enables legacy automatic discovery of Lossless Scaling when no explicit `lossless_scaling_path` is configured.
+
+### nvenc_constrained
+
+Keeps motion prediction inside each slice. -1 is automatic: on for Eclipse co-op panes and one slice per row, off for ordinary streams. 0 forces it off and 1 forces it on. Default `-1`.
+
+### nvenc_gop_length
+
+Frames between keyframes in Eclipse co-op sessions, from 0 to 600, for the native NVENC encoder. 0 sends keyframes only when needed. Ordinary streams ignore this. Default `0`. FFmpeg encoders use [gop_length](#gop_length) instead.
+
+### nvenc_h264_main
+
+Encodes H.264 with the Main profile instead of High, so an NVIDIA pane can be joined with an AMD pane in co-op. Applies to every 4:2:0 H.264 stream while it is enabled. Disabled by default.
+
+### nvenc_slice_rows
+
+Encodes one slice per row of coding blocks instead of the number of slices the client asked for. Applies to every H.264 and HEVC stream while it is enabled. Disabled by default.
 
 ### realtime_stats_enabled
 
