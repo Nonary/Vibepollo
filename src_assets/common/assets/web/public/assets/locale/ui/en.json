@@ -1147,6 +1147,23 @@
       "settings": "Settings"
     },
     "browser_stream": {
+      "gamepad": {
+        "name": "Gamepad",
+        "show": "Show gamepad",
+        "hide": "Hide gamepad",
+        "layout": "Gamepad layout",
+        "tablet": "iPad / Tablet",
+        "lock": "Block swipe to exit",
+        "unlock": "Allow swipe to exit",
+        "left_stick": "Left stick",
+        "right_stick": "Right stick",
+        "view": "View / Select",
+        "start": "Menu / Start",
+        "up": "Up",
+        "down": "Down",
+        "left": "Left",
+        "right": "Right"
+      },
       "capabilities": {
         "available": "Available",
         "hdr_ready": "HDR ready",

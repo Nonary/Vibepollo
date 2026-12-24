@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 
+import TouchGamepad from '@/components/session/TouchGamepad.vue';
 import { apiGet, apiPost } from '@/api/client';
 import {
   AppButton,
@@ -209,6 +210,8 @@ let videoFrameCallbackHandle: number | undefined;
 let videoRenderOverloadedSince: number | null = null;
 let videoLatencyResetAt: number | null = null;
 let videoPlaybackStream: MediaStream | null = null;
+const touchSupported = navigator.maxTouchPoints > 0;
+const touchPad = ref<InstanceType<typeof TouchGamepad>>();
 let gamepadCapture: BrowserGamepadCapture | null = null;
 let autoFullscreenAttempt = 0;
 let preserveAutoFullscreenDuringRestart = false;
@@ -1322,6 +1325,7 @@ function sendKey(event: KeyboardEvent, type: 'key_down' | 'key_up'): void {
 }
 
 function startFullscreenExitSwipe(event: PointerEvent): void {
+  if (touchPad.value?.swipeLocked) return;
   if (event.pointerType !== 'touch' || !fullscreenActive.value) return;
   event.preventDefault();
   event.stopPropagation();
@@ -1338,6 +1342,7 @@ function startFullscreenExitSwipe(event: PointerEvent): void {
 }
 
 function updateFullscreenExitSwipe(event: PointerEvent): void {
+  if (touchPad.value?.swipeLocked) return finishFullscreenExitSwipe();
   const swipe = fullscreenExitSwipe;
   if (!swipe || swipe.pointerId !== event.pointerId) return;
   event.preventDefault();
@@ -1389,6 +1394,7 @@ function syncGamepadCapture(): void {
   if (inputReady.value && windowFocused.value) {
     if (!gamepadCapture) {
       gamepadCapture = attachBrowserGamepadCapture((payload) => browserSession.sendInput(payload), {
+        touch: touchSupported ? () => touchPad.value?.read() ?? null : undefined,
         // A hidden page must release controller state and wait for a fresh
         // connect/state handshake when it becomes visible again.
         enabled: () => inputReady.value && document.visibilityState === 'visible',
@@ -1912,6 +1918,9 @@ onBeforeUnmount(() => {
         v-show="!streamCollapsed"
         :class="{
           'stream-surface--interactive': inputReady,
+          'vp-playing': touchPad?.active,
+          'vp-locked': touchPad?.swipeLocked,
+          'vp-narrow': touchPad?.compact,
           'stream-surface--pseudo-fullscreen': pseudoFullscreen,
           'stream-surface--touch-exit': showFullscreenSwipeExit,
         }"
@@ -1930,6 +1939,7 @@ onBeforeUnmount(() => {
       >
         <video ref="videoEl" autoplay muted playsinline disablepictureinpicture />
         <audio ref="audioEl" autoplay hidden />
+        <TouchGamepad v-if="touchSupported && inputReady" ref="touchPad" />
         <div
           v-if="showPerformanceOverlay && isConnected"
           class="stream-performance-overlay"
@@ -2579,7 +2589,8 @@ onBeforeUnmount(() => {
   position: fixed;
   z-index: 10000;
   width: 100lvw;
-  height: 100lvh;
+  height: 100dvh;
+  box-sizing: border-box;
   inset: 0;
 }
 
@@ -2660,6 +2671,34 @@ onBeforeUnmount(() => {
   cursor: default;
   touch-action: none;
   backdrop-filter: blur(10px);
+}
+
+.stream-surface.vp-playing .stream-surface__exit-fullscreen {
+  top: max(9px, env(safe-area-inset-top));
+  bottom: auto;
+  right: 10px;
+}
+.stream-surface.vp-playing .stream-surface__exit-fullscreen label {
+  display: none;
+}
+.stream-surface.vp-locked .stream-surface__exit-swipe {
+  display: none !important;
+  pointer-events: none;
+}
+.stream-surface.vp-locked {
+  overscroll-behavior: none;
+  touch-action: none;
+}
+.stream-surface.vp-playing.vp-narrow .stream-surface__exit-swipe {
+  max-width: 30%;
+  font-size: 10px;
+}
+.stream-surface.vp-narrow .stream-surface__exit-fullscreen label {
+  display: none;
+}
+.stream-surface.vp-narrow:not(.vp-playing) .stream-surface__exit-swipe {
+  left: 60%;
+  max-width: 39%;
 }
 
 .stream-surface__exit-swipe span {
