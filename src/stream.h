@@ -21,8 +21,10 @@
 // local includes
 #include "audio.h"
 #include "crypto.h"
+#include "input_session_config.h"
 #include "thread_safe.h"
 #include "video.h"
+#include "stream_broadcast_runtime.h"
 #include "stream_protocol.h"
 #include "remote_session.h"
 
@@ -59,6 +61,7 @@ namespace stream {
     int packetsize;
     int minRequiredFecPackets;
     int mlFeatureFlags;
+    bool capture_timing = false;
     int controlProtocolType;
     int audioQosType;
     int videoQosType;
@@ -66,6 +69,8 @@ namespace stream {
     uint32_t encryptionFlagsEnabled;
 
     std::optional<int> gcmap;
+    bool gcpersist = false;
+    input::guide_button_config_t guide_button;
     bool gen1_framegen_fix;
     bool gen2_framegen_fix;
     bool frame_generation_enabled;
@@ -76,6 +81,7 @@ namespace stream {
   };
 
   namespace session {
+    constexpr int START_PACING_REJECTED = -2;
     extern std::atomic_uint running_sessions;
     // Counts RTSP joins through their complete post-session cleanup tail.
     // Observers use this instead of entering blocking session cleanup.
@@ -108,7 +114,8 @@ namespace stream {
       std::optional<std::array<std::uint8_t, 16>> virtual_display_guid_bytes = std::nullopt
     );
     void start_shared_platform_if_needed();
-    // Called after all game transports stop, while the lifecycle mutex is held.
+    // Called after RTSP game transports stop, while the lifecycle mutex is held.
+    // Other capture owners defer raw GUID removal until final idle cleanup.
     // Remote Monitor and Remote Input ownership survives this terminal action.
     void release_terminated_game_displays();
     bool finalize_shared_runtime_if_idle(
@@ -128,12 +135,24 @@ namespace stream {
     bool uuid_match(const session_t &session, const std::string_view &uuid);
     bool update_device_info(session_t &session, const std::string &name, const crypto::PERM &newPerm);
     bool remote_role_match(const session_t &session, remote_session::role_e role, std::optional<std::uint64_t> generation = std::nullopt);
+    std::uint32_t launch_session_id(const session_t &session);
     void mark_client_disconnected(session_t &session);
     int start(session_t &session, const std::string &addr_string);
     void stop(session_t &session);
     void graceful_stop(session_t &session);
-    void join(session_t &session, bool lifecycle_lock_held = false);
+    // Called with the lifecycle mutex held, before a tracked game's cleanup.
+    void notify_tracked_game_exit();
+    void join(session_t &session, bool lifecycle_lock_held = false, bool defer_pause_until_unlock = false);
+
+    /**
+     * @brief Pause the app once the launch the last session left it running for is gone.
+     *
+     * Requires the lifecycle gate. Returns true when the last RTSP and WebRTC
+     * owners have drained and the deferred pause has been consumed.
+     */
+    bool retry_deferred_last_session_pause();
     state_e state(session_t &session);
+    bool has_running_video(const session_t &session);
     inline bool send(session_t &session, const std::string_view &payload);
   }  // namespace session
 
@@ -174,8 +193,8 @@ namespace stream {
   /**
    * @brief Apply a new encoder bitrate to active streaming sessions at runtime.
    * @param client_uuid Target client UUID; when empty, applies to every active session.
-   * @param bitrate_kbps New encoder bitrate in kbps (already clamped by the caller).
-   * @return Number of sessions updated.
+   * @param bitrate_kbps Requested rate in kbps after applying the host bitrate limit.
+   * @return The number of sessions updated and the common rate applied to them.
    */
-  int set_bitrate_for_sessions(const std::string &client_uuid, int bitrate_kbps);
+  bitrate_update_t set_bitrate_for_sessions(const std::string &client_uuid, int bitrate_kbps);
 }  // namespace stream

@@ -9,6 +9,7 @@
 #include "platform/common.h"
 #include "pyrowave_policy.h"
 #include "video_policy.h"
+#include "video_capture_source.h"
 #include "thread_safe.h"
 #include "video_colorspace.h"
 
@@ -16,6 +17,7 @@
 #include <array>
 #include <atomic>
 #include <optional>
+#include <functional>
 #include <string>
 
 extern "C" {
@@ -26,13 +28,6 @@ extern "C" {
 struct AVPacket;
 
 namespace video {
-  enum class capture_source_e : std::uint8_t {
-    active_output,
-    exact_output,
-    synthetic_black,
-  };
-
-
   /* Encoding configuration requested by remote client */
   struct config_t {
     // DO NOT CHANGE ORDER OR ADD FIELDS IN THE MIDDLE!!!!!
@@ -75,11 +70,14 @@ namespace video {
 
     int encodingFramerate = 0;  // Requested display framerate
     bool input_only = false;
-    // Capture ownership is session-local. Exact remote outputs must not fall
-    // back through the mutable process-wide output selection, while input-only
-    // sessions use an in-memory black producer and never initialize capture.
+    // Capture selection is session-local; normal game clients share a producer.
+    // Exact remote outputs bypass mutable process-wide output selection.
+    // Input-only sessions use an in-memory black producer without desktop capture.
     capture_source_e capture_source {capture_source_e::active_output};
     std::optional<std::string> capture_output;
+    // Recheck the exact platform binding before each native capture open/reopen.
+    // This callback also retains the target through the producer/GPU lifetime.
+    std::function<bool()> capture_target_valid;
     // Opt into the smallest supported host-side queues for a launch-qualified VRR
     // session. This remains false for clients that do not negotiate the mode.
     bool vrr_low_latency = false;
@@ -91,6 +89,19 @@ namespace video {
     // framing aligns to, and the framing the client asked for in ANNOUNCE.
     int packetsize = 0;
     pyrowave::policy::framing_e pyrowave_framing = pyrowave::policy::framing_e::records;
+    std::size_t pyrowave_frame_header_bytes = pyrowave::protocol::FRAME_HEADER_BYTES;
+    std::size_t pyrowave_min_parity_shards = 2;
+    std::uint64_t pyrowave_peer_link_bps = 0;
+    // Highest loss-free frame pace the client calibrated (0 = not calibrated).
+    std::uint64_t pyrowave_peer_pace_bps = 0;
+    // Set on a shared capture's config only: some live consumer of that capture
+    // is PyroWave, which pins and reads each capture image's own texture and
+    // keyed mutex, so the capture must give every image a stable copy.
+    bool shared_capture_pyrowave = false;
+    // Route/peer link ceiling, independent of the initial PyroWave wire budget.
+    int pyrowave_link_bitrate_limit_kbps = 0;
+    // Permission for this negotiated encoder to qualify the pending display transaction.
+    std::shared_ptr<platf::capture_qualification_t> capture_qualification;
     bool aurora_gpu_hevc = false;  // Explicit session opt-in; never a global encoder replacement.
     // Eclipse: a co-op pane (launch arg umbraCoop=1). Scopes the co-op encoder knobs -- gop_length,
     // automatic NVENC constrained encoding -- to co-op sessions so a plain stream never gets them.
@@ -237,6 +248,8 @@ namespace video {
 
     const std::unique_ptr<const encoder_platform_formats_t> platform_formats;
 
+    using codec_flags_t = std::bitset<MAX_FLAGS>;
+
     struct codec_t {
       std::vector<option_t> common_options;
       std::vector<option_t> sdr_options;
@@ -246,14 +259,14 @@ namespace video {
       std::vector<option_t> fallback_options;
 
       std::string name;
-      std::bitset<MAX_FLAGS> capabilities;
+      std::atomic_ulong capabilities {0};
 
-      bool operator[](flag_e flag) const {
-        return capabilities[(std::size_t) flag];
+      codec_flags_t capability_flags() const {
+        return codec_flags_t {capabilities.load(std::memory_order_relaxed)};
       }
 
-      std::bitset<MAX_FLAGS>::reference operator[](flag_e flag) {
-        return capabilities[(std::size_t) flag];
+      bool operator[](flag_e flag) const {
+        return capability_flags()[(std::size_t) flag];
       }
     };
 
@@ -283,11 +296,19 @@ namespace video {
 
     virtual int convert(platf::img_t &img) = 0;
 
+    /**
+     * @brief What the last convert() actually read from the capture image.
+     */
+    virtual platf::converted_frame_t converted_frame() const {
+      return {};
+    }
+
     virtual void request_idr_frame() = 0;
 
     virtual void request_normal_frame() = 0;
 
-    virtual void invalidate_ref_frames(int64_t first_frame, int64_t last_frame) = 0;
+    // Returns false when invalidation falls back to a requested IDR.
+    virtual bool invalidate_ref_frames(int64_t first_frame, int64_t last_frame) = 0;
 
     /**
      * @brief Apply a new encoder bitrate to the live encoder without rebuilding it.
@@ -446,6 +467,10 @@ namespace video {
 
   extern int active_hevc_mode;
   extern int active_av1_mode;
+#ifdef __linux__
+  // The current probe's requested mode on its own thread, or the completed mode.
+  int hevc_mode_for_capture();
+#endif
   /**
    * PyroWave encoding on the probed capture adapter: 0 - not probed, 1 - disabled
    * or unsupported, 2 - available (advertised). PyroWave bypasses the encoder_t
@@ -470,6 +495,13 @@ namespace video {
     bool probe_before_negative = false,
     bool *probe_complete = nullptr
   );
+  // Diagnostic outputs describe the same adapter-keyed snapshot as the returned
+  // capabilities, including when a temporary adapter hint is in use.
+  advertised_encoder_capabilities_t advertised_encoder_capabilities(
+    bool probe_before_negative,
+    bool *probe_complete,
+    std::string *adapter_identity
+  );
 
 #ifdef _WIN32
   // Bridge the interval between selecting a virtual-display render adapter and
@@ -488,6 +520,19 @@ namespace video {
     config_t config,
     void *channel_data
   );
+
+#ifdef _WIN32
+  enum class capture_probe_result_e {
+    ready,
+    display_unavailable,
+    capture_failed,
+    encoder_unavailable,
+  };
+
+  // Opens the real capture backend without encoding. Only a display-specific
+  // initialization failure authorizes session-owned display recovery.
+  capture_probe_result_e probe_capture(const config_t &config);
+#endif
 
   bool validate_encoder(
     encoder_t &encoder,

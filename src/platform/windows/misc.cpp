@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <csignal>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iterator>
 #include <limits>
@@ -67,6 +68,7 @@
 #include "src/platform/common.h"
 #include "src/process.h"
 #include "src/utility.h"
+#include "udp_send_retry.h"
 #include "utf_utils.h"
 
 // UDP_SEND_MSG_SIZE was added in the Windows 10 20H1 SDK
@@ -93,31 +95,125 @@ extern "C" {
 
 namespace {
 
-  std::atomic<bool> used_nt_set_timer_resolution = false;
   struct screen_saver_context_t {
     std::mutex mutex;
     platf::screen_saver_state_t state;
   };
   const auto screen_saver_context = std::make_shared<screen_saver_context_t>();
 
-  bool nt_set_timer_resolution_max() {
+  using namespace std::literals;
+
+  // Scheduling setup is process-wide. Keep it until the final streaming
+  // owner leaves, and retain failed cleanup obligations for a later stop/cycle.
+  std::mutex streaming_scheduling_mutex;
+  std::size_t streaming_scheduling_users = 0;
+  std::optional<ULONG> owned_nt_timer_resolution;
+  bool owned_time_period = false;
+  std::optional<DWORD> previous_priority_class;
+
+  bool nt_set_timer_resolution_max(ULONG &requested_resolution) {
     ULONG maximum;
     ULONG minimum;
     if (ULONG current; !NT_SUCCESS(NtQueryTimerResolution(&minimum, &maximum, &current)) ||
                        !NT_SUCCESS(NtSetTimerResolution(maximum, TRUE, &current))) {
       return false;
     }
+    requested_resolution = maximum;
     return true;
   }
 
-  bool nt_set_timer_resolution_min() {
-    ULONG maximum;
-    ULONG minimum;
-    if (ULONG current; !NT_SUCCESS(NtQueryTimerResolution(&minimum, &maximum, &current)) ||
-                       !NT_SUCCESS(NtSetTimerResolution(minimum, TRUE, &current))) {
-      return false;
+  void acquire_streaming_scheduling() {
+    const auto lock = std::lock_guard(streaming_scheduling_mutex);
+    if (streaming_scheduling_users++ > 0) {
+      return;
     }
-    return true;
+
+    // Reuse an outstanding request if the preceding stream's release failed.
+    if (!owned_nt_timer_resolution && !owned_time_period) {
+      ULONG requested_resolution;
+      if (nt_set_timer_resolution_max(requested_resolution)) {
+        owned_nt_timer_resolution = requested_resolution;
+        BOOST_LOG(info) << "Stream scheduling acquired native timer resolution request "sv << requested_resolution << " (100-ns units)"sv;
+      } else {
+        BOOST_LOG(error) << "NtSetTimerResolution() failed, falling back to timeBeginPeriod()";
+        const auto result = timeBeginPeriod(1);
+        owned_time_period = result == TIMERR_NOERROR;
+        if (owned_time_period) {
+          BOOST_LOG(info) << "Stream scheduling acquired WinMM 1 ms timer period"sv;
+        } else {
+          BOOST_LOG(warning) << "Unable to begin timer period: "sv << result;
+        }
+      }
+    }
+
+    // Only change priority when we can restore the class that we replaced.
+    if (!previous_priority_class) {
+      const auto priority = GetPriorityClass(GetCurrentProcess());
+      if (!priority) {
+        const auto winerr = GetLastError();
+        BOOST_LOG(warning) << "Unable to get process priority class: "sv << winerr;
+      } else if (priority != HIGH_PRIORITY_CLASS) {
+        if (SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS)) {
+          previous_priority_class = priority;
+          BOOST_LOG(info) << "Stream scheduling raised process priority from "sv << priority << " to HIGH_PRIORITY_CLASS"sv;
+        } else {
+          const auto winerr = GetLastError();
+          BOOST_LOG(warning) << "Unable to raise process priority class: "sv << winerr;
+        }
+      } else {
+        BOOST_LOG(info) << "Stream scheduling kept the preexisting HIGH_PRIORITY_CLASS unchanged"sv;
+      }
+    }
+  }
+
+  void release_streaming_scheduling() {
+    const auto lock = std::lock_guard(streaming_scheduling_mutex);
+    if (streaming_scheduling_users > 0 && --streaming_scheduling_users > 0) {
+      return;
+    }
+
+    // Preserve a later external priority change. On failure, keep the original
+    // snapshot so another stop or streaming cycle can retry restoration.
+    if (previous_priority_class) {
+      const auto priority = GetPriorityClass(GetCurrentProcess());
+      if (!priority) {
+        const auto winerr = GetLastError();
+        BOOST_LOG(warning) << "Unable to get process priority class for restoration: "sv << winerr;
+      } else if (priority != HIGH_PRIORITY_CLASS) {
+        previous_priority_class.reset();
+        BOOST_LOG(info) << "Stream scheduling preserved externally changed process priority class "sv << priority;
+      } else if (SetPriorityClass(GetCurrentProcess(), *previous_priority_class)) {
+        const auto restored_priority = *previous_priority_class;
+        previous_priority_class.reset();
+        BOOST_LOG(info) << "Stream scheduling restored process priority class "sv << restored_priority;
+      } else {
+        const auto winerr = GetLastError();
+        BOOST_LOG(warning) << "Unable to restore process priority class: "sv << winerr;
+      }
+    }
+
+    // Release the exact request we acquired, never request a new resolution on
+    // teardown or end a WinMM period that did not successfully begin.
+    if (owned_nt_timer_resolution) {
+      ULONG current;
+      const auto released_resolution = *owned_nt_timer_resolution;
+      const auto status = NtSetTimerResolution(*owned_nt_timer_resolution, FALSE, &current);
+      if (NT_SUCCESS(status)) {
+        owned_nt_timer_resolution.reset();
+        BOOST_LOG(info) << "Stream scheduling released native timer resolution request "sv << released_resolution;
+      } else {
+        BOOST_LOG(error) << "Unable to release native timer resolution: "sv << status;
+      }
+    }
+    if (owned_time_period) {
+      const auto result = timeEndPeriod(1);
+      if (result == TIMERR_NOERROR) {
+        owned_time_period = false;
+        BOOST_LOG(info) << "Stream scheduling released WinMM 1 ms timer period"sv;
+      } else {
+        BOOST_LOG(warning) << "Unable to end timer period: "sv << result;
+      }
+    }
   }
 
 }  // namespace
@@ -134,8 +230,18 @@ namespace platf {
   using adapteraddrs_t = util::c_ptr<IP_ADAPTER_ADDRESSES>;
 
   std::mutex mouse_keys_mutex;
+  std::size_t mouse_keys_streaming_users = 0;
   bool enabled_mouse_keys = false;
+  // Mouse Keys was left on after a stream because turning it off would have
+  // hidden the cursor (see restore_mouse_keys_locked).
+  bool mouse_keys_restore_deferred = false;
+  bool mouse_keys_restore_poll_scheduled = false;
   MOUSEKEYS previous_mouse_keys_state;
+
+  namespace {
+    bool mouse_keys_reenable_pending = false;
+    void reenable_mouse_keys_if_needed_locked();
+  }
 
   HANDLE qos_handle = nullptr;
 
@@ -393,152 +499,200 @@ namespace platf {
   namespace {
     constexpr wchar_t kVulkanImplicitLayersSubKey[] = L"SOFTWARE\\Khronos\\Vulkan\\ImplicitLayers";
     constexpr wchar_t kVulkanHdrLayerManifestName[] = L"VkLayer_sunshine_hdr.json";
-    // Resolve the shipped manifest path: <sunshine.exe dir>\drivers\sunshine\vulkan-layer\VkLayer_sunshine_hdr.json
-    std::filesystem::path vulkan_hdr_layer_manifest_path() {
+    constexpr wchar_t kVulkanHdrLayerX86ManifestName[] = L"VkLayer_sunshine_hdr_x86.json";
+
+    struct vulkan_hdr_layer_t {
+      REGSAM view;
+      const wchar_t *manifest_name;
+      const wchar_t *library_name;
+    };
+
+    constexpr vulkan_hdr_layer_t kVulkanHdrLayers[] = {
+      {KEY_WOW64_64KEY, kVulkanHdrLayerManifestName, L"VkLayer_sunshine_hdr.dll"},
+      {KEY_WOW64_32KEY, kVulkanHdrLayerX86ManifestName, L"VkLayer_sunshine_hdr_x86.dll"},
+    };
+
+    std::filesystem::path vulkan_hdr_layer_manifest_path(const vulkan_hdr_layer_t &layer) {
       wchar_t module_path[MAX_PATH] = {};
-      if (GetModuleFileNameW(nullptr, module_path, _countof(module_path)) == 0) {
+      const DWORD length = GetModuleFileNameW(nullptr, module_path, _countof(module_path));
+      if (length == 0 || length >= _countof(module_path)) {
         return {};
       }
-      return std::filesystem::path {module_path}.parent_path() / L"drivers" / L"sunshine" / L"vulkan-layer" / kVulkanHdrLayerManifestName;
+      return std::filesystem::path {module_path}.parent_path() / L"drivers" / L"sunshine" / L"vulkan-layer" / layer.manifest_name;
     }
 
-    // The registry value name is a full manifest path; match on its (ASCII, case-insensitive) leaf.
+    bool vulkan_hdr_layer_payload_exists(const vulkan_hdr_layer_t &layer) {
+      const auto manifest = vulkan_hdr_layer_manifest_path(layer);
+      std::error_code ec;
+      return !manifest.empty() && std::filesystem::is_regular_file(manifest, ec) &&
+             std::filesystem::is_regular_file(manifest.parent_path() / layer.library_name, ec);
+    }
+
+    // Match only our two manifest leaves, including registrations at old install
+    // paths. Other implicit layers share this key and must remain untouched.
     bool value_name_is_our_manifest(const std::wstring &value_name) {
-      const std::wstring leaf = std::filesystem::path {value_name}.filename().wstring();
-      const std::wstring target = kVulkanHdrLayerManifestName;
-      if (leaf.size() != target.size()) {
+      const auto leaf = std::filesystem::path {value_name}.filename().wstring();
+      return _wcsicmp(leaf.c_str(), kVulkanHdrLayerManifestName) == 0 ||
+             _wcsicmp(leaf.c_str(), kVulkanHdrLayerX86ManifestName) == 0;
+    }
+
+    bool unregister_vulkan_hdr_layer_view(REGSAM view) {
+      HKEY key = nullptr;
+      const LONG opened = RegOpenKeyExW(HKEY_LOCAL_MACHINE, kVulkanImplicitLayersSubKey, 0, KEY_QUERY_VALUE | view, &key);
+      if (opened == ERROR_FILE_NOT_FOUND) {
+        return true;
+      }
+      if (opened != ERROR_SUCCESS) {
         return false;
       }
-      const auto ascii_lower = [](wchar_t c) -> wchar_t {
-        return (c >= L'A' && c <= L'Z') ? static_cast<wchar_t>(c - L'A' + L'a') : c;
-      };
-      for (size_t i = 0; i < leaf.size(); ++i) {
-        if (ascii_lower(leaf[i]) != ascii_lower(target[i])) {
-          return false;
-        }
-      }
-      return true;
-    }
-
-    // Remove any of our manifest registrations from a single registry view.
-    void unregister_vulkan_hdr_layer_view(REGSAM view) {
-      HKEY key = nullptr;
-      if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kVulkanImplicitLayersSubKey, 0, KEY_QUERY_VALUE | KEY_SET_VALUE | view, &key) != ERROR_SUCCESS) {
-        return;
-      }
       std::vector<std::wstring> to_delete;
+      bool ok = true;
       for (DWORD index = 0;; ++index) {
-        wchar_t value_name[2048];
+        wchar_t value_name[32768];
         DWORD name_len = _countof(value_name);
         const LONG r = RegEnumValueW(key, index, value_name, &name_len, nullptr, nullptr, nullptr, nullptr);
-        if (r == ERROR_MORE_DATA) {
-          continue;  // value name longer than our buffer; not ours, skip
+        if (r == ERROR_NO_MORE_ITEMS) {
+          break;
         }
         if (r != ERROR_SUCCESS) {
-          break;  // ERROR_NO_MORE_ITEMS or a hard error
+          ok = false;
+          break;
         }
         std::wstring name {value_name, name_len};
         if (value_name_is_our_manifest(name)) {
           to_delete.push_back(std::move(name));
         }
       }
+      RegCloseKey(key);
+      if (to_delete.empty()) {
+        return ok;
+      }
+
+      const LONG writable = RegOpenKeyExW(HKEY_LOCAL_MACHINE, kVulkanImplicitLayersSubKey, 0, KEY_SET_VALUE | view, &key);
+      if (writable == ERROR_FILE_NOT_FOUND) {
+        return ok;
+      }
+      if (writable != ERROR_SUCCESS) {
+        return false;
+      }
       for (const auto &name : to_delete) {
-        RegDeleteValueW(key, name.c_str());
+        const auto result = RegDeleteValueW(key, name.c_str());
+        if (result != ERROR_SUCCESS && result != ERROR_FILE_NOT_FOUND) {
+          ok = false;
+        }
       }
       RegCloseKey(key);
+      return ok;
+    }
+
+    bool vulkan_hdr_layer_view_registered(const vulkan_hdr_layer_t &layer) {
+      if (!vulkan_hdr_layer_payload_exists(layer)) {
+        return false;
+      }
+      HKEY key = nullptr;
+      if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kVulkanImplicitLayersSubKey, 0, KEY_QUERY_VALUE | layer.view, &key) != ERROR_SUCCESS) {
+        return false;
+      }
+      DWORD type = 0;
+      DWORD value = 1;
+      DWORD size = sizeof(value);
+      const auto manifest = vulkan_hdr_layer_manifest_path(layer).wstring();
+      const LONG r = RegQueryValueExW(key, manifest.c_str(), nullptr, &type, reinterpret_cast<BYTE *>(&value), &size);
+      RegCloseKey(key);
+      return r == ERROR_SUCCESS && type == REG_DWORD && size == sizeof(value) && value == 0;
     }
 
     bool register_vulkan_hdr_layer() {
-      const std::filesystem::path manifest = vulkan_hdr_layer_manifest_path();
-      std::error_code ec;
-      if (manifest.empty() || !std::filesystem::exists(manifest, ec)) {
-        BOOST_LOG(warning) << "Vulkan HDR layer manifest not found; cannot register: "sv << manifest.string();
-        return false;
+      // Validate both architectures before removing a working old registration.
+      for (const auto &layer : kVulkanHdrLayers) {
+        if (!vulkan_hdr_layer_payload_exists(layer)) {
+          BOOST_LOG(warning) << "Vulkan HDR layer payload missing; cannot register: "sv << vulkan_hdr_layer_manifest_path(layer).string();
+          return false;
+        }
       }
-      // Clear stale registrations (including ones pointing at old install paths) before adding ours.
-      unregister_vulkan_hdr_layer_view(KEY_WOW64_64KEY);
-      unregister_vulkan_hdr_layer_view(KEY_WOW64_32KEY);
-
-      HKEY key = nullptr;
-      LONG r = RegCreateKeyExW(HKEY_LOCAL_MACHINE, kVulkanImplicitLayersSubKey, 0, nullptr, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, nullptr, &key, nullptr);
-      if (r != ERROR_SUCCESS) {
-        BOOST_LOG(warning) << "Failed to open Vulkan ImplicitLayers key for write [0x"sv << util::hex(r).to_string_view() << ']';
-        return false;
+      bool ok = true;
+      for (const auto &layer : kVulkanHdrLayers) {
+        if (!unregister_vulkan_hdr_layer_view(layer.view)) {
+          ok = false;
+          continue;
+        }
+        HKEY key = nullptr;
+        LONG r = RegCreateKeyExW(HKEY_LOCAL_MACHINE, kVulkanImplicitLayersSubKey, 0, nullptr, 0, KEY_SET_VALUE | layer.view, nullptr, &key, nullptr);
+        if (r == ERROR_SUCCESS) {
+          const auto manifest = vulkan_hdr_layer_manifest_path(layer).wstring();
+          const DWORD enabled_value = 0;  // Vulkan loader: DWORD 0 enables the layer.
+          r = RegSetValueExW(key, manifest.c_str(), 0, REG_DWORD, reinterpret_cast<const BYTE *>(&enabled_value), sizeof(enabled_value));
+          RegCloseKey(key);
+        }
+        if (r != ERROR_SUCCESS) {
+          BOOST_LOG(warning) << "Failed to register Vulkan HDR layer "sv << vulkan_hdr_layer_manifest_path(layer).string() << " [0x"sv << util::hex(r).to_string_view() << ']';
+          ok = false;
+        }
       }
-      const std::wstring manifest_w = manifest.wstring();
-      DWORD enabled_value = 0;  // 0 = layer enabled, per the Vulkan loader convention
-      r = RegSetValueExW(key, manifest_w.c_str(), 0, REG_DWORD, reinterpret_cast<const BYTE *>(&enabled_value), sizeof(enabled_value));
-      RegCloseKey(key);
-      if (r != ERROR_SUCCESS) {
-        BOOST_LOG(warning) << "Failed to register Vulkan HDR layer [0x"sv << util::hex(r).to_string_view() << ']';
-        return false;
-      }
-      BOOST_LOG(info) << "Vulkan HDR implicit layer registered: "sv << manifest.string();
-      return true;
+      return ok;
     }
-
   }  // namespace
 
   bool is_vulkan_hdr_layer_registered() {
-    HKEY key = nullptr;
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kVulkanImplicitLayersSubKey, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS) {
-      return false;
-    }
-    bool found = false;
-    for (DWORD index = 0;; ++index) {
-      wchar_t value_name[2048];
-      DWORD name_len = _countof(value_name);
-      const LONG r = RegEnumValueW(key, index, value_name, &name_len, nullptr, nullptr, nullptr, nullptr);
-      if (r == ERROR_MORE_DATA) {
-        continue;
-      }
-      if (r != ERROR_SUCCESS) {
-        break;
-      }
-      const std::wstring name {value_name, name_len};
-      if (value_name_is_our_manifest(name)) {
-        std::error_code ec;
-        if (std::filesystem::exists(std::filesystem::path {name}, ec)) {
-          found = true;
-          break;
-        }
-      }
-    }
-    RegCloseKey(key);
-    return found;
+    return std::all_of(std::begin(kVulkanHdrLayers), std::end(kVulkanHdrLayers), vulkan_hdr_layer_view_registered);
   }
 
   bool set_vulkan_hdr_layer_enabled(bool enabled) {
-    const bool currently = is_vulkan_hdr_layer_registered();
-    if (enabled == currently) {
-      return true;  // already in the desired state; avoid needless registry churn / log spam
-    }
     if (enabled) {
-      return register_vulkan_hdr_layer();
+      return is_vulkan_hdr_layer_registered() || register_vulkan_hdr_layer();
     }
-    unregister_vulkan_hdr_layer_view(KEY_WOW64_64KEY);
-    unregister_vulkan_hdr_layer_view(KEY_WOW64_32KEY);
-    BOOST_LOG(info) << "Vulkan HDR implicit layer unregistered."sv;
-    return true;
+    // Partial installation is unhealthy, but can still contain one enabled
+    // architecture. Always remove both views when the preference is disabled.
+    const bool removed64 = unregister_vulkan_hdr_layer_view(KEY_WOW64_64KEY);
+    const bool removed32 = unregister_vulkan_hdr_layer_view(KEY_WOW64_32KEY);
+    return removed64 && removed32;
   }
 
-  HDESK syncThreadDesktop() {
+  bool syncThreadDesktop() {
+    struct desktop_binding_t {
+      // GetThreadDesktop returns a borrowed handle; never close it. Keep the
+      // opened handle alive while this thread uses it, then switch away before
+      // releasing it (CloseDesktop rejects a handle still assigned to a thread).
+      HDESK initial {GetThreadDesktop(GetCurrentThreadId())};
+      HDESK owned {nullptr};
+
+      ~desktop_binding_t() {
+        if (owned && initial && SetThreadDesktop(initial)) {
+          CloseDesktop(owned);
+        }
+      }
+    };
+    thread_local desktop_binding_t binding;
+
     auto hDesk = OpenInputDesktop(DF_ALLOWOTHERACCOUNTHOOK, FALSE, GENERIC_ALL);
     if (!hDesk) {
       auto err = GetLastError();
       BOOST_LOG(error) << "Failed to Open Input Desktop [0x"sv << util::hex(err).to_string_view() << ']';
-
-      return nullptr;
+      return false;
     }
 
     if (!SetThreadDesktop(hDesk)) {
       auto err = GetLastError();
       BOOST_LOG(error) << "Failed to sync desktop to thread [0x"sv << util::hex(err).to_string_view() << ']';
+      CloseDesktop(hDesk);
+      return false;
     }
 
-    CloseDesktop(hDesk);
+    // Selecting the already-current desktop may keep its existing handle.
+    // Release the redundant OpenInputDesktop handle instead of mistaking the
+    // successful no-op for a new thread-owned binding.
+    const auto assigned = GetThreadDesktop(GetCurrentThreadId());
+    if (assigned && assigned != hDesk) {
+      CloseDesktop(hDesk);
+      return true;
+    }
 
-    return hDesk;
+    const auto previous = binding.owned;
+    binding.owned = hDesk;
+    if (previous) {
+      CloseDesktop(previous);
+    }
+    return true;
   }
 
   void print_status(const std::string_view &prefix, HRESULT status) {
@@ -1513,8 +1667,8 @@ namespace platf {
     }
   }
 
-  void set_thread_name(const std::string &name) {
-    std::wstring wname = utf_utils::from_utf8(name);
+  void set_thread_name(std::string_view name) {
+    std::wstring wname = utf_utils::from_utf8(std::string {name});
     HRESULT hr = SetThreadDescription(GetCurrentThread(), wname.c_str());
     if (FAILED(hr)) {
       BOOST_LOG(error) << "SetThreadDescription failed: " << hr;
@@ -1522,6 +1676,15 @@ namespace platf {
   }
 
   void streaming_will_start() {
+    {
+      const auto lock = std::lock_guard(mouse_keys_mutex);
+      if (mouse_keys_streaming_users++ == 0) {
+        // Both a failed restore and a deferred restore retain ownership.
+        mouse_keys_reenable_pending = enabled_mouse_keys;
+        reenable_mouse_keys_if_needed_locked();
+      }
+    }
+
     static std::once_flag load_wlanapi_once_flag;
     std::call_once(load_wlanapi_once_flag, []() {
       // wlanapi.dll is not installed by default on Windows Server, so we load it dynamically
@@ -1554,17 +1717,7 @@ namespace platf {
     // Enable MMCSS scheduling for DWM
     DwmEnableMMCSS(true);
 
-    // Reduce timer period to 0.5ms
-    if (nt_set_timer_resolution_max()) {
-      used_nt_set_timer_resolution = true;
-    } else {
-      BOOST_LOG(error) << "NtSetTimerResolution() failed, falling back to timeBeginPeriod()";
-      timeBeginPeriod(1);
-      used_nt_set_timer_resolution = false;
-    }
-
-    // Promote ourselves to high priority class
-    SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+    acquire_streaming_scheduling();
 
     // Start display helper watchdog to self-heal helper crashes during active stream
     display_helper_integration::start_watchdog();
@@ -1612,6 +1765,457 @@ namespace platf {
     enable_mouse_keys();
   }
 
+  namespace {
+    MOUSEKEYS streaming_mouse_keys_state() {
+      MOUSEKEYS state = {};
+      state.cbSize = sizeof(state);
+      state.dwFlags = MKF_MOUSEKEYSON | MKF_AVAILABLE;
+      state.iMaxSpeed = 10;
+      state.iTimeToMaxSpeed = 1000;
+      return state;
+    }
+
+    bool same_mouse_keys(const MOUSEKEYS &lhs, const MOUSEKEYS &rhs) {
+      return lhs.dwFlags == rhs.dwFlags && lhs.iMaxSpeed == rhs.iMaxSpeed &&
+             lhs.iTimeToMaxSpeed == rhs.iTimeToMaxSpeed && lhs.iCtrlSpeed == rhs.iCtrlSpeed;
+    }
+
+    bool turns_mouse_keys_off(const MOUSEKEYS &current, const MOUSEKEYS &target) {
+      return (current.dwFlags & MKF_MOUSEKEYSON) && !(target.dwFlags & MKF_MOUSEKEYSON);
+    }
+
+    /**
+     * @brief The Mouse Keys settings that undo Sunshine's change and nothing else.
+     *
+     * Every field, and every flag bit, that still holds the value Sunshine set gets
+     * the user's original value back. Anything changed since, for example in
+     * Settings while the restore was deferred, keeps its current value.
+     */
+    MOUSEKEYS mouse_keys_restore_target(const MOUSEKEYS &current, const MOUSEKEYS &original) {
+      const auto ours = streaming_mouse_keys_state();
+      const auto restore = [](const auto current_value, const auto ours_value, const auto original_value) {
+        return current_value == ours_value ? original_value : current_value;
+      };
+
+      MOUSEKEYS target = current;
+      target.cbSize = sizeof(target);
+      const auto unchanged_flags = ~(current.dwFlags ^ ours.dwFlags);
+      target.dwFlags = (current.dwFlags & ~unchanged_flags) | (original.dwFlags & unchanged_flags);
+      target.iMaxSpeed = restore(current.iMaxSpeed, ours.iMaxSpeed, original.iMaxSpeed);
+      target.iTimeToMaxSpeed = restore(current.iTimeToMaxSpeed, ours.iTimeToMaxSpeed, original.iTimeToMaxSpeed);
+      target.iCtrlSpeed = restore(current.iCtrlSpeed, ours.iCtrlSpeed, original.iCtrlSpeed);
+      return target;
+    }
+
+    /**
+     * @brief The interactive logon whose Mouse Keys settings this process changes.
+     *
+     * Mouse Keys settings belong to a logon. The service starts Sunshine in the
+     * active console session, so a later process can run in another session, or
+     * in a later logon that reuses this session ID. The logon time tells those
+     * logons apart.
+     */
+    struct mouse_keys_owner_t {
+      DWORD session_id = 0;
+      std::int64_t logon_time = 0;
+    };
+
+    std::optional<mouse_keys_owner_t> current_mouse_keys_owner() {
+      DWORD session_id = 0;
+      if (!ProcessIdToSessionId(GetCurrentProcessId(), &session_id)) {
+        return std::nullopt;
+      }
+      WTSINFOW *info = nullptr;
+      DWORD bytes = 0;
+      if (!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, session_id, WTSSessionInfo, reinterpret_cast<LPWSTR *>(&info), &bytes) || !info) {
+        return std::nullopt;
+      }
+      const std::int64_t logon_time = info->LogonTime.QuadPart;
+      WTSFreeMemory(info);
+      if (logon_time == 0) {
+        return std::nullopt;  // No user is logged on to this session.
+      }
+      return mouse_keys_owner_t {session_id, logon_time};
+    }
+
+    // Guarded by mouse_keys_mutex. The session-local event stays alive while
+    // its owner holds a handle, across stream and task-pool threads and until process exit.
+    HANDLE mouse_keys_lease = nullptr;
+    std::optional<mouse_keys_owner_t> mouse_keys_record_owner;
+
+    bool claim_mouse_keys_lease() {
+      SetLastError(ERROR_SUCCESS);
+      const auto lease = CreateEventW(nullptr, TRUE, FALSE, L"Local\\VibepolloMouseKeys");
+      if (!lease) {
+        return false;
+      }
+      if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(lease);
+        return false;
+      }
+      mouse_keys_lease = lease;
+      return true;
+    }
+
+    void release_mouse_keys_lease() {
+      if (mouse_keys_lease) {
+        CloseHandle(mouse_keys_lease);
+        mouse_keys_lease = nullptr;
+      }
+    }
+
+    /**
+     * @brief Path of the record that Sunshine owns a logon's Mouse Keys settings.
+     *
+     * It exists from turning Mouse Keys on until the user's settings are restored,
+     * and holds those settings and the logon they belong to. Mouse Keys changes
+     * last for the logon, so if Sunshine exits first, including while the restore
+     * is deferred, the next process in that logon finishes the restore at startup
+     * (see recover_mouse_keys). Each session has its own record, so a process in
+     * another session leaves it alone.
+     */
+    std::filesystem::path mouse_keys_record_path(const DWORD session_id) {
+      return appdata() / ("mouse_keys_restore-" + std::to_string(session_id) + ".txt");
+    }
+
+    constexpr std::string_view mouse_keys_record_tag = "vibepollo-mouse-keys-v2";
+
+    void write_mouse_keys_record(const MOUSEKEYS &original, const std::optional<mouse_keys_owner_t> &owner) {
+      if (owner) {
+        try {
+          std::ofstream file {mouse_keys_record_path(owner->session_id), std::ios::binary | std::ios::trunc};
+          file << mouse_keys_record_tag << ' ' << owner->logon_time << ' ' << original.dwFlags << ' '
+               << original.iMaxSpeed << ' ' << original.iTimeToMaxSpeed << ' ' << original.iCtrlSpeed << '\n';
+          file.flush();
+          if (file.good()) {
+            mouse_keys_record_owner = owner;
+            return;
+          }
+        } catch (...) {
+        }
+      }
+      BOOST_LOG(warning) << "Unable to record the original state of Mouse Keys; it will not be restored if Sunshine exits first."sv;
+    }
+
+    void clear_mouse_keys_record() {
+      if (!mouse_keys_record_owner) {
+        return;
+      }
+      std::error_code ec;
+      std::filesystem::remove(mouse_keys_record_path(mouse_keys_record_owner->session_id), ec);
+      mouse_keys_record_owner.reset();
+    }
+
+    /**
+     * @brief Read the record for `owner`'s logon.
+     *
+     * A record from an earlier logon that reused the session ID belongs to
+     * settings Windows has already reset, so it is discarded without a restore.
+     */
+    std::optional<MOUSEKEYS> read_mouse_keys_record(const mouse_keys_owner_t &owner) {
+      const auto path = mouse_keys_record_path(owner.session_id);
+      std::error_code ec;
+      if (!std::filesystem::exists(path, ec)) {
+        return std::nullopt;
+      }
+      bool readable = false;
+      try {
+        std::ifstream file {path, std::ios::binary};
+        std::string tag;
+        std::int64_t logon_time = 0;
+        std::uint32_t flags = 0, max_speed = 0, time_to_max_speed = 0, ctrl_speed = 0;
+        if (file >> tag >> logon_time >> flags >> max_speed >> time_to_max_speed >> ctrl_speed && tag == mouse_keys_record_tag) {
+          readable = true;
+          if (logon_time == owner.logon_time) {
+            MOUSEKEYS state = {};
+            state.cbSize = sizeof(state);
+            state.dwFlags = flags;
+            state.iMaxSpeed = max_speed;
+            state.iTimeToMaxSpeed = time_to_max_speed;
+            state.iCtrlSpeed = ctrl_speed;
+            return state;
+          }
+        }
+      } catch (...) {
+      }
+      if (readable) {
+        BOOST_LOG(info) << "Discarding a Mouse Keys record from an earlier logon to this session."sv;
+      } else {
+        BOOST_LOG(warning) << "Ignoring an unreadable record of the original Mouse Keys state."sv;
+      }
+      std::filesystem::remove(path, ec);
+      return std::nullopt;
+    }
+
+    // A restore Windows refused is retried every second; only the first failure
+    // in a row is logged as a warning. Guarded by mouse_keys_mutex.
+    bool mouse_keys_restore_failing = false;
+
+    /// @pre `mouse_keys_mutex` is held.
+    void log_mouse_keys_restore_failure(const std::string_view what, const DWORD winerr, const bool shutting_down) {
+      if (mouse_keys_restore_failing && !shutting_down) {
+        BOOST_LOG(debug) << what << ": "sv << winerr;
+      } else {
+        BOOST_LOG(warning) << what << ": "sv << winerr
+                           << (shutting_down ? " during shutdown."sv : "; retrying every second."sv);
+      }
+      mouse_keys_restore_failing = true;
+    }
+
+    /// @pre `mouse_keys_mutex` is held.
+    void release_mouse_keys_locked() {
+      enabled_mouse_keys = false;
+      mouse_keys_restore_deferred = false;
+      mouse_keys_restore_failing = false;
+      clear_mouse_keys_record();
+      release_mouse_keys_lease();
+    }
+
+    /**
+     * @brief Whether the raw input stack lists any mouse.
+     *
+     * Unlike `SM_MOUSEPRESENT`, this is neither faked by Mouse Keys nor left stale
+     * when Windows misses a mouse arrival.
+     *
+     * @return Whether a mouse is listed, or `std::nullopt` if enumeration failed.
+     */
+    std::optional<bool> raw_input_mouse_present() {
+      for (int attempt = 0; attempt < 3; ++attempt) {
+        UINT count = 0;
+        if (GetRawInputDeviceList(nullptr, &count, sizeof(RAWINPUTDEVICELIST)) == static_cast<UINT>(-1)) {
+          return std::nullopt;
+        }
+        if (count == 0) {
+          return false;
+        }
+
+        std::vector<RAWINPUTDEVICELIST> devices(count);
+        const auto listed = GetRawInputDeviceList(devices.data(), &count, sizeof(RAWINPUTDEVICELIST));
+        if (listed == static_cast<UINT>(-1)) {
+          if (GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
+            continue;  // A device arrived between the two calls.
+          }
+          return std::nullopt;
+        }
+
+        return std::any_of(devices.begin(), devices.begin() + listed, [](const RAWINPUTDEVICELIST &device) {
+          return device.dwType == RIM_TYPEMOUSE;
+        });
+      }
+      return std::nullopt;
+    }
+
+    enum class mouse_keys_restore_e {
+      restored,  ///< Sunshine no longer owns Mouse Keys.
+      failed,  ///< Windows refused to read or restore the settings; Mouse Keys is unchanged.
+      kept_on,  ///< Turning Mouse Keys off would hide the cursor, so it was turned back on.
+    };
+
+    /// @pre `mouse_keys_mutex` is held and the restore write succeeded.
+    bool keep_mouse_keys_on_after_restore_locked(MOUSEKEYS &current, const MOUSEKEYS &target) {
+      // The original settings must be recoverable after exit before we defer them.
+      if (!mouse_keys_record_owner || !turns_mouse_keys_off(current, target) ||
+          GetSystemMetrics(SM_MOUSEPRESENT) || !raw_input_mouse_present().value_or(false)) {
+        return false;
+      }
+
+      if (!SystemParametersInfoW(SPI_SETMOUSEKEYS, 0, &current, 0)) {
+        auto winerr = GetLastError();
+        BOOST_LOG(warning) << "Windows may have lost track of the connected mouse and hidden its cursor; unable to turn Mouse Keys back on: "sv << winerr;
+        return false;
+      }
+      mouse_keys_restore_failing = false;
+      return true;
+    }
+
+    /**
+     * @brief Restore the user's Mouse Keys settings, unless that would hide the cursor.
+     *
+     * Windows only notices a mouse when the first one arrives after there were none.
+     * If that arrival happens while Mouse Keys is on (a KVM or monitor USB hub
+     * reconnecting during a stream, or a Bluetooth mouse waking up), Windows misses
+     * it: turning Mouse Keys off leaves `SM_MOUSEPRESENT` at 0 and the cursor hidden
+     * while the mouse still moves it, until every mouse is removed and reconnected.
+     * With a recovery record, turn Mouse Keys back on if Raw Input confirms a
+     * mouse is connected despite `SM_MOUSEPRESENT` being 0. On shutdown the
+     * polling worker is gone, so finish the restore even if Raw Input lists a mouse.
+     *
+     * Only the settings Sunshine still holds are restored, so if the current
+     * settings cannot be read, nothing is written: Sunshine keeps ownership and
+     * the record for a retry or startup recovery.
+     *
+     * @pre `mouse_keys_mutex` is held and `enabled_mouse_keys` is true.
+     */
+    mouse_keys_restore_e restore_mouse_keys_locked(const bool shutting_down) {
+      MOUSEKEYS current = {};
+      current.cbSize = sizeof(current);
+      if (!SystemParametersInfoW(SPI_GETMOUSEKEYS, 0, &current, 0)) {
+        log_mouse_keys_restore_failure("Unable to read the current state of Mouse Keys to restore it"sv, GetLastError(), shutting_down);
+        return mouse_keys_restore_e::failed;
+      }
+      auto target = mouse_keys_restore_target(current, previous_mouse_keys_state);
+      if (same_mouse_keys(target, current)) {
+        // Every setting Sunshine changed has been changed again since.
+        release_mouse_keys_locked();
+        return mouse_keys_restore_e::restored;
+      }
+
+      if (!SystemParametersInfoW(SPI_SETMOUSEKEYS, 0, &target, 0)) {
+        log_mouse_keys_restore_failure("Unable to restore original state of Mouse Keys"sv, GetLastError(), shutting_down);
+        return mouse_keys_restore_e::failed;
+      }
+
+      if (!shutting_down && keep_mouse_keys_on_after_restore_locked(current, target)) {
+        return mouse_keys_restore_e::kept_on;
+      }
+      release_mouse_keys_locked();
+      return mouse_keys_restore_e::restored;
+    }
+
+    void poll_mouse_keys_restore();
+
+    /// @pre `mouse_keys_mutex` is held.
+    void schedule_mouse_keys_poll_locked() {
+      if (!mouse_keys_restore_poll_scheduled) {
+        mouse_keys_restore_poll_scheduled = true;
+        task_pool.pushDelayed(poll_mouse_keys_restore, 1s);
+      }
+    }
+
+    /**
+     * @brief Restore Mouse Keys now, or keep it on and retry.
+     *
+     * A restore that would hide the cursor is deferred while Raw Input reports
+     * a mouse. If Windows refuses to read or restore the Mouse Keys settings,
+     * retry every second.
+     *
+     * @pre `mouse_keys_mutex` is held and `enabled_mouse_keys` is true.
+     */
+    void restore_or_defer_mouse_keys_locked() {
+      switch (restore_mouse_keys_locked(/*shutting_down=*/false)) {
+        case mouse_keys_restore_e::restored:
+          return;
+        case mouse_keys_restore_e::failed:
+          schedule_mouse_keys_poll_locked();
+          return;
+        case mouse_keys_restore_e::kept_on:
+          if (!mouse_keys_restore_deferred) {
+            BOOST_LOG(warning) << "Keeping Mouse Keys on: a mouse may have reconnected while it was on, and if Windows lost track of it, "
+                                  "turning Mouse Keys off would hide the cursor. It will be restored when Raw Input no longer lists a mouse."sv;
+          }
+          mouse_keys_restore_deferred = true;
+          schedule_mouse_keys_poll_locked();
+          return;
+      }
+    }
+
+    /// @pre `mouse_keys_mutex` is held and there are no active streams or owned settings.
+    void recover_mouse_keys_record_locked() {
+      const auto owner = current_mouse_keys_owner();
+      std::error_code ec;
+      if (!owner || !std::filesystem::exists(mouse_keys_record_path(owner->session_id), ec)) {
+        return;
+      }
+      if (!claim_mouse_keys_lease()) {
+        // A replacement process can start before the old process has exited.
+        schedule_mouse_keys_poll_locked();
+        return;
+      }
+      const auto original = read_mouse_keys_record(*owner);
+      if (!original) {
+        release_mouse_keys_lease();
+        return;
+      }
+
+      BOOST_LOG(info) << "Sunshine exited before restoring the original state of Mouse Keys; restoring it now."sv;
+      previous_mouse_keys_state = *original;
+      enabled_mouse_keys = true;
+      mouse_keys_record_owner = owner;
+      restore_or_defer_mouse_keys_locked();
+    }
+
+    /// @brief Re-enable Mouse Keys if a new stream still needs the cursor workaround.
+    /// @pre `mouse_keys_mutex` is held.
+    void reenable_mouse_keys_if_needed_locked() {
+      if (!mouse_keys_reenable_pending) {
+        return;
+      }
+
+      MOUSEKEYS current = {};
+      current.cbSize = sizeof(current);
+      if (!SystemParametersInfoW(SPI_GETMOUSEKEYS, 0, &current, 0)) {
+        return;
+      }
+      if (current.dwFlags & MKF_MOUSEKEYSON) {
+        mouse_keys_reenable_pending = false;
+      } else if (!GetSystemMetrics(SM_MOUSEPRESENT)) {
+        // Keep the user's other settings and the original restoration snapshot.
+        current.dwFlags |= MKF_MOUSEKEYSON;
+        mouse_keys_reenable_pending = !SystemParametersInfoW(SPI_SETMOUSEKEYS, 0, &current, 0);
+      }
+    }
+
+    /**
+     * @brief Retry Mouse Keys restoration while streaming is idle.
+     *
+     * A refused restore is retried like a stream end. If a deferred restore
+     * would still turn Mouse Keys off, wait while Raw Input reports a mouse.
+     * If enumeration fails, attempt the restore. A later stream's end also retries it.
+     */
+    void poll_mouse_keys_restore() {
+      const auto lock = std::lock_guard(mouse_keys_mutex);
+      mouse_keys_restore_poll_scheduled = false;
+      if (mouse_keys_streaming_users > 0) {
+        reenable_mouse_keys_if_needed_locked();
+        schedule_mouse_keys_poll_locked();
+        return;
+      }
+      if (!enabled_mouse_keys) {
+        recover_mouse_keys_record_locked();
+        return;
+      }
+      if (!mouse_keys_restore_deferred) {
+        restore_or_defer_mouse_keys_locked();
+        return;
+      }
+
+      MOUSEKEYS current = {};
+      current.cbSize = sizeof(current);
+      if (SystemParametersInfoW(SPI_GETMOUSEKEYS, 0, &current, 0)) {
+        auto target = mouse_keys_restore_target(current, previous_mouse_keys_state);
+        if (same_mouse_keys(target, current)) {
+          BOOST_LOG(info) << "Mouse Keys was changed since the stream ended; keeping the new settings."sv;
+          release_mouse_keys_locked();
+          return;
+        }
+
+        if ((!turns_mouse_keys_off(current, target) || !raw_input_mouse_present().value_or(false)) &&
+            SystemParametersInfoW(SPI_SETMOUSEKEYS, 0, &target, 0) &&
+            !keep_mouse_keys_on_after_restore_locked(current, target)) {
+          BOOST_LOG(info) << "Restored Mouse Keys settings after deferral."sv;
+          release_mouse_keys_locked();
+          return;
+        }
+      }
+
+      schedule_mouse_keys_poll_locked();
+    }
+  }  // namespace
+
+  void recover_mouse_keys() {
+    const auto lock = std::lock_guard(mouse_keys_mutex);
+    if (!enabled_mouse_keys && mouse_keys_streaming_users == 0) {
+      recover_mouse_keys_record_locked();
+    }
+  }
+
+  void restore_mouse_keys_on_shutdown() {
+    const auto lock = std::lock_guard(mouse_keys_mutex);
+    if (enabled_mouse_keys) {
+      restore_mouse_keys_locked(/*shutting_down=*/true);
+    }
+  }
+
   void enable_mouse_keys() {
     // Capture threads check every frame, including concurrent streams. Keep the
     // original snapshot until restoration succeeds instead of saving our own
@@ -1623,21 +2227,29 @@ namespace platf {
 
     // If there is no mouse connected, enable Mouse Keys to force the cursor to appear
     if (!GetSystemMetrics(SM_MOUSEPRESENT)) {
+      if (!claim_mouse_keys_lease()) {
+        return;
+      }
+      const auto owner = current_mouse_keys_owner();
+
       BOOST_LOG(info) << "A mouse was not detected. Sunshine will enable Mouse Keys while streaming to force the mouse cursor to appear.";
 
       // Get the current state of Mouse Keys so we can restore it when streaming is over
       previous_mouse_keys_state.cbSize = sizeof(previous_mouse_keys_state);
       if (SystemParametersInfoW(SPI_GETMOUSEKEYS, 0, &previous_mouse_keys_state, 0)) {
-        MOUSEKEYS new_mouse_keys_state = {};
-
-        // Enable Mouse Keys
-        new_mouse_keys_state.cbSize = sizeof(new_mouse_keys_state);
-        new_mouse_keys_state.dwFlags = MKF_MOUSEKEYSON | MKF_AVAILABLE;
-        new_mouse_keys_state.iMaxSpeed = 10;
-        new_mouse_keys_state.iTimeToMaxSpeed = 1000;
+        if (owner) {
+          // A stream can begin before a startup recovery retry claims the record.
+          if (const auto original = read_mouse_keys_record(*owner)) {
+            previous_mouse_keys_state = mouse_keys_restore_target(previous_mouse_keys_state, *original);
+          }
+        }
+        auto new_mouse_keys_state = streaming_mouse_keys_state();
         if (SystemParametersInfoW(SPI_SETMOUSEKEYS, 0, &new_mouse_keys_state, 0)) {
-          // Remember to restore the previous settings when we stop streaming
+          // Remember to restore the previous settings when we stop streaming,
+          // even if Sunshine exits first.
           enabled_mouse_keys = true;
+          write_mouse_keys_record(previous_mouse_keys_state, owner);
+          return;
         } else {
           auto winerr = GetLastError();
           BOOST_LOG(warning) << "Unable to enable Mouse Keys: "sv << winerr;
@@ -1646,6 +2258,7 @@ namespace platf {
         auto winerr = GetLastError();
         BOOST_LOG(warning) << "Unable to get current state of Mouse Keys: "sv << winerr;
       }
+      release_mouse_keys_lease();
     }
   }
 
@@ -1659,18 +2272,7 @@ namespace platf {
     } else {
       BOOST_LOG(debug) << "Display helper: keeping watchdog alive while session is paused (awaiting /resume).";
     }
-    // Demote ourselves back to normal priority class
-    SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
-
-    // End our 0.5ms timer request
-    if (used_nt_set_timer_resolution) {
-      used_nt_set_timer_resolution = false;
-      if (!nt_set_timer_resolution_min()) {
-        BOOST_LOG(error) << "nt_set_timer_resolution_min() failed even though nt_set_timer_resolution_max() succeeded";
-      }
-    } else {
-      timeEndPeriod(1);
-    }
+    release_streaming_scheduling();
 
     // Disable MMCSS scheduling for DWM
     DwmEnableMMCSS(false);
@@ -1683,13 +2285,12 @@ namespace platf {
 
     // Restore Mouse Keys back to the previous settings if we turned it on
     const auto lock = std::lock_guard(mouse_keys_mutex);
+    if (mouse_keys_streaming_users > 0 && --mouse_keys_streaming_users > 0) {
+      return;
+    }
+    mouse_keys_reenable_pending = false;
     if (enabled_mouse_keys) {
-      if (!SystemParametersInfoW(SPI_SETMOUSEKEYS, 0, &previous_mouse_keys_state, 0)) {
-        auto winerr = GetLastError();
-        BOOST_LOG(warning) << "Unable to restore original state of Mouse Keys: "sv << winerr;
-      } else {
-        enabled_mouse_keys = false;
-      }
+      restore_or_defer_mouse_keys_locked();
     }
   }
 
@@ -1886,9 +2487,53 @@ namespace platf {
     return interface_row.Type == IF_TYPE_ETHERNET_CSMACD ? interface_row.TransmitLinkSpeed : 0;
   }
 
+  namespace {
+    udp_send_retry::result_t send_udp_message(SOCKET socket, WSAMSG &msg, const std::function<bool()> &send_cancelled,
+                                             std::chrono::steady_clock::duration budget = udp_send_retry::retry_budget) {
+      return udp_send_retry::send(
+        [&]() {
+          DWORD bytes_sent;
+          return WSASendMsg(socket, &msg, 0, &bytes_sent, nullptr, nullptr) == SOCKET_ERROR ? WSAGetLastError() : 0;
+        },
+        [&](int error, std::chrono::steady_clock::duration remaining) {
+          const auto deadline = std::chrono::steady_clock::now() + remaining;
+          fd_set writable;
+          FD_ZERO(&writable);
+          FD_SET(socket, &writable);
+          const auto wait_us = std::max<std::int64_t>(1, std::min<std::int64_t>(1000,
+            std::chrono::duration_cast<std::chrono::microseconds>(remaining).count()));
+          timeval timeout {0, static_cast<long>(wait_us)};
+          const auto ready = select(0, nullptr, &writable, nullptr, &timeout);
+          if (ready == SOCKET_ERROR) {
+            return WSAGetLastError();
+          }
+          // ENOBUFS can leave the socket writable despite exhausted system/NIC
+          // resources. Only this error needs backoff after readiness;
+          // WSAEWOULDBLOCK retries as soon as the socket accepts another message.
+          if (ready > 0 && error == WSAENOBUFS) {
+            thread_local auto timer = create_high_precision_timer();
+            if (!timer || !*timer) {
+              return WSAENOBUFS;
+            }
+            const auto remaining_after_poll = deadline - std::chrono::steady_clock::now();
+            if (remaining_after_poll > std::chrono::steady_clock::duration::zero()) {
+              timer->sleep_for(std::min(std::chrono::nanoseconds {100'000},
+                std::chrono::duration_cast<std::chrono::nanoseconds>(remaining_after_poll)));
+            }
+          }
+          return 0;
+        },
+        [&]() { return send_cancelled && send_cancelled(); },
+        []() { return std::chrono::steady_clock::now(); },
+        budget
+      );
+    }
+  }  // namespace
+
   // Use UDP segmentation offload if it is supported by the OS. If the NIC is capable, this will use
   // hardware acceleration to reduce CPU usage. Support for USO was introduced in Windows 10 20H1.
   bool send_batch(batched_send_info_t &send_info) {
+    send_info.allow_fallback = false;
     WSAMSG msg;
 
     // Convert the target address into a SOCKADDR
@@ -1906,11 +2551,12 @@ namespace platf {
       msg.namelen = sizeof(taddr_v4);
     }
 
-    auto const max_bufs_per_msg = send_info.payload_buffers.size() + (send_info.headers ? 1 : 0);
+    const bool has_headers = send_info.headers && send_info.header_size != 0;
+    auto const max_bufs_per_msg = send_info.payload_buffers.size() + (has_headers ? 1 : 0);
 
-    std::vector<WSABUF> bufs((send_info.headers ? send_info.block_count : 1) * max_bufs_per_msg);
+    std::vector<WSABUF> bufs((has_headers ? send_info.block_count : 1) * max_bufs_per_msg);
     DWORD bufcount = 0;
-    if (send_info.headers) {
+    if (has_headers) {
       // Interleave buffers for headers and payloads
       for (auto i = 0; i < send_info.block_count; i++) {
         bufs[bufcount].buf = (char *) &send_info.headers[(send_info.block_offset + i) * send_info.header_size];
@@ -1986,28 +2632,38 @@ namespace platf {
 
     msg.Control.len = cmbuflen;
 
-    // If USO is not supported, this will fail and the caller will fall back to unbatched sends.
-    DWORD bytes_sent;
-    if (WSASendMsg((SOCKET) send_info.native_socket, &msg, 0, &bytes_sent, nullptr, nullptr) != SOCKET_ERROR) {
+    const auto result = send_udp_message((SOCKET) send_info.native_socket, msg, send_info.send_cancelled);
+    const auto winerr = result.error;
+    send_info.socket_error = winerr;
+    send_info.segmented_send_would_block = udp_send_retry::segmented_send_would_block(result, send_info.block_count > 1);
+    if (winerr == 0) {
       return true;
     }
+    if (result.cancelled) {
+      return false;
+    }
 
-    const auto winerr = WSAGetLastError();
-    // A rejected batch otherwise turns into dozens of individual sends with
-    // no explanation at normal log levels. Bound reporting so an unsupported
-    // offload path cannot spend its send budget flooding the log.
-    thread_local std::chrono::steady_clock::time_point next_failure_log {};
-    thread_local std::uint64_t failed_batches = 0;
-    ++failed_batches;
+    send_info.allow_fallback = udp_send_retry::offload_fallback_error(
+      winerr, send_info.block_count > 1, send_info.header_size + send_info.payload_size, send_info.target_address.is_v6()
+    );
+    // Keep batch warnings visible even when fallback debug messages are filtered.
+    struct failure_log_t {
+      std::chrono::steady_clock::time_point next_report {};
+      std::uint64_t failed_batches = 0;
+    };
+    thread_local failure_log_t fallback_log;
+    thread_local failure_log_t warning_log;
+    auto &failure_log = send_info.allow_fallback ? fallback_log : warning_log;
+    ++failure_log.failed_batches;
     const auto now = std::chrono::steady_clock::now();
-    if (now >= next_failure_log) {
-      BOOST_LOG(warning) << "WSASendMsg() batch failed: "sv << winerr
+    if (now >= failure_log.next_report) {
+      BOOST_LOG(send_info.allow_fallback ? debug : warning) << "WSASendMsg() batch failed: "sv << winerr
                          << "; packets="sv << send_info.block_count
                          << "; bytes="sv << send_info.block_count * (send_info.header_size + send_info.payload_size)
-                         << "; failed batches since previous report="sv << failed_batches
-                         << "; falling back to individual sends"sv;
-      failed_batches = 0;
-      next_failure_log = now + 5s;
+                         << "; failed batches since previous report="sv << failure_log.failed_batches
+                         << (send_info.allow_fallback ? "; falling back to individual sends"sv : "; batch was not sent"sv);
+      failure_log.failed_batches = 0;
+      failure_log.next_report = now + 5s;
     }
     return false;
   }
@@ -2082,9 +2738,14 @@ namespace platf {
 
     msg.Control.len = cmbuflen;
 
-    DWORD bytes_sent;
-    if (WSASendMsg((SOCKET) send_info.native_socket, &msg, 0, &bytes_sent, nullptr, nullptr) == SOCKET_ERROR) {
-      auto winerr = WSAGetLastError();
+    const auto budget = send_info.retry_on_pressure ? udp_send_retry::retry_budget : std::chrono::milliseconds {0};
+    const auto result = send_udp_message((SOCKET) send_info.native_socket, msg, send_info.send_cancelled, budget);
+    send_info.socket_error = result.error;
+    if (result.cancelled) {
+      return false;
+    }
+    const auto winerr = result.error;
+    if (winerr != 0) {
       // A session stuck in a bad state fails every FEC shard of every frame,
       // which used to flood the log with thousands of identical lines and
       // drown out the actual failure. Log the first occurrence, then a
@@ -2093,7 +2754,8 @@ namespace platf {
       static std::atomic<std::uint64_t> suppressed_count {0};
       const auto now_tick = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
       auto last = last_log_tick.load(std::memory_order_relaxed);
-      if (now_tick - last >= 5 && last_log_tick.compare_exchange_strong(last, now_tick, std::memory_order_relaxed)) {
+      if ((last == std::numeric_limits<std::int64_t>::min() || now_tick - last >= 5) &&
+          last_log_tick.compare_exchange_strong(last, now_tick, std::memory_order_relaxed)) {
         const auto suppressed = suppressed_count.exchange(0, std::memory_order_relaxed);
         BOOST_LOG(warning) << "WSASendMsg() failed: "sv << winerr
                            << (suppressed ? " (" + std::to_string(suppressed) + " similar failures suppressed)" : std::string {});
@@ -2483,6 +3145,7 @@ namespace platf {
         .luid = adapter.desc.AdapterLuid,
         .description = to_utf8(adapter.desc.Description),
         .pnp_id = adapter.pnp_id.value_or(std::string {}),
+        .vendor_id = adapter.desc.VendorId,
         .dedicated_video_memory = adapter.desc.DedicatedVideoMemory,
         .shared_system_memory = adapter.desc.SharedSystemMemory,
       };
@@ -2639,6 +3302,7 @@ namespace platf {
           .luid = adapter_desc.AdapterLuid,
           .description = to_utf8(adapter_desc.Description),
           .pnp_id = query_adapter_pnp_id(adapter_desc.AdapterLuid).value_or(std::string {}),
+          .vendor_id = adapter_desc.VendorId,
           .dedicated_video_memory = adapter_desc.DedicatedVideoMemory,
           .shared_system_memory = adapter_desc.SharedSystemMemory,
         };
@@ -2963,11 +3627,29 @@ namespace platf {
         BOOST_LOG(error) << "Attempting high_precision_timer::sleep_for() with unexpectedly large duration (>5s)";
         return;
       }
+      if (duration == 0s) {
+        return;
+      }
 
       LARGE_INTEGER due_time;
-      due_time.QuadPart = duration.count() / -100;
-      SetWaitableTimer(timer, &due_time, 0, nullptr, nullptr, false);
-      WaitForSingleObject(timer, INFINITE);
+      due_time.QuadPart = -std::max<std::int64_t>(1, (duration.count() + 99) / 100);
+      if (!SetWaitableTimer(timer, &due_time, 0, nullptr, nullptr, false)) {
+        if (!failure_logged) {
+          failure_logged = true;
+          BOOST_LOG(error) << "Unable to arm high_precision_timer: " << GetLastError();
+        }
+        return;
+      }
+      // A failed timer must not hang a sender or capture thread indefinitely.
+      // Scheduling can overshoot a requested interval; this timeout bounds the
+      // wait operation rather than promising a strict wall-clock wake-up time.
+      const auto timeout_ms = std::chrono::ceil<std::chrono::milliseconds>(duration).count() + 1;
+      if (WaitForSingleObject(timer, static_cast<DWORD>(timeout_ms)) == WAIT_FAILED) {
+        if (!failure_logged) {
+          failure_logged = true;
+          BOOST_LOG(error) << "Unable to wait for high_precision_timer: " << GetLastError();
+        }
+      }
     }
 
     operator bool() override {
@@ -2976,6 +3658,7 @@ namespace platf {
 
   private:
     HANDLE timer = nullptr;
+    bool failure_logged = false;
   };
 
   std::unique_ptr<high_precision_timer> create_high_precision_timer() {

@@ -4,102 +4,44 @@ permissions: {}
 
 on:
   issues:
-    types:
-      - labeled
+    types: [labeled]
   release:
-    types:
-      - published
+    types: [published]
+  repository_dispatch:
+    types: [daily-release-published, signed-release-published]
 
 jobs:
-  queue-follow-up:
-    name: Queue Fixed Issue Follow-Up
+  follow-up:
+    name: Notify or close fixed issues
     if: >-
-      github.event_name == 'issues' &&
-      github.event.action == 'labeled' &&
-      github.event.label.name == 'fixed' &&
-      github.event.issue.state == 'open' &&
-      github.event.issue.pull_request == null
+      github.event_name != 'issues' ||
+      (github.event.label.name == 'fixed' && github.event.issue.state == 'open')
+    concurrency:
+      group: fixed-daily-follow-up-${{ github.repository }}
+      queue: max
     runs-on: ubuntu-latest
     permissions:
       issues: write
     steps:
-      - name: Comment on fixed issue
+      - name: Fetch the follow-up handler from the default branch
+        run: |
+          set -euo pipefail
+          repository_path="$RUNNER_TEMP/fixed-issue-follow-up"
+          git clone --depth=1 --filter=blob:none --sparse \
+            "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" "$repository_path"
+          git -C "$repository_path" sparse-checkout set .github/scripts
+
+      - name: Run fixed issue follow-up
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd  # v8.0.0
         with:
           script: |
-            const pendingMarker = `<!-- fixed-next-release:${context.payload.issue.updated_at} -->`;
-            const { owner, repo } = context.repo;
-            const issue_number = context.issue.number;
-
-            const comments = await github.paginate(github.rest.issues.listComments, {
-              owner,
-              repo,
-              issue_number,
-              per_page: 100,
-            });
-
-            if (comments.some((comment) => comment.body?.includes(pendingMarker))) {
-              return;
-            }
-
-            await github.rest.issues.createComment({
-              owner,
-              repo,
-              issue_number,
-              body: `${pendingMarker}\nThis issue has been resolved and will be fixed in the next release. A follow-up comment will be added here once that release is published.`,
-            });
-
-  close-fixed-issues:
-    name: Close Fixed Issues On Release
-    if: github.event_name == 'release' && !github.event.release.draft
-    runs-on: ubuntu-latest
-    permissions:
-      issues: write
-    steps:
-      - name: Close open fixed issues for the published release
-        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd  # v8.0.0
-        with:
-          script: |
-            const labelName = 'fixed';
-            const releaseMarker = `<!-- fixed-release-follow-up:${context.payload.release.id} -->`;
-            const { owner, repo } = context.repo;
-            const releaseName = context.payload.release.name || context.payload.release.tag_name;
-            const releaseUrl = context.payload.release.html_url;
-
-            const issues = await github.paginate(github.rest.issues.listForRepo, {
-              owner,
-              repo,
-              state: 'open',
-              labels: labelName,
-              per_page: 100,
-            });
-
-            for (const issue of issues) {
-              if (issue.pull_request) {
-                continue;
-              }
-
-              const comments = await github.paginate(github.rest.issues.listComments, {
-                owner,
-                repo,
-                issue_number: issue.number,
-                per_page: 100,
-              });
-
-              if (!comments.some((comment) => comment.body?.includes(releaseMarker))) {
-                await github.rest.issues.createComment({
-                  owner,
-                  repo,
-                  issue_number: issue.number,
-                  body: `${releaseMarker}\nThis issue has been fixed in the latest release, [${releaseName}](${releaseUrl}). Closing this issue now that the release containing the fix is available.`,
-                });
-              }
-
-              await github.rest.issues.update({
-                owner,
-                repo,
-                issue_number: issue.number,
-                state: 'closed',
-                state_reason: 'completed',
-              });
+            const path = require('node:path');
+            const { handleFixedLabel, handlePublishedRelease } = require(path.join(
+              process.env.RUNNER_TEMP,
+              'fixed-issue-follow-up/.github/scripts/fixed_issue_follow_up.js',
+            ));
+            if (context.eventName === 'issues') {
+              core.info(`Fixed notice posted: ${await handleFixedLabel({ github, context })}`);
+            } else {
+              core.info(`Fixed issues closed: ${await handlePublishedRelease({ github, context })}`);
             }

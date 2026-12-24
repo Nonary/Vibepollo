@@ -19,6 +19,7 @@
 #include <mutex>
 #include <optional>
 #include <queue>
+#include <sstream>
 #include <stdexcept>
 #include <system_error>
 #include <thread>
@@ -29,6 +30,7 @@
 #include <boost/algorithm/string/predicate.hpp>
 #include <boost/endian/arithmetic.hpp>
 #include <openssl/err.h>
+#include <enet/time.h>
 
 extern "C" {
   // clang-format off
@@ -39,31 +41,46 @@ extern "C" {
 
 // local includes
 #include "config.h"
+#include "control_peer_timeout.h"
 #include "crypto.h"
+#include "deferred_stream_start_policy.h"
 #include "display_device.h"
 #include "display_helper_integration.h"
 #include "globals.h"
+#include "hardware_metrics_session.h"
 #include "host_monitor.h"  // Eclipse
 #include "host_stats.h"
+#include "haptics_gain.h"
 #include "input.h"
+#include "jthread.h"
 #include "logging.h"
 #include "network.h"
 #include "nvhttp.h"
+#include "host_stream_control.h"
 #include "platform/common.h"
 #include "process.h"
 #include "pyrowave_policy.h"
+#include "pyrowave_bandwidth.h"
 #include "pyrowave_protocol.h"
 #include "remote_display_topology.h"
 #include "rtsp.h"
 #include "rtsp_pending_policy.h"
+#include "send_result_observation.h"
 #include "session_history.h"
+#include "steam_controller_protocol.h"
 #include "stream.h"
+#include "audio_transport_policy.h"
+#include "stream_broadcast_runtime.h"
 #include "sync.h"
 #include "system_tray.h"
 #include "thread_safe.h"
 #include "update.h"
 #include "utility.h"
 #include "uuid.h"
+#include "video_send.h"
+#include "video_adaptive_pacing.h"
+#include "video_fec_status.h"
+#include "video_pacing_policy.h"
 #include "webrtc_stream.h"
 #ifdef _WIN32
   #include "platform/windows/frame_limiter.h"
@@ -81,6 +98,9 @@ extern "C" {
   #include "platform/linux/private_display.h"
   #include "platform/linux/wayland_hdr_compatibility.h"
   #include "src/platform/linux/display_backend.h"
+#endif
+#ifdef __APPLE__
+  #include "platform/macos/virtual_display.h"
 #endif
 
 #define IDX_START_A 0
@@ -101,6 +121,8 @@ extern "C" {
 #define IDX_SET_CLIPBOARD 16
 #define IDX_FILE_TRANSFER_NONCE_REQUEST 17
 #define IDX_SET_ADAPTIVE_TRIGGERS 18
+#define IDX_STEAM_HAPTIC 19
+#define IDX_STEAM_SETTINGS 20
 
 static const short packetTypes[] = {
   0x0305,  // Start A
@@ -122,6 +144,8 @@ static const short packetTypes[] = {
   0x3001,  // Set Clipboard (Apollo protocol extension)
   0x3002,  // File transfer nonce request (Apollo protocol extension)
   0x5503,  // Set Adaptive triggers (Sunshine protocol extension)
+  STEAM_HAPTIC_PACKET_TYPE,  // 0x5504: Steam Controller haptic report (Vibepollo protocol extension)
+  STEAM_SETTINGS_PACKET_TYPE,  // 0x5505: Steam Controller settings write (Vibepollo protocol extension)
 };
 
 namespace asio = boost::asio;
@@ -134,6 +158,14 @@ using namespace std::literals;
 
 namespace stream {
   namespace {
+    constexpr uint16_t capture_clock_request = 0x5510;
+    constexpr uint16_t capture_clock_reply = 0x5511;
+
+    uint64_t capture_clock_microseconds(std::chrono::steady_clock::time_point time = std::chrono::steady_clock::now()) {
+      const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(time.time_since_epoch()).count();
+      return micros > 0 ? static_cast<uint64_t>(micros) : 0;
+    }
+
     std::string current_server_version() {
       std::string version = PROJECT_VERSION;
 #ifdef PROJECT_VERSION_PRERELEASE
@@ -175,7 +207,7 @@ namespace stream {
       explicit join_deadline_t(std::shared_ptr<std::atomic<const char *>> hung_stage):
           hung_stage_ {std::move(hung_stage)} {
         try {
-          worker_ = std::jthread([this](std::stop_token) {
+          worker_ = util::jthread([this](util::stop_token) {
             run();
           });
         } catch (const std::system_error &e) {
@@ -238,7 +270,7 @@ namespace stream {
       std::mutex mutex_;
       std::condition_variable cv_;
       state_e state_ {state_e::armed};
-      std::jthread worker_;
+      util::jthread worker_;
     };
   }  // namespace
 
@@ -261,8 +293,11 @@ namespace stream {
       std::optional<std::array<std::uint8_t, 16>> virtual_display_guid_bytes = std::nullopt
     ) {
       const auto generation = g_paused_display_cleanup_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
-      std::thread([timeout, generation, reason = std::move(reason), enforce_display_restore, virtual_display_guid_bytes]() {
+      const auto ticket = host_stream_control::request_ticket();
+      std::thread([timeout, generation, ticket, reason = std::move(reason), enforce_display_restore, virtual_display_guid_bytes]() {
         std::this_thread::sleep_for(timeout);
+        host_stream_control::start_guard_t activity {ticket};
+        if (!activity) return;
         session::cleanup_reservation_t cleanup_reservation;
         std::unique_lock<std::mutex> lifecycle_lock(nvhttp::stream_lifecycle_mutex());
 
@@ -299,6 +334,7 @@ namespace stream {
   void cancel_paused_display_cleanup() {
 #ifdef _WIN32
     g_paused_display_cleanup_generation.fetch_add(1, std::memory_order_acq_rel);
+    display_helper_integration::cancel_final_restore_display_removal();
 #elif defined(__linux__)
     platf::linux_display::backend().cancel_scheduled_revert();
 #endif
@@ -367,6 +403,11 @@ namespace stream {
     std::uint32_t frameNumber;
     std::uint8_t tag[16];
   };
+
+  static_assert(
+    MAX_RTP_HEADER_SIZE + 38 + 40 + 8 + sizeof(video_packet_enc_prefix_t) == pyrowave::policy::MAX_PACKET_WIRE_OVERHEAD_BYTES,
+    "PyroWave wire budget must reserve the sender's maximum packet overhead"
+  );
 
   struct audio_packet_t {
     RTP_PACKET rtp;
@@ -437,6 +478,32 @@ namespace stream {
     std::uint8_t right[DS_EFFECT_PAYLOAD_SIZE];
   };
 
+  /**
+   * A Steam Controller (2026) haptic output report for a client with the real pads
+   * (LI_CCAP_STEAM_HAPTIC): `report` holds it as the host wrote it, id first, `length` bytes.
+   */
+  struct control_steam_haptic_t {
+    control_header_v2 header;
+
+    std::uint16_t id;
+    std::uint8_t length;
+    std::uint8_t report[STEAM_HAPTIC_REPORT_MAX];
+  };
+
+  /**
+   * A Steam Controller (2026) settings write for a client that drives the real controller
+   * (LI_CCAP_STEAM_SETTINGS): `command` 0x87 with `count` (id, lo, hi) triples, or 0x8E with none.
+   * Fixed size; the client reads the whole triple array and trusts `count`.
+   */
+  struct control_steam_settings_t {
+    control_header_v2 header;
+
+    std::uint16_t id;
+    std::uint8_t command;
+    std::uint8_t count;
+    std::uint8_t triples[STEAM_SETTINGS_PAYLOAD_SIZE];
+  };
+
   struct control_hdr_mode_t {
     control_header_v2 header;
 
@@ -467,29 +534,9 @@ namespace stream {
 
 #pragma pack(pop)
 
-  constexpr std::size_t round_to_pkcs7_padded(std::size_t size) {
-    return ((size + 15) / 16) * 16;
-  }
-
-  constexpr std::size_t MAX_AUDIO_PACKET_SIZE = 1400;
-
-  using audio_aes_t = std::array<char, round_to_pkcs7_padded(MAX_AUDIO_PACKET_SIZE)>;
-
   using av_session_id_t = std::variant<asio::ip::address, std::string>;  // IP address or SS-Ping-Payload from RTSP handshake
   using message_queue_t = std::shared_ptr<safe::queue_t<std::pair<udp::endpoint, std::string>>>;
   using message_queue_queue_t = std::shared_ptr<safe::queue_t<std::tuple<socket_e, av_session_id_t, message_queue_t>>>;
-
-  // return bytes written on success
-  // return -1 on error
-  static inline int encode_audio(bool encrypted, const audio::buffer_t &plaintext, uint8_t *destination, crypto::aes_t &iv, crypto::cipher::cbc_t &cbc) {
-    // If encryption isn't enabled
-    if (!encrypted) {
-      std::copy(std::begin(plaintext), std::end(plaintext), destination);
-      return (int) plaintext.size();
-    }
-
-    return cbc.encrypt(std::string_view {(char *) std::begin(plaintext), plaintext.size()}, destination, &iv);
-  }
 
   static inline void while_starting_do_nothing(std::atomic<session::state_e> &state) {
     while (state.load(std::memory_order_acquire) == session::state_e::STARTING) {
@@ -530,8 +577,9 @@ namespace stream {
       _map_type_cb.emplace(type, std::move(cb));
     }
 
-    int send(const std::string_view &payload, net::peer_t peer, bool haptics = false) {
-      auto packet = enet_packet_create(payload.data(), payload.size(), haptics ? 0 : ENET_PACKET_FLAG_RELIABLE);
+    int send(const std::string_view &payload, net::peer_t peer, bool haptics = false, bool unreliable = false) {
+      const auto flags = haptics ? 0 : (unreliable ? ENET_PACKET_FLAG_UNSEQUENCED : ENET_PACKET_FLAG_RELIABLE);
+      auto packet = enet_packet_create(payload.data(), payload.size(), flags);
       if (!packet) return -1;
       if (enet_peer_send(peer, haptics ? ML_HAPTICS_CHANNEL : 0, packet)) {
         enet_packet_destroy(packet);
@@ -581,16 +629,28 @@ namespace stream {
     control_server_t control_server;
   };
 
+  enum class stop_reason_e {
+    none,
+    abrupt,
+    graceful,
+    app_exited,
+  };
+
   struct session_t {
     std::shared_ptr<void> display_power_guard;
+    std::shared_ptr<void> audio_context_guard;
     std::shared_ptr<void> normal_display_capture;
+    std::optional<display_target::descriptor_t> exact_monitor_target;
+    std::shared_ptr<void> exact_target_hold;
     config_t config;
     int stream_fps = 0;
     int stream_fps_scaled = 0;
     std::uint32_t client_display_refresh_millihz = 0;
+    std::atomic_bool tracked_game_exited {false};
     bool secondary_game_client = false;
     remote_session::role_e remote_role {remote_session::role_e::game};
     std::uint64_t remote_role_generation {};
+    std::string monitor_profile_uuid;
     bool input_only {};
     bool host_monitor_off = false;  // Eclipse: umbraMonitorOff (host_monitor.h)
     bool audio_disabled {};
@@ -600,8 +660,8 @@ namespace stream {
 
     std::shared_ptr<input::input_t> input;
 
-#ifdef _WIN32
-    std::shared_future<rtsp_stream::launch_session_t::display_helper_gate_status_e> display_helper_gate;
+#ifdef __APPLE__
+    std::shared_ptr<void> macos_virtual_display;  ///< Keeps this stream's virtual display alive.
 #endif
 
     std::thread audioThread;
@@ -616,8 +676,19 @@ namespace stream {
     struct {
       std::string ping_payload;
 
-      int lowseq;
+      std::uint32_t lowseq;
+#ifdef _WIN32
+      // The UDP sender owns this unwrapped clock for the lifetime of the session.
+      std::optional<std::int64_t> last_sent_rtp_tick;
+#endif
       udp::endpoint peer;
+      // Send failure reporting is owned by the video broadcast thread.
+      std::chrono::steady_clock::time_point next_send_failure_log {std::chrono::steady_clock::time_point::min()};
+      std::uint64_t failed_video_frames_since_log {0};
+#ifdef _WIN32
+      // Owned by the video broadcast thread.
+      video_send_fallback_t send_fallback;
+#endif
 
       std::optional<crypto::cipher::gcm_t> cipher;
       std::uint64_t gcm_iv_counter;
@@ -625,6 +696,19 @@ namespace stream {
       safe::mail_raw_t::event_t<bool> idr_events;
       safe::mail_raw_t::event_t<std::pair<int64_t, int64_t>> invalidate_ref_frames_events;
       safe::mail_raw_t::event_t<int> bitrate_events;
+      int bitrate_limit_kbps = video::policy::MAX_ENCODER_BITRATE_KBPS;
+      // HTTP bitrate control is concurrent with the UDP sender.
+      std::atomic<int> pacing_bitrate_kbps {0};
+
+      // Experimental loss-responsive spacing (host_adaptive_pacing, ordinary video
+      // only). The control thread feeds pings, FEC reports and ticks; the sender
+      // asks for the rate once per frame. The mutex is held only for those short
+      // calls, never across a send or a pacing sleep.
+      bool adaptive_pacing_enabled {false};
+      std::mutex adaptive_pacing_mutex;
+      pacing::adaptive_pacing_t adaptive_pacing;
+      // Control thread only: validates and de-duplicates client FEC block reports.
+      pacing::fec_report_tracker_t fec_reports;
 
       std::unique_ptr<platf::deinit_t> qos;
     } video;
@@ -661,8 +745,15 @@ namespace stream {
 
       net::peer_t peer;
       std::uint32_t seq;
+      std::optional<std::chrono::steady_clock::time_point> app_exit_deadline;
 
       platf::feedback_queue_t feedback_queue;
+      std::array<haptics_gain_t, platf::MAX_GAMEPADS> haptics_gains;
+      std::atomic_bool pcm_negotiation_warning_logged {false};
+      std::array<std::atomic_bool, platf::MAX_GAMEPADS> pcm_send_success_logged {};
+      std::array<std::atomic_bool, platf::MAX_GAMEPADS> pcm_send_failure_logged {};
+      std::array<std::atomic_bool, platf::MAX_GAMEPADS> vigem_rumble_send_success_logged {};
+      std::array<std::atomic_bool, platf::MAX_GAMEPADS> vigem_rumble_send_failure_logged {};
       safe::mail_raw_t::event_t<video::hdr_info_t> hdr_queue;
     } control;
 
@@ -685,6 +776,7 @@ namespace stream {
     safe::signal_t controlEnd;
 
     std::atomic<session::state_e> state;
+    std::atomic<stop_reason_e> stop_reason {stop_reason_e::none};
 
     // Real-time performance counters (updated by broadcast/control threads)
     struct {
@@ -696,6 +788,11 @@ namespace stream {
       std::atomic<std::int64_t> client_reported_losses {0};
       std::atomic<std::uint16_t> last_encode_latency_us10 {0};  // in 1/10 ms units
       std::atomic<std::int64_t> last_frame_index {0};
+      /// Index of the newest frame whose send began, or -1 before the first one.
+      /// Written only with host_adaptive_pacing, which fences client reports on it.
+      std::atomic<std::int64_t> wire_frame_index {-1};
+      /// Frames abandoned by a socket send failure; adaptive pacing treats a rise as loss.
+      std::atomic<std::uint64_t> video_send_failures {0};
       std::chrono::steady_clock::time_point start_time {std::chrono::steady_clock::now()};
     } stats;
 
@@ -769,45 +866,87 @@ namespace stream {
 
   static auto broadcast = safe::make_shared<broadcast_ctx_t>(start_broadcast, end_broadcast);
 
-  void request_idr_for_all_sessions() {
-    auto ref = broadcast.ref();
-    if (!ref) {
-      return;
+  static video_pacing_reservation_t pacing_reservation_for_config(const config_t &config, int bitrate_override = 0) {
+    if (config::stream.pacing_max_bitrate_kbps == 0 || config.monitor.input_only) {
+      return {true, 0, 0};
     }
-    auto lg = ref->control_server._sessions.lock();
-    for (auto *session : *ref->control_server._sessions) {
-      if (!session || !session->video.idr_events) {
-        continue;
-      }
-      session->video.idr_events->raise(true);
+    if (config.packetsize <= int(sizeof(video_packet_raw_t) - MAX_RTP_HEADER_SIZE)) {
+      return {};
     }
+    const bool pyro = config.monitor.videoFormat == pyrowave::protocol::BITSTREAM_FORMAT;
+    const auto block = std::size_t(config.packetsize) + MAX_RTP_HEADER_SIZE;
+    const auto prefix = (config.encryptionFlagsEnabled & SS_ENC_VIDEO) ? sizeof(video_packet_enc_prefix_t) : 0;
+    const auto fps = std::max({std::int64_t(config.monitor.framerate),
+                              (std::int64_t(config.monitor.encodingFramerate) + 999) / 1000,
+                              (std::int64_t(config.monitor.framerateX100) + 99) / 100});
+    return video_pacing_reservation(config::stream.pacing_max_bitrate_kbps, {
+      bitrate_override > 0 ? bitrate_override : config.monitor.bitrate,
+      fps <= 4000 ? int(fps) : 4001,
+      block - sizeof(video_packet_raw_t), block + prefix,
+      pyrowave::protocol::frame_header_bytes(config.capture_timing),
+      pyro ? std::max(config::stream.pyrowave_critical_fec_percentage, pyrowave::policy::MAX_DETAIL_FEC_PERCENTAGE) : config::stream.fec_percentage,
+      std::max(config.minRequiredFecPackets, pyro ? 2 : 0), pyro,
+    });
   }
 
-  int set_bitrate_for_sessions(const std::string &client_uuid, int bitrate_kbps) {
-    if (bitrate_kbps <= 0) {
-      return 0;
+  // Caller holds _sessions. Reserve all published sessions, including a start
+  // whose state has not reached RUNNING yet, before publishing another owner or
+  // changing any bitrate. The video pacer/debt is shared by these sessions.
+  static bool pacing_admits_locked(control_server_t &server, const config_t *starting = nullptr,
+                                   const std::string *client_uuid = nullptr, int bitrate_override = 0) {
+    if (config::stream.pacing_max_bitrate_kbps == 0) {
+      return true;
     }
-    auto ref = broadcast.ref();
-    if (!ref) {
-      return 0;
-    }
-    int updated = 0;
-    auto lg = ref->control_server._sessions.lock();
-    for (auto *session : *ref->control_server._sessions) {
-      if (!session || !session->video.bitrate_events) {
+    std::uint64_t used = 0;
+    auto reserve = [&](const config_t &config, int bitrate) {
+      const auto reservation = pacing_reservation_for_config(config, bitrate);
+      if (!reserve_video_pacing_capacity(used, reservation)) {
+        BOOST_LOG(warning) << "Rejecting video demand that cannot fit pacing_max_bitrate_kbps="sv
+                           << config::stream.pacing_max_bitrate_kbps << "; packets/s="sv << reservation.packets_per_second
+                           << ", reserved send ns/s="sv << used << ", requested send ns/s="sv << reservation.send_ns_per_second;
+        return false;
+      }
+      return true;
+    };
+    for (const auto *session : *server._sessions) {
+      if (!session) {
         continue;
       }
-      if (!client_uuid.empty() && session->device_uuid != client_uuid) {
-        continue;
+      const bool replacing = client_uuid && session->video.bitrate_events &&
+                             (client_uuid->empty() || session->device_uuid == *client_uuid);
+      if (!reserve(session->config, replacing ? bitrate_override : 0)) {
+        return false;
       }
-      // Keep the session metadata (runtime sessions API, history, stats) in sync with the
-      // value the encoder thread will adopt from the event below.
-      session->config.monitor.bitrate = bitrate_kbps;
-      session->config.monitor.client_requested_bitrate = bitrate_kbps;
-      session->video.bitrate_events->raise(bitrate_kbps);
-      ++updated;
     }
-    return updated;
+    return !starting || reserve(*starting, 0);
+  }
+
+  static broadcast_runtime::controls_t<broadcast_ctx_t> broadcast_controls {
+    broadcast,
+    [](broadcast_ctx_t &ctx, const broadcast_runtime::session_action_t &action) {
+      auto lg = ctx.control_server._sessions.lock();
+      std::vector<broadcast_runtime::session_control_t> sessions;
+      sessions.reserve(ctx.control_server._sessions->size());
+      for (auto *session : *ctx.control_server._sessions) {
+        if (session) {
+          sessions.push_back({session->device_uuid, session->config.monitor.bitrate, session->config.monitor.client_requested_bitrate,
+                              session->video.pacing_bitrate_kbps, session->video.idr_events, session->video.bitrate_events,
+                              session->video.bitrate_limit_kbps});
+        }
+      }
+      return action(sessions);
+    },
+    [](broadcast_ctx_t &ctx, const std::string &client_uuid, int bitrate_kbps) {
+      return pacing_admits_locked(ctx.control_server, nullptr, &client_uuid, bitrate_kbps);
+    }
+  };
+
+  void request_idr_for_all_sessions() {
+    broadcast_controls.request_idr_for_all_sessions();
+  }
+
+  bitrate_update_t set_bitrate_for_sessions(const std::string &client_uuid, int bitrate_kbps) {
+    return broadcast_controls.set_bitrate_for_sessions(client_uuid, bitrate_kbps);
   }
 
   static const char *state_name(session::state_e st) {
@@ -921,31 +1060,35 @@ namespace stream {
       return false;
     }
 
-    std::unique_lock<std::mutex> lifecycle_lock(nvhttp::stream_lifecycle_mutex());
-    std::optional<deferred_stream_start_t> deferred;
-    {
-      std::lock_guard<std::mutex> lock(deferred_stream_start_mutex());
-      if (!deferred_stream_start_state()) {
-        return false;
+    return deferred_start::try_apply_with_lifecycle_gate(
+      nvhttp::stream_lifecycle_mutex(),
+      [&]() {
+        std::optional<deferred_stream_start_t> deferred;
+        {
+          std::lock_guard<std::mutex> lock(deferred_stream_start_mutex());
+          if (!deferred_stream_start_state()) {
+            return false;
+          }
+          deferred = std::move(deferred_stream_start_state());
+          deferred_stream_start_state().reset();
+        }
+
+        if (!rtsp_stream_start_actions_still_needed()) {
+          BOOST_LOG(debug) << "Stream-start actions skipped because no active RTSP stream remains.";
+          return false;
+        }
+
+        BOOST_LOG(info) << "Stream-start actions applied after user session became available.";
+        if (deferred->policy) {
+          platf::frame_limiter_streaming_start(
+            platf::frame_limiter_owner::rtsp,
+            *deferred->policy
+          );
+        }
+        session::start_shared_platform_if_needed();
+        return true;
       }
-      deferred = std::move(deferred_stream_start_state());
-      deferred_stream_start_state().reset();
-    }
-
-    if (!rtsp_stream_start_actions_still_needed()) {
-      BOOST_LOG(debug) << "Stream-start actions skipped because no active RTSP stream remains.";
-      return false;
-    }
-
-    BOOST_LOG(info) << "Stream-start actions applied after user session became available.";
-    if (deferred->policy) {
-      platf::frame_limiter_streaming_start(
-        platf::frame_limiter_owner::rtsp,
-        *deferred->policy
-      );
-    }
-    session::start_shared_platform_if_needed();
-    return true;
+    );
   }
 #endif
 
@@ -1021,8 +1164,8 @@ namespace stream {
       return nullptr;
     }
 
-    // Once the control stream connection is established, RTSP launch state can
-    // be torn down without holding the control-session collection lock.
+    // Remove the attached launch from pending decisions before servicing
+    // more events. Only resource cleanup waits for the lifecycle gate.
     rtsp_stream::launch_session_clear(matched_launch_session_id);
     return matched_session;
   }
@@ -1072,6 +1215,9 @@ namespace stream {
         case ENET_EVENT_TYPE_RECEIVE:
           {
             net::packet_t packet {event.packet};
+            if (session->state.load(std::memory_order_acquire) == session::state_e::STOPPING) {
+              break;
+            }
 
             std::string_view packet_bytes {
               reinterpret_cast<const char *>(packet->data),
@@ -1088,6 +1234,14 @@ namespace stream {
           break;
         case ENET_EVENT_TYPE_CONNECT:
           BOOST_LOG(info) << "CLIENT CONNECTED"sv;
+          // Match the contributor's opt-in retry window for each accepted peer.
+          // The separate ping deadline and explicit stop path retain ownership.
+          static_assert(config::max_control_peer_timeout.count() < ENET_TIME_OVERFLOW);
+          if (const auto timeout = config::get_control_peer_timeout(); timeout.count() > 0) {
+            const auto timeout_ms = static_cast<enet_uint32>(timeout.count());
+            enet_peer_timeout(event.peer, ENET_PEER_TIMEOUT_LIMIT, timeout_ms, timeout_ms);
+            BOOST_LOG(info) << "Control peer timeout set to "sv << timeout_ms << " ms"sv;
+          }
           break;
         case ENET_EVENT_TYPE_DISCONNECT:
           BOOST_LOG(info) << "CLIENT DISCONNECTED"sv;
@@ -1251,8 +1405,22 @@ namespace stream {
     }
 
     std::string payload;
-    if (msg.type == platf::gamepad_feedback_e::haptics_pcm) {
-      if (!(session->config.mlFeatureFlags & ML_FF_HAPTICS_PCM)) return 0;
+    if (msg.type == platf::gamepad_feedback_e::speaker_pcm) {
+      const auto plaintext = controller_speaker_pcm::encode(session->config.mlFeatureFlags, session->config.controlProtocolType, msg.id, msg.data.speaker, msg.speaker_epoch);
+      if (!plaintext) {
+        return 0;
+      }
+      std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(controller_speaker_pcm::payload_size + 4) + crypto::cipher::tag_size> encrypted_payload;
+      payload = encode_control(session, std::string_view(reinterpret_cast<const char *>(plaintext->data()), plaintext->size()), encrypted_payload);
+    } else if (msg.type == platf::gamepad_feedback_e::haptics_pcm) {
+      if (!(session->config.mlFeatureFlags & ML_FF_HAPTICS_PCM)) {
+        // PCM arrives in frequent chunks; report missing negotiation once per session.
+        if (!session->control.pcm_negotiation_warning_logged.exchange(true, std::memory_order_relaxed)) {
+          BOOST_LOG(warning) << "Dropping waveform haptics because the client session did not negotiate PCM feedback support; mlFeatureFlags="
+                             << session->config.mlFeatureFlags;
+        }
+        return 0;
+      }
       std::array<std::uint8_t, sizeof(control_header_v2) + ML_HAPTICS_MAX_PAYLOAD> plaintext {};
       auto *bytes = plaintext.data();
       MlHapticsWrite16(bytes, ML_HAPTICS_PACKET_TYPE);
@@ -1263,6 +1431,14 @@ namespace stream {
       MlHapticsWrite32(bytes + 4, msg.data.haptics.sequence);
       MlHapticsWrite16(bytes + 8, ML_HAPTICS_MAX_FRAMES);
       std::memcpy(bytes + ML_HAPTICS_HEADER_SIZE, msg.data.haptics.samples.data(), msg.data.haptics.samples.size());
+      if (msg.id < session->control.haptics_gains.size()) {
+        session->control.haptics_gains[msg.id].apply(
+          std::span(bytes + ML_HAPTICS_HEADER_SIZE, msg.data.haptics.samples.size()),
+          config::input.dualsense_haptics_gain,
+          msg.data.haptics.sequence,
+          std::chrono::steady_clock::now()
+        );
+      }
       std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(sizeof(plaintext)) + crypto::cipher::tag_size> encrypted_payload;
       payload = encode_control(session, std::string_view(reinterpret_cast<const char *>(plaintext.data()), plaintext.size()), encrypted_payload);
     } else if (msg.type == platf::gamepad_feedback_e::rumble) {
@@ -1347,12 +1523,85 @@ namespace stream {
         encrypted_payload;
 
       payload = encode_control(session, util::view(plaintext), encrypted_payload);
+    } else if (msg.type == platf::gamepad_feedback_e::steam_haptic) {
+      control_steam_haptic_t plaintext {};
+      plaintext.header.type = packetTypes[IDX_STEAM_HAPTIC];
+      plaintext.header.payloadLength = sizeof(plaintext) - sizeof(control_header_v2);
+
+      plaintext.id = util::endian::little(msg.id);
+      plaintext.length = msg.data.steam_haptic.length;
+      std::ranges::copy(msg.data.steam_haptic.report, plaintext.report);
+
+      std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(sizeof(plaintext)) + crypto::cipher::tag_size>
+        encrypted_payload;
+
+      payload = encode_control(session, util::view(plaintext), encrypted_payload);
+    } else if (msg.type == platf::gamepad_feedback_e::steam_settings) {
+      control_steam_settings_t plaintext {};
+      plaintext.header.type = packetTypes[IDX_STEAM_SETTINGS];
+      plaintext.header.payloadLength = sizeof(plaintext) - sizeof(control_header_v2);
+
+      plaintext.id = util::endian::little(msg.id);
+      plaintext.command = msg.data.steam_settings.command;
+      plaintext.count = msg.data.steam_settings.count;
+      std::ranges::copy(msg.data.steam_settings.triples, plaintext.triples);
+
+      std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(sizeof(plaintext)) + crypto::cipher::tag_size>
+        encrypted_payload;
+
+      payload = encode_control(session, util::view(plaintext), encrypted_payload);
     } else {
       BOOST_LOG(error) << "Unknown gamepad feedback message type"sv;
       return -1;
     }
 
-    if (session->broadcast_ref->control_server.send(payload, session->control.peer, msg.type == platf::gamepad_feedback_e::haptics_pcm)) {
+    const auto send_result = detail::send_and_observe_result(
+      [&] {
+        if (msg.type == platf::gamepad_feedback_e::speaker_pcm) {
+          // Encryption is complete. Serialize only ENet queue admission with
+          // epoch reset, not network flushing or the producer slot mutex.
+          return controller_speaker_pcm::enqueue_if_current(msg.speaker_epoch, msg.data.speaker.generation, [&] {
+            return session->broadcast_ref->control_server.send(payload, session->control.peer, true);
+          });
+        }
+        return session->broadcast_ref->control_server.send(payload, session->control.peer, msg.type == platf::gamepad_feedback_e::haptics_pcm);
+      },
+      [&](const int result) {
+        if (msg.type == platf::gamepad_feedback_e::haptics_pcm &&
+            msg.id < session->control.pcm_send_success_logged.size() &&
+            detail::claim_first_send_result_log(result,
+              session->control.pcm_send_success_logged[msg.id],
+              session->control.pcm_send_failure_logged[msg.id])) {
+          BOOST_LOG(debug) << "Waveform haptics ENet queue " << (result == 0 ? "accepted" : "rejected")
+                           << " frame; client-relative controller index=" << msg.id
+                           << "; mlFeatureFlags=" << session->config.mlFeatureFlags
+                           << "; peer channels=" << session->control.peer->channelCount
+                           << "; result=" << result;
+        }
+        if (!msg.from_vigem ||
+            msg.type != platf::gamepad_feedback_e::rumble ||
+            msg.id >= session->control.vigem_rumble_send_success_logged.size()) {
+          return;
+        }
+
+        if (!detail::claim_first_send_result_log(
+              result,
+              session->control.vigem_rumble_send_success_logged[msg.id],
+              session->control.vigem_rumble_send_failure_logged[msg.id]
+            )) {
+          return;
+        }
+
+        if (result == 0) {
+          BOOST_LOG(info) << "control_server.send() returned success after ENet accepted the packet into its outgoing queue for sending; ViGEm "sv
+                          << detail::format_client_relative_controller_index_field(msg.id);
+        } else {
+          BOOST_LOG(warning) << "control_server.send() returned failure for ViGEm rumble feedback; ENet queue acceptance was not reported; result="sv
+                             << result << "; "sv << detail::format_client_relative_controller_index_field(msg.id);
+        }
+      }
+    );
+    if (send_result) {
       TUPLE_2D(port, addr, platf::from_sockaddr_ex((sockaddr *) &session->control.peer->address.address));
       BOOST_LOG(warning) << "Couldn't send gamepad feedback to ["sv << addr << ':' << port << ']';
 
@@ -1391,9 +1640,156 @@ namespace stream {
     return 0;
   }
 
+  /**
+   * @brief Log adaptive pacing decisions. Called only when something changed, never per frame.
+   * @param events What the controller reports since its last call.
+   * @param snapshot The controller state after the change.
+   * @param old_bps The rate before the change, or zero if unknown.
+   */
+  static void log_adaptive_pacing(const pacing::adaptive_pacing_events_t &events, const pacing::adaptive_pacing_snapshot_t &snapshot, std::uint64_t old_bps) {
+    const auto mbps = [](std::uint64_t kbps) {
+      return kbps / 1000.0;
+    };
+    const auto summary = [&]() {
+      std::ostringstream out;
+      out << mbps(snapshot.current_kbps) << " Mbps (wire floor "sv << mbps(snapshot.wire_floor_kbps)
+          << ", ceiling "sv << mbps(snapshot.ceiling_kbps) << ')';
+      return out.str();
+    };
+    if (events.started) {
+      BOOST_LOG(info) << "Adaptive video pacing: start rate "sv << summary();
+    }
+    if (events.cut) {
+      BOOST_LOG(info) << "Adaptive video pacing: cut from "sv << old_bps / 1'000'000.0 << " to "sv << summary()
+                      << (events.cut_by_failed_frames ? " after repeated failed frames"sv :
+                                                        " after recovered frames missing at least 2% of packets"sv)
+                      << "; encoder bitrate unchanged"sv;
+    }
+    if (events.probe_rejected) {
+      BOOST_LOG(info) << "Adaptive video pacing: probe rejected after reported loss, restored "sv << summary()
+                      << ", next probe after "sv << snapshot.recovery_hold_seconds << " s"sv;
+    }
+    if (events.probe_retracted) {
+      BOOST_LOG(info) << "Adaptive video pacing: probe withdrawn after the wire budget changed, holding "sv << summary();
+    }
+    if (events.probe_accepted) {
+      BOOST_LOG(info) << "Adaptive video pacing: probe accepted at "sv << summary();
+    }
+    if (events.ceiling_confirmed) {
+      BOOST_LOG(info) << "Adaptive video pacing: ceiling confirmed, no further limit below "sv << mbps(snapshot.ceiling_kbps) << " Mbps"sv;
+    }
+    if (events.probe_started) {
+      BOOST_LOG(debug) << "Adaptive video pacing: probing "sv << summary();
+    }
+  }
+
+  /// Index of the newest frame whose send began, or nothing before the first one.
+  static std::optional<std::uint32_t> last_sent_frame(const session_t *session) {
+    const auto index = session->stats.wire_frame_index.load(std::memory_order_relaxed);
+    if (index < 0) {
+      return std::nullopt;
+    }
+    return static_cast<std::uint32_t>(index);
+  }
+
+  /**
+   * @brief Sample the adaptive pacing controller from the control loop.
+   * @note Runs on the control thread, which also receives the pings and FEC reports.
+   */
+  static void tick_adaptive_pacing(session_t *session, std::chrono::steady_clock::time_point now) {
+    if (!session->video.adaptive_pacing_enabled || !session->control.peer) {
+      return;
+    }
+    const auto last_sent = last_sent_frame(session);
+    const pacing::traffic_t traffic {
+      session->stats.frames_sent.load(std::memory_order_relaxed),
+      session->stats.bytes_sent.load(std::memory_order_relaxed),
+      session->stats.packets_sent.load(std::memory_order_relaxed),
+      session->stats.video_send_failures.load(std::memory_order_relaxed),
+    };
+    const auto framerate = std::max(session->config.monitor.framerate, 1);
+    const auto period = std::chrono::nanoseconds {1'000'000'000 / framerate};
+    const auto encoder_kbps = static_cast<std::uint32_t>(std::max(session->video.pacing_bitrate_kbps.load(std::memory_order_relaxed), 0));
+    const auto rtt = std::chrono::milliseconds {session->control.peer->roundTripTime};
+
+    std::optional<std::pair<std::uint64_t, std::uint64_t>> change;
+    pacing::adaptive_pacing_events_t events;
+    pacing::adaptive_pacing_snapshot_t snapshot;
+    {
+      std::lock_guard lg {session->video.adaptive_pacing_mutex};
+      change = session->video.adaptive_pacing.tick(now, traffic, last_sent, period, encoder_kbps, rtt);
+      events = session->video.adaptive_pacing.take_events();
+      snapshot = session->video.adaptive_pacing.snapshot();
+    }
+    // A cut that left the rate unchanged (already at the floor) is not news.
+    auto shown = events;
+    shown.cut = events.cut && change.has_value();
+    if (shown.any()) {
+      log_adaptive_pacing(shown, snapshot, change ? change->first : 0);
+    }
+  }
+
+  namespace session {
+    static void stop_for_app_exit(session_t &session);
+  }
+
   void controlBroadcastThread(control_server_t *server) {
+    server->map(capture_clock_request, [server](session_t *session, const std::string_view &request) {
+      const auto received = capture_clock_microseconds();
+      if (!session->config.capture_timing || !session->control.peer || request.size() != sizeof(uint64_t)) {
+        return;
+      }
+
+      constexpr size_t timing_bytes = 3 * sizeof(uint64_t);
+      const bool encrypted = session->config.controlProtocolType == 13;
+      const control_header_v2 header {util::endian::little(capture_clock_reply), util::endian::little(static_cast<uint16_t>(timing_bytes))};
+      const auto header_bytes = encrypted ? sizeof(header) : sizeof(header.type);
+      std::array<char, sizeof(header) + timing_bytes> reply;
+      std::memcpy(reply.data(), &header, header_bytes);
+      std::memcpy(reply.data() + header_bytes, request.data(), request.size());
+      const auto host_received = util::endian::little(received);
+      const auto host_sent = util::endian::little(capture_clock_microseconds());
+      std::memcpy(reply.data() + header_bytes + sizeof(uint64_t), &host_received, sizeof(host_received));
+      std::memcpy(reply.data() + header_bytes + 2 * sizeof(uint64_t), &host_sent, sizeof(host_sent));
+      std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(reply.size()) + crypto::cipher::tag_size>
+        encrypted_reply;
+      const auto payload = encode_control(session, {reply.data(), header_bytes + timing_bytes}, encrypted_reply);
+      if (!payload.empty()) {
+        server->send(payload, session->control.peer, false, true);
+      }
+    });
+
     server->map(packetTypes[IDX_PERIODIC_PING], [](session_t *session, const std::string_view &payload) {
       BOOST_LOG(verbose) << "type [IDX_PERIODIC_PING]"sv;
+      if (session->video.adaptive_pacing_enabled) {
+        // Standard pings show the client is alive and sending control traffic.
+        std::lock_guard lg {session->video.adaptive_pacing_mutex};
+        session->video.adaptive_pacing.on_ping(std::chrono::steady_clock::now(), payload);
+      }
+    });
+
+    // Client to host SS_FRAME_FEC_STATUS: one report per FEC block that needed
+    // recovery or was dropped. (Host to client, the same number is Set RGB LED.)
+    server->map(pacing::fec_status_packet_type, [](session_t *session, const std::string_view &payload) {
+      if (!session->video.adaptive_pacing_enabled) {
+        // Off: behave as before this type had a handler.
+        BOOST_LOG(debug)
+          << "type [Unknown] { "sv << util::hex(pacing::fec_status_packet_type).to_string_view() << " }"sv << std::endl
+          << "---data---"sv << std::endl
+          << util::hex_vec(payload) << std::endl
+          << "---end data---"sv;
+        return;
+      }
+      const auto last_sent = last_sent_frame(session);
+      const auto report = session->video.fec_reports.record(payload, last_sent);
+      if (!report) {
+        return;
+      }
+      // record() accepted it, so `last_sent` is set.
+      const auto framerate = std::max(session->config.monitor.framerate, 1);
+      const auto period = std::chrono::nanoseconds {1'000'000'000 / framerate};
+      std::lock_guard lg {session->video.adaptive_pacing_mutex};
+      session->video.adaptive_pacing.on_block(report->frame, *last_sent, period, report->block);
     });
 
     server->map(packetTypes[IDX_START_A], [&](session_t *session, const std::string_view &payload) {
@@ -1540,7 +1936,7 @@ namespace stream {
       input::passthrough(session->input, std::move(plaintext), session->permission);
     });
 
-    server->map(packetTypes[IDX_EXEC_SERVER_CMD], [server](session_t *session, const std::string_view &payload) {
+    server->map(packetTypes[IDX_EXEC_SERVER_CMD], [](session_t *session, const std::string_view &payload) {
       BOOST_LOG(debug) << "type [IDX_EXEC_SERVER_CMD]"sv;
 
       if (!(session->permission & crypto::PERM::server_cmd)) {
@@ -1577,7 +1973,7 @@ namespace stream {
       }
     });
 
-    server->map(packetTypes[IDX_SET_CLIPBOARD], [server](session_t *session, const std::string_view &payload) {
+    server->map(packetTypes[IDX_SET_CLIPBOARD], [](session_t *session, const std::string_view &payload) {
       BOOST_LOG(info) << "type [IDX_SET_CLIPBOARD]: "sv << payload << " size: " << payload.size();
 
       if (!(session->permission & crypto::PERM::clipboard_set)) {
@@ -1586,7 +1982,7 @@ namespace stream {
       }
     });
 
-    server->map(packetTypes[IDX_FILE_TRANSFER_NONCE_REQUEST], [server](session_t *session, const std::string_view &payload) {
+    server->map(packetTypes[IDX_FILE_TRANSFER_NONCE_REQUEST], [](session_t *session, const std::string_view &payload) {
       BOOST_LOG(info) << "type [IDX_FILE_TRANSFER_NONCE_REQUEST]: "sv << payload << " size: " << payload.size();
 
       if (!(session->permission & crypto::PERM::file_upload)) {
@@ -1703,6 +2099,7 @@ namespace stream {
     auto shutdown_event = mail::man->event<bool>(mail::shutdown);
     auto broadcast_shutdown_event = mail::man->event<bool>(mail::broadcast_shutdown);
     constexpr auto pending_peer_termination_grace = std::chrono::seconds(1);
+    constexpr auto app_exit_termination_grace = std::chrono::seconds(1);
     std::optional<std::chrono::steady_clock::time_point> process_terminated_since;
 
     // Reuse the normal graceful termination packet when an ended game must be
@@ -1717,20 +2114,18 @@ namespace stream {
       termination_encrypted_payload;
     auto send_termination = [&](session_t *session) {
       if (!session->control.peer) {
-        return;
+        return false;
       }
       auto payload = encode_control(session, util::view(termination_plaintext), termination_encrypted_payload);
-      if (server->send(payload, session->control.peer)) {
+      if (payload.empty() || server->send(payload, session->control.peer)) {
         TUPLE_2D(port, addr, platf::from_sockaddr_ex((sockaddr *) &session->control.peer->address.address));
         BOOST_LOG(warning) << "Couldn't send termination code to ["sv << addr << ':' << port << ']';
+        return false;
       }
+      return true;
     };
 
     while (!shutdown_event->peek() && !broadcast_shutdown_event->peek()) {
-      // running() performs synchronous process cleanup when it observes an
-      // exited app. current_app_id() then gives the logical lifetime without
-      // mistaking lifecycle-gate contention for a terminal app exit.
-      (void) proc::proc.running();
       const bool launch_or_startup_pending = rtsp_stream::has_pending_launch_or_startup();
       const bool game_runtime_active = proc::proc.current_app_id() > 0;
       bool has_processless_live_session = false;
@@ -1754,9 +2149,42 @@ namespace stream {
           }
 
           auto session = *pos;
-          haptics_client |= (session->config.mlFeatureFlags & ML_FF_HAPTICS_PCM) != 0;
+          // The gamepad feedback queues below are drained only by this loop, so a
+          // session with a controller attached needs the short wait too: a Steam
+          // haptic click or a rumble stop must not sit for up to 150 ms.
+          haptics_client |= (session->config.mlFeatureFlags & (ML_FF_HAPTICS_PCM | controller_speaker_pcm::session_feature)) != 0 ||
+                            input::has_gamepad(session->input);
 
-          if (now > session->pingTimeout) {
+          const bool game_session_requires_shutdown =
+            rtsp_stream::pending_policy::game_session_requires_shutdown(
+              game_runtime_active && !session->tracked_game_exited.load(std::memory_order_acquire),
+              session->remote_role
+            );
+          const auto state = session->state.load(std::memory_order_acquire);
+          if (game_session_requires_shutdown && session->control.peer && state == session::state_e::RUNNING) {
+            BOOST_LOG(info) << "Stopping game control session because the app terminated."sv;
+            session::stop_for_app_exit(*session);
+          }
+
+          if (session->control.peer && !session->client_disconnected.load(std::memory_order_acquire) &&
+              session->state.load(std::memory_order_acquire) == session::state_e::STOPPING &&
+              session->stop_reason.load(std::memory_order_relaxed) == stop_reason_e::app_exited) {
+            auto &deadline = session->control.app_exit_deadline;
+            if (!deadline && send_termination(session)) {
+              server->flush();
+              deadline = now + app_exit_termination_grace;
+            }
+            // Moonlight normally disconnects after reading the termination. Keep
+            // servicing ENet so a transport disconnect cannot overtake the packet.
+            if (deadline && now < *deadline) {
+              has_game_session_pending_or_draining = true;
+              ++pos;
+              continue;
+            }
+          }
+
+          if (now > session->pingTimeout &&
+              session->state.load(std::memory_order_acquire) != session::state_e::STOPPING) {
             auto address = session->control.peer ? platf::from_sockaddr((sockaddr *) &session->control.peer->address.address) : session->control.expected_peer_address;
             BOOST_LOG(info) << address << ": Ping Timeout"sv;
             if (!session->control.peer) {
@@ -1782,23 +2210,25 @@ namespace stream {
             pos = server->_sessions->erase(pos);
 
             if (session->control.peer) {
+              // The control owner alone touches the peer and encryption state.
+              // disconnect_now discards queued application packets before its
+              // own flush, so attempt the termination send first.
+              if (session->stop_reason.load(std::memory_order_relaxed) == stop_reason_e::graceful) {
+                send_termination(session);
+                server->flush();
+              }
               {
                 auto ptslg = server->_peer_to_session.lock();
                 server->_peer_to_session->erase(session->control.peer);
               }
 
               enet_peer_disconnect_now(session->control.peer, 0);
+              session->control.peer = nullptr;
             }
 
             session->controlEnd.raise(true);
             continue;
           }
-
-          const bool game_session_requires_shutdown =
-            rtsp_stream::pending_policy::game_session_requires_shutdown(
-              game_runtime_active,
-              session->remote_role
-            );
 
           // Remember if we have a session that's waiting for a peer to connect to the
           // control stream. This ensures the clients are properly notified even when
@@ -1819,22 +2249,16 @@ namespace stream {
               has_processless_live_session = true;
             }
           } else {
-            if (game_session_requires_shutdown) {
-              BOOST_LOG(info) << "Stopping game control session because the app terminated."sv;
-              send_termination(session);
-              session::stop(*session);
-              has_game_session_pending_or_draining = true;
-              ++pos;
-              continue;
-            }
-
             if (session->remote_role != remote_session::role_e::game) {
               has_processless_live_session = true;
             }
             auto &feedback_queue = session->control.feedback_queue;
-            while (feedback_queue->peek()) {
-              auto feedback_msg = feedback_queue->pop();
-
+            // A retiring controller discards its queued output from another
+            // thread without waking consumers, so a peek() followed by a
+            // blocking pop() could wait forever on an item that is gone.
+            // Dequeue atomically instead; the loop ends when the mailbox is
+            // empty or stopped.
+            while (auto feedback_msg = feedback_queue->try_pop()) {
               send_feedback_msg(session, *feedback_msg);
             }
 
@@ -1844,6 +2268,9 @@ namespace stream {
 
               send_hdr_mode(session, std::move(hdr_info));
             }
+
+            // The sample period (500 ms) is longer than this loop's ENet wait.
+            tick_adaptive_pacing(session, now);
           }
 
           ++pos;
@@ -1869,7 +2296,8 @@ namespace stream {
         break;
       }
 
-      // Haptic samples must keep flowing even when the player is not moving.
+      // Haptic samples and gamepad feedback must keep flowing even when the player
+      // is not moving.
       server->iterate(haptics_client ? 5ms : 150ms);
     }
 
@@ -1879,8 +2307,10 @@ namespace stream {
     for (auto pos = std::begin(*server->_sessions); pos != std::end(*server->_sessions); ++pos) {
       auto session = *pos;
 
-      // We may not have gotten far enough to have an ENet connection yet.
-      send_termination(session);
+      // A game exit already in flight has its reliable termination queued.
+      if (!session->control.app_exit_deadline) {
+        send_termination(session);
+      }
 
       input::reset(session->input);
       session->shutdown_event->raise(true);
@@ -1902,7 +2332,9 @@ namespace stream {
 
     auto &io = ctx.io_context;
 
-    udp::endpoint peer;
+    // Each outstanding receive writes its sender endpoint. Give the video and
+    // audio sockets separate storage so one cannot replace the other's peer.
+    std::array<udp::endpoint, 2> peers;
 
     std::array<char, 2048> buf[2];
     std::function<void(const boost::system::error_code, size_t)> recv_func[2];
@@ -1935,8 +2367,10 @@ namespace stream {
 
     auto recv_func_init = [&](udp::socket &sock, int buf_elem, std::map<av_session_id_t, message_queue_t> &peer_to_session) {
       recv_func[buf_elem] = [&, buf_elem](const boost::system::error_code &ec, size_t bytes) {
+        // Snapshot this sender before rearming the socket's receive.
+        const auto peer = peers[buf_elem];
         auto fg = util::fail_guard([&]() {
-          sock.async_receive_from(asio::buffer(buf[buf_elem]), peer, 0, recv_func[buf_elem]);
+          sock.async_receive_from(asio::buffer(buf[buf_elem]), peers[buf_elem], 0, recv_func[buf_elem]);
         });
 
         auto type_str = buf_elem ? "AUDIO"sv : "VIDEO"sv;
@@ -1977,8 +2411,8 @@ namespace stream {
     recv_func_init(video_sock, 0, peer_to_video_session);
     recv_func_init(audio_sock, 1, peer_to_audio_session);
 
-    video_sock.async_receive_from(asio::buffer(buf[0]), peer, 0, recv_func[0]);
-    audio_sock.async_receive_from(asio::buffer(buf[1]), peer, 0, recv_func[1]);
+    video_sock.async_receive_from(asio::buffer(buf[0]), peers[0], 0, recv_func[0]);
+    audio_sock.async_receive_from(asio::buffer(buf[1]), peers[1], 0, recv_func[1]);
 
     while (!broadcast_shutdown_event->peek()) {
       io.run();
@@ -2016,6 +2450,15 @@ namespace stream {
     logging::min_max_avg_periodic_logger<double> frame_burst_rate_logger(debug, "Network: frame send burst rate (100+ packets)", "Mbps");
     logging::min_max_avg_periodic_logger<double> detail_fec_coverage_logger(debug, "PyroWave: detail packets protected", "%");
     auto next_burst_detail_log = std::chrono::steady_clock::now();
+    struct video_send_failed_t {
+      bool cancelled;
+      unsigned block;
+      std::size_t packets_accepted;
+      std::size_t batch_packets {0};
+      bool used_fallback {false};
+      int batch_error {0};
+      int datagram_error {0};
+    };
 
     crypto::aes_t iv(12);
 
@@ -2086,6 +2529,17 @@ namespace stream {
       }
 
       auto lowseq = session->video.lowseq;
+#ifdef _WIN32
+      auto &send_fallback = session->video.send_fallback;
+      const bool send_individually = send_fallback.send_individually(packet_pop_timestamp);
+      bool segmented_would_block = false;
+#else
+      constexpr bool send_individually = false;
+#endif
+      const auto send_cancelled = [&] {
+        return shutdown_event->peek() || session->shutdown_event->peek() ||
+               session->state.load(std::memory_order_acquire) == session::state_e::STOPPING;
+      };
 
       std::string_view payload {(char *) packet->data(), packet->data_size()};
       std::vector<uint8_t> payload_with_replacements;
@@ -2105,13 +2559,22 @@ namespace stream {
       }
 
       video_short_frame_header_t frame_header = {};
+      boost::endian::little_uint64_at capture_timestamp {};
+      static_assert(sizeof(capture_timestamp) == pyrowave::protocol::CAPTURE_TIMING_BYTES);
+      const auto frame_header_size = pyrowave::protocol::frame_header_bytes(session->config.capture_timing);
       frame_header.headerType = 0x01;  // Short header type
       frame_header.frameType = packet->is_idr()                     ? 2 :
                                packet->after_ref_frame_invalidation ? 5 :
                                                                       1;
-      frame_header.lastPayloadLen = (payload.size() + sizeof(frame_header)) % (session->config.packetsize - sizeof(NV_VIDEO_PACKET));
+      frame_header.lastPayloadLen = (payload.size() + frame_header_size) % (session->config.packetsize - sizeof(NV_VIDEO_PACKET));
       if (frame_header.lastPayloadLen == 0) {
         frame_header.lastPayloadLen = session->config.packetsize - sizeof(NV_VIDEO_PACKET);
+      }
+
+      const auto capture_now = std::chrono::steady_clock::now();
+      if (session->config.capture_timing && packet->host_processing_timestamp &&
+          *packet->host_processing_timestamp <= capture_now) {
+        capture_timestamp = capture_clock_microseconds(*packet->host_processing_timestamp);
       }
 
       auto host_processing_timestamp = packet->host_processing_timestamp ? packet->host_processing_timestamp : packet->frame_timestamp;
@@ -2136,19 +2599,28 @@ namespace stream {
       // may also protect detail, bounded by unused bitrate and FEC block capacity.
       const bool pyrowave_session = session->config.monitor.videoFormat == pyrowave::protocol::BITSTREAM_FORMAT;
       auto fecPercentage = pyrowave_session ? 0 : config::stream.fec_percentage;
+      if (session->video.adaptive_pacing_enabled) {
+        session->stats.wire_frame_index.store(packet->frame_index(), std::memory_order_relaxed);
+      }
 
       // Insert space for packet headers
       auto blocksize = session->config.packetsize + MAX_RTP_HEADER_SIZE;
       auto payload_blocksize = blocksize - sizeof(video_packet_raw_t);
 
       // The frame header precedes the frame in the first packet
-      const std::size_t total_shards = (sizeof(frame_header) + payload.size() + payload_blocksize - 1) / payload_blocksize;
+      const std::size_t total_shards = (frame_header_size + payload.size() + payload_blocksize - 1) / payload_blocksize;
       const std::size_t critical_shards = pyrowave_session && packet->pyrowave_critical_bytes ?
-                                            std::min(total_shards, (sizeof(frame_header) + packet->pyrowave_critical_bytes + payload_blocksize - 1) / payload_blocksize) :
+                                            std::min(total_shards, (frame_header_size + packet->pyrowave_critical_bytes + payload_blocksize - 1) / payload_blocksize) :
                                             0;
       frame_header.pyrowave_critical_packets = std::uint16_t(std::min<std::size_t>(critical_shards, std::numeric_limits<std::uint16_t>::max()));
 
-      auto payload_new = concat_and_insert(sizeof(video_packet_raw_t), payload_blocksize, std::string_view {(char *) &frame_header, sizeof(frame_header)}, payload);
+      std::array<char, sizeof(frame_header) + sizeof(capture_timestamp)> frame_header_bytes;
+      std::memcpy(frame_header_bytes.data(), &frame_header, sizeof(frame_header));
+      if (session->config.capture_timing) {
+        std::memcpy(frame_header_bytes.data() + sizeof(frame_header), &capture_timestamp, sizeof(capture_timestamp));
+      }
+      auto payload_new = concat_and_insert(sizeof(video_packet_raw_t), payload_blocksize,
+        std::string_view {frame_header_bytes.data(), frame_header_size}, payload);
 
       payload = std::string_view {(char *) payload_new.data(), payload_new.size()};
 
@@ -2247,38 +2719,65 @@ namespace stream {
         fec_blocks_begin = std::begin(fec_blocks),
         fec_blocks_end = std::begin(fec_blocks) + fec_blocks_needed;
 
+      // Both ordinary demand modes use this frame's actual FEC packet count.
+      // The existing batch-only option preserves its deadline behavior; group
+      // pacing is a separate opt-in so saved configurations remain compatible.
+      std::size_t pacing_frame_packets = total_shards;
+      if (!pyrowave_session && (config::stream.pacing_batch_demand_limit || config::stream.pacing_group_demand_limit)) {
+        pacing_frame_packets = 0;
+        for (std::size_t x = 0; x < fec_blocks_needed; ++x) {
+          const auto data_shards = (fec_blocks[x].size() + blocksize - 1) / blocksize;
+          pacing_frame_packets += pacing::fec_expanded_packets(data_shards, fec_block_percentages[x], min_parity_shards);
+        }
+      }
+
       BOOST_LOG(verbose) << "Generating "sv << fec_blocks_needed << " FEC blocks"sv;
 
-      try {
-        // Pacing target: legacy default targets ~80% of 1 Gbps (Ethernet). On WiFi
-        // links the legacy value collapses to a no-op pacer (frames get blasted out
-        // faster than the link can absorb, then idle), which amplifies AMPDU-aggregation
-        // jitter on the client. If the operator sets `pacing_max_bitrate_kbps` we honor
-        // it; otherwise keep legacy behaviour.
-        size_t pacing_bps;
-        if (config::stream.pacing_max_bitrate_kbps > 0) {
-          pacing_bps = (size_t) config::stream.pacing_max_bitrate_kbps * 1000ull;
-
-          // Never pace below the session's negotiated bitrate: a cap under the encoder's
-          // output rate makes the sender permanently slower than the encoder, so the packet
-          // queue (and stream latency) grows without bound. Clamp to ~110% of the stream
-          // bitrate, re-evaluated per frame since the ABR endpoint can raise it mid-session.
-          size_t session_floor_bps = (size_t) session->config.monitor.bitrate * 1000ull * 110 / 100;
-          if (pacing_bps < session_floor_bps) {
-            static std::atomic_flag pacing_clamp_warned;
-            if (!pacing_clamp_warned.test_and_set()) {
-              BOOST_LOG(warning) << "pacing_max_bitrate_kbps ("sv << config::stream.pacing_max_bitrate_kbps
-                                 << " kbps) is below the negotiated stream bitrate ("sv << session->config.monitor.bitrate
-                                 << " kbps); clamping the pacer to 110% of the stream bitrate"sv;
-            }
-            pacing_bps = session_floor_bps;
-          }
-        } else {
-          pacing_bps = (size_t) (std::giga::num * 80 / 100);  // 80% of 1 Gbps
+      std::size_t frame_packets_accepted = 0;
+#ifdef _WIN32
+      std::int64_t frame_rtp_tick = 0;
+#endif
+      const auto bytes_per_packet = blocksize + (session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0);
+      auto account_accepted_packets = util::fail_guard([&] {
+#ifdef _WIN32
+        if (frame_packets_accepted != 0) {
+          session->video.last_sent_rtp_tick = frame_rtp_tick;
         }
-        //                                          bps    ms    packet      byte
-        size_t ratecontrol_packets_in_1ms = pacing_bps / 1000 / blocksize / 8;
+#endif
+        // These counters feed session-history bitrate. Preserve actual socket
+        // traffic even when only a prefix of the frame was accepted.
+        session->stats.packets_sent.fetch_add(frame_packets_accepted, std::memory_order_relaxed);
+        session->stats.bytes_sent.fetch_add(frame_packets_accepted * bytes_per_packet, std::memory_order_relaxed);
+      });
+
+      try {
+        // Keep the legacy default pace for ordinary streams below it. Explicit ceilings count the
+        // full video datagram and are never raised to cover encoder/FEC demand:
+        // startup and bitrate admission reject demand that cannot fit instead.
+        const auto pacing_ceiling = config::stream.pacing_max_bitrate_kbps;
+        const auto capped_batch_packets = video_pacing_batch_packets(
+          pacing_ceiling, blocksize + (session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0));
+        size_t ratecontrol_packets_in_1ms = std::giga::num * 80 / 100 / 1000 / blocksize / 8;
         ratecontrol_packets_in_1ms = std::max<size_t>(1, ratecontrol_packets_in_1ms);
+        if (!pyrowave_session) {
+          const auto &monitor = session->config.monitor;
+          const auto datagram_bytes = blocksize + (session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0);
+          const auto demand_bps = pacing::nominal_wire_demand_bps(
+            session->video.pacing_bitrate_kbps.load(std::memory_order_relaxed),
+            monitor.framerate, frame_header_size, payload_blocksize,
+            datagram_bytes, config::stream.fec_percentage, session->config.minRequiredFecPackets
+          );
+          const auto bits_per_packet_ms = std::uint64_t(datagram_bytes) * 8 * 1000;
+          const auto demand_packets = (demand_bps + bits_per_packet_ms - 1) / bits_per_packet_ms;
+          ratecontrol_packets_in_1ms = std::max(ratecontrol_packets_in_1ms, static_cast<size_t>(demand_packets));
+        }
+        std::size_t ordinary_batch_quantum_packets = 1;
+        if (pacing_ceiling > 0 && capped_batch_packets == 0) {
+          BOOST_LOG(error) << "Configured pacing ceiling has an invalid video datagram"sv;
+          session::stop(*session);
+          continue;
+        }
+        std::optional<pacing::packet_pace_t> adaptive_pace;
         if (pyrowave_session) {
           // Refresh the actual route periodically. Socket/interface discovery and
           // sysfs reads must not block the send path on every frame.
@@ -2312,10 +2811,11 @@ namespace stream {
 #elif defined(__linux__)
           link_interface_kind = "ifindex";
 #endif
-          const auto link_bps = wire_timeline_state.cached_link_bps;
+          const auto link_bps = pyrowave::bandwidth::pacing_link_bps(
+            wire_timeline_state.cached_link_bps, session->config.monitor.pyrowave_peer_link_bps);
           const auto link_interface_id = wire_timeline_state.cached_interface_id;
           const auto &monitor = session->config.monitor;
-          const auto stream_kbps = monitor.client_requested_bitrate > 0 ? monitor.client_requested_bitrate : monitor.bitrate;
+          const auto stream_kbps = session->video.pacing_bitrate_kbps.load(std::memory_order_relaxed);
           // Ethernet header/FCS/preamble/interpacket gap, IP header, UDP header,
           // plus the optional encrypted-video prefix all occupy link time.
           const auto ip_header_bytes = session->video.peer.address().is_v6() ? 40u : 20u;
@@ -2323,8 +2823,13 @@ namespace stream {
                                   (session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0);
           ratecontrol_packets_in_1ms = pyrowave::policy::pacing_packets_per_ms(
             link_bps, stream_kbps, payload_blocksize, wire_bytes,
-            packet->data_size() + sizeof(frame_header), monitor.framerate
+            packet->data_size() + frame_header_size, monitor.framerate, monitor.pyrowave_peer_pace_bps
           );
+          // Keep the adaptive rate intact. The cumulative deadline below takes
+          // the slower of this rate and the exact operator bit-time ceiling.
+          const auto reported_packets_per_ms = pacing_ceiling > 0 ?
+            std::min(double(ratecontrol_packets_in_1ms), double(pacing_ceiling) / 8 / (blocksize + (session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0))) :
+            double(ratecontrol_packets_in_1ms);
           const std::pair pacing_source {link_bps, link_interface_id};
           // Route probes can alternate between a link speed and the fallback on
           // successive refreshes. Rate-limit changes without logging each probe.
@@ -2336,11 +2841,87 @@ namespace stream {
             BOOST_LOG(info) << "PyroWave pacing: "sv << session->localAddress << " -> "sv << session->video.peer.address()
                             << " via "sv << wire_timeline_state.cached_link_alias << ", " << link_interface_kind << ' ' << link_interface_id
                             << ", routed_link_bps "sv << link_bps << (link_bps ? "" : " (fallback: frame/bitrate demand)")
-                            << ", "sv << ratecontrol_packets_in_1ms << " packets/ms at "sv << wire_bytes << " wire bytes ("sv
-                            << ratecontrol_packets_in_1ms * wire_bytes * 8 / 1000 << " Mbps), payload "sv << payload_blocksize
-                            << " bytes, stream "sv << stream_kbps << " kbps at "sv << monitor.framerate << " fps"sv;
+                            << ", "sv << reported_packets_per_ms << " packets/ms at "sv << wire_bytes << " wire bytes ("sv
+                            << reported_packets_per_ms * wire_bytes * 8 / 1000 << " Mbps), payload "sv << payload_blocksize
+                            << " bytes, stream "sv << stream_kbps << " kbps at "sv << monitor.framerate << " fps, pace "sv
+                            << (monitor.pyrowave_peer_pace_bps ?
+                                  "client-calibrated " + std::to_string(monitor.pyrowave_peer_pace_bps / 1'000'000) + " Mbps" :
+                                  std::string("default 80% of link"))
+                            << (pacing_ceiling > 0 ? ", operator UDP ceiling " + std::to_string(pacing_ceiling) + " kbps" : std::string {});
           }
+        } else if (session->video.adaptive_pacing_enabled) {
+          // The ceiling is today's fixed pace, so a stream that settles at it
+          // behaves exactly as with the option off.
+          const auto &monitor = session->config.monitor;
+          const auto stream_kbps = session->video.pacing_bitrate_kbps.load(std::memory_order_relaxed);
+          const auto ip_header_bytes = session->video.peer.address().is_v6() ? 40u : 20u;
+          const auto wire_bytes = blocksize + 38 + ip_header_bytes + 8 +
+                                  (session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0);
+          auto ceiling_bps = std::uint64_t(ratecontrol_packets_in_1ms) * wire_bytes * 8000;
+          // Pollo's operator limit counts UDP datagrams; the controller counts
+          // full wire bytes. Preserve the hard limit in both rate selection and
+          // cumulative deadlines, without raising it to cover stream demand.
+          if (pacing_ceiling > 0) {
+            const auto datagram_bytes = blocksize + (session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0);
+            const auto operator_wire_bps = std::uint64_t(pacing_ceiling) * 1000 * wire_bytes / datagram_bytes;
+            ceiling_bps = std::min(ceiling_bps, operator_wire_bps);
+          }
+          const auto needed_bps = pacing::nominal_wire_demand_bps(
+            stream_kbps,
+            monitor.framerate,
+            frame_header_size,
+            payload_blocksize,
+            wire_bytes,
+            // The configured value: oversized frames zero fecPercentage for
+            // themselves only and must not move the controller's wire floor.
+            config::stream.fec_percentage,
+            min_parity_shards
+          );
+          pacing::adaptive_pacing_events_t events;
+          pacing::adaptive_pacing_snapshot_t snapshot;
+          std::uint64_t rate_bps;
+          {
+            std::lock_guard lg {session->video.adaptive_pacing_mutex};
+            rate_bps = session->video.adaptive_pacing.rate(ceiling_bps, needed_bps, std::uint32_t(std::max(stream_kbps, 0)));
+            events = session->video.adaptive_pacing.take_events();
+            if (events.any()) {
+              snapshot = session->video.adaptive_pacing.snapshot();
+            }
+          }
+          if (events.any()) {
+            log_adaptive_pacing(events, snapshot, 0);
+          }
+          // Deadlines follow the exact rate; whole packets per millisecond
+          // only bound the burst between waits.
+          adaptive_pace = pacing::packet_pace_t::at_rate(rate_bps, wire_bytes);
+          ratecontrol_packets_in_1ms = adaptive_pace->packets_per_ms;
         }
+
+        if (!pyrowave_session && (config::stream.pacing_batch_demand_limit || config::stream.pacing_group_demand_limit)) {
+          const auto &monitor = session->config.monitor;
+          const auto stream_kbps = session->video.pacing_bitrate_kbps.load(std::memory_order_relaxed);
+          const auto ip_header_bytes = session->video.peer.address().is_v6() ? 40u : 20u;
+          const auto wire_bytes = blocksize + 38 + ip_header_bytes + 8 +
+                                  (session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0);
+          ordinary_batch_quantum_packets = pacing::packets_per_ms(
+            0,
+            stream_kbps,
+            payload_blocksize,
+            wire_bytes,
+            pacing_frame_packets,
+            monitor.framerate,
+            0
+          );
+        }
+
+        std::optional<pacing::packet_pace_t> ordinary_group_pace;
+        if (!pyrowave_session && config::stream.pacing_group_demand_limit) {
+          ordinary_group_pace = pacing::packet_pace_t::fixed(ordinary_batch_quantum_packets);
+          ratecontrol_packets_in_1ms = adaptive_pace ?
+            std::min(ratecontrol_packets_in_1ms, ordinary_batch_quantum_packets) : ordinary_batch_quantum_packets;
+        }
+        const auto ratecontrol_pace = adaptive_pace.value_or(
+          ordinary_group_pace.value_or(pacing::packet_pace_t::fixed(ratecontrol_packets_in_1ms)));
 
         // Send less than 64K in a single batch.
         // On Windows, batches above 64K seem to bypass SO_SNDBUF regardless of its size,
@@ -2352,10 +2933,31 @@ namespace stream {
         max_batch_size_bytes = pyrowave_session ?
                                  std::min(max_batch_size_bytes, ratecontrol_packets_in_1ms * datagram_size) :
                                  std::min<size_t>(max_batch_size_bytes, (size_t) config::stream.video_max_batch_size_kb * 1024);
+        if (!pyrowave_session && (config::stream.pacing_batch_demand_limit || config::stream.pacing_group_demand_limit)) {
+          max_batch_size_bytes = pacing::max_batch_bytes(max_batch_size_bytes, ordinary_batch_quantum_packets, datagram_size);
+        }
+        if (session->video.adaptive_pacing_enabled) {
+          max_batch_size_bytes = pacing::max_batch_bytes(max_batch_size_bytes, ratecontrol_packets_in_1ms, datagram_size);
+        }
+        if (pacing_ceiling > 0) {
+          max_batch_size_bytes = std::min(max_batch_size_bytes, capped_batch_packets * datagram_size);
+        }
 
         // Encryption adds a prefix to every datagram. Omitting it here lets a
         // nominally 64 KiB batch cross the Windows buffering threshold.
         const auto send_batch_size = video_send_batch_size(blocksize, prefix_size, max_batch_size_bytes);
+
+        const auto frame_pacing_delay = [&](std::uint64_t packets_sent) {
+          auto automatic_delay = ratecontrol_pace.offset(packets_sent);
+          if (ordinary_group_pace) {
+            automatic_delay = std::max(automatic_delay, ordinary_group_pace->offset(packets_sent));
+          }
+          if (pacing_ceiling == 0) {
+            return automatic_delay;
+          }
+          const auto capped_delay = std::chrono::nanoseconds(video_pacing_delay_ns(packets_sent, datagram_size, pacing_ceiling));
+          return (pyrowave_session || adaptive_pace || ordinary_group_pace) ? std::max(automatic_delay, capped_delay) : capped_delay;
+        };
 
         // Don't ignore the last ratecontrol group of the previous frame
         auto ratecontrol_frame_start = std::max(ratecontrol_next_frame_start, std::chrono::steady_clock::now());
@@ -2379,14 +2981,24 @@ namespace stream {
           // had the encode time to deliver those presents.
           packet->frame_timestamp = platf::dxgi::present_timing::refine_send_timestamp(*packet->frame_timestamp);
         }
-#endif
+        // A repeat sent during a capture stall can have a newer stamp than
+        // the recovered image's source time. Advance only the RTP wire clock
+        // in that case and keep the source stamp for timing diagnostics.
+        using rtp_tick = std::chrono::duration<std::int64_t, std::ratio<1, 90000>>;
+        frame_rtp_tick = std::chrono::round<rtp_tick>(*packet->frame_timestamp - video_epoch).count();
+        if (session->video.last_sent_rtp_tick && frame_rtp_tick <= *session->video.last_sent_rtp_tick) {
+          frame_rtp_tick = *session->video.last_sent_rtp_tick + 1;
+        }
+        const auto timestamp = static_cast<std::uint32_t>(frame_rtp_tick);
+#else
         using rtp_tick = std::chrono::duration<uint32_t, std::ratio<1, 90000>>;
         const uint32_t timestamp = std::chrono::round<rtp_tick>(*packet->frame_timestamp - video_epoch).count();
+#endif
 
         // PyroWave record framing: flag the shards that start with a record, where a
         // client that lost a record header resumes parsing.
         const auto record_starts = critical_shards ?
-                                     pyrowave::policy::record_start_shards({packet->data(), packet->data_size()}, payload_blocksize) :
+                                     pyrowave::policy::record_start_shards({packet->data(), packet->data_size()}, payload_blocksize, frame_header_size) :
                                      std::vector<bool> {};
         std::size_t block_first_shard = 0;
 
@@ -2429,6 +3041,10 @@ namespace stream {
           auto shards = fec::encode(current_payload, blocksize, fec_block_percentages[blockIndex], min_parity_shards, session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0);
           frame_fec_latency_logger.second_point_now_and_log();
 
+          // Reserve the entire block before any packet can enter the socket.
+          // An aborted frame must not reuse sequence numbers already sent.
+          session->video.lowseq = lowseq + shards.size();
+
           auto peer_address = session->video.peer.address();
           auto batch_info = platf::batched_send_info_t {
             shards.headers.begin(),
@@ -2442,6 +3058,7 @@ namespace stream {
             session->video.peer.port(),
             session->localAddress,
           };
+          batch_info.send_cancelled = send_cancelled;
 
           size_t next_shard_to_send = 0;
 
@@ -2484,21 +3101,29 @@ namespace stream {
 
             if (x - next_shard_to_send + 1 >= send_batch_size ||
                 x + 1 == shards.size()) {
+              if (send_cancelled()) {
+                throw video_send_failed_t {true, unsigned(blockIndex), 0};
+              }
               // Do pacing within the frame.
               // Also trigger pacing before the first send_batch() of the frame
               // to account for the last send_batch() of the previous frame.
-              if (ratecontrol_group_packets_sent >= ratecontrol_packets_in_1ms ||
+              if (pacing_ceiling > 0 || ratecontrol_group_packets_sent >= ratecontrol_packets_in_1ms ||
                   ratecontrol_frame_packets_sent == 0) {
-                auto due = ratecontrol_frame_start +
-                           std::chrono::duration_cast<std::chrono::nanoseconds>(1ms) *
-                             ratecontrol_frame_packets_sent / ratecontrol_packets_in_1ms;
+                auto due = ratecontrol_frame_start + frame_pacing_delay(ratecontrol_frame_packets_sent);
 
                 auto now = std::chrono::steady_clock::now();
                 if (now < due) {
                   auto sleep_time = due - now;
                   ratecontrol_sleep_logger.collect_and_log(std::chrono::duration<double, std::milli>(sleep_time).count());
                   const auto sleep_start = std::chrono::steady_clock::now();
-                  timer->sleep_for(sleep_time);
+                  if (pacing_ceiling > 0) {
+                    if (!wait_for_video_pacing(due, [] { return std::chrono::steady_clock::now(); },
+                          [&](auto delay) { timer->sleep_for(delay); }, send_cancelled)) {
+                      throw video_send_failed_t {true, unsigned(blockIndex), 0};
+                    }
+                  } else {
+                    timer->sleep_for(sleep_time);
+                  }
                   if (burst_first_send) {
                     burst_sleep_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sleep_start).count();
                   }
@@ -2519,12 +3144,18 @@ namespace stream {
               if (!burst_first_send) {
                 burst_first_send = send_start;
               }
-              // Use a batched send if it's supported on this platform
-              if (!platf::send_batch(batch_info)) {
-                ++burst_fallback_batches;
-                // Batched send is not available, so send each packet individually
-                BOOST_LOG(verbose) << "Falling back to unbatched send"sv;
-                for (auto y = 0; y < current_batch_size; y++) {
+              int datagram_error = 0;
+              const auto send_result = send_video_batch(
+                current_batch_size,
+                batch_info.allow_fallback,
+                [&] {
+                  const bool sent = platf::send_batch(batch_info);
+#ifdef _WIN32
+                  segmented_would_block = batch_info.segmented_send_would_block;
+#endif
+                  return sent;
+                },
+                [&](std::size_t y) {
                   auto send_info = platf::send_info_t {
                     shards.prefix(next_shard_to_send + y),
                     shards.prefixsize,
@@ -2535,9 +3166,33 @@ namespace stream {
                     session->video.peer.port(),
                     session->localAddress,
                   };
-
-                  platf::send(send_info);
-                }
+                  send_info.send_cancelled = send_cancelled;
+                  send_info.retry_on_pressure = !send_individually;
+                  const bool sent = platf::send(send_info);
+                  datagram_error = send_info.socket_error;
+                  return sent;
+                },
+                send_cancelled,
+                send_individually
+              );
+              burst_fallback_batches += send_result.used_fallback;
+              frame_packets_accepted += send_result.packets_accepted;
+              ratecontrol_group_packets_sent += send_result.packets_accepted;
+              ratecontrol_frame_packets_sent += send_result.packets_accepted;
+              // Keep pacing debt from accepted batches even if this block or
+              // frame aborts before its final shard.
+              ratecontrol_next_frame_start = ratecontrol_frame_start +
+                                             frame_pacing_delay(ratecontrol_frame_packets_sent);
+              if (!send_result.sent) {
+                throw video_send_failed_t {
+                  send_result.cancelled,
+                  unsigned(blockIndex),
+                  send_result.packets_accepted,
+                  current_batch_size,
+                  send_result.used_fallback,
+                  send_individually ? 0 : batch_info.socket_error,
+                  datagram_error,
+                };
               }
               frame_send_batch_latency_logger.second_point_now_and_log();
               burst_last_return = std::chrono::steady_clock::now();
@@ -2545,16 +3200,13 @@ namespace stream {
               burst_send_ms += send_ms;
               burst_max_send_ms = std::max(burst_max_send_ms, send_ms);
 
-              ratecontrol_group_packets_sent += current_batch_size;
-              ratecontrol_frame_packets_sent += current_batch_size;
               next_shard_to_send = x + 1;
             }
           }
 
           // remember this in case the next frame comes immediately
           ratecontrol_next_frame_start = ratecontrol_frame_start +
-                                         std::chrono::duration_cast<std::chrono::nanoseconds>(1ms) *
-                                           ratecontrol_frame_packets_sent / ratecontrol_packets_in_1ms;
+                                         frame_pacing_delay(ratecontrol_frame_packets_sent);
           ratecontrol_frame_packets_logger.collect_and_log((double) ratecontrol_frame_packets_sent);
 
           frame_network_latency_logger.second_point_now_and_log();
@@ -2582,11 +3234,20 @@ namespace stream {
             const auto now = std::chrono::steady_clock::now();
             if (now >= next_burst_detail_log) {
               next_burst_detail_log = now + 1s;
+              // Under adaptive pacing the packets/ms quantum only bounds bursts;
+              // the deadlines follow the applied rate.
+              const auto pacing_detail = adaptive_pace ?
+                                           std::to_string(ratecontrol_pace.applied_bps() / 1'000) + " kbps, bursts up to " +
+                                             std::to_string(ratecontrol_packets_in_1ms) + " packets" :
+                                           std::to_string(pacing_ceiling > 0 ?
+                                             (pyrowave_session ? std::min(double(ratecontrol_packets_in_1ms), double(pacing_ceiling) / 8 / datagram_size) : double(pacing_ceiling) / 8 / datagram_size) :
+                                             double(ratecontrol_packets_in_1ms)) + " packets/ms";
               BOOST_LOG(debug) << "Network: frame "sv << packet->frame_index() << " send burst "sv << burst_ms << " ms for "sv
                                << ratecontrol_frame_packets_sent << " packets ("sv << burst_bytes << " UDP payload bytes, "sv
                                << burst_mbps << " Mbps); paced sleep "sv << burst_sleep_ms << " ms, in send_batch() "sv
                                << burst_send_ms << " ms (longest "sv << burst_max_send_ms << " ms), fallback batches "sv
-                               << burst_fallback_batches << ", pacing "sv << ratecontrol_packets_in_1ms << " packets/ms"sv;
+                               << burst_fallback_batches << ", pacing "sv << pacing_detail
+                               << (pacing_ceiling > 0 ? ", operator UDP ceiling " + std::to_string(pacing_ceiling) + " kbps" : std::string {});
             }
           }
         }
@@ -2714,13 +3375,47 @@ namespace stream {
           wire_timeline_state.previous_frame = current_wire_frame;
         }
 
+#ifdef _WIN32
+        if (send_fallback.frame_sent(send_individually, std::chrono::steady_clock::now())) {
+          BOOST_LOG(info) << "Windows video UDP: individual sends recovered a frame after segmented sends would block"sv;
+        }
+#endif
         // Update per-session performance counters
         session->stats.frames_sent.fetch_add(1, std::memory_order_relaxed);
-        session->stats.packets_sent.fetch_add(ratecontrol_frame_packets_sent, std::memory_order_relaxed);
-        auto bytes_per_packet = blocksize + ((session->config.encryptionFlagsEnabled & SS_ENC_VIDEO) ? sizeof(video_packet_enc_prefix_t) : 0);
-        session->stats.bytes_sent.fetch_add(ratecontrol_frame_packets_sent * bytes_per_packet, std::memory_order_relaxed);
         session->stats.last_frame_index.store(packet->frame_index(), std::memory_order_relaxed);
+      } catch (const video_send_failed_t &e) {
+        // A failed frame is not a successful delivery. Keep the next frame's
+        // sequence reservation, omit frame-success counters and avoid the generic
+        // exception path's 100 ms sleep for temporary socket pressure.
+        if (!e.cancelled) {
+          session->stats.video_send_failures.fetch_add(1, std::memory_order_relaxed);
+          auto &video = session->video;
+          ++video.failed_video_frames_since_log;
+          const auto now = std::chrono::steady_clock::now();
+#ifdef _WIN32
+          send_fallback.frame_failed(send_individually, segmented_would_block, now);
+#endif
+          if (now >= video.next_send_failure_log) {
+            const auto send_path = send_individually ? "individual"sv :
+                                   e.used_fallback   ? "batch fallback"sv :
+                                                       "batch"sv;
+            BOOST_LOG(warning) << "Video frame send aborted: frame="sv << packet->frame_index()
+                               << "; block="sv << e.block
+                               << "; packets accepted in failed batch="sv << e.packets_accepted
+                               << "; failed frames since previous report="sv << video.failed_video_frames_since_log
+                               << "; session="sv << session->launch_session_id
+                               << "; send path="sv << send_path
+                               << "; batch packets="sv << e.batch_packets
+                               << "; batch socket error="sv << (e.batch_error ? std::to_string(e.batch_error) : "n/a")
+                               << "; datagram socket error="sv << (e.datagram_error ? std::to_string(e.datagram_error) : "n/a");
+            video.failed_video_frames_since_log = 0;
+            video.next_send_failure_log = now + 5s;
+          }
+        }
       } catch (const std::exception &e) {
+#ifdef _WIN32
+        send_fallback.frame_failed(send_individually, false, std::chrono::steady_clock::now());
+#endif
         BOOST_LOG(error) << "Broadcast video failed "sv << e.what();
         std::this_thread::sleep_for(100ms);
       }
@@ -2771,33 +3466,42 @@ namespace stream {
 
       auto &shards_p = session->audio.shards_p;
 
-      auto bytes = encode_audio(session->config.encryptionFlagsEnabled & SS_ENC_AUDIO, packet_data, shards_p[sequenceNumber % RTPA_DATA_SHARDS], iv, session->audio.cipher);
-      if (bytes < 0) {
-        BOOST_LOG(error) << "Couldn't encode audio packet"sv;
-        break;
-      }
-
-      BOOST_LOG(verbose) << "Audio [seq "sv << sequenceNumber << ", pts "sv << timestamp << "] ::  send..."sv;
-
       audio_packet.rtp.sequenceNumber = util::endian::big(sequenceNumber);
       audio_packet.rtp.timestamp = util::endian::big(timestamp);
 
-      session->audio.sequenceNumber++;
-      session->audio.timestamp += session->config.audio.packetDuration;
-
       auto peer_address = session->audio.peer.address();
       try {
-        auto send_info = platf::send_info_t {
-          (const char *) &audio_packet,
-          sizeof(audio_packet),
-          (const char *) shards_p[sequenceNumber % RTPA_DATA_SHARDS],
-          (size_t) bytes,
-          (uintptr_t) sock.native_handle(),
-          peer_address,
-          session->audio.peer.port(),
-          session->localAddress,
-        };
-        platf::send(send_info);
+        auto bytes = encode_and_write_audio(
+          session->config.encryptionFlagsEnabled & SS_ENC_AUDIO,
+          packet_data,
+          shards_p[sequenceNumber % RTPA_DATA_SHARDS],
+          MAX_AUDIO_PACKET_BUFFER_SIZE,
+          [&session, &iv](std::string_view plaintext, std::uint8_t *destination) {
+            return session->audio.cipher.encrypt(plaintext, destination, &iv);
+          },
+          [&](const std::uint8_t *data, std::size_t size) {
+            auto send_info = platf::send_info_t {
+              (const char *) &audio_packet,
+              sizeof(audio_packet),
+              (const char *) data,
+              size,
+              (uintptr_t) sock.native_handle(),
+              peer_address,
+              session->audio.peer.port(),
+              session->localAddress,
+            };
+            platf::send(send_info);
+          }
+        );
+        if (bytes < 0) {
+          BOOST_LOG(error) << "Couldn't encode audio packet"sv;
+          break;
+        }
+
+        BOOST_LOG(verbose) << "Audio [seq "sv << sequenceNumber << ", pts "sv << timestamp << "] ::  send..."sv;
+
+        session->audio.sequenceNumber++;
+        session->audio.timestamp += session->config.audio.packetDuration;
 
         auto &fec_packet = session->audio.fec_packet;
         // initialize the FEC header at the beginning of the FEC block
@@ -2837,18 +3541,18 @@ namespace stream {
     shutdown_event->raise(true);
   }
 
-  int start_broadcast(broadcast_ctx_t &ctx) {
-    // Reset the shutdown event to ensure it's cleared even if something
-    // raised it between the last end_broadcast and now.
-    auto broadcast_shutdown_event = mail::man->event<bool>(mail::broadcast_shutdown);
-    broadcast_shutdown_event->reset();
+  auto broadcast_packet_queues() {
+    return broadcast_runtime::packet_queues<video::packet_t, audio::packet_t>(
+      mail::man,
+      mail::broadcast_shutdown,
+      mail::video_packets,
+      mail::audio_packets
+    );
+  }
 
-    // Reset the packet queues which were stopped in end_broadcast.
-    // If not reset, the broadcast threads will exit immediately when pop() returns null.
-    auto video_packets = mail::man->queue<video::packet_t>(mail::video_packets);
-    auto audio_packets = mail::man->queue<audio::packet_t>(mail::audio_packets);
-    video_packets->reset();
-    audio_packets->reset();
+  int start_broadcast(broadcast_ctx_t &ctx) {
+    // Keep the reset queues and shutdown post alive through worker startup.
+    auto packet_queues = broadcast_packet_queues().reset_for_start();
 
     auto address_family = net::af_from_enum_string(config::sunshine.address_family);
     auto control_port = net::map_port(CONTROL_PORT);
@@ -2894,6 +3598,17 @@ namespace stream {
       return -1;
     }
 
+#ifdef _WIN32
+    // Windows IOCP receives don't make the socket nonblocking. Raw WSASendMsg()
+    // must return on buffer pressure so the broadcast thread can apply its
+    // retry deadline instead of waiting indefinitely inside the send call.
+    ctx.video_sock.native_non_blocking(true, ec);
+    if (ec) {
+      BOOST_LOG(fatal) << "Couldn't make Video server nonblocking: "sv << ec.message();
+      return -1;
+    }
+#endif
+
     ctx.audio_sock.open(protocol, ec);
     if (ec) {
       BOOST_LOG(fatal) << "Couldn't open socket for Audio server: "sv << ec.message();
@@ -2907,6 +3622,15 @@ namespace stream {
 
       return -1;
     }
+
+#ifdef _WIN32
+    // Audio uses the same raw Winsock sender and bounded pressure retry.
+    ctx.audio_sock.native_non_blocking(true, ec);
+    if (ec) {
+      BOOST_LOG(fatal) << "Couldn't make Audio server nonblocking: "sv << ec.message();
+      return -1;
+    }
+#endif
 
     ctx.message_queue_queue = std::make_shared<message_queue_queue_t::element_type>(30);
 
@@ -2924,37 +3648,47 @@ namespace stream {
   }
 
   void end_broadcast(broadcast_ctx_t &ctx) {
-    auto broadcast_shutdown_event = mail::man->event<bool>(mail::broadcast_shutdown);
+    struct transport_t final: broadcast_runtime::transport_t {
+      broadcast_ctx_t &ctx;
 
-    broadcast_shutdown_event->raise(true);
+      explicit transport_t(broadcast_ctx_t &ctx):
+          ctx {ctx} {
+      }
 
-    auto video_packets = mail::man->queue<video::packet_t>(mail::video_packets);
-    auto audio_packets = mail::man->queue<audio::packet_t>(mail::audio_packets);
+      void stop_receiving() override {
+        ctx.message_queue_queue->stop();
+        ctx.io_context.stop();
+      }
 
-    // Minimize delay stopping video/audio threads
-    video_packets->stop();
-    audio_packets->stop();
+      void close_sockets() override {
+        ctx.video_sock.close();
+        ctx.audio_sock.close();
+      }
 
-    ctx.message_queue_queue->stop();
-    ctx.io_context.stop();
+      void join(broadcast_runtime::worker_e worker) override {
+        switch (worker) {
+          case broadcast_runtime::worker_e::receive:
+            BOOST_LOG(debug) << "Waiting for main listening thread to end..."sv;
+            ctx.recv_thread.join();
+            break;
+          case broadcast_runtime::worker_e::video:
+            BOOST_LOG(debug) << "Waiting for main video thread to end..."sv;
+            ctx.video_thread.join();
+            break;
+          case broadcast_runtime::worker_e::audio:
+            BOOST_LOG(debug) << "Waiting for main audio thread to end..."sv;
+            ctx.audio_thread.join();
+            break;
+          case broadcast_runtime::worker_e::control:
+            BOOST_LOG(debug) << "Waiting for main control thread to end..."sv;
+            ctx.control_thread.join();
+            break;
+        }
+      }
+    } transport {ctx};
 
-    ctx.video_sock.close();
-    ctx.audio_sock.close();
-
-    video_packets.reset();
-    audio_packets.reset();
-
-    BOOST_LOG(debug) << "Waiting for main listening thread to end..."sv;
-    ctx.recv_thread.join();
-    BOOST_LOG(debug) << "Waiting for main video thread to end..."sv;
-    ctx.video_thread.join();
-    BOOST_LOG(debug) << "Waiting for main audio thread to end..."sv;
-    ctx.audio_thread.join();
-    BOOST_LOG(debug) << "Waiting for main control thread to end..."sv;
-    ctx.control_thread.join();
+    broadcast_packet_queues().stop_and_join(transport);
     BOOST_LOG(debug) << "All broadcasting threads ended"sv;
-
-    broadcast_shutdown_event->reset();
   }
 
   int recv_ping(session_t *session, decltype(broadcast)::ptr_t ref, socket_e type, std::string_view expected_payload, udp::endpoint &peer, std::chrono::milliseconds timeout) {
@@ -2980,15 +3714,30 @@ namespace stream {
       ref->message_queue_queue->raise(type, session_id, nullptr);
     });
 
+    const auto type_str = type == socket_e::video ? "video"sv : "audio"sv;
     auto start_time = std::chrono::steady_clock::now();
     auto current_time = start_time;
 
+    // Wake periodically so a session stopped before its client pings (e.g. the
+    // app ended during startup) releases this thread now instead of after the
+    // full ping timeout. join() waits on this thread, and when the RTSP loop is
+    // the joiner, every RTSP reply, including this launch's ANNOUNCE, waits too.
+    constexpr auto stop_poll_interval = 100ms;
     while (current_time - start_time < config::stream.ping_timeout) {
+      if (session->shutdown_event->peek()) {
+        BOOST_LOG(info) << "Session stopped before the client's "sv << type_str << " ping arrived"sv;
+        return -1;
+      }
+
       auto delta_time = current_time - start_time;
 
-      auto msg_opt = messages->pop(config::stream.ping_timeout - delta_time);
+      auto msg_opt = messages->pop(std::min<std::chrono::steady_clock::duration>(config::stream.ping_timeout - delta_time, stop_poll_interval));
       if (!msg_opt) {
-        break;
+        if (!messages->running()) {
+          break;
+        }
+        current_time = std::chrono::steady_clock::now();
+        continue;
       }
 
       TUPLE_2D_REF(recv_peer, msg, *msg_opt);
@@ -3011,7 +3760,6 @@ namespace stream {
 
     BOOST_LOG(error) << "Initial Ping Timeout"sv;
 
-    const auto type_str = type == socket_e::video ? "video"sv : "audio"sv;
     const auto received = recv_counter.load(std::memory_order_relaxed) - recv_baseline;
     if (received == 0) {
       BOOST_LOG(error) << "No UDP datagrams reached the "sv << type_str << " socket while waiting for the client's ping. "sv
@@ -3026,7 +3774,7 @@ namespace stream {
     return -1;
   }
 
-  void videoThread(session_t *session) {
+  void videoThread(session_t *session, video::config_t capture_config) {
     platf::set_thread_name("session::video");
     auto fg = util::fail_guard([&]() {
       session::stop(*session);
@@ -3044,37 +3792,8 @@ namespace stream {
     auto address = session->video.peer.address();
     session->video.qos = platf::enable_socket_qos(ref->video_sock.native_handle(), address, session->video.peer.port(), platf::qos_data_type_e::video, session->config.videoQosType != 0);
 
-#ifdef _WIN32
-    if (session->display_helper_gate.valid()) {
-      BOOST_LOG(debug) << "Display helper: waiting for apply/validation gate before starting capture.";
-      rtsp_stream::launch_session_t::display_helper_gate_status_e gate_status {};
-      try {
-        constexpr auto kGateTimeout = display_helper_integration::kApplyVerificationGateWaitTimeout;
-        if (session->display_helper_gate.wait_for(kGateTimeout) == std::future_status::ready) {
-          gate_status = session->display_helper_gate.get();
-        } else {
-          BOOST_LOG(warning) << "Display helper: gate wait timed out; proceeding with capture.";
-          gate_status = rtsp_stream::launch_session_t::display_helper_gate_status_e::proceed_gaveup;
-        }
-      } catch (const std::exception &e) {
-        BOOST_LOG(warning) << "Display helper: gate wait failed (" << e.what() << "); proceeding with capture.";
-        gate_status = rtsp_stream::launch_session_t::display_helper_gate_status_e::proceed_gaveup;
-      } catch (...) {
-        BOOST_LOG(warning) << "Display helper: gate wait failed (unknown); proceeding with capture.";
-        gate_status = rtsp_stream::launch_session_t::display_helper_gate_status_e::proceed_gaveup;
-      }
-
-      if (gate_status == rtsp_stream::launch_session_t::display_helper_gate_status_e::abort_failed) {
-        BOOST_LOG(error) << "Display helper validation failed; starting capture anyway.";
-      }
-      if (gate_status == rtsp_stream::launch_session_t::display_helper_gate_status_e::proceed_gaveup) {
-        BOOST_LOG(warning) << "Display helper verification result unavailable; starting capture anyway.";
-      }
-    }
-#endif
-
     BOOST_LOG(debug) << "Start capturing Video"sv;
-    video::capture(session->mail, session->config.monitor, session);
+    video::capture(session->mail, std::move(capture_config), session);
   }
 
   void audioThread(session_t *session) {
@@ -3096,7 +3815,7 @@ namespace stream {
     session->audio.qos = platf::enable_socket_qos(ref->audio_sock.native_handle(), address, session->audio.peer.port(), platf::qos_data_type_e::audio, session->config.audioQosType != 0);
 
     BOOST_LOG(debug) << "Start capturing Audio"sv;
-    audio::capture(session->mail, session->config.audio, session);
+    audio::capture(session->mail, session->config.audio, session, !session->audio_disabled);
   }
 
   namespace session {
@@ -3107,6 +3826,7 @@ namespace stream {
     bool shared_platform_started;
     bool shared_runtime_cleanup_armed;
     bool shared_runtime_force_display_revert_when_idle;
+    bool shared_runtime_paused_restore_dispatched;
     std::optional<std::array<std::uint8_t, 16>> shared_runtime_virtual_display_guid_bytes;
 
     cleanup_reservation_t::cleanup_reservation_t() {
@@ -3135,8 +3855,12 @@ namespace stream {
     }
 
     bool has_shared_runtime_owner(const shared_runtime_finalize_context_t &context) {
-      return has_capture_runtime_owner(context) ||
+      return display_target::leases().protected_output() || has_capture_runtime_owner(context) ||
+#ifdef __linux__
+             remote_display_topology::instance().has_live_managed_client_identity();
+#else
              remote_display_topology::instance().managed_client_identity_count() != 0;
+#endif
     }
 
     void arm_shared_runtime_cleanup(
@@ -3163,6 +3887,12 @@ namespace stream {
       // every game role, including paused owners, while retaining monitor roles.
       topology.release_all_normal_game_identities();
 #ifdef _WIN32
+      // RTSP termination can leave WebRTC capture active on this exact GUID.
+      // Keep it for final idle cleanup until every capture owner has drained.
+      if (has_capture_runtime_owner()) {
+        return;
+      }
+
       // Shared-mode displays have no normal identity token. Their exact GUID
       // belongs to the stream runtime, not proc_t's unused display fields.
       // Remove only that target; generic cleanup would also remove peers.
@@ -3186,7 +3916,11 @@ namespace stream {
     }
 
     void start_shared_platform_if_needed() {
+#ifdef _WIN32
+      display_helper_integration::cancel_final_restore_display_removal();
+#endif
       arm_shared_runtime_cleanup();
+      shared_runtime_paused_restore_dispatched = false;
       if (shared_platform_started) {
         return;
       }
@@ -3199,7 +3933,16 @@ namespace stream {
       const std::string_view reason,
       const shared_runtime_finalize_context_t &context
     ) {
-      remote_display_topology::instance().release_drained_normal_game_identities();
+      auto &topology = remote_display_topology::instance();
+#ifdef __linux__
+      topology.release_idle_normal_game_identities(
+        proc::proc.current_app_id() > 0,
+        has_capture_runtime_owner(context)
+      );
+#else
+      topology.release_drained_normal_game_identities();
+#endif
+      nvhttp::reconcile_remote_monitor_owners();
       if (!shared_runtime_cleanup_armed) {
         return false;
       }
@@ -3209,7 +3952,55 @@ namespace stream {
         shared_runtime_force_display_revert_when_idle ||
         context.force_display_revert_when_idle;
 
-      if (has_shared_runtime_owner(context)) {
+      // A replacement request can hold lifecycle after its last transport
+      // leaves. Keep the cleanup armed until that request hands off the app
+      // or its deferred pause decides whether the app will terminate.
+      if (proc::proc.rtsp_pause == proc::rtsp_pause_e::deferred) {
+        return false;
+      }
+
+      const bool capture_runtime_owned = has_capture_runtime_owner(context);
+#ifdef _WIN32
+      // A paused app intentionally keeps its normal identity for Resume, but
+      // crash recovery has authority only while capture is live. Retire each
+      // drained normal-only worker at the final capture boundary. A Remote
+      // Monitor sharing that stable identity retains its worker, and any live
+      // or starting peer defers this boundary for every display.
+      const auto retiring_recovery_clients =
+        topology.idle_normal_game_recovery_client_ids(capture_runtime_owned);
+      for (const auto &client_uuid : retiring_recovery_clients) {
+        const auto recovery_uuid = VDISPLAY::virtualDisplayUuidFromStableId(client_uuid);
+        GUID recovery_guid {};
+        static_assert(sizeof(recovery_guid) == sizeof(recovery_uuid.b8));
+        std::memcpy(&recovery_guid, recovery_uuid.b8, sizeof(recovery_guid));
+        VDISPLAY::cancel_virtual_display_recovery_monitor(recovery_guid);
+      }
+      if (!retiring_recovery_clients.empty()) {
+        BOOST_LOG(info) << "Virtual display recovery: disengaged "
+                        << retiring_recovery_clients.size()
+                        << " paused normal-game monitor(s) at the final capture boundary.";
+      }
+#endif
+
+#ifdef __linux__
+      if (display_target::leases().protected_output() || capture_runtime_owned || topology.has_live_managed_client_identity()) {
+#else
+      if (display_target::leases().protected_output() || capture_runtime_owned || topology.managed_client_identity_count() != 0) {
+#endif
+#ifdef _WIN32
+        // A normal game's reservation survives pause for Resume. Restoring the
+        // physical desktop must not release that reservation or finalize its
+        // platform lifetime. Remote Monitors (even on the same identity) and
+        // every live/startup/teardown capture owner remain protected.
+        if (!capture_runtime_owned && !shared_runtime_paused_restore_dispatched &&
+            proc::proc.current_app_id() > 0 && config::video.dd.config_revert_on_disconnect &&
+            topology.physical_display_restore_allowed()) {
+          shared_runtime_paused_restore_dispatched = display_helper_integration::revert(
+            true, false, false, nullptr,
+            display_helper_integration::RevertOwnershipPolicy::RetainPausedNormalGame
+          );
+        }
+#endif
         return false;
       }
 
@@ -3235,9 +4026,9 @@ namespace stream {
         deferred_app_revert ||
         (!is_paused && shared_runtime_force_display_revert_when_idle);
       const int paused_timeout_secs = std::max(0, config::video.dd.paused_virtual_display_timeout_secs);
-      const bool delay_virtual_display_cleanup_due_to_pause =
+      [[maybe_unused]] const bool delay_virtual_display_cleanup_due_to_pause =
         is_paused && !display_restore_requested && paused_timeout_secs > 0;
-      const bool keep_virtual_display_due_to_pause =
+      [[maybe_unused]] const bool keep_virtual_display_due_to_pause =
         is_paused && !display_restore_requested && paused_timeout_secs == 0;
 
 #ifdef _WIN32
@@ -3267,7 +4058,13 @@ namespace stream {
                             "(config_revert_on_disconnect=false, paused timeout disabled).";
       } else if (display_restore_requested) {
         BOOST_LOG(info) << "Display restore: final stream ended; dispatching restore while keeping virtual display alive.";
-        if (!display_helper_integration::revert(true)) {
+        const auto retention_policy = !is_paused && config::video.dd.remove_virtual_display_after_restore ?
+          display_helper_integration::FinalRestoreDisplayPolicy::RemoveAfterRestore :
+          display_helper_integration::FinalRestoreDisplayPolicy::Retain;
+        if (!display_helper_integration::revert(
+              true, false, false, nullptr,
+              display_helper_integration::RevertOwnershipPolicy::AllOwnersMustRelease,
+              retention_policy)) {
           BOOST_LOG(debug) << "Display helper: restore dispatch failed after final stream; virtual display remains active.";
         }
       } else {
@@ -3289,7 +4086,9 @@ namespace stream {
       }
 
       VDISPLAY::restorePhysicalHdrProfiles();
-      platf::rtss_set_sync_limiter_override(std::nullopt);
+      if (!is_paused) {
+        platf::rtss_set_sync_limiter_override(std::nullopt);
+      }
 #elif defined(__linux__)
       if (delay_virtual_display_cleanup_due_to_pause) {
         BOOST_LOG(info) << "Linux private display: stream paused; scheduling output restore in "
@@ -3314,6 +4113,11 @@ namespace stream {
       if (display_restore_requested) {
         (void) display_helper_integration::revert();
       }
+#ifdef __APPLE__
+      if (!is_paused || display_restore_requested) {
+        platf::macos_virtual_display::end_pause_hold();
+      }
+#endif
 #endif
 
       if (shared_platform_started) {
@@ -3333,6 +4137,7 @@ namespace stream {
         config::maybe_apply_deferred();
       }
       shared_runtime_cleanup_armed = false;
+      shared_runtime_paused_restore_dispatched = false;
       shared_runtime_force_display_revert_when_idle = false;
       shared_runtime_virtual_display_guid_bytes.reset();
       return true;
@@ -3340,6 +4145,10 @@ namespace stream {
 
     state_e state(session_t &session) {
       return session.state.load(std::memory_order_relaxed);
+    }
+
+    bool has_running_video(const session_t &session) {
+      return hardware_metrics::running_video(session.state.load(std::memory_order_relaxed) == state_e::RUNNING, session.input_only);
     }
 
     inline bool send(session_t &session, const std::string_view &payload) {
@@ -3355,6 +4164,7 @@ namespace stream {
     }
 
     bool update_device_info(session_t &session, const std::string &name, const crypto::PERM &newPerm) {
+      input::update_guide_button_permissions(session.input, newPerm);
       session.permission = newPerm;
       std::string device_name;
       {
@@ -3382,55 +4192,89 @@ namespace stream {
       return session.remote_role == role && (!generation || session.remote_role_generation == *generation);
     }
 
+#ifdef __APPLE__
+    // Remote Input and Remote Monitor streams drive the host's own displays, so a paused game's
+    // virtual display must not keep those turned off underneath them.
+    bool remote_stream_active(const session_t &except) {
+      for (const auto &other : rtsp_stream::get_sessions_snapshot()) {
+        if (other && other.get() != &except && other->config.monitor.capture_source != video::capture_source_e::active_output &&
+            other->state.load(std::memory_order_acquire) != state_e::STOPPED) {
+          return true;
+        }
+      }
+      return false;
+    }
+#endif
+
+    bool retry_deferred_last_session_pause() {
+      if (proc::proc.rtsp_pause != proc::rtsp_pause_e::deferred ||
+          rtsp_stream::has_pending_launch_or_startup() || rtsp_stream::session_count_no_cleanup() != 0 ||
+          running_sessions.load(std::memory_order_acquire) != 0 || teardown_sessions.load(std::memory_order_acquire) != 0 ||
+          webrtc_stream::has_active_or_pending_sessions() || webrtc_stream::has_teardown_in_progress()) {
+        return false;
+      }
+      // Like the last session's join, retain teardown ownership during pause.
+      // Terminate-on-pause must leave display removal to the caller's finalizer.
+      teardown_sessions.fetch_add(1, std::memory_order_acq_rel);
+      auto release_teardown = util::fail_guard([] {
+        teardown_sessions.fetch_sub(1, std::memory_order_acq_rel);
+      });
+      proc::proc.rtsp_pause = proc::rtsp_pause_e::ready;
+      BOOST_LOG(info) << "The last pending stream or teardown ended; pausing the app."sv;
+      proc::proc.pause(true);
+      return true;
+    }
+
+    std::uint32_t launch_session_id(const session_t &session) {
+      return session.launch_session_id;
+    }
+
     void mark_client_disconnected(session_t &session) {
       session.client_disconnected.store(true, std::memory_order_release);
     }
 
-    void stop(session_t &session) {
+    static void request_stop(session_t &session, const stop_reason_e reason) {
       while_starting_do_nothing(session.state);
-      auto expected = state_e::RUNNING;
-      auto already_stopping = !session.state.compare_exchange_strong(expected, state_e::STOPPING);
-      if (already_stopping) {
+      if (session.state.load(std::memory_order_acquire) != state_e::RUNNING) {
         return;
       }
+      auto expected = stop_reason_e::none;
+      if (!session.stop_reason.compare_exchange_strong(expected, reason)) {
+        return;
+      }
+      if (session.remote_role == remote_session::role_e::monitor) {
+        nvhttp::notify_remote_monitor_stopping(session.device_uuid, session.remote_role_generation);
+      }
 
+      // The first cancellation owns the reason. Publish it and media shutdown
+      // before STOPPING lets the control owner detach this session. In
+      // particular, a later user request must not relabel a transport failure.
       input::reset(session.input);
       session.shutdown_event->raise(true);
+      session.state.store(state_e::STOPPING, std::memory_order_release);
+    }
+
+    void stop(session_t &session) {
+      request_stop(session, stop_reason_e::abrupt);
     }
 
     void graceful_stop(session_t &session) {
-      while_starting_do_nothing(session.state);
-      auto expected = state_e::RUNNING;
-      auto already_stopping = !session.state.compare_exchange_strong(expected, state_e::STOPPING);
-      if (already_stopping) {
-        return;
-      }
-
-      // reason: graceful termination
-      std::uint32_t reason = 0x80030023;
-
-      control_terminate_t plaintext;
-      plaintext.header.type = packetTypes[IDX_TERMINATION];
-      plaintext.header.payloadLength = sizeof(plaintext.ec);
-      plaintext.ec = util::endian::big<uint32_t>(reason);
-
-      // We may not have gotten far enough to have an ENet connection yet
-      if (session.control.peer) {
-        std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(sizeof(plaintext)) + crypto::cipher::tag_size>
-          encrypted_payload;
-        auto payload = stream::encode_control(&session, util::view(plaintext), encrypted_payload);
-
-        if (send(session, payload)) {
-          TUPLE_2D(port, addr, platf::from_sockaddr_ex((sockaddr *) &session.control.peer->address.address));
-          BOOST_LOG(warning) << "Couldn't send termination code to ["sv << addr << ':' << port << ']';
-        }
-      }
-
-      session.shutdown_event->raise(true);
-      session.controlEnd.raise(true);
+      request_stop(session, stop_reason_e::graceful);
     }
 
-    void join(session_t &session, const bool lifecycle_lock_held) {
+    static void stop_for_app_exit(session_t &session) {
+      request_stop(session, stop_reason_e::app_exited);
+    }
+
+    void notify_tracked_game_exit() {
+      for (const auto &session : rtsp_stream::get_sessions_snapshot()) {
+        if (session->remote_role == remote_session::role_e::game) {
+          session->tracked_game_exited.store(true, std::memory_order_release);
+        }
+      }
+    }
+
+    void join(session_t &session, const bool lifecycle_lock_held, const bool defer_pause_until_unlock) {
       bool teardown_reserved = true;
       teardown_sessions.fetch_add(1, std::memory_order_acq_rel);
       auto teardown_reservation = util::fail_guard([&]() {
@@ -3448,21 +4292,18 @@ namespace stream {
       // The alternative is that Sunshine can never start another session until it's manually restarted.
       // Name the join stage for the watchdog so a crash bundle says outright what hung
       // (e.g. vibeshine#187 took dump archaeology to learn it was the video thread).
-      {
-        auto hung_stage = std::make_shared<std::atomic<const char *>>("video thread");
-        join_deadline_t join_deadline {hung_stage};
-
-        BOOST_LOG(debug) << "Waiting for video to end..."sv;
-        session.videoThread.join();
-        hung_stage->store("audio thread");
-        BOOST_LOG(debug) << "Waiting for audio to end..."sv;
-        if (session.audioThread.joinable()) {
-          session.audioThread.join();
+      auto hung_stage = std::make_shared<std::atomic<const char *>>("video thread");
+      audio::join_rtsp_capture(
+        session.audio_context_guard, session.videoThread, session.audioThread,
+        [&] { session.controlEnd.view(); },
+        [hung_stage]() -> std::shared_ptr<void> { return std::make_shared<join_deadline_t>(hung_stage); },
+        [hung_stage](audio::join_stage_e stage) {
+          const char *name = stage == audio::join_stage_e::video ? "video thread" :
+                             stage == audio::join_stage_e::audio ? "audio thread" : "control end";
+          hung_stage->store(name);
+          BOOST_LOG(debug) << "Waiting for " << name << " to end...";
         }
-        hung_stage->store("control end");
-        BOOST_LOG(debug) << "Waiting for control to end..."sv;
-        session.controlEnd.view();
-      }
+      );
       // Watchdog coverage ends with the thread joins, which are the unbounded and
       // unrecoverable part. Everything below waits on the process-wide lifecycle
       // gate, which other threads legitimately hold for much longer than
@@ -3473,6 +4314,17 @@ namespace stream {
       // terminate_on_pause runs the same multi-second terminate() inline.
       // Trapping on any of that is a false positive that would kill every other
       // live stream.
+
+#ifdef __APPLE__
+      // Capture and input have stopped, so the virtual display (and turned-off displays) can go back,
+      // unless the game is only paused: then they stay off, as on Windows, until it resumes. Not while
+      // a Remote Input or Remote Monitor stream is still using the host's own displays.
+      if (session.macos_virtual_display && config::video.virtual_display_keep_while_paused && proc::proc.current_app_id() > 0 &&
+          !config::video.dd.config_revert_on_disconnect && !remote_stream_active(session)) {
+        platf::macos_virtual_display::hold_for_pause(std::chrono::seconds {std::max(0, config::video.dd.paused_virtual_display_timeout_secs)});
+      }
+      session.macos_virtual_display.reset();
+#endif
 
       // Serialize client cleanup and shared runtime finalization with lifecycle transitions.
       std::unique_lock<std::mutex> lifecycle_lock(nvhttp::stream_lifecycle_mutex(), std::defer_lock);
@@ -3502,7 +4354,10 @@ namespace stream {
       // The app may already have exited, but its output must survive until
       // this capture has joined and released every encoder/conversion import.
       session.normal_display_capture.reset();
+      session.config.monitor.capture_target_valid = {};
+      session.exact_target_hold.reset();
       remote_display_topology::instance().release_drained_normal_game_identities();
+      nvhttp::reconcile_remote_monitor_owners();
 
       if (session.remote_role == remote_session::role_e::monitor && !session.device_uuid.empty()) {
         const bool client_disconnected = session.client_disconnected.load(std::memory_order_acquire);
@@ -3511,12 +4366,11 @@ namespace stream {
               config::video.remote_monitor_disconnect_on_client_disconnect,
               client_disconnected)) {
           const auto reason = client_disconnected ? "Remote Monitor client disconnected" : "Remote Monitor stream ended";
-          remote_session::release_monitor(session.device_uuid, session.remote_role_generation, reason);
-          nvhttp::notify_remote_monitor_released(session.device_uuid, session.remote_role_generation);
+          nvhttp::end_remote_monitor_transport(session.device_uuid, session.remote_role_generation, reason);
         } else {
           // Retain the exact display and desired mode so this paired client can
           // resume the Remote Monitor without changing any peer's topology.
-          remote_session::notify_monitor_transport_lost(session.device_uuid, session.remote_role_generation);
+          nvhttp::end_remote_monitor_transport(session.device_uuid, session.remote_role_generation);
         }
       } else if (session.remote_role == remote_session::role_e::input && !session.device_uuid.empty()) {
         nvhttp::notify_remote_input_transport_lost(session.device_uuid, session.remote_role_generation);
@@ -3552,18 +4406,19 @@ namespace stream {
 #endif
       if (last_rtsp_session) {
         webrtc_stream::set_rtsp_sessions_active(false);
-        const bool rtsp_pending = rtsp_stream::has_pending_launch_or_startup();
+        // A session that stopped before its control stream attached still holds
+        // its renewed launch until expiry processes the departed entry.
+        const bool rtsp_pending = rtsp_stream::has_other_pending_launch_or_startup(session.launch_session_id);
         const bool webrtc_active =
           webrtc_stream::has_active_or_pending_sessions() ||
           webrtc_stream::has_teardown_in_progress();
-        if (!rtsp_pending && !webrtc_active) {
-          proc::proc.pause(true);
-        }
-        const bool is_paused = proc::proc.current_app_id() > 0;
-        if (is_paused) {
-#if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
-          system_tray::update_tray_pausing(proc::proc.get_last_run_app_name());
-#endif
+        if (proc::proc.rtsp_pause == proc::rtsp_pause_e::ready || proc::proc.rtsp_pause == proc::rtsp_pause_e::deferred) {
+          if (rtsp_pending || webrtc_active || defer_pause_until_unlock) {
+            proc::proc.rtsp_pause = proc::rtsp_pause_e::deferred;
+          } else {
+            proc::proc.rtsp_pause = proc::rtsp_pause_e::ready;
+            proc::proc.pause(true);
+          }
         }
 
 #ifdef _WIN32
@@ -3575,10 +4430,14 @@ namespace stream {
         };
         const bool shared_runtime_still_owned =
           session::has_shared_runtime_owner(finalize_context);
-        platf::frame_limiter_streaming_stop(
-          platf::frame_limiter_owner::rtsp,
-          is_paused || shared_runtime_still_owned
-        );
+        if (proc::proc.current_app_id() > 0) {
+          platf::frame_limiter_streaming_suspend(platf::frame_limiter_owner::rtsp);
+        } else {
+          platf::frame_limiter_streaming_stop(
+            platf::frame_limiter_owner::rtsp,
+            shared_runtime_still_owned
+          );
+        }
 #else
 #ifdef __linux__
         platf::frame_limiter_streaming_stop(platf::frame_limiter_owner::rtsp);
@@ -3618,7 +4477,38 @@ namespace stream {
     }
 
     int start(session_t &session, const std::string &addr_string) {
-      session.input = input::alloc(session.mail);
+#ifdef __APPLE__
+      // Vibepollo's per-client virtual display, at the client's resolution and refresh rate. It
+      // must exist before input and capture pick their display. Released in join(). Remote Monitor
+      // and Remote Input streams have capture targets of their own.
+      if (session.config.monitor.capture_source == video::capture_source_e::active_output) {
+        session.macos_virtual_display = platf::macos_virtual_display::acquire(session.config.monitor);
+        // The display launch brought up is the session's now.
+        platf::macos_virtual_display::end_launch_hold();
+        platf::macos_virtual_display::end_pause_hold();
+      } else {
+        // A paused game's display would hide the host's own displays from this stream.
+        platf::macos_virtual_display::end_pause_hold();
+      }
+#endif
+      session.input = input::alloc(session.mail, session.config.guide_button, session.config.gcpersist);
+      input::update_guide_button_permissions(session.input, session.permission);
+
+      // The capture thread starts from the negotiated settings. Runtime changes
+      // can arrive as soon as the session is published and use bitrate_events.
+      auto monitor = session.config.monitor;
+      const bool pyrowave_session = monitor.videoFormat == pyrowave::protocol::BITSTREAM_FORMAT;
+      const auto pacing_bitrate_kbps = pyrowave_session ?
+                                         (monitor.client_requested_bitrate > 0 ? monitor.client_requested_bitrate : monitor.bitrate) :
+                                         (monitor.bitrate > 0 ? monitor.bitrate : monitor.client_requested_bitrate);
+      session.video.pacing_bitrate_kbps.store(pacing_bitrate_kbps, std::memory_order_relaxed);
+      if (pyrowave_session) {
+        session.video.bitrate_limit_kbps = monitor.pyrowave_link_bitrate_limit_kbps > 0 ?
+                                             monitor.pyrowave_link_bitrate_limit_kbps : std::numeric_limits<int>::max();
+      }
+      // PyroWave keeps its own pacing; the controller only serves ordinary video.
+      session.video.adaptive_pacing_enabled = config::stream.host_adaptive_pacing && !pyrowave_session;
+      session.video.adaptive_pacing = pacing::adaptive_pacing_t {session.video.adaptive_pacing_enabled};
 
       session.broadcast_ref = broadcast.ref();
       if (!session.broadcast_ref) {
@@ -3640,6 +4530,9 @@ namespace stream {
       // Insert this session into the session list
       {
         auto lg = session.broadcast_ref->control_server._sessions.lock();
+        if (!pacing_admits_locked(session.broadcast_ref->control_server, &session.config)) {
+          return START_PACING_REJECTED;
+        }
         session.broadcast_ref->control_server._sessions->push_back(&session);
       }
 
@@ -3657,7 +4550,7 @@ namespace stream {
       if (!session.audio_disabled) {
         session.audioThread = std::thread {audioThread, &session};
       }
-      session.videoThread = std::thread {videoThread, &session};
+      session.videoThread = std::thread {videoThread, &session, std::move(monitor)};
 
       session.state.store(state_e::RUNNING, std::memory_order_relaxed);
 
@@ -3797,8 +4690,13 @@ namespace stream {
           );
           session::start_shared_platform_if_needed();
 #endif
-        } else if (first_rtsp_session) {
-          #ifdef _WIN32
+        }
+        if (first_rtsp_session && !first_frame_limiter_session) {
+#ifdef _WIN32
+          // A secondary client can be the first transport after suspension.
+          // Lease the retained policy without applying that client's settings,
+          // so app termination cannot restore it while this capture is active.
+          platf::frame_limiter_streaming_join(platf::frame_limiter_owner::rtsp);
           if (platf::is_running_as_system() && !user_session_ready()) {
             defer_stream_start_actions({});
           } else {
@@ -3864,6 +4762,7 @@ namespace stream {
       session->shutdown_event = mail->event<bool>(mail::shutdown);
       session->launch_session_id = launch_session.id;
       session->display_power_guard = launch_session.display_power_guard;
+      session->audio_context_guard = std::move(launch_session.audio_context_guard);
       session->device_name = launch_session.device_name;
       session->host_monitor_off = launch_session.host_monitor_off;  // Eclipse
       session->device_uuid = !launch_session.client_uuid.empty() ? launch_session.client_uuid : launch_session.unique_id;
@@ -3876,6 +4775,8 @@ namespace stream {
       session->undo_cmds = std::move(launch_session.client_undo_cmds);
 
       session->config = config;
+      session->config.gcpersist = launch_session.gcpersist;
+      session->config.guide_button = launch_session.guide_button;
       session->stream_fps = session->config.monitor.framerate;
       session->stream_fps_scaled = session->config.monitor.encodingFramerate;
       if (launch_session.fps > 0) {
@@ -3890,7 +4791,15 @@ namespace stream {
       session->secondary_game_client = launch_session.secondary_game_client;
       session->remote_role = launch_session.role;
       session->remote_role_generation = launch_session.role_generation;
-#ifdef __linux__
+      session->monitor_profile_uuid = launch_session.monitor_profile_uuid;
+      session->exact_monitor_target = launch_session.exact_monitor_target;
+      session->exact_target_hold = launch_session.exact_target_hold;
+      if (session->exact_target_hold) {
+        if (!remote_session::exact_target_still_valid(session->exact_target_hold)) throw std::runtime_error("The retained exact target is missing or its mode changed");
+        session->config.monitor.capture_target_valid = [hold = session->exact_target_hold] { return remote_session::exact_target_still_valid(hold); };
+      }
+      if (session->exact_monitor_target && !session->exact_target_hold) return nullptr;
+#if defined(_WIN32) || defined(__linux__)
       if (launch_session.role == remote_session::role_e::game) {
         const auto app = proc::proc.active_session_guard();
         const auto token = launch_session.normal_vdd_identity_token != 0 ?
@@ -3912,7 +4821,7 @@ namespace stream {
       session->input_only =
         launch_session.input_only || launch_session.role == remote_session::role_e::input;
       session->audio_disabled =
-        session->input_only ||
+        !launch_session.stream_audio || session->input_only ||
         !remote_session::uses_audio(
           launch_session.role,
           config::video.remote_monitor_mute_audio
@@ -3950,11 +4859,10 @@ namespace stream {
       if (session->virtual_display.active) {
         VDISPLAY::setWatchdogFeedingEnabled(true);
       }
-      session->display_helper_gate = launch_session.display_helper_gate;
 #endif
 
       session->control.connect_data = launch_session.control_connect_data;
-      session->control.feedback_queue = mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback);
+      session->control.feedback_queue = mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback, platf::GAMEPAD_FEEDBACK_QUEUE_CAPACITY, false);
       session->control.hdr_queue = mail->event<video::hdr_info_t>(mail::hdr);
       session->control.legacy_input_enc_iv = launch_session.iv;
       session->control.cipher = crypto::cipher::gcm_t {
@@ -3977,7 +4885,7 @@ namespace stream {
       }
 
       if (!session->audio_disabled) {
-        constexpr auto max_block_size = crypto::cipher::round_to_pkcs7_padded(2048);
+        constexpr auto max_block_size = MAX_AUDIO_PACKET_BUFFER_SIZE;
         util::buffer_t<char> shards {RTPA_TOTAL_SHARDS * max_block_size};
         util::buffer_t<uint8_t *> shards_p {RTPA_TOTAL_SHARDS};
         for (auto x = 0; x < RTPA_TOTAL_SHARDS; ++x) shards_p[x] = (uint8_t *) &shards[x * max_block_size];

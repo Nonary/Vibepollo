@@ -1,5 +1,6 @@
 #include "../tests_common.h"
 
+#include "src/pyrowave_bandwidth.h"
 #include "src/pyrowave_policy.h"
 #include "src/pyrowave_protocol.h"
 
@@ -270,6 +271,19 @@ TEST(PyroWavePolicy, RecordStartShardsMarkWhereAReceiverCanResume) {
   frame.resize(frame.size() - 4);
   EXPECT_TRUE(record_start_shards(frame, 64).empty());
   EXPECT_TRUE(record_start_shards(frame, 0).empty());
+}
+
+TEST(PyroWavePolicy, CaptureTimestampMovesRecordBoundariesWithTheWireHeader) {
+  constexpr std::size_t shard = 64;
+  constexpr auto header = protocol::FRAME_HEADER_BYTES + protocol::CAPTURE_TIMING_BYTES;
+  const auto bitstream = make_bitstream({12, 12, 12, 12, 12, 12});
+  std::vector<std::uint8_t> frame;
+  ASSERT_TRUE(write_record_frame(bitstream, shard, frame, 0, header));
+  const auto aligned = record_start_shards(frame, shard, header);
+  ASSERT_GT(aligned.size(), 1u);
+  EXPECT_TRUE(std::all_of(aligned.begin(), aligned.end(), [](bool valid) { return valid; }));
+  EXPECT_NE(record_start_shards(frame, shard), aligned);
+  EXPECT_EQ(max_frame_bytes(256, true) - max_frame_bytes(256, true, header), protocol::CAPTURE_TIMING_BYTES);
 }
 
 TEST(PyroWavePolicy, ParityShardsMatchTheFecEncoder) {
@@ -710,9 +724,9 @@ TEST(PyroWavePolicy, BudgetHonorsLimits) {
 
 TEST(PyroWavePolicy, StableFrameBudgetLeavesCadenceSavingsForFec) {
   using namespace std::chrono;
-  budget_t budget(120, 800000, max_bitstream_bytes(PACKET_SIZE, false, true), true);
+  budget_t budget(120, 800000, max_bitstream_bytes(PACKET_SIZE, false, true), true, wire_budget_t {PACKET_SIZE, 20});
   const auto nominal_bytes = budget.bytes_per_frame();
-  EXPECT_EQ(nominal_bytes, 833332u);
+  EXPECT_EQ(nominal_bytes, 692120u);
   auto now = steady_clock::time_point {};
   budget.on_frame(now);
   const auto frame = make_bitstream(std::vector<std::uint32_t>(10, 12));
@@ -728,7 +742,7 @@ TEST(PyroWavePolicy, StableFrameBudgetLeavesCadenceSavingsForFec) {
   EXPECT_EQ(request.percentage, 50);
   // Model a full-sized image plus a representative 21-shard critical prefix.
   const auto data = (budget.bytes_per_frame() + protocol::FRAME_HEADER_BYTES + SHARD - 1) / SHARD;
-  constexpr std::size_t wire_bytes = 1500;  // Includes a conservative header allowance.
+  constexpr std::size_t wire_bytes = PACKET_SIZE + 134;  // IPv6 and encrypted video.
   const auto baseline = data + parity_shards(21, 20, 2);
   const auto allowance = request.frame_wire_budget / wire_bytes;
   ASSERT_GT(allowance, baseline);
@@ -747,11 +761,12 @@ TEST(PyroWavePolicy, StableFrameBudgetLeavesCadenceSavingsForFec) {
   budget.on_frame(now);
   EXPECT_EQ(budget.bytes_per_frame(), nominal_bytes);
   budget.set_bitrate(400000);
-  EXPECT_EQ(budget.bytes_per_frame(), 416664u);
+  EXPECT_EQ(budget.bytes_per_frame(), 316472u);
   // Faster submissions still get less budget; no overspend above negotiated FPS.
   now += microseconds(4000);
   budget.on_frame(now);
-  EXPECT_EQ(budget.bytes_per_frame(), 200000u);
+  // 400 Mbps for 4 ms fits 131 packets: 109 data plus 22 critical parity.
+  EXPECT_EQ(budget.bytes_per_frame(), 109 * SHARD - protocol::FRAME_HEADER_BYTES);
   budget.on_frame(now);
   EXPECT_EQ(budget.bytes_per_frame(), 0u);
 }
@@ -802,9 +817,15 @@ TEST(PyroWavePolicy, FramingDropsPaddingWhenItWouldExceedCapacity) {
 }
 
 TEST(PyroWavePolicy, PacingTracksLinkCapacityAndAccountsForWireOverhead) {
+  // Link-limited: demand exceeds the link, so pace at the full link rate.
   EXPECT_EQ(pacing_packets_per_ms(100000000, 600000, 1376, 1474), 8u);
-  EXPECT_EQ(pacing_packets_per_ms(1000000000, 600000, 1376, 1474), 84u);
-  EXPECT_EQ(pacing_packets_per_ms(2500000000, 600000, 1376, 1474), 212u);
+  // Fast links leave 20% headroom for receivers slower than their link speed.
+  EXPECT_EQ(pacing_packets_per_ms(1000000000, 600000, 1376, 1474), 67u);
+  EXPECT_EQ(pacing_packets_per_ms(2500000000, 600000, 1376, 1474), 169u);
+  EXPECT_EQ(pacing_packets_per_ms(2500000000, 875000, 1376, 1474, 943000, 116), 169u);
+  // Headroom never paces below the stream's own demand, nor above the link.
+  EXPECT_EQ(pacing_packets_per_ms(1000000000, 800000, 1376, 1474), 73u);
+  EXPECT_EQ(pacing_packets_per_ms(1000000000, 950000, 1376, 1474), 84u);
   EXPECT_LT(pacing_packets_per_ms(1000000000, 600000, 1376, 1474 + 32),
             pacing_packets_per_ms(1000000000, 600000, 1376, 1474));
   EXPECT_EQ(pacing_packets_per_ms(0, 200000, 1376, 1474), 19u);
@@ -812,4 +833,92 @@ TEST(PyroWavePolicy, PacingTracksLinkCapacityAndAccountsForWireOverhead) {
   EXPECT_EQ(pacing_packets_per_ms(0, 200000, 1376, 1474, 1376000, 120), 120u);
   EXPECT_EQ(pacing_packets_per_ms(100000000, 200000, 1376, 1474, 1376000, 120), 8u);
   EXPECT_EQ(pacing_packets_per_ms(0, 0, 0, 0), 1u);
+}
+
+TEST(PyroWavePolicy, CalibratedPaceReplacesDefaultHeadroom) {
+  // A client that calibrated 2.2 Gbps on a 2.5 Gbps link is paced there, not at 80%.
+  EXPECT_EQ(pacing_packets_per_ms(2500000000, 875000, 1376, 1474, 943000, 116, 2200000000), 186u);
+  // The calibration never raises pacing above the host's link...
+  EXPECT_EQ(pacing_packets_per_ms(1000000000, 600000, 1376, 1474, 0, 0, 5000000000), 84u);
+  // ...nor lowers it below what the stream must carry each millisecond.
+  EXPECT_EQ(pacing_packets_per_ms(2500000000, 875000, 1376, 1474, 943000, 116, 100000000), 80u);
+  // An unknown host link (Wi-Fi, virtual) still honours the client's calibration.
+  EXPECT_EQ(pacing_packets_per_ms(0, 200000, 1376, 1474, 0, 0, 1000000000), 84u);
+}
+
+TEST(PyroWavePolicy, RecordWireBudgetIncludesBaselineFecAt800Mbps) {
+  for (const int packet_size : {1024, 1025, 1392, 1408}) {
+    for (const int fps : {30, 60, 120, 240}) {
+      for (const int rate : {0, 1, 20, 50, 255}) {
+        for (const std::size_t minimum : {2u, 10u, 254u, 300u}) {
+          for (const std::size_t envelope : {0u, 64u}) {
+            const wire_budget_t transport {packet_size, rate, minimum, envelope};
+            budget_t budget(fps, 800000, max_bitstream_bytes(packet_size, false, rate > 0), true, transport);
+            for (const int bitrate : {800000, 400000, 10000, 1}) {
+              budget.set_bitrate(bitrate);
+              const auto allowance = std::size_t(double(bitrate) * 125.0 / fps);
+              const auto bytes = budget.bytes_per_frame();
+              if (!bytes) {
+                continue;
+              }
+              const auto data = (bytes + envelope + protocol::FRAME_HEADER_BYTES + packet_size - 17) / (packet_size - 16);
+              for (std::size_t critical = 0; critical <= std::min(data, std::size_t(256)); ++critical) {
+                const auto plan = plan_fec_blocks(data, critical, rate, minimum);
+                std::size_t packets = 0;
+                for (const auto &block : plan) {
+                  packets += block.data_shards + parity_shards(block.data_shards, block.fec_percentage, minimum);
+                }
+                EXPECT_LE(packets * (packet_size + 134), allowance)
+                  << "fps=" << fps << " bitrate=" << bitrate << " FEC=" << rate << " critical=" << critical;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(PyroWavePolicy, RecommendationReservesOnlyParityThatTheSenderCanUse) {
+  namespace bw = pyrowave::bandwidth;
+  for (int rate : {0, 1, 20, 100, 101, 255}) {
+    for (std::size_t minimum : {2u, 10u, 254u, 255u}) {
+      const bw::transport_t transport {PACKET_SIZE, rate, minimum};
+      std::size_t worst_parity = 0;
+      for (std::size_t data = 1; data <= 300; ++data) {
+        const auto parity = parity_shards(data, rate, minimum);
+        if (data + parity <= 255) {
+          worst_parity = std::max(worst_parity, parity);
+        }
+        const auto image = data * SHARD - protocol::FRAME_HEADER_BYTES;
+        const auto wire = (data + worst_parity) * (PACKET_SIZE + bw::wire_overhead);
+        ASSERT_EQ(bw::wire_bytes(image, transport), wire);
+        ASSERT_EQ(bw::image_bytes(wire, transport), image);
+        ASSERT_LT(bw::image_bytes(wire - 1, transport), image);
+      }
+    }
+  }
+}
+
+TEST(PyroWavePolicy, RateLimitedRecordPaddingRetainsCriticalProtection) {
+  const auto bitstream = make_bitstream(std::vector<std::uint32_t>(100, 100));
+  std::vector<std::uint8_t> out;
+  const auto stats = write_record_frame(bitstream, SHARD, out, bitstream.size());
+  ASSERT_TRUE(stats);
+  EXPECT_LE(out.size(), bitstream.size());
+  EXPECT_EQ(stats->padding_bytes, 0u);
+  EXPECT_GT(stats->critical_bytes, 0u);
+  const auto info = inspect_record_frame(out, SHARD);
+  EXPECT_TRUE(info.valid) << info.error;
+  EXPECT_EQ(info.late_coarse_records, 0u);
+  EXPECT_EQ(info.critical_bytes, stats->critical_bytes);
+  EXPECT_EQ(records_by_index(out), records_by_index(bitstream));
+}
+
+TEST(PyroWavePolicy, WireBudgetRejectsInvalidPacketsAndReservesHybridEnvelope) {
+  EXPECT_EQ(frame_payload_budget(100000, {0, 20}), 0u);
+  EXPECT_EQ(frame_payload_budget(100000, {16, 20}), 0u);
+  EXPECT_EQ(frame_payload_budget(1, {PACKET_SIZE, 20}), 0u);
+  const auto native = frame_payload_budget(100000, {PACKET_SIZE, 20});
+  EXPECT_EQ(frame_payload_budget(100000, {PACKET_SIZE, 20, 2, 64}), native - 64);
 }

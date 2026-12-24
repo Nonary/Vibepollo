@@ -9,8 +9,11 @@
 #include <Windows.h>
 
 // standard includes
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -24,8 +27,12 @@
 #include "src/globals.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
+#include "src/steam_controller_protocol.h"
 #include "vhf_gamepad.h"
+#include "dualsense_usbip_gamepad.h"
+#include "dualsense_usbip_gamepad_policy.h"
 #include "vhf_gamepad_policy.h"
+#include "vhf_keyboard_mouse_policy.h"
 
 #ifdef __MINGW32__
 // DECLARE_HANDLE(HSYNTHETICPOINTERDEVICE);
@@ -35,8 +42,6 @@ WINUSERAPI VOID WINAPI DestroySyntheticPointerDevice(HSYNTHETICPOINTERDEVICE dev
 #endif
 namespace platf {
   using namespace std::literals;
-
-  thread_local HDESK _lastKnownInputDesktop = nullptr;
 
   constexpr touch_port_t target_touch_port {
     0,
@@ -225,6 +230,7 @@ namespace platf {
   class vigem_t {
   private:
     bool driver_available {false};
+    std::array<std::atomic_bool, MAX_GAMEPADS> first_rumble_callback_logged {};
 
   public:
     // Set before init() so the ViGEmBus diagnostics can tell "no gamepad support at all" from
@@ -269,6 +275,7 @@ namespace platf {
     int alloc_gamepad_internal(const gamepad_id_t &id, feedback_queue_t &feedback_queue, VIGEM_TARGET_TYPE gp_type) {
       auto &gamepad = gamepads[id.globalIndex];
       assert(!gamepad.gp);
+      first_rumble_callback_logged[id.globalIndex].store(false, std::memory_order_relaxed);
 
       gamepad.client_relative_index = id.clientRelativeIndex;
       gamepad.last_report_ts = std::chrono::steady_clock::now();
@@ -302,9 +309,9 @@ namespace platf {
         ds4_update_motion(gamepad, LI_MOTION_TYPE_ACCEL, 0.0f, EARTH_G, 0.0f);
         ds4_update_motion(gamepad, LI_MOTION_TYPE_GYRO, 0.0f, 0.0f, 0.0f);
 
-        // Request motion events from the client at 100 Hz
-        feedback_queue->raise(gamepad_feedback_msg_t::make_motion_event_state(gamepad.client_relative_index, LI_MOTION_TYPE_ACCEL, 100));
-        feedback_queue->raise(gamepad_feedback_msg_t::make_motion_event_state(gamepad.client_relative_index, LI_MOTION_TYPE_GYRO, 100));
+        // Request motion events from the client at 100 Hz (coalesced: one pending request per type)
+        static_cast<void>(raise_gamepad_feedback(*feedback_queue, gamepad_feedback_msg_t::make_motion_event_state(gamepad.client_relative_index, LI_MOTION_TYPE_ACCEL, 100)));
+        static_cast<void>(raise_gamepad_feedback(*feedback_queue, gamepad_feedback_msg_t::make_motion_event_state(gamepad.client_relative_index, LI_MOTION_TYPE_GYRO, 100)));
         gamepad.last_motion_request_ts = std::chrono::steady_clock::now();
 
         // We support pointer index 0 and 1
@@ -385,22 +392,25 @@ namespace platf {
         auto &gamepad = gamepads[x];
 
         if (gamepad.gp.get() == target) {
+          if (!first_rumble_callback_logged[x].exchange(true, std::memory_order_relaxed)) {
+            BOOST_LOG(info) << "ViGEm rumble output callback observed for gamepad slot "sv << x;
+          }
+
           // Convert from 8-bit to 16-bit values
           uint16_t normalizedLargeMotor = largeMotor << 8;
           uint16_t normalizedSmallMotor = smallMotor << 8;
 
-          // Don't resend duplicate rumble data
-          if (normalizedSmallMotor != gamepad.last_rumble.data.rumble.highfreq ||
-              normalizedLargeMotor != gamepad.last_rumble.data.rumble.lowfreq) {
-            // We have to use the client-relative index when communicating back to the client
-            gamepad_feedback_msg_t msg = gamepad_feedback_msg_t::make_rumble(
-              gamepad.client_relative_index,
-              normalizedLargeMotor,
-              normalizedSmallMotor
-            );
-            gamepad.feedback_queue->raise(msg);
-            gamepad.last_rumble = msg;
-          }
+          // We have to use the client-relative index when communicating back to the client.
+          // Coalesced admission, deduplicated against the last rumble this backend delivered; the
+          // cache follows acceptance, so a message the mailbox refused is retried by the next
+          // callback instead of being suppressed as already delivered.
+          gamepad_feedback_msg_t msg = gamepad_feedback_msg_t::make_rumble(
+            gamepad.client_relative_index,
+            normalizedLargeMotor,
+            normalizedSmallMotor
+          );
+          msg.from_vigem = true;
+          static_cast<void>(raise_gamepad_feedback_deduped(*gamepad.feedback_queue, msg, gamepad.last_rumble));
           return;
         }
       }
@@ -418,15 +428,11 @@ namespace platf {
         auto &gamepad = gamepads[x];
 
         if (gamepad.gp.get() == target) {
-          // Don't resend duplicate RGB data
-          if (r != gamepad.last_rgb_led.data.rgb_led.r ||
-              g != gamepad.last_rgb_led.data.rgb_led.g ||
-              b != gamepad.last_rgb_led.data.rgb_led.b) {
-            // We have to use the client-relative index when communicating back to the client
-            gamepad_feedback_msg_t msg = gamepad_feedback_msg_t::make_rgb_led(gamepad.client_relative_index, r, g, b);
-            gamepad.feedback_queue->raise(msg);
-            gamepad.last_rgb_led = msg;
-          }
+          // We have to use the client-relative index when communicating back to the client.
+          // Coalesced admission, deduplicated against the last LED state this backend delivered;
+          // the cache follows acceptance (see raise_gamepad_feedback_deduped).
+          gamepad_feedback_msg_t msg = gamepad_feedback_msg_t::make_rgb_led(gamepad.client_relative_index, r, g, b);
+          static_cast<void>(raise_gamepad_feedback_deduped(*gamepad.feedback_queue, msg, gamepad.last_rgb_led));
           return;
         }
       }
@@ -495,17 +501,25 @@ namespace platf {
   enum class gamepad_backend_e {
     none,
     vigem,
-    vhf
+    vhf,
+    usbip
   };
 
   struct input_raw_t {
     ~input_raw_t() {
       delete vigem;
       delete vhf;
+      delete usbip;
     }
 
     vigem_t *vigem;
     vhf_gamepad_t *vhf;
+    usbip_gamepad_t *usbip;
+    bool vhf_keyboard_mouse {false};
+    std::uint8_t vhf_held_buttons {0};
+    // Pin a key's physical usage (or its Win32 fallback) from press to release,
+    // even if the active keyboard layout changes while it is held.
+    vhf_keyboard_mouse::keyboard_routes vhf_key_routes {};
 
     // Slots are allocated one at a time, so both backends can own gamepads simultaneously.
     std::array<gamepad_backend_e, MAX_GAMEPADS> gamepad_backend {};
@@ -525,64 +539,23 @@ namespace platf {
            config::input.gamepad == "vhf_xbox_one"sv ||
            config::input.gamepad == "vhf_ds4"sv ||
            config::input.gamepad == "vhf_ds5"sv ||
-           config::input.gamepad == "vhf_switch"sv;
-  }
-
-  /**
-   * @brief Reports whether the configured VHF controller has a touchpad.
-   * @return `true` when the selection always yields a PlayStation controller.
-   */
-  static bool vhf_gamepad_has_touchpad() {
-    return config::input.gamepad == "vhf_ds4"sv || config::input.gamepad == "vhf_ds5"sv;
-  }
-
-  /**
-   * @brief Reports whether the configured VHF controller definitely has no touchpad.
-   * @return `true` when the selection always yields an Xbox controller.
-   */
-  static bool vhf_gamepad_is_xbox() {
-    return config::input.gamepad == "vhf_xbox"sv ||
-           config::input.gamepad == "vhf_xbox_one"sv ||
-           config::input.gamepad == "vhf_switch"sv;
+           config::input.gamepad == "vhf_switch"sv ||
+           config::input.gamepad == "vhf_steam"sv;
   }
 
   /**
    * @brief Chooses which controller the VHF driver should present.
-   * @details Explicit profile selections are honoured as-is. Plain `vhf` matches PlayStation and
-   *          Nintendo client types before applying the motion/touchpad preferences to other pads.
    * @param metadata The client's reported gamepad capabilities.
    * @return The profile to request.
    */
   static vhf_profile_e vhf_desired_profile(const gamepad_arrival_t &metadata) {
-    if (config::input.gamepad == "vhf_ds5"sv) {
-      return vhf_profile_e::dualsense;
-    }
-    if (config::input.gamepad == "vhf_ds4"sv) {
-      return vhf_profile_e::dualshock4;
-    }
-    if (config::input.gamepad == "vhf_xbox"sv) {
-      return vhf_profile_e::xbox_series;
-    }
-    if (config::input.gamepad == "vhf_xbox_one"sv) {
-      return vhf_profile_e::xbox_one;
-    }
-    if (config::input.gamepad == "vhf_switch"sv) {
-      return vhf_profile_e::switch_pro;
-    }
-
-    if (metadata.type == LI_CTYPE_PS) {
-      return vhf_profile_e::dualsense;
-    }
-    if (metadata.type == LI_CTYPE_NINTENDO) {
-      return vhf_profile_e::switch_pro;
-    }
-    if (config::input.motion_as_ds4 && (metadata.capabilities & (LI_CCAP_ACCEL | LI_CCAP_GYRO))) {
-      return vhf_profile_e::dualsense;
-    }
-    if (config::input.touchpad_as_ds4 && (metadata.capabilities & LI_CCAP_TOUCHPAD)) {
-      return vhf_profile_e::dualsense;
-    }
-    return vhf_profile_e::automatic;
+    return vhf_gamepad::select_desired_profile(
+      config::input.gamepad,
+      metadata.type,
+      metadata.capabilities,
+      config::input.motion_as_ds4,
+      config::input.touchpad_as_ds4
+    );
   }
 
   /**
@@ -595,6 +568,10 @@ namespace platf {
     return nr >= 0 && nr < MAX_GAMEPADS && raw->gamepad_backend[nr] == gamepad_backend_e::vhf;
   }
 
+  static bool usbip_owns_gamepad(const input_raw_t *raw, int nr) {
+    return nr >= 0 && nr < MAX_GAMEPADS && raw->gamepad_backend[nr] == gamepad_backend_e::usbip;
+  }
+
   input_t input() {
     input_t result {new input_raw_t {}};
     auto &raw = *(input_raw_t *) result.get();
@@ -603,10 +580,20 @@ namespace platf {
     // ViGEmBus should be reported.
     raw.vhf = new vhf_gamepad_t {};
     const bool vhf_available = raw.vhf->probe();
+    if (config::input.keyboard_mouse_backend == "auto"sv ||
+        config::input.keyboard_mouse_backend == "vhf"sv) {
+      raw.vhf_keyboard_mouse = raw.vhf->open_keyboard_mouse();
+    }
+
+    raw.usbip = new usbip_gamepad_t {};
+    const bool usbip_available = raw.usbip->probe();
 
     raw.vigem = new vigem_t {};
     raw.vigem->vhf_gamepad_available = vhf_available &&
                                          (config::input.gamepad == "auto" || vhf_gamepad_selected());
+    raw.vigem->vhf_gamepad_available = raw.vigem->vhf_gamepad_available ||
+                                     (usbip_available && (config::input.gamepad == "usbip_ds5" ||
+                                                          dualsense_usbip_gamepad::enabled()));
     if (raw.vigem->init()) {
       delete raw.vigem;
       raw.vigem = nullptr;
@@ -625,16 +612,25 @@ namespace platf {
    * @param i The `INPUT` struct to send.
    */
   void send_input(INPUT &i) {
-  retry:
-    auto send = SendInput(1, &i, sizeof(INPUT));
-    if (send != 1) {
-      auto hDesk = syncThreadDesktop();
-      if (_lastKnownInputDesktop != hDesk) {
-        _lastKnownInputDesktop = hDesk;
-        goto retry;
-      }
-      BOOST_LOG(error) << "Couldn't send input"sv;
+    if (SendInput(1, &i, sizeof(INPUT)) == 1) {
+      return;
     }
+    // Desktop synchronization can repair a transition, but injection may also
+    // fail for other reasons (for example UIPI). Never pin the input worker in
+    // a retry loop while newly opened desktop handles keep changing value.
+    if (syncThreadDesktop() && SendInput(1, &i, sizeof(INPUT)) == 1) {
+      return;
+    }
+    BOOST_LOG(error) << "Couldn't send input"sv;
+  }
+
+  // Do not replay the event that failed. A later event may use SendInput once
+  // the driver has confirmed synchronous removal of the VHF child.
+  static bool use_vhf_keyboard_mouse(input_raw_t *raw) {
+    if (raw->vhf_keyboard_mouse && raw->vhf->keyboard_mouse_fallback_safe()) {
+      raw->vhf_keyboard_mouse = false;
+    }
+    return raw->vhf_keyboard_mouse;
   }
 
   /**
@@ -647,16 +643,10 @@ namespace platf {
    * @return true if input was successfully injected.
    */
   bool inject_synthetic_pointer_input(input_raw_t *input, HSYNTHETICPOINTERDEVICE device, const POINTER_TYPE_INFO *pointerInfo, UINT32 count) {
-  retry:
-    if (!input->fnInjectSyntheticPointerInput(device, pointerInfo, count)) {
-      auto hDesk = syncThreadDesktop();
-      if (_lastKnownInputDesktop != hDesk) {
-        _lastKnownInputDesktop = hDesk;
-        goto retry;
-      }
-      return false;
+    if (input->fnInjectSyntheticPointerInput(device, pointerInfo, count)) {
+      return true;
     }
-    return true;
+    return syncThreadDesktop() && input->fnInjectSyntheticPointerInput(device, pointerInfo, count);
   }
 
   void abs_mouse(input_t &input, const touch_port_t &touch_port, float x, float y) {
@@ -681,10 +671,22 @@ namespace platf {
     mi.dx = scaled_x;
     mi.dy = scaled_y;
 
+    auto *raw = (input_raw_t *) input.get();
+    if (use_vhf_keyboard_mouse(raw)) {
+      raw->vhf->keyboard_mouse_absolute(
+        static_cast<std::uint16_t>(std::clamp<long>(scaled_x, 0, 65535)),
+        static_cast<std::uint16_t>(std::clamp<long>(scaled_y, 0, 65535)));
+      return;
+    }
     send_input(i);
   }
 
   void move_mouse(input_t &input, int deltaX, int deltaY) {
+    auto *raw = (input_raw_t *) input.get();
+    if (use_vhf_keyboard_mouse(raw)) {
+      raw->vhf->keyboard_mouse_relative(deltaX, deltaY, 0, 0);
+      return;
+    }
     INPUT i {};
 
     i.type = INPUT_MOUSE;
@@ -712,6 +714,18 @@ namespace platf {
   }
 
   void button_mouse(input_t &input, int button, bool release) {
+    auto *raw = (input_raw_t *) input.get();
+    const auto hid_button = vhf_keyboard_mouse::mouse_button(button);
+    const auto mask = hid_button ? static_cast<std::uint8_t>(1u << (hid_button - 1)) : 0;
+    if (use_vhf_keyboard_mouse(raw) && hid_button != 0) {
+      if (release) raw->vhf_held_buttons &= ~mask;
+      else raw->vhf_held_buttons |= mask;
+      raw->vhf->keyboard_mouse_button(hid_button, !release);
+      return;
+    }
+    // The virtual child has already been removed. Do not inject an unmatched
+    // release (or repeat) for a button that belonged to that child.
+    if (vhf_keyboard_mouse::consume_removed_button(raw->vhf_held_buttons, mask, release)) return;
     INPUT i {};
 
     i.type = INPUT_MOUSE;
@@ -735,6 +749,11 @@ namespace platf {
   }
 
   void scroll(input_t &input, int distance) {
+    auto *raw = (input_raw_t *) input.get();
+    if (use_vhf_keyboard_mouse(raw)) {
+      raw->vhf->keyboard_mouse_relative(0, 0, distance, 0);
+      return;
+    }
     INPUT i {};
 
     i.type = INPUT_MOUSE;
@@ -747,6 +766,11 @@ namespace platf {
   }
 
   void hscroll(input_t &input, int distance) {
+    auto *raw = (input_raw_t *) input.get();
+    if (use_vhf_keyboard_mouse(raw)) {
+      raw->vhf->keyboard_mouse_relative(0, 0, 0, distance);
+      return;
+    }
     INPUT i {};
 
     i.type = INPUT_MOUSE;
@@ -758,7 +782,59 @@ namespace platf {
     send_input(i);
   }
 
+  bool mouse_requires_scroll_ticks(input_t &input) {
+    return use_vhf_keyboard_mouse((input_raw_t *) input.get());
+  }
+
+  bool keyboard_uses_native_repeat(input_t &input, std::uint16_t key) {
+    auto *raw = (input_raw_t *) input.get();
+    use_vhf_keyboard_mouse(raw);
+    const auto route = raw->vhf_key_routes.keys[key];
+    // A key from a removed VHF child (or one suppressed during teardown) is
+    // still logically held by the client. Do not emit software repeats or
+    // temporary modifiers until its matching release arrives.
+    return route != 0 && route != vhf_keyboard_mouse::win32_fallback;
+  }
+
   void keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags) {
+    auto *raw = (input_raw_t *) input.get();
+    const bool vhf_active = use_vhf_keyboard_mouse(raw);
+    const bool first_press = !release && raw->vhf_key_routes.keys[modcode] == 0;
+    if (vhf_active) {
+      const auto route = raw->vhf_key_routes.keys[modcode];
+      if (route == vhf_keyboard_mouse::suppressed_fallback) {
+        if (release) raw->vhf_key_routes.keys[modcode] = 0;
+        return;
+      }
+      std::uint16_t usage = 0;
+      if (!release && route == 0) {
+        const auto consumer = vhf_keyboard_mouse::consumer_usage(modcode);
+        if (consumer && raw->vhf->keyboard_mouse_consumer_supported()) {
+          usage = vhf_keyboard_mouse::consumer_route | consumer;
+        } else {
+          usage = (flags & SS_KBE_FLAG_NON_NORMALIZED) ?
+                    vhf_keyboard_mouse::scan_usage(static_cast<std::uint16_t>(MapVirtualKeyW(modcode, MAPVK_VK_TO_VSC_EX))) :
+                    vhf_keyboard_mouse::key_usage(modcode);
+        }
+      }
+      const auto transition = raw->vhf_key_routes.update(modcode, release, usage);
+      if (transition.route != 0 && transition.route != vhf_keyboard_mouse::win32_fallback) {
+        if (transition.emit) {
+          if (transition.route & vhf_keyboard_mouse::consumer_route) {
+            raw->vhf->keyboard_mouse_consumer(transition.route & 0xff, !release);
+          } else {
+            raw->vhf->keyboard_mouse_key(transition.route, !release);
+          }
+        }
+        return;
+      }
+    }
+    else {
+      // Held VHF keys have been released by child removal. Suppress their
+      // remaining repeats and key-up packets rather than replaying them via
+      // SendInput. A key originally routed to SendInput still needs its up.
+      if (vhf_keyboard_mouse::consume_removed_key(raw->vhf_key_routes, modcode, release)) return;
+    }
     INPUT i {};
     i.type = INPUT_KEYBOARD;
     auto &ki = i.ki;
@@ -810,20 +886,53 @@ namespace platf {
       ki.dwFlags |= KEYEVENTF_KEYUP;
     }
 
-    send_input(i);
+    // An already-injected fallback key must still be released during teardown.
+    // Pin a suppressed first press until its matching release arrives.
+    if (vhf_active && !release) {
+      if (!raw->vhf->keyboard_mouse_fallback([&] { send_input(i); }) && first_press) {
+        raw->vhf_key_routes.keys[modcode] = vhf_keyboard_mouse::suppressed_fallback;
+      }
+    } else {
+      send_input(i);
+    }
   }
+
+  struct client_input_raw_t;
+
+  struct pointer_repeat_state_t {
+    std::mutex mutex;
+    std::uint64_t generation = 0;
+    bool enabled = false;
+    thread_pool_util::ThreadPool::task_id_t task {};
+    client_input_raw_t *owner = nullptr;
+  };
 
   struct client_input_raw_t: public client_input_t {
     client_input_raw_t(input_t &input) {
       global = (input_raw_t *) input.get();
+      penRepeatState->owner = this;
+      touchRepeatState->owner = this;
     }
 
     ~client_input_raw_t() override {
-      if (penRepeatTask) {
-        task_pool.cancel(penRepeatTask);
+      {
+        std::lock_guard lock {penRepeatState->mutex};
+        penRepeatState->enabled = false;
+        ++penRepeatState->generation;
+        if (penRepeatState->task) task_pool.cancel(penRepeatState->task);
+        penRepeatState->task = nullptr;
+        // A task already popped from the pool can still run after cancel().
+        // It retains the control block and sees a null owner before touching
+        // this object or its Windows pointer device.
+        penRepeatState->owner = nullptr;
       }
-      if (touchRepeatTask) {
-        task_pool.cancel(touchRepeatTask);
+      {
+        std::lock_guard lock {touchRepeatState->mutex};
+        touchRepeatState->enabled = false;
+        ++touchRepeatState->generation;
+        if (touchRepeatState->task) task_pool.cancel(touchRepeatState->task);
+        touchRepeatState->task = nullptr;
+        touchRepeatState->owner = nullptr;
       }
 
       if (pen) {
@@ -843,12 +952,12 @@ namespace platf {
 
     HSYNTHETICPOINTERDEVICE pen {};
     POINTER_TYPE_INFO penInfo {};
-    thread_pool_util::ThreadPool::task_id_t penRepeatTask {};
+    std::shared_ptr<pointer_repeat_state_t> penRepeatState {std::make_shared<pointer_repeat_state_t>()};
 
     HSYNTHETICPOINTERDEVICE touch {};
     POINTER_TYPE_INFO touchInfo[10] {};
     UINT32 activeTouchSlots {};
-    thread_pool_util::ThreadPool::task_id_t touchRepeatTask {};
+    std::shared_ptr<pointer_repeat_state_t> touchRepeatState {std::make_shared<pointer_repeat_state_t>()};
   };
 
   /**
@@ -992,30 +1101,79 @@ namespace platf {
   // the injected input periodically.
   constexpr auto ISPI_REPEAT_INTERVAL = 50ms;
 
+  void repeat_touch(std::shared_ptr<pointer_repeat_state_t> state, std::uint64_t generation);
+  void repeat_pen(std::shared_ptr<pointer_repeat_state_t> state, std::uint64_t generation);
+
+  void schedule_touch_repeat_locked(const std::shared_ptr<pointer_repeat_state_t> &state, const std::uint64_t generation) {
+    state->enabled = true;
+    state->task = task_pool.pushDelayed(repeat_touch, ISPI_REPEAT_INTERVAL, state, generation).task_id;
+  }
+
+  void schedule_touch_repeat(client_input_raw_t *raw) {
+    auto state = raw->touchRepeatState;
+    std::lock_guard lock {state->mutex};
+    if (state->owner) schedule_touch_repeat_locked(state, state->generation);
+  }
+
+  void stop_touch_repeat(client_input_raw_t *raw) {
+    auto state = raw->touchRepeatState;
+    std::lock_guard lock {state->mutex};
+    state->enabled = false;
+    ++state->generation;
+    if (state->task) task_pool.cancel(state->task);
+    state->task = nullptr;
+  }
+
+  void schedule_pen_repeat_locked(const std::shared_ptr<pointer_repeat_state_t> &state, const std::uint64_t generation) {
+    state->enabled = true;
+    state->task = task_pool.pushDelayed(repeat_pen, ISPI_REPEAT_INTERVAL, state, generation).task_id;
+  }
+
+  void schedule_pen_repeat(client_input_raw_t *raw) {
+    auto state = raw->penRepeatState;
+    std::lock_guard lock {state->mutex};
+    if (state->owner) schedule_pen_repeat_locked(state, state->generation);
+  }
+
+  void stop_pen_repeat(client_input_raw_t *raw) {
+    auto state = raw->penRepeatState;
+    std::lock_guard lock {state->mutex};
+    state->enabled = false;
+    ++state->generation;
+    if (state->task) task_pool.cancel(state->task);
+    state->task = nullptr;
+  }
+
   /**
    * @brief Repeats the current touch state to avoid the interactions timing out.
    * @param raw The raw client-specific input context.
    */
-  void repeat_touch(client_input_raw_t *raw) {
+  void repeat_touch(std::shared_ptr<pointer_repeat_state_t> state, const std::uint64_t generation) {
+    std::lock_guard lock {state->mutex};
+    auto raw = state->owner;
+    if (!raw || !state->enabled || generation != state->generation) return;
     if (!inject_synthetic_pointer_input(raw->global, raw->touch, raw->touchInfo, raw->activeTouchSlots)) {
       auto err = GetLastError();
       BOOST_LOG(warning) << "Failed to refresh virtual touch input: "sv << err;
     }
 
-    raw->touchRepeatTask = task_pool.pushDelayed(repeat_touch, ISPI_REPEAT_INTERVAL, raw).task_id;
+    schedule_touch_repeat_locked(state, generation);
   }
 
   /**
    * @brief Repeats the current pen state to avoid the interactions timing out.
    * @param raw The raw client-specific input context.
    */
-  void repeat_pen(client_input_raw_t *raw) {
+  void repeat_pen(std::shared_ptr<pointer_repeat_state_t> state, const std::uint64_t generation) {
+    std::lock_guard lock {state->mutex};
+    auto raw = state->owner;
+    if (!raw || !state->enabled || generation != state->generation) return;
     if (!inject_synthetic_pointer_input(raw->global, raw->pen, &raw->penInfo, 1)) {
       auto err = GetLastError();
       BOOST_LOG(warning) << "Failed to refresh virtual pen input: "sv << err;
     }
 
-    raw->penRepeatTask = task_pool.pushDelayed(repeat_pen, ISPI_REPEAT_INTERVAL, raw).task_id;
+    schedule_pen_repeat_locked(state, generation);
   }
 
   /**
@@ -1023,12 +1181,6 @@ namespace platf {
    * @param raw The raw client-specific input context.
    */
   void cancel_all_active_touches(client_input_raw_t *raw) {
-    // Cancel touch repeat callbacks
-    if (raw->touchRepeatTask) {
-      task_pool.cancel(raw->touchRepeatTask);
-      raw->touchRepeatTask = nullptr;
-    }
-
     // Compact touches to update activeTouchSlots
     perform_touch_compaction(raw);
 
@@ -1085,11 +1237,7 @@ namespace platf {
       }
     }
 
-    // Cancel touch repeat callbacks
-    if (raw->touchRepeatTask) {
-      task_pool.cancel(raw->touchRepeatTask);
-      raw->touchRepeatTask = nullptr;
-    }
+    stop_touch_repeat(raw);
 
     // If this is a special request to cancel all touches, do that and return
     if (touch.eventType == LI_TOUCH_EVENT_CANCEL_ALL) {
@@ -1174,7 +1322,7 @@ namespace platf {
 
     // If we still have an active touch, refresh the touch state periodically
     if (raw->activeTouchSlots > 1 || touchInfo.pointerInfo.pointerFlags != POINTER_FLAG_NONE) {
-      raw->touchRepeatTask = task_pool.pushDelayed(repeat_touch, ISPI_REPEAT_INTERVAL, raw).task_id;
+      schedule_touch_repeat(raw);
     }
   }
 
@@ -1211,11 +1359,7 @@ namespace platf {
       }
     }
 
-    // Cancel pen repeat callbacks
-    if (raw->penRepeatTask) {
-      task_pool.cancel(raw->penRepeatTask);
-      raw->penRepeatTask = nullptr;
-    }
+    stop_pen_repeat(raw);
 
     raw->penInfo.type = PT_PEN;
 
@@ -1293,11 +1437,14 @@ namespace platf {
 
     // If we still have an active pen interaction, refresh the pen state periodically
     if (penInfo.pointerInfo.pointerFlags != POINTER_FLAG_NONE) {
-      raw->penRepeatTask = task_pool.pushDelayed(repeat_pen, ISPI_REPEAT_INTERVAL, raw).task_id;
+      schedule_pen_repeat(raw);
     }
   }
 
   void unicode(input_t &input, char *utf8, int size) {
+    auto *raw = (input_raw_t *) input.get();
+    const bool vhf_active = use_vhf_keyboard_mouse(raw);
+
     // We can do no worse than one UTF-16 character per byte of UTF-8
     std::vector<WCHAR> wide(size);
 
@@ -1306,22 +1453,29 @@ namespace platf {
       return;
     }
 
-    // Send all key down events
-    for (int i = 0; i < chars; i++) {
-      INPUT input {};
-      input.type = INPUT_KEYBOARD;
-      input.ki.wScan = wide[i];
-      input.ki.dwFlags = KEYEVENTF_UNICODE;
-      send_input(input);
-    }
+    auto send_unicode = [&] {
+      // Send all key down events
+      for (int i = 0; i < chars; i++) {
+        INPUT input {};
+        input.type = INPUT_KEYBOARD;
+        input.ki.wScan = wide[i];
+        input.ki.dwFlags = KEYEVENTF_UNICODE;
+        send_input(input);
+      }
 
-    // Send all key up events
-    for (int i = 0; i < chars; i++) {
-      INPUT input {};
-      input.type = INPUT_KEYBOARD;
-      input.ki.wScan = wide[i];
-      input.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
-      send_input(input);
+      // Send all key up events
+      for (int i = 0; i < chars; i++) {
+        INPUT input {};
+        input.type = INPUT_KEYBOARD;
+        input.ki.wScan = wide[i];
+        input.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+        send_input(input);
+      }
+    };
+    if (vhf_active) {
+      (void) raw->vhf->keyboard_mouse_fallback(send_unicode);
+    } else {
+      send_unicode();
     }
   }
 
@@ -1333,25 +1487,69 @@ namespace platf {
       return -1;
     }
 
+    // Give every selected DualSense its audio function when the transport is
+    // installed, including controllers arriving through Desktop or Big Picture.
+    if (dualsense_usbip_gamepad::select_composite_dualsense(
+          config::input.gamepad,
+          vhf_desired_profile(metadata),
+          dualsense_usbip_gamepad::enabled(),
+          raw->usbip != nullptr && raw->usbip->available())) {
+      if (raw->usbip && raw->usbip->alloc(id, metadata, feedback_queue) == 0) {
+        raw->gamepad_backend[id.globalIndex] = gamepad_backend_e::usbip;
+        return 0;
+      }
+      BOOST_LOG(error) << "Gamepad " << id.globalIndex << " could not create the requested DualSense USB/audio controller";
+      return -1;
+    }
+
     const bool vigem_available = raw->vigem != nullptr && raw->vigem->available();
     const bool vhf_available = raw->vhf != nullptr && raw->vhf->available();
     const bool automatic_vhf_fallback =
       config::input.gamepad == "auto"sv &&
       vhf_gamepad::select_automatic_backend(vigem_available, vhf_available) == vhf_gamepad::backend_e::vhf;
+    // Only the VHF driver can present a Steam Controller; under `auto` with ViGEmBus installed
+    // the client would otherwise silently become an Xbox 360 pad and lose both pads, grips,
+    // motion, battery and haptics. ViGEmBus remains the fallback if the allocation fails.
+    const bool steam_client_prefers_vhf =
+      config::input.gamepad == "auto"sv && vhf_available &&
+      vhf_gamepad::is_steam_controller_client(metadata.type, metadata.capabilities);
 
-    if (vhf_gamepad_selected() || automatic_vhf_fallback) {
+    if (vhf_gamepad_selected() || automatic_vhf_fallback || steam_client_prefers_vhf) {
       const auto desired = vhf_desired_profile(metadata);
+
+      if (config::input.gamepad == "vhf_steam"sv && desired != vhf_profile_e::steam_controller) {
+        BOOST_LOG(info) << "Gamepad " << id.globalIndex << " is not a Steam Controller (2026) client controller (type "sv
+                        << static_cast<int>(metadata.type) << ", capabilities "sv << metadata.capabilities
+                        << "); vhf_steam is kept for Steam Controllers and this one gets the automatic choice"sv;
+      }
 
       if (vhf_available) {
         BOOST_LOG(info) << "Gamepad " << id.globalIndex << " will use the Vibepollo virtual gamepad driver"sv
-                        << (automatic_vhf_fallback ? " (automatic fallback)"sv : ""sv);
+                        << (automatic_vhf_fallback ? " (automatic fallback)"sv :
+                            steam_client_prefers_vhf ? " (Steam Controller client)"sv : ""sv);
 
-        if (raw->vhf->alloc(id, feedback_queue, desired) == 0) {
+        if (raw->vhf->alloc(id, feedback_queue, desired, metadata.capabilities) == 0) {
           raw->gamepad_backend[id.globalIndex] = gamepad_backend_e::vhf;
           return 0;
         }
       }
 
+      // Only a vhf_* config value is an explicit choice. A profile inferred from the
+      // client's controller type (Steam Controller, Switch, PlayStation) under plain
+      // `vhf` is a preference: when the installed driver does not offer it, retry with
+      // the driver's automatic profile rather than leaving the client with no controller.
+      const bool explicit_profile = config::input.gamepad != "vhf"sv && config::input.gamepad != "auto"sv;
+      if (vhf_available && desired != vhf_profile_e::automatic && !explicit_profile) {
+        BOOST_LOG(warning) << "Gamepad " << id.globalIndex
+                           << " could not get the profile its controller type suggests; retrying with the driver's automatic profile"sv;
+        if (raw->vhf->alloc(id, feedback_queue, vhf_profile_e::automatic, metadata.capabilities) == 0) {
+          raw->gamepad_backend[id.globalIndex] = gamepad_backend_e::vhf;
+          return 0;
+        }
+      }
+
+      // With no ViGEm backend, exhaust the driver's automatic profile before
+      // failing. The client-derived profile above is only a preference under auto.
       if (automatic_vhf_fallback) {
         BOOST_LOG(error) << "Gamepad " << id.globalIndex << " could not be created on the Vibepollo virtual gamepad driver"sv;
         return -1;
@@ -1359,8 +1557,9 @@ namespace platf {
 
       // An explicit profile must not be replaced by an automatic/client-selected profile or by
       // ViGEmBus. Otherwise a failed Switch Pro allocation makes the client override appear to
-      // win even though the user selected a specific VHF profile.
-      if (desired != vhf_profile_e::automatic) {
+      // win even though the user selected a specific VHF profile. A Steam Controller client
+      // under `auto` chose nothing explicitly, so it may still fall back to ViGEmBus.
+      if (explicit_profile && desired != vhf_profile_e::automatic && !steam_client_prefers_vhf) {
         BOOST_LOG(error) << "Gamepad " << id.globalIndex << " could not create the requested Vibepollo controller profile; refusing to substitute another profile"sv;
         return -1;
       }
@@ -1434,6 +1633,13 @@ namespace platf {
 
     const auto backend = raw->gamepad_backend[nr];
     raw->gamepad_backend[nr] = gamepad_backend_e::none;
+
+    if (backend == gamepad_backend_e::usbip) {
+      if (raw->usbip) {
+        raw->usbip->free(nr);
+      }
+      return;
+    }
 
     if (backend == gamepad_backend_e::vhf) {
       if (raw->vhf) {
@@ -1690,8 +1896,8 @@ namespace platf {
             BOOST_LOG(debug) << "DS4 gyro stale for "sv
                              << std::chrono::duration_cast<std::chrono::milliseconds>(gyro_stale).count()
                              << "ms; re-requesting motion events from client"sv;
-            gamepad.feedback_queue->raise(gamepad_feedback_msg_t::make_motion_event_state(gamepad.client_relative_index, LI_MOTION_TYPE_ACCEL, 100));
-            gamepad.feedback_queue->raise(gamepad_feedback_msg_t::make_motion_event_state(gamepad.client_relative_index, LI_MOTION_TYPE_GYRO, 100));
+            static_cast<void>(raise_gamepad_feedback(*gamepad.feedback_queue, gamepad_feedback_msg_t::make_motion_event_state(gamepad.client_relative_index, LI_MOTION_TYPE_ACCEL, 100)));
+            static_cast<void>(raise_gamepad_feedback(*gamepad.feedback_queue, gamepad_feedback_msg_t::make_motion_event_state(gamepad.client_relative_index, LI_MOTION_TYPE_GYRO, 100)));
             gamepad.last_motion_request_ts = now;
           }
         }
@@ -1727,6 +1933,11 @@ namespace platf {
    */
   void gamepad_update(input_t &input, int nr, const gamepad_state_t &gamepad_state) {
     auto raw = (input_raw_t *) input.get();
+
+    if (usbip_owns_gamepad(raw, nr)) {
+      raw->usbip->update(nr, gamepad_state);
+      return;
+    }
 
     if (vhf_owns_gamepad(raw, nr)) {
       raw->vhf->update(nr, gamepad_state);
@@ -1766,6 +1977,11 @@ namespace platf {
    */
   void gamepad_touch(input_t &input, const gamepad_touch_t &touch) {
     auto raw = (input_raw_t *) input.get();
+
+    if (usbip_owns_gamepad(raw, touch.id.globalIndex)) {
+      raw->usbip->touch(touch.id.globalIndex, touch);
+      return;
+    }
 
     if (vhf_owns_gamepad(raw, touch.id.globalIndex)) {
       // Dropped when the slot's controller has no touchpad.
@@ -1881,6 +2097,11 @@ namespace platf {
   void gamepad_motion(input_t &input, const gamepad_motion_t &motion) {
     auto raw = (input_raw_t *) input.get();
 
+    if (usbip_owns_gamepad(raw, motion.id.globalIndex)) {
+      raw->usbip->motion(motion.id.globalIndex, motion);
+      return;
+    }
+
     if (vhf_owns_gamepad(raw, motion.id.globalIndex)) {
       // Dropped when the slot's controller has no motion sensors.
       raw->vhf->motion(motion.id.globalIndex, motion);
@@ -1916,12 +2137,32 @@ namespace platf {
   }
 
   /**
+   * @brief Hands the real Steam Controller's firmware attributes to the virtual controller.
+   * @details Only the VHF driver presents a Steam Controller; ViGEmBus and the DualSense USB/IP
+   *          backend have no device that answers Steam's attribute reads, so they get nothing.
+   * @param input The global input context.
+   * @param attributes The attributes.
+   */
+  void gamepad_attributes(input_t &input, const steam_controller_attributes_t &attributes) {
+    auto raw = (input_raw_t *) input.get();
+
+    if (vhf_owns_gamepad(raw, attributes.id.globalIndex)) {
+      raw->vhf->attributes(attributes.id.globalIndex, attributes);
+    }
+  }
+
+  /**
    * @brief Sends a gamepad battery event to the OS.
    * @param input The global input context.
    * @param battery The battery event.
    */
   void gamepad_battery(input_t &input, const gamepad_battery_t &battery) {
     auto raw = (input_raw_t *) input.get();
+
+    if (usbip_owns_gamepad(raw, battery.id.globalIndex)) {
+      raw->usbip->battery(battery.id.globalIndex, battery);
+      return;
+    }
 
     if (vhf_owns_gamepad(raw, battery.id.globalIndex)) {
       // Dropped when the slot's controller has no battery.
@@ -2013,7 +2254,9 @@ namespace platf {
         supported_gamepad_t {"vhf_xbox_one", false, ""},
         supported_gamepad_t {"vhf_ds4", false, ""},
         supported_gamepad_t {"vhf_ds5", false, ""},
+        supported_gamepad_t {"usbip_ds5", false, ""},
         supported_gamepad_t {"vhf_switch", false, ""},
+        supported_gamepad_t {"vhf_steam", false, ""},
       };
 
       return gps;
@@ -2026,6 +2269,9 @@ namespace platf {
     auto vhf_enabled = raw->vhf != nullptr && raw->vhf->available();
     auto vhf_reason = vhf_enabled ? "" : "gamepads.vhf-not-available";
 
+    auto usbip_enabled = raw->usbip != nullptr && raw->usbip->available();
+    auto usbip_reason = usbip_enabled ? "" : "gamepads.usbip-not-available";
+
     // ds4 == ps4
     static std::vector gps {
       supported_gamepad_t {"auto", enabled || vhf_enabled, enabled || vhf_enabled ? "" : reason},
@@ -2036,13 +2282,15 @@ namespace platf {
       supported_gamepad_t {"vhf_xbox_one", vhf_enabled, vhf_reason},
       supported_gamepad_t {"vhf_ds4", vhf_enabled, vhf_reason},
       supported_gamepad_t {"vhf_ds5", vhf_enabled, vhf_reason},
-      supported_gamepad_t {"vhf_switch", vhf_enabled, vhf_reason}
+      supported_gamepad_t {"usbip_ds5", usbip_enabled, usbip_reason},
+      supported_gamepad_t {"vhf_switch", vhf_enabled, vhf_reason},
+      supported_gamepad_t {"vhf_steam", vhf_enabled, vhf_reason}
     };
 
     // A gamepad type that is unavailable only because its backend is not installed is not
     // worth a warning when another backend is providing controllers; it is just an option the
     // user is not using.
-    const bool any_backend = enabled || vhf_enabled;
+    const bool any_backend = enabled || vhf_enabled || usbip_enabled;
     for (auto &[name, is_enabled, reason_disabled] : gps) {
       if (is_enabled) {
         continue;
@@ -2064,15 +2312,14 @@ namespace platf {
   platform_caps::caps_t get_capabilities() {
     platform_caps::caps_t caps = 0;
 
-    // We support controller touchpad input as long as we're not emulating X360, which has no
-    // touchpad. On the VHF driver it depends on the controller: the PlayStation profiles have
-    // one, and plain `vhf` may still select one for a PlayStation client, so advertise it unless
-    // the selection rules out a touchpad entirely.
-    const bool vhf_without_touchpad =
-      vhf_gamepad_selected() && !vhf_gamepad_has_touchpad() &&
-      (vhf_gamepad_is_xbox() ||
-       (!config::input.motion_as_ds4 && !config::input.touchpad_as_ds4));
-    if (config::input.gamepad != "x360"sv && !vhf_without_touchpad) {
+    // Controller touch depends on which controller the client will get (see
+    // vhf_gamepad::supports_controller_touch): plain `vhf` selects a pad-bearing profile
+    // from the client's controller type (Steam Controller, PlayStation) whatever
+    // motion_as_ds4/touchpad_as_ds4 say, so only x360 and the explicit Xbox and Switch
+    // selections rule a touchpad out. Withholding the flag silences both Steam Controller
+    // trackpads: the client never sends a touch packet without it.
+    const bool composite_dualsense = config::input.gamepad == "usbip_ds5"sv || dualsense_usbip_gamepad::enabled();
+    if (vhf_gamepad::supports_controller_touch(config::input.gamepad, composite_dualsense)) {
       caps |= platform_caps::controller_touch;
     }
 

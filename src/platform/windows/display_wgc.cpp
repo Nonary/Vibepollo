@@ -3,6 +3,8 @@
  * @brief Windows Game Capture (WGC) IPC display implementation with shared session helper and DXGI fallback.
  */
 
+// Preserve Winsock before Windows/WinRT headers.
+// clang-format off
 // standard includes
 #include <algorithm>
 #include <atomic>
@@ -24,16 +26,20 @@
 #include "src/platform/windows/misc.h"
 #include "src/platform/windows/present_timing.h"
 #include "src/platform/windows/virtual_display.h"
+#include "src/platform/windows/wgc_capture_policy.h"
+#include "src/platform/windows/wgc_screensaver_recovery.h"
 #include "src/utility.h"
 
 // platform includes
 #include <winrt/base.h>
+// clang-format on
 
 namespace platf::dxgi {
   namespace {
     struct wgc_dxgi_fallback_state_t {
       bool secure_desktop_active;
       bool recent_desktop_switch;
+      bool screen_saver_running;
     };
 
     std::atomic<uint64_t> g_wgc_snapshot_copies {0};
@@ -57,13 +63,50 @@ namespace platf::dxgi {
       std::optional<LUID> previous_;
     };
 
-    std::optional<wgc_dxgi_fallback_state_t> get_wgc_dxgi_fallback_state() {
-      wgc_dxgi_fallback_state_t state {
-        .secure_desktop_active = platf::dxgi::is_secure_desktop_active(),
-        .recent_desktop_switch = recent_wgc_desktop_switch_grace_active()
+    wgc_screensaver::recovery_t &screensaver_recovery_for(const std::string &display_name) {
+      // captureThread/captureThreadSync create and sample their backends on the
+      // same producer thread, including after reinit. Keep the episode latch
+      // there rather than on display_t (which reinit destroys), or globally
+      // (which would let an encoder probe/another target consume its recovery).
+      struct producer_state_t {
+        std::string output;
+        wgc_screensaver::recovery_t recovery;
       };
 
-      if (!state.secure_desktop_active && !state.recent_desktop_switch) {
+      thread_local producer_state_t state;
+      if (state.output != display_name) {
+        state.output = display_name;
+        state.recovery = {};
+      }
+      return state.recovery;
+    }
+
+    wgc_screensaver::recovery_t &poll_screensaver(const std::string &display_name, bool startup = false) {
+      auto &recovery = screensaver_recovery_for(display_name);
+      const auto now = std::chrono::steady_clock::now();
+      if (startup || recovery.probe_due(now)) {
+        recovery.observe(query_screen_saver_running(), now, startup);
+      }
+      return recovery;
+    }
+
+    bool screensaver_requires_wgc_reinit(const std::string &display_name) {
+      if (poll_screensaver(display_name).restart_wgc(std::chrono::steady_clock::now())) {
+        BOOST_LOG(info) << "Capture restart request: source=wgc reason=screensaver-recovery";
+        return true;
+      }
+      return false;
+    }
+
+    std::optional<wgc_dxgi_fallback_state_t> get_wgc_dxgi_fallback_state(const std::string &display_name) {
+      auto &recovery = poll_screensaver(display_name, true);
+      wgc_dxgi_fallback_state_t state {
+        .secure_desktop_active = platf::dxgi::is_secure_desktop_active(),
+        .recent_desktop_switch = recent_wgc_desktop_switch_grace_active(),
+        .screen_saver_running = recovery.prefer_dxgi(std::chrono::steady_clock::now())
+      };
+
+      if (!state.secure_desktop_active && !state.recent_desktop_switch && !state.screen_saver_running) {
         return std::nullopt;
       }
 
@@ -76,6 +119,8 @@ namespace platf::dxgi {
                          << "using DXGI fallback for WGC capture (" << path_name << ")";
       } else if (state.secure_desktop_active) {
         BOOST_LOG(debug) << "Secure desktop detected, using DXGI fallback for WGC capture (" << path_name << ")";
+      } else if (state.screen_saver_running && !state.recent_desktop_switch) {
+        BOOST_LOG(info) << "Screen saver is running; using temporary DXGI fallback for WGC capture (" << path_name << ")";
       } else {
         BOOST_LOG(debug) << "Recent desktop switch grace window active, using DXGI fallback for WGC capture ("
                          << path_name << ")";
@@ -213,6 +258,12 @@ namespace platf::dxgi {
     }
   }
 
+  void display_wgc_ipc_vram_t::request_capture_stop() noexcept {
+    if (_ipc_session) {
+      _ipc_session->request_stop();
+    }
+  }
+
   int display_wgc_ipc_vram_t::init(
     const ::video::config_t &config,
     const std::string &display_name,
@@ -225,13 +276,25 @@ namespace platf::dxgi {
           config,
           display_name,
           true /* skip_dd_test: WGC doesn't use Desktop Duplication */,
-          required_adapter_luid)) {
+          required_adapter_luid,
+          true /* allow the output monitor's geometry-only WGC policy */)) {
       return -1;
     }
 
     capture_format = DXGI_FORMAT_UNKNOWN;  // Start with unknown format (prevents race condition/crash on first frame)
     _present_stamper = std::make_shared<present_timing::capture_stamper_t>(captured_output_desc.DeviceName);
     present_timing::set_active_stamper(_present_stamper);
+    // Latch constant frame rate with the input mode: it decides whether a
+    // timeout re-sends the cached image, which direct mode does not keep.
+    _constant_frame_rate = is_wgc_constant_mode();
+    // The shared capture serves every live consumer, so any PyroWave consumer
+    // (not just the config this display was opened for) keeps the copy path.
+    _direct_encoder_input = wgc_policy::direct_encoder_input_allowed(
+      config::video.wgc_direct_encoder_input,
+      _constant_frame_rate,
+      config.shared_capture_pyrowave || ::video::consumer_is_pyrowave(config)
+    );
+    BOOST_LOG(info) << "WGC encoder input: "sv << (_direct_encoder_input ? "direct from the helper's shared frame"sv : "host snapshot copy"sv);
 
     const bool advanced_color_capture = is_hdr();
 
@@ -254,18 +317,29 @@ namespace platf::dxgi {
     if (!_ipc_session) {
       return capture_e::error;
     }
+    if (_ipc_session->stop_requested()) {
+      return capture_e::interrupted;
+    }
 
     // We return capture::reinit for most scenarios because the logic in picking which mode to capture is all handled in the factory function.
     if (_ipc_session->should_swap_to_dxgi()) {
+      BOOST_LOG(debug) << "Capture restart request: source=wgc-vram reason=dxgi-fallback";
       return capture_e::reinit;
     }
 
     // Generally this only becomes true if the helper process has crashed or is otherwise not responding.
     if (_ipc_session->should_reinit()) {
+      BOOST_LOG(debug) << "Capture restart request: source=wgc-vram reason=ipc-reinit-flag";
       return capture_e::reinit;
     }
 
+    if (!_ipc_session->set_cursor_visible(cursor_visible)) {
+      return _ipc_session->stop_requested() ? capture_e::interrupted : capture_e::reinit;
+    }
     _ipc_session->initialize_if_needed();
+    if (_ipc_session->stop_requested()) {
+      return capture_e::interrupted;
+    }
     if (!_ipc_session->is_initialized()) {
       BOOST_LOG(warning) << "WGC IPC helper failed to initialize; requesting capture reinit.";
       return capture_e::reinit;
@@ -273,6 +347,9 @@ namespace platf::dxgi {
 
     timeout = effective_wgc_timeout(timeout, _config.framerate);
 
+    if (screensaver_requires_wgc_reinit(_display_name)) {
+      return capture_e::reinit;
+    }
     auto capture_status = _ipc_session->wait_for_frame(timeout);
     if (capture_status != capture_e::ok) {
       if (capture_status == capture_e::timeout) {
@@ -281,7 +358,7 @@ namespace platf::dxgi {
           note_wgc_desktop_switch();
           return capture_e::reinit;
         }
-        if (is_wgc_constant_mode()) {
+        if (_constant_frame_rate) {
           return forward_cached_wgc_frame(_last_cached_frame, img_out);
         }
       }
@@ -295,6 +372,7 @@ namespace platf::dxgi {
     // before we ever touch the shared IPC mutex.
     D3D11_TEXTURE2D_DESC desc;
     if (!_ipc_session->peek_shared_texture_desc(desc)) {
+      BOOST_LOG(debug) << "Capture restart request: source=wgc-vram reason=missing-texture-descriptor";
       return capture_e::reinit;
     }
 
@@ -317,6 +395,10 @@ namespace platf::dxgi {
       return capture_e::reinit;
     }
 
+    if (_direct_encoder_input) {
+      return snapshot_direct(pull_free_image_cb, img_out);
+    }
+
     // Pull a free image from the pool before touching the shared IPC keyed
     // mutex. The encoder image pool can block under pressure; holding the
     // shared mutex during that wait stalls the WGC helper producer.
@@ -326,6 +408,10 @@ namespace platf::dxgi {
     }
 
     auto d3d_img = std::static_pointer_cast<img_d3d_t>(img);
+    if (d3d_img->capture_texture && d3d_img->capture_texture.get() == _ipc_session->shared_texture().get()) {
+      // Never snapshot into an image that aliases the shared frame itself.
+      d3d_img->capture_texture.reset();
+    }
     if (complete_img(d3d_img.get(), false)) {
       return capture_e::error;
     }
@@ -413,9 +499,88 @@ namespace platf::dxgi {
     return capture_e::ok;
   }
 
+  int display_wgc_ipc_vram_t::alias_shared_frame(img_d3d_t &img) {
+    const auto shared = _ipc_session->shared_texture();
+    const HANDLE shared_handle = _ipc_session->shared_texture_handle();
+    auto frame_record = _ipc_session->frame_record();
+    if (!shared || !shared_handle || !frame_record) {
+      return -1;
+    }
+
+    if (img.capture_texture.get() == shared.get() && img.encoder_texture_handle && !img.dummy) {
+      img.direct_frame_record = std::move(frame_record);
+      img.blank = false;
+      return 0;
+    }
+
+    // Each image owns its handle; the encoder opens it once per image context.
+    HANDLE image_handle = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), shared_handle, GetCurrentProcess(), &image_handle, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+      BOOST_LOG(error) << "Failed to duplicate the WGC shared frame handle: "sv << GetLastError();
+      return -1;
+    }
+
+    img.capture_rt.reset();
+    img.capture_mutex.reset();
+    if (img.encoder_texture_handle) {
+      CloseHandle(img.encoder_texture_handle);
+    }
+    img.encoder_texture_handle = image_handle;
+    shared->AddRef();
+    img.capture_texture.reset(shared.get());
+    img.direct_frame_record = std::move(frame_record);
+    img.dummy = false;
+    img.blank = false;
+    img.format = capture_format;
+    img.pixel_pitch = get_pixel_pitch();
+    img.row_pitch = img.pixel_pitch * img.width;
+    img.data = (std::uint8_t *) img.capture_texture.get();
+    return 0;
+  }
+
+  capture_e display_wgc_ipc_vram_t::snapshot_direct(const pull_free_image_cb_t &pull_free_image_cb, std::shared_ptr<platf::img_t> &img_out) {
+    std::shared_ptr<platf::img_t> img;
+    if (!pull_free_image_cb(img)) {
+      return capture_e::interrupted;
+    }
+
+    auto d3d_img = std::static_pointer_cast<img_d3d_t>(img);
+    if (alias_shared_frame(*d3d_img)) {
+      return capture_e::error;
+    }
+
+    // No keyed mutex and no GPU work here: the encoder acquires the shared
+    // frame's keyed mutex on its own device, which orders its conversion after
+    // the helper's copy. That removes a full-frame copy on the capture device
+    // and the capture-to-encoder device hand-off from every frame. The helper
+    // may publish again before the encoder locks the texture, so these stamps
+    // describe the claimed frame; the encoder re-reads the frame record under
+    // the keyed mutex and reports the frame it actually converted.
+    uint64_t frame_id = 0;
+    uint64_t frame_qpc = 0;
+    const auto claim_status = _ipc_session->claim_latest_frame(frame_id, frame_qpc);
+    if (claim_status != capture_e::ok) {
+      return claim_status;
+    }
+    d3d_img->direct_frame_id = frame_id;
+
+    const auto host_processing_timestamp = std::chrono::steady_clock::now();
+    const auto host_processing_qpc = qpc_counter();
+    // The composition time; the send path refines it for RTP once the game's
+    // present events have been delivered.
+    img->frame_timestamp = host_processing_timestamp - qpc_time_difference(host_processing_qpc, static_cast<std::int64_t>(frame_qpc));
+    img->host_processing_timestamp = host_processing_timestamp;
+    img->capture_pacing_timestamp = host_processing_timestamp;
+    img_out = img;
+    return capture_e::ok;
+  }
+
   capture_e display_wgc_ipc_vram_t::acquire_next_frame(std::chrono::milliseconds timeout, texture2d_t &src, uint64_t &frame_qpc, bool cursor_visible) {
     if (!_ipc_session) {
       return capture_e::error;
+    }
+    if (!_ipc_session->set_cursor_visible(cursor_visible)) {
+      return _ipc_session->stop_requested() ? capture_e::interrupted : capture_e::reinit;
     }
 
     winrt::com_ptr<ID3D11Texture2D> gpu_tex;
@@ -450,22 +615,29 @@ namespace platf::dxgi {
     const std::string &display_name,
     const std::optional<LUID> &required_adapter_luid
   ) {
-    if (auto fallback_state = get_wgc_dxgi_fallback_state()) {
+    auto &recovery = screensaver_recovery_for(display_name);
+    if (auto fallback_state = get_wgc_dxgi_fallback_state(display_name)) {
       log_wgc_dxgi_fallback_reason("VRAM", *fallback_state);
+      recovery.starting_dxgi();
       adapter_luid_override_guard guard(get_last_wgc_adapter_luid());
-      auto disp = std::make_shared<temp_dxgi_vram_t>();
+      auto disp = std::make_shared<temp_dxgi_vram_t>(display_name);
       if (!disp->init(config, display_name, required_adapter_luid)) {
         return disp;
       }
-    } else {
-      // Secure desktop not active, use WGC IPC
-      BOOST_LOG(debug) << "Using WGC IPC implementation (VRAM)";
-      auto disp = std::make_shared<display_wgc_ipc_vram_t>();
-      if (!disp->init(config, display_name, required_adapter_luid)) {
-        return disp;
+      recovery.dxgi_failed();
+      // Preserve secure/grace fallback admission. A saver-only failure gets one
+      // fresh WGC attempt rather than retrying the same broken DXGI episode.
+      if (fallback_state->secure_desktop_active || fallback_state->recent_desktop_switch) {
+        return nullptr;
       }
+      BOOST_LOG(warning) << "Screen saver DXGI initialization failed; retrying WGC capture";
     }
-
+    recovery.starting_wgc();
+    BOOST_LOG(debug) << "Using WGC IPC implementation (VRAM)";
+    auto disp = std::make_shared<display_wgc_ipc_vram_t>();
+    if (!disp->init(config, display_name, required_adapter_luid)) {
+      return disp;
+    }
     return nullptr;
   }
 
@@ -474,6 +646,12 @@ namespace platf::dxgi {
   display_wgc_ipc_ram_t::~display_wgc_ipc_ram_t() {
     present_timing::clear_active_stamper(_present_stamper.get());
     game_refresh_target.reset();
+  }
+
+  void display_wgc_ipc_ram_t::request_capture_stop() noexcept {
+    if (_ipc_session) {
+      _ipc_session->request_stop();
+    }
   }
 
   int display_wgc_ipc_ram_t::init(
@@ -490,7 +668,8 @@ namespace platf::dxgi {
           config,
           display_name,
           true /* skip_dd_test: WGC doesn't use Desktop Duplication */,
-          required_adapter_luid)) {
+          required_adapter_luid,
+          true /* allow the output monitor's geometry-only WGC policy */)) {
       return -1;
     }
 
@@ -524,17 +703,28 @@ namespace platf::dxgi {
     if (!_ipc_session) {
       return capture_e::error;
     }
+    if (_ipc_session->stop_requested()) {
+      return capture_e::interrupted;
+    }
 
     if (_ipc_session->should_swap_to_dxgi()) {
+      BOOST_LOG(debug) << "Capture restart request: source=wgc-ram reason=dxgi-fallback";
       return capture_e::reinit;
     }
 
     // If the helper process crashed or was terminated forcefully by the user, we will re-initialize it.
     if (_ipc_session->should_reinit()) {
+      BOOST_LOG(debug) << "Capture restart request: source=wgc-ram reason=ipc-reinit-flag";
       return capture_e::reinit;
     }
 
+    if (!_ipc_session->set_cursor_visible(cursor_visible)) {
+      return _ipc_session->stop_requested() ? capture_e::interrupted : capture_e::reinit;
+    }
     _ipc_session->initialize_if_needed();
+    if (_ipc_session->stop_requested()) {
+      return capture_e::interrupted;
+    }
     if (!_ipc_session->is_initialized()) {
       BOOST_LOG(warning) << "WGC IPC helper failed to initialize; requesting capture reinit.";
       return capture_e::reinit;
@@ -543,6 +733,9 @@ namespace platf::dxgi {
     winrt::com_ptr<ID3D11Texture2D> gpu_tex;
     uint64_t frame_qpc = 0;
     timeout = effective_wgc_timeout(timeout, _config.framerate);
+    if (screensaver_requires_wgc_reinit(_display_name)) {
+      return capture_e::reinit;
+    }
     auto status = _ipc_session->acquire(timeout, gpu_tex, frame_qpc);
 
     if (status != capture_e::ok) {
@@ -686,53 +879,68 @@ namespace platf::dxgi {
     const std::string &display_name,
     const std::optional<LUID> &required_adapter_luid
   ) {
-    if (auto fallback_state = get_wgc_dxgi_fallback_state()) {
+    auto &recovery = screensaver_recovery_for(display_name);
+    if (auto fallback_state = get_wgc_dxgi_fallback_state(display_name)) {
       log_wgc_dxgi_fallback_reason("RAM", *fallback_state);
+      recovery.starting_dxgi();
       adapter_luid_override_guard guard(get_last_wgc_adapter_luid());
-      auto disp = std::make_shared<temp_dxgi_ram_t>();
+      auto disp = std::make_shared<temp_dxgi_ram_t>(display_name);
       if (!disp->init(config, display_name, required_adapter_luid)) {
         return disp;
       }
-    } else {
-      // Secure desktop not active, use WGC IPC
-      BOOST_LOG(debug) << "Using WGC IPC implementation (RAM)";
-      auto disp = std::make_shared<display_wgc_ipc_ram_t>();
-      if (!disp->init(config, display_name, required_adapter_luid)) {
-        return disp;
+      recovery.dxgi_failed();
+      // Preserve secure/grace fallback admission. A saver-only failure gets one
+      // fresh WGC attempt rather than retrying the same broken DXGI episode.
+      if (fallback_state->secure_desktop_active || fallback_state->recent_desktop_switch) {
+        return nullptr;
       }
+      BOOST_LOG(warning) << "Screen saver DXGI initialization failed; retrying WGC capture";
     }
-
+    recovery.starting_wgc();
+    BOOST_LOG(debug) << "Using WGC IPC implementation (RAM)";
+    auto disp = std::make_shared<display_wgc_ipc_ram_t>();
+    if (!disp->init(config, display_name, required_adapter_luid)) {
+      return disp;
+    }
     return nullptr;
   }
 
   capture_e temp_dxgi_vram_t::snapshot(const pull_free_image_cb_t &pull_free_image_cb, std::shared_ptr<platf::img_t> &img_out, std::chrono::milliseconds timeout, bool cursor_visible) {
-    // Check periodically if secure desktop is still active
+    auto &recovery = poll_screensaver(_wgc_display_name);
     if (auto now = std::chrono::steady_clock::now(); now - _last_check_time >= CHECK_INTERVAL) {
       _last_check_time = now;
-      const bool secure_desktop_active = platf::dxgi::is_secure_desktop_active();
-      if (!secure_desktop_active && !recent_wgc_desktop_switch_grace_active()) {
+      if (!is_secure_desktop_active() && !recent_wgc_desktop_switch_grace_active() && !recovery.hold_dxgi(now)) {
         BOOST_LOG(debug) << "DXGI Capture is no longer necessary, swapping back to WGC!";
         return capture_e::reinit;
       }
     }
 
-    // Call parent DXGI duplication implementation
-    return display_ddup_vram_t::snapshot(pull_free_image_cb, img_out, timeout, cursor_visible);
+    const auto status = display_ddup_vram_t::snapshot(pull_free_image_cb, img_out, timeout, cursor_visible);
+    if (recovery.saver_dxgi() && (status == capture_e::error || status == capture_e::reinit) && !is_secure_desktop_active() && !recent_wgc_desktop_switch_grace_active()) {
+      recovery.dxgi_failed();
+      BOOST_LOG(warning) << "Screen saver DXGI capture failed; retrying WGC capture";
+      return capture_e::reinit;
+    }
+    return status;
   }
 
   capture_e temp_dxgi_ram_t::snapshot(const pull_free_image_cb_t &pull_free_image_cb, std::shared_ptr<platf::img_t> &img_out, std::chrono::milliseconds timeout, bool cursor_visible) {
-    // Check periodically if secure desktop is still active
+    auto &recovery = poll_screensaver(_wgc_display_name);
     if (auto now = std::chrono::steady_clock::now(); now - _last_check_time >= CHECK_INTERVAL) {
       _last_check_time = now;
-      const bool secure_desktop_active = platf::dxgi::is_secure_desktop_active();
-      if (!secure_desktop_active && !recent_wgc_desktop_switch_grace_active()) {
+      if (!is_secure_desktop_active() && !recent_wgc_desktop_switch_grace_active() && !recovery.hold_dxgi(now)) {
         BOOST_LOG(debug) << "DXGI Capture is no longer necessary, swapping back to WGC!";
         return capture_e::reinit;
       }
     }
 
-    // Call parent DXGI duplication implementation
-    return display_ddup_ram_t::snapshot(pull_free_image_cb, img_out, timeout, cursor_visible);
+    const auto status = display_ddup_ram_t::snapshot(pull_free_image_cb, img_out, timeout, cursor_visible);
+    if (recovery.saver_dxgi() && (status == capture_e::error || status == capture_e::reinit) && !is_secure_desktop_active() && !recent_wgc_desktop_switch_grace_active()) {
+      recovery.dxgi_failed();
+      BOOST_LOG(warning) << "Screen saver DXGI capture failed; retrying WGC capture";
+      return capture_e::reinit;
+    }
+    return status;
   }
 
 }  // namespace platf::dxgi

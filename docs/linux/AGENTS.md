@@ -26,8 +26,13 @@ capabilities on the public executable or its client helper.
 
 `vibepollo-session-controller.service` is the only login-session authority. It
 observes logind and accepts only the active, local, seat0 KDE Wayland desktop
-or greeter session. It never activates a session, mutates PAM, writes a user's
-environment, or keeps a stream alive across a login transition. A transition
+or greeter session by default. The explicit `hyprland-kms` desktop policy is
+limited to the UWSM-managed native Wayland/physical KMS subset documented in
+[hyprland.md](hyprland.md); greeters retain KWin. Supported greeters are Plasma
+Login Manager and [SDDM running KWin directly on Wayland](sddm.md). SDDM's X11,
+Weston and wrapper-owned greeter sockets are outside this subset; diagnostics
+must identify the required SDDM settings without changing them. It never activates a session,
+mutates PAM, writes a user's environment, or keeps a stream alive across a login transition. A transition
 stops the machine host and its generation-bound applications before binding a
 fresh session. Disconnect and reconnect is intentional.
 
@@ -62,7 +67,13 @@ the runtime sockets and authority file, and publishes `WAYLAND_DISPLAY`,
 command before the desktop KWin unit is considered started. Publication failure
 is logged but kept nonfatal to the compositor; session readiness must therefore
 reject missing display credentials. The Wayland-only greeter unit does not use
-this Xwayland helper. The session controller remains a passive observer and
+this Xwayland helper. For SDDM, the same unprivileged helper observes the
+Wayland socket's peer UID, exact logind session cgroup, KWin executable and
+PID/start time; it neither requires Plasma Login Manager units nor imports a
+manager environment. A transient lookup cannot admit a new host. An existing
+binding may retry only for the same logind identity, checking its saved KWin
+PID/start time independently; confirmed process loss or replacement revokes it.
+The session controller remains a passive observer and
 must not mutate the user's environment.
 
 Provider discovery uses `/usr/libexec/vibeshine/vibepollo-provider-scan`. It
@@ -86,10 +97,17 @@ HDR streams use the `app-wayland-hdr` verb for the same catalog commands; Big
 Picture still maps those two strings to the same helper. The helper runs in
 the selected desktop session, matching other application launches: the broker
 namespace cannot start Steam, write the session baseline, or see the user's
-games. Fresh installations can have an empty administrator command manifest
-before the host creates its default application catalog. Arbitrary application
-commands still require administrator authorization; upgrades preserve that
-policy rather than automatically trusting newly saved commands.
+games.
+
+Custom commands use the `app`, `app-wayland-hdr` and `app-elevated` verbs, each
+carrying `<working-directory> <command>`. There is no command allowlist: the
+Web UI credentials are the trust boundary, matching Windows. `app` and
+`app-wayland-hdr` run through the desktop user's manager and the app supervisor.
+`app-elevated` ("Run elevated") skips the identity drop and runs `/bin/sh -c`
+as a root transient system unit, without the supervisor (it would drop every
+capability), with stdin on `/dev/null` and cleanup through the exact unit stop.
+Upgrades delete the retired `/etc/vibeshine/session-commands` allowlist, and
+`vibeshine authorize-commands` only prints that approval is no longer needed.
 
 ## Legacy profile migration
 
@@ -102,8 +120,8 @@ limits. Root validates and atomically publishes only the staged copy; it must
 never recursively copy a live user-controlled tree.
 
 The migration retains existing machine identity, credentials, pairing state,
-configuration, applications, and covers where valid. Policy and command
-authorization remain administrator-controlled. Use the explicit
+configuration, applications, and covers where valid. Machine policy remains
+administrator-controlled. Use the explicit
 `vibepollo-machine-host reset` operation only when an administrator intends to
 erase machine state; package removal does not erase it, while package purge
 does.
@@ -126,6 +144,44 @@ socket and starts the host after binding an authoritative session.
 
 ## Managed display and readiness
 
+Desktop restoration uses a serialized background dispatcher and the existing
+generation-bound `vibepollo-session-exec` display helper. Immediate restores,
+delayed restores and persistence resets return after request admission; their
+boolean result does not assert that the compositor has completed restoration.
+New display ownership supersedes queued restore generations. The worker checks
+capture and retained Remote Monitor ownership under the lifecycle gate before
+mutating outputs, preserves the saved topology on failure, and clears reset
+state only after restoration succeeds.
+
+The Linux desktop baseline is saved in the service-owned auxiliary state before
+private connector hotplug. Its payload is schema-validated and bound to the
+selected session UID and role; another user's or greeter's baseline is ignored.
+Idle startup baselines remain unarmed: physical-only streams and idle settings
+changes preserve the user's current layout. Private display acquisition saves
+restore intent before changing connectors; successful restoration clears that
+intent, including for always-connected explicit outputs. A genuinely idle
+desktop refreshes the baseline before the snapshot gate, so old failed restores
+do not override newly disabled monitors. Restart recovery
+uses the same asynchronous, capture-verified handoff and retires orphan managed
+connectors only after a distinct saved guard is ready. Missing/unusable saved
+intent can fall back only to currently enabled physical outputs. If every
+physical monitor is disabled and no saved baseline survives, the private image
+is retained: recovering an older, already-orphaned desktop requires an operator
+to enable the intended physical monitor first.
+
+The session broker gives KScreen five seconds, then kills/reaps its helper
+before acknowledging cancellation. Cancelled display-apply requests still
+report unknown compositor completion, since killing a D-Bus client does not
+retract an already delivered mutation. The host allows ten seconds for the reply;
+if mutation completion cannot be confirmed it refuses further display mutations
+until host restart. Failed read-only queries do not fence later mutations.
+Restore requests have a thirty-second admission budget beginning at worker execution, including waiting for lifecycle/display locks. Each helper
+operation reserves its full safe reply interval before starting. Shutdown
+closes mutation admission, cancels queued
+machine-host restores, and joins the owned worker before platform teardown.
+Standalone shutdown drains its final restore. Validate real topology and Web UI
+responsiveness across suspend/resume before calling an installed fix complete.
+
 The privileged virtual-display helpers and units use fixed root-owned `/usr`
 paths. `vibeshine-drm-setup.service` rebuilds the installed module when its
 source fingerprint changes, but cannot replace a module already used by the
@@ -138,6 +194,9 @@ encoder discovery; HEVC and AV1 are reported when the GPU supports them but are
 not required for readiness. Unit activity, TCP listeners, or a reachable Web
 UI alone are not proof that remote display works. Test both the greeter and the
 desktop after a reboot, expecting the greeter stream to disconnect at login.
+For SDDM, also verify password input, pairing before login, logout, compositor
+restart and suspend/resume with autologin disabled. Static readiness probes
+and component tests do not establish working capture or input on real hardware.
 
 ## Diagnostics
 

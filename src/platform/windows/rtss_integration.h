@@ -28,6 +28,8 @@ namespace platf {
     std::string resolved_path;  // absolute resolved path we will use
     bool path_exists;  // resolved path exists on disk
     bool hooks_found;  // RTSSHooks64.dll or RTSSHooks.dll exists
+    bool trust_valid;  // protected Program Files root with immutable, signer-matched executable and hooks
+    bool trust_verification_unavailable;
     bool profile_found;  // Sunshine-managed profile exists
     bool can_bootstrap_profile;  // Sunshine can create its profile automatically
     bool process_running;  // RTSS process currently running
@@ -42,8 +44,9 @@ namespace platf {
   rtss_apply_result rtss_streaming_refresh(int numerator, int denominator);
 
   // Resolve any durable RTSS recovery snapshot before another limiter is
-  // enabled. retained_exclusive means the caller must not select that limiter.
-  rtss_recovery_audit_result rtss_audit_pending_recovery();
+  // enabled. After retained_exclusive, pass verify_live_limit to require live
+  // proof of release even if the recovery file has already been removed.
+  rtss_recovery_audit_result rtss_audit_pending_recovery(bool verify_live_limit = false);
 
   // True when the most recent stream start/refresh abandoned RTSS hooks after
   // the response deadline. Callers may select another provider only when the

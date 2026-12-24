@@ -26,6 +26,11 @@ namespace statefile {
 
   bool share_state_file();
 
+  enum class auxiliary_backup_policy_e {
+    required,
+    best_effort,
+  };
+
   /**
    * @brief Write a property-tree JSON file through a temporary file and atomic replace.
    *
@@ -34,7 +39,11 @@ namespace statefile {
    * interleaved on-disk writes from leaving malformed JSON behind. Configured
    * primary and auxiliary state writes also refresh their .bak recovery copy.
    */
-  void write_json_atomic(const std::string &path, const boost::property_tree::ptree &tree);
+  void write_json_atomic(
+    const std::string &path,
+    const boost::property_tree::ptree &tree,
+    auxiliary_backup_policy_e backup_policy = auxiliary_backup_policy_e::required
+  );
 
   /**
    * @brief Persist the primary Sunshine state and refresh its recovery copy.
@@ -145,11 +154,20 @@ namespace statefile {
    */
   void save_display_helper_engine(const std::string &engine);
 
+  /** Persist the resolved golden restore preference for standalone boot recovery. */
+  void save_display_restore_preference(bool always_restore_from_golden);
+
   /** Persist a compositor scale selected for a stable virtual-display owner. */
   void save_virtual_display_scale(const std::string &identity, double scale);
 
   /** Load the last compositor scale selected for a stable virtual-display owner. */
   std::optional<double> load_virtual_display_scale(const std::string &identity);
+
+  /** Persist/clear a bounded Linux desktop baseline through the atomic state writer. */
+  bool save_linux_display_snapshot(const std::optional<std::string> &snapshot);
+
+  /** Read the Linux baseline; topology/schema/session validation belongs to its consumer. */
+  std::optional<std::string> load_linux_display_snapshot();
 
   /** Clear retained virtual-display scales when display state is reset. */
   void clear_virtual_display_scales();

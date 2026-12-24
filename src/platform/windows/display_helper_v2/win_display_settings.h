@@ -3,6 +3,7 @@
 #include "src/platform/windows/display_helper_v2/interfaces.h"
 
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -16,18 +17,27 @@
 #include <display_device/windows/win_api_layer.h>
 #include <display_device/windows/win_api_utils.h>
 #include <display_device/windows/win_display_device.h>
+#include <map>
 
 namespace display_helper::v2 {
   class WinDisplaySettings final : public IDisplaySettings {
   public:
-    ApplyStatus apply(const SingleDisplayConfiguration &config) override;
-    ApplyStatus apply_topology(const ActiveTopology &topology) override;
+    ApplyStatus apply(const SingleDisplayConfiguration &config, const std::function<bool()> &cancelled) override;
+    ApplyStatus reactivate_virtual_target(
+      const SingleDisplayConfiguration &config,
+      const std::function<bool()> &cancelled
+    ) override;
+    bool blank_hdr_states(std::chrono::milliseconds delay, const std::function<bool()> &cancelled) override;
+    ApplyStatus apply_topology(const ActiveTopology &topology, const std::function<bool()> &cancelled = {}) override;
     EnumeratedDeviceList enumerate(display_device::DeviceEnumerationDetail detail) override;
+    std::optional<EnumeratedDeviceList> try_enumerate(
+      display_device::DeviceEnumerationDetail detail) override;
     ActiveTopology capture_topology() override;
     bool validate_topology(const ActiveTopology &topology) override;
     Snapshot capture_snapshot() override;
     bool apply_snapshot(const Snapshot &snapshot) override;
-    bool apply_snapshot_settings(const Snapshot &snapshot) override;
+    bool apply_snapshot_settings(const Snapshot &snapshot, const std::function<bool()> &cancelled = {}) override;
+    bool apply_snapshot_hdr_states(const Snapshot &snapshot) override;
     bool snapshot_matches_current(const Snapshot &snapshot) override;
     bool configuration_matches(const SingleDisplayConfiguration &config) override;
     bool configuration_matches(
@@ -67,6 +77,8 @@ namespace display_helper::v2 {
     };
 
     bool ensure_initialized() const;
+    void wait_for_display_api_access(const std::function<bool()> &cancelled) const;
+    static constexpr std::chrono::milliseconds kDisplayApiAccessWait {3000};
     ApplyStatus validate_topology_with_os(const ActiveTopology &topology) const;
 
     std::optional<std::string> find_primary_in_set(const std::set<std::string> &ids) const;
@@ -84,5 +96,8 @@ namespace display_helper::v2 {
     mutable std::shared_ptr<display_device::WinDisplayDevice> display_device_;
     mutable std::unique_ptr<display_device::SettingsManager> settings_manager_;
     mutable std::mutex settings_mutex_;
+    std::map<std::string, DISPLAYCONFIG_SOURCE_MODE> verified_sources_;
+    std::map<std::string, DISPLAYCONFIG_RATIONAL> verified_refreshes_;
+    std::map<std::string, display_device::HdrState> verified_hdr_states_;
   };
 }  // namespace display_helper::v2

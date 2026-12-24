@@ -3,6 +3,8 @@
  * @brief Pure PyroWave host policy: frame framing and the per-frame byte budget.
  */
 #include "pyrowave_policy.h"
+#include "video_pacing_policy.h"
+#include "pyrowave_bandwidth.h"
 
 #include "pyrowave_protocol.h"
 
@@ -46,8 +48,8 @@ namespace pyrowave::policy {
     }
 
     /// Bytes left in the current shard at frame byte `position` (never 0).
-    std::size_t shard_remaining(std::size_t position, std::size_t shard_payload) {
-      return shard_payload - (position + FRAME_HEADER_BYTES) % shard_payload;
+    std::size_t shard_remaining(std::size_t position, std::size_t shard_payload, std::size_t header_bytes) {
+      return shard_payload - (position + header_bytes) % shard_payload;
     }
 
     /**
@@ -154,12 +156,12 @@ namespace pyrowave::policy {
     return framing_e::length_prefixed;
   }
 
-  std::size_t shard_payload_bytes(int packetsize) {
+  std::size_t shard_payload_bytes(int packetsize, std::size_t header_bytes) {
     if (packetsize <= SHARD_OVERHEAD_BYTES) {
       return 0;
     }
     const auto shard = std::size_t(packetsize - SHARD_OVERHEAD_BYTES);
-    if (shard < FRAME_HEADER_BYTES + SEQUENCE_HEADER_BYTES + PADDING_RECORD_MIN_BYTES || shard % 4 != 0) {
+    if (shard < header_bytes + SEQUENCE_HEADER_BYTES + PADDING_RECORD_MIN_BYTES || shard % 4 != 0) {
       return 0;
     }
     return shard;
@@ -169,7 +171,8 @@ namespace pyrowave::policy {
     std::span<const std::uint8_t> bitstream,
     std::size_t shard_payload,
     std::vector<std::uint8_t> &out,
-    std::size_t frame_limit
+    std::size_t frame_limit,
+    std::size_t header_bytes
   ) {
     // Split the frame into its sequence header and block records.
     if (bitstream.size() < 8 || (read_u32(bitstream.data()) >> 31) == 0 ||
@@ -204,10 +207,10 @@ namespace pyrowave::policy {
     const std::uint32_t sequence_word = read_u32(bitstream.data());
     const std::uint32_t coarse_blocks = coarse_block_count((sequence_word & 0x3fff) + 1, ((sequence_word >> 14) & 0x3fff) + 1);
 
-    // Frame byte p sits at offset p + FRAME_HEADER_BYTES of the shard stream,
+    // Frame byte p follows the negotiated frame header in the shard stream,
     // because the short frame header precedes the frame in the first shard.
     const auto remaining = [&]() {
-      return shard_remaining(out.size() - frame_start, shard_payload);
+      return shard_remaining(out.size() - frame_start, shard_payload, header_bytes);
     };
     const auto place = [&](const record_t &record) {
       out.insert(out.end(), bitstream.begin() + record.offset, bitstream.begin() + record.offset + record.size);
@@ -291,9 +294,17 @@ namespace pyrowave::policy {
 
     if (frame_limit && out.size() - frame_start > frame_limit) {
       out.resize(frame_start);
-      out.insert(out.end(), bitstream.begin(), bitstream.end());
+      out.insert(out.end(), bitstream.begin(), bitstream.begin() + 8);
       stats = {};
       stats.block_records = records.size();
+      for (const auto *group : {&coarse, &fine}) {
+        for (const auto i : *group) {
+          place(records[i]);
+        }
+        if (group == &coarse) {
+          stats.critical_bytes = out.size() - frame_start;
+        }
+      }
     }
     return stats;
   }
@@ -447,17 +458,17 @@ namespace pyrowave::policy {
     return info;
   }
 
-  std::vector<bool> record_start_shards(std::span<const std::uint8_t> frame, std::size_t shard_payload) {
+  std::vector<bool> record_start_shards(std::span<const std::uint8_t> frame, std::size_t shard_payload, std::size_t header_bytes) {
     if (!shard_payload || frame.empty()) {
       return {};
     }
-    std::vector<bool> starts((frame.size() + FRAME_HEADER_BYTES + shard_payload - 1) / shard_payload, false);
+    std::vector<bool> starts((frame.size() + header_bytes + shard_payload - 1) / shard_payload, false);
     for (std::size_t position = 0; position < frame.size();) {
       if (frame.size() - position < 8) {
         return {};
       }
-      if ((position + FRAME_HEADER_BYTES) % shard_payload == 0 || position == 0) {
-        starts[(position + FRAME_HEADER_BYTES) / shard_payload] = true;
+      if ((position + header_bytes) % shard_payload == 0 || position == 0) {
+        starts[(position + header_bytes) / shard_payload] = true;
       }
       const std::uint32_t word0 = read_u32(frame.data() + position);
       std::size_t bytes;
@@ -691,17 +702,17 @@ namespace pyrowave::policy {
     return result;
   }
 
-  std::size_t max_frame_bytes(int packetsize, bool critical_fec) {
+  std::size_t max_frame_bytes(int packetsize, bool critical_fec, std::size_t header_bytes) {
     if (packetsize <= SHARD_OVERHEAD_BYTES) {
       return 0;
     }
     const auto max_shards = critical_fec ? 3000u : 4000u;
     return std::min<std::size_t>(max_shards, protocol::MAX_FEC_BLOCKS * protocol::MAX_DATA_SHARDS_PER_BLOCK) *
-             std::size_t(packetsize - SHARD_OVERHEAD_BYTES) - FRAME_HEADER_BYTES;
+             std::size_t(packetsize - SHARD_OVERHEAD_BYTES) - header_bytes;
   }
 
-  std::size_t max_bitstream_bytes(int packetsize, bool length_prefixed, bool critical_fec) {
-    auto capacity = max_frame_bytes(packetsize, critical_fec);
+  std::size_t max_bitstream_bytes(int packetsize, bool length_prefixed, bool critical_fec, std::size_t header_bytes) {
+    auto capacity = max_frame_bytes(packetsize, critical_fec, header_bytes);
     if (length_prefixed) {
       // At worst each block and the sequence header occupy their own packet.
       // Each packet needs a length word, plus the frame's packet-count word.
@@ -717,23 +728,28 @@ namespace pyrowave::policy {
   std::size_t pacing_packets_per_ms(
     std::uint64_t link_bps, int bitrate_kbps,
     std::size_t payload_bytes, std::size_t wire_bytes,
-    std::size_t frame_bytes, int framerate
+    std::size_t frame_bytes, int framerate,
+    std::uint64_t calibrated_pace_bps
   ) {
-    if (payload_bytes == 0 || wire_bytes == 0) {
-      return 1;
-    }
-    // Link capacity includes network headers; the negotiated bitrate is payload.
-    const auto frame_packets = (frame_bytes + payload_bytes - 1) / payload_bytes;
-    const auto frame_allowance = (frame_packets * std::uint64_t(std::max(framerate, 0)) + 999) / 1000;
-    const auto bitrate_allowance = (std::uint64_t(std::max(bitrate_kbps, 0)) + 8 * payload_bytes - 1) / (8 * payload_bytes);
-    // Round demand up so quantizing to a pacing quantum cannot create a backlog.
-    // Round link capacity down so pacing never exceeds the reported link speed.
-    const auto packets = link_bps != 0 ? link_bps / 8 / 1000 / wire_bytes :
-                                       std::max(frame_allowance, bitrate_allowance);
-    return std::max<std::size_t>(1, packets);
+    const auto frame_packets = payload_bytes ? (frame_bytes + payload_bytes - 1) / payload_bytes : 0;
+    return stream::pacing::packets_per_ms(
+      link_bps,
+      bitrate_kbps,
+      payload_bytes,
+      wire_bytes,
+      frame_packets,
+      framerate,
+      calibrated_pace_bps
+    );
   }
 
-  budget_t::budget_t(int framerate, int bitrate_kbps, std::size_t max_frame_bytes, bool stable_frame_size):
+  std::size_t frame_payload_budget(std::size_t wire_bytes, const wire_budget_t &transport) {
+    return bandwidth::image_bytes(wire_bytes, {transport.packetsize, transport.critical_fec_percentage,
+                                               transport.min_parity_shards, transport.envelope_bytes});
+  }
+
+  budget_t::budget_t(int framerate, int bitrate_kbps, std::size_t max_frame_bytes, bool stable_frame_size, std::optional<wire_budget_t> transport):
+      transport {transport},
       bitrate_kbps {bitrate_kbps},
       max_frame_bytes {max_frame_bytes},
       nominal_interval {framerate > 0 ? 1.0 / framerate : 0.0},
@@ -765,6 +781,9 @@ namespace pyrowave::policy {
   void budget_t::update() {
     const auto budget_interval = stable_frame_size ? std::min(frame_interval, nominal_interval) : frame_interval;
     double bytes = std::max(0.0, double(bitrate_kbps) * 1000.0 * budget_interval / 8.0);
+    if (transport) {
+      bytes = double(frame_payload_budget(std::size_t(std::min(bytes, double(std::numeric_limits<std::uint32_t>::max()))), *transport));
+    }
     if (max_frame_bytes) {
       bytes = std::min(bytes, double(max_frame_bytes));
     }

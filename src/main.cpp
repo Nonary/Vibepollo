@@ -26,11 +26,16 @@
 #include "globals.h"
 #include "host_stats.h"
 #include "httpcommon.h"
+#include "jthread.h"
 #include "logging.h"
 #include "main.h"
 #include "nvhttp.h"
+#include "pairing_recovery.h"
 #include "process.h"
+#include "pyrowave_host.h"
 #include "rtsp.h"
+#include "stream.h"
+#include "shutdown_signal.h"
 #include "system_tray.h"
 #include "update.h"
 #include "upnp.h"
@@ -39,6 +44,7 @@
 #include "video.h"
 #include "session_history.h"
 #include "state_storage.h"
+#include "shutdown_phase.h"
 #include "steam_auto_sync.h"
 #ifdef __linux__
   #include "lutris_auto_sync.h"
@@ -58,6 +64,9 @@
 #elif defined(__linux__)
   #include "src/platform/linux/capability_sanitizer.h"
   #include "src/platform/linux/maintenance_cli.h"
+  #if defined(SUNSHINE_BUILD_KWIN) && !defined(SUNSHINE_BUILD_STEAMOS)
+    #include "src/platform/linux/kwin_capture_relay.h"
+  #endif
   #include "src/platform/linux/private_display.h"
   #include "src/platform/linux/display_backend.h"
 
@@ -68,6 +77,14 @@
   #include "platform/windows/misc.h"
   #include "platform/windows/display_helper_integration.h"
   #include "platform/windows/virtual_display.h"
+#endif
+
+#ifdef __APPLE__
+  #include "platform/macos/display_policy.h"
+  #include "platform/macos/misc.h"
+  #include "platform/macos/virtual_display.h"
+
+  #include <mach-o/dyld.h>
 #endif
 
 #define PROBE_DISPLAY_UUID "38F72B96-B00C-4F21-8B6C-E1BFF1602B0E"
@@ -99,13 +116,12 @@ void on_signal(int sig, FN &&fn) {
 #endif
 
 namespace {
-  static_assert(std::atomic_bool::is_always_lock_free, "shutdown signal flag must be lock-free in a signal handler");
-
   class shutdown_deadline_t {
   public:
-    explicit shutdown_deadline_t(std::atomic_bool *signal_requested, bool supervised_machine_host):
+    explicit shutdown_deadline_t(std::atomic_bool *signal_requested, bool supervised_machine_host, shutdown_phase::tracker_t &shutdown_phase):
         signal_requested_ {signal_requested},
-        supervised_machine_host_ {supervised_machine_host} {
+        supervised_machine_host_ {supervised_machine_host},
+        shutdown_phase_ {shutdown_phase} {
       // The machine host runs under systemd with SendSIGKILL=no so that the
       // display topology survives a stop. That makes this watchdog the only
       // thing that can end a shutdown whose joins never return: without it a
@@ -114,7 +130,7 @@ namespace {
       // request was already made when the signal arrived, so a forced exit
       // after the deadline loses nothing that a graceful exit would keep.
       try {
-        worker_ = std::jthread([this](std::stop_token) {
+        worker_ = util::jthread([this](util::stop_token) {
           run();
         });
       } catch (const std::system_error &e) {
@@ -197,7 +213,8 @@ namespace {
         // can be blocked by the shutdown path that this watchdog protects.
         std::_Exit(lifetime::desired_exit_code);
       }
-      BOOST_LOG(fatal) << deadline.count() << " seconds passed, yet Vibepollo's still running: Forcing shutdown"sv;
+      BOOST_LOG(fatal) << deadline.count() << " seconds passed, yet Vibepollo's still running: Forcing shutdown; active shutdown phase: "sv
+                       << shutdown_phase_.current_name();
       lifetime::debug_trap();
     }
 
@@ -206,7 +223,8 @@ namespace {
     state_e state_ {state_e::idle};
     std::atomic_bool *signal_requested_ = nullptr;
     bool supervised_machine_host_ = false;
-    std::jthread worker_;
+    shutdown_phase::tracker_t &shutdown_phase_;
+    util::jthread worker_;
   };
 }  // namespace
 
@@ -273,6 +291,12 @@ WINAPI BOOL ConsoleCtrlHandler(DWORD type) {
 #endif
 
 int main(int argc, char *argv[]) {
+#ifdef __APPLE__
+  // Helper that turns physical displays back on if the main process dies mid-stream.
+  if (argc > 1 && argv[1] == platf::macos_virtual_display::restore_watchdog_arg) {
+    return platf::macos_virtual_display::run_restore_watchdog(argc, argv);
+  }
+#endif
 #ifdef __linux__
   #ifdef SUNSHINE_BUILD_STEAMOS
   if (platf::linux_cli::command(argc, argv)) {
@@ -292,6 +316,16 @@ int main(int argc, char *argv[]) {
     std::fprintf(stderr, "Vibepollo: failed to sanitize Linux startup capabilities: %s\n",
                  std::strerror(error_number));
     return 1;
+  }
+  if (argc >= 2 && argv[1] == "--session-kwin-capture"sv) {
+  #if defined(SUNSHINE_BUILD_KWIN) && !defined(SUNSHINE_BUILD_STEAMOS)
+    // The session worker releases its local Wayland, PipeWire and Qt objects
+    // before returning. QtDBus retains a thread until process exit; it must
+    // not run global teardown after the dynamically loaded observer returns.
+    std::_Exit(platf::kwin_capture_relay::run_worker(argc, argv));
+  #else
+    return 2;
+  #endif
   }
   // Block termination before any worker or GPU resource can exist. Every
   // subsequently created thread inherits this mask; one dedicated sigwait()
@@ -342,6 +376,12 @@ int main(int argc, char *argv[]) {
   setlocale(LC_ALL, "C");
 #endif
 
+  // Explicit snapshot copies only: recover without parsing the host profile,
+  // repairing its ACLs, initializing logging or changing driver preferences.
+  if (const auto result = pairing_recovery::dispatch_native(argc, argv, std::cout, std::cerr)) {
+    return *result;
+  }
+
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
   // Use UTF-8 conversion for the default C++ locale (used by boost::log)
@@ -352,6 +392,25 @@ int main(int argc, char *argv[]) {
 
   mail::man = std::make_shared<safe::mail_raw_t>();
 
+#ifdef __APPLE__
+  // Bundle assets are referenced relative to the executable
+  // (e.g. ../Resources/assets), so anchor cwd to Contents/MacOS.
+  {
+    char executable[2048];
+    uint32_t size = sizeof(executable);
+    if (_NSGetExecutablePath(executable, &size) == 0) {
+      std::error_code ec;
+      auto exec_dir = std::filesystem::weakly_canonical(std::filesystem::path {executable}, ec).parent_path();
+      if (!ec) {
+        std::filesystem::current_path(exec_dir, ec);
+      }
+      if (ec) {
+        std::cerr << "Failed to set working directory to executable path: " << ec.message() << '\n';
+      }
+    }
+  }
+#endif
+
   // parse config file
   if (config::parse(argc, argv)) {
     return 0;
@@ -361,6 +420,15 @@ int main(int argc, char *argv[]) {
   if (!log_deinit_guard) {
     BOOST_LOG(error) << "Logging failed to initialize"sv;
   }
+
+#ifdef WIN32
+  // Own cleanup even for maintenance commands and early startup returns.
+  // shutdown() is terminal and contains exceptions before logger teardown.
+  auto restore_nvprefs = []() noexcept {
+    nvprefs_instance.shutdown();
+  };
+  auto nvprefs_shutdown_guard = util::fail_guard(restore_nvprefs);
+#endif
 
 #ifdef _WIN32
   const auto app_user_model_id_status =
@@ -394,7 +462,7 @@ int main(int argc, char *argv[]) {
     BOOST_LOG(warning) << "Windows 10 detected; HDR will not work on the Vibepollo Virtual Display.";
   }
 #endif
-  if (version_compare::is_prerelease_channel(PROJECT_VERSION)) {
+  if (version_compare::is_prerelease_build(PROJECT_BUILD_CHANNEL, PROJECT_VERSION)) {
     BOOST_LOG(info) << "Prerelease build detected; default min_log_level is debug unless overridden.";
   }
   BOOST_LOG(info) << "Effective min_log_level=" << config::sunshine.min_log_level;
@@ -431,14 +499,35 @@ int main(int argc, char *argv[]) {
     return fn->second(argv[0], config::sunshine.cmd.argc, config::sunshine.cmd.argv);
   }
 
+#ifdef __APPLE__
+  // With Open at Login on, only launchd's copy runs, so launchd can restart it if it crashes.
+  // Handing over to or from it starts the new copy before the old one has quit.
+  if (platf::defer_to_login_agent()) {
+    return 0;
+  }
+  if (!platf::acquire_instance_lock(std::chrono::seconds {30})) {
+    BOOST_LOG(fatal) << "Another copy of "sv << PROJECT_NAME << " is already running"sv;
+    return 1;
+  }
+#endif
+
   // Display configuration is managed by the external Windows helper; no in-process init.
 
   // Construct the process-owned shutdown deadline before the session monitor.
   // Its cleanup guard also runs on early startup returns, so it must be able
   // to bound that join as well as the ordinary shutdown path below.
   auto shutdown_event = mail::man->event<bool>(mail::shutdown);
-  std::atomic_bool shutdown_signal_requested {false};
-  shutdown_deadline_t shutdown_deadline {&shutdown_signal_requested, supervised_machine_host};
+  auto &shutdown_signal_requested = lifetime::shutdown_signal_requested;
+  shutdown_phase::tracker_t shutdown_phase_state;
+  shutdown_deadline_t shutdown_deadline {&shutdown_signal_requested, supervised_machine_host, shutdown_phase_state};
+  // Later guards drain stream/probe users first, including on startup returns.
+  // Final Vulkan instance release must run before the owned deadline completes:
+  // a vendor wait during static teardown would otherwise escape supervision.
+  auto pyrowave_shutdown_guard = util::fail_guard([&shutdown_deadline, &shutdown_phase_state]() {
+    shutdown_deadline.arm();
+    shutdown_phase_state.set(shutdown_phase::phase_e::pyrowave_host_shutdown);
+    pyrowave::host::shutdown();
+  });
 
 #ifdef __linux__
   std::atomic_bool termination_signal_monitor_stopping {false};
@@ -573,10 +662,12 @@ int main(int argc, char *argv[]) {
     // This cleanup guard covers early returns before shutdown_event->view().
     // Arm the owned deadline before any potentially unbounded join so that a
     // pathological message loop cannot hang process teardown indefinitely.
+    shutdown_phase_state.set(shutdown_phase::phase_e::session_monitor_window_future);
     shutdown_deadline.arm();
 
     auto request_session_monitor_shutdown = [&](bool force_quit_only) {
       if (!force_quit_only) {
+        shutdown_phase_state.set(shutdown_phase::phase_e::session_monitor_window_future);
         if (session_monitor_hwnd_future.wait_for(1s) == std::future_status::ready) {
           if (HWND session_monitor_hwnd = session_monitor_hwnd_future.get()) {
             if (PostMessage(session_monitor_hwnd, WM_CLOSE, 0, 0)) {
@@ -592,6 +683,7 @@ int main(int argc, char *argv[]) {
         }
       }
 
+      shutdown_phase_state.set(shutdown_phase::phase_e::session_monitor_thread_id_future);
       if (session_monitor_thread_id_future.wait_for(1s) != std::future_status::ready) {
         BOOST_LOG(warning) << "session_monitor_thread_id_future reached timeout";
         return false;
@@ -613,7 +705,9 @@ int main(int argc, char *argv[]) {
 
     request_session_monitor_shutdown(false);
 
+    shutdown_phase_state.set(shutdown_phase::phase_e::session_monitor_join_wait);
     if (session_monitor_join_thread_future.wait_for(3s) == std::future_status::ready) {
+      shutdown_phase_state.set(shutdown_phase::phase_e::session_monitor_join);
       session_monitor_thread.join();
       return;
     }
@@ -625,10 +719,13 @@ int main(int argc, char *argv[]) {
     // process globals. It must never escape into CRT teardown. The shutdown
     // deadline is armed before the normal call site below, so an unexpected
     // stuck message loop is diagnosed instead of being detached unsafely.
+    shutdown_phase_state.set(shutdown_phase::phase_e::session_monitor_force_quit_wait);
     if (session_monitor_join_thread_future.wait_for(5s) == std::future_status::ready) {
+      shutdown_phase_state.set(shutdown_phase::phase_e::session_monitor_forced_join);
       session_monitor_thread.join();
     } else {
       BOOST_LOG(error) << "session_monitor_thread still running after forced WM_QUIT; waiting for owned thread exit";
+      shutdown_phase_state.set(shutdown_phase::phase_e::session_monitor_forced_join);
       session_monitor_thread.join();
     }
   };
@@ -642,10 +739,16 @@ int main(int argc, char *argv[]) {
   task_pool.start(1);
 
 #if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
-  // create tray thread and detach it if enabled in config
+  // Keep tray shutdown inside main's lifetime, including early startup returns.
   if (config::sunshine.system_tray) {
     system_tray::run_tray();
   }
+#ifdef _WIN32
+  auto tray_shutdown_guard = util::fail_guard([&shutdown_deadline]() {
+    shutdown_deadline.arm();
+    system_tray::end_tray();
+  });
+#endif
   // Schedule periodic update checks if configured
   if (config::sunshine.update_check_interval_seconds > 0) {
     // Trigger an immediate update check on startup so users don't wait
@@ -666,12 +769,12 @@ int main(int argc, char *argv[]) {
 #ifndef __linux__
   // Other platforms retain their native signal/control handlers. Linux has
   // blocked these signals process-wide and consumes them synchronously above.
-  on_signal(SIGINT, [&shutdown_signal_requested, shutdown_event]() {
+  on_signal(SIGINT, [&shutdown_signal_requested = shutdown_signal_requested, shutdown_event]() {
     shutdown_signal_requested.store(true, std::memory_order_relaxed);
     BOOST_LOG(info) << "Interrupt handler called"sv;
 
-    // Preserve Vibepollo's eager application cleanup; the owned deadline above
-    // replaces the detached task-pool watchdog that used to follow it.
+    // Undo waits also observe the signal flag above. Keep eager cleanup before
+    // waking main so its teardown cannot overlap this callback's termination.
     proc::proc.terminate();
     // Break out of the main loop
     shutdown_event->raise(true);
@@ -682,7 +785,7 @@ int main(int argc, char *argv[]) {
   #endif
   });
 
-  on_signal(SIGTERM, [&shutdown_signal_requested, shutdown_event]() {
+  on_signal(SIGTERM, [&shutdown_signal_requested = shutdown_signal_requested, shutdown_event]() {
     shutdown_signal_requested.store(true, std::memory_order_relaxed);
     BOOST_LOG(info) << "Terminate handler called"sv;
 
@@ -711,14 +814,56 @@ int main(int argc, char *argv[]) {
     BOOST_LOG(error) << "Platform failed to initialize"sv;
   }
 
+  // Startup returns (e.g. a shutdown request during the encoder probe) skip the
+  // ordered teardown at the end of main. proc::refresh above has already started
+  // the virtual display lease thread, which lives in static storage; if it is
+  // still joinable when CRT on-exit handlers run, std::thread's destructor
+  // terminates the process. Run the same teardown here. The normal path performs
+  // these steps itself and disables this guard once they are done.
+  auto runtime_teardown_guard = util::fail_guard([&shutdown_deadline, &shutdown_phase_state]() {
+    shutdown_deadline.arm();
+#ifdef _WIN32
+    shutdown_phase_state.set(shutdown_phase::phase_e::deferred_virtual_output_shutdown);
+    config::request_deferred_virtual_output_reapply_shutdown();
+    shutdown_phase_state.set(shutdown_phase::phase_e::virtual_display_recovery_shutdown);
+    VDISPLAY::request_virtual_display_recovery_shutdown();
+    shutdown_phase_state.set(shutdown_phase::phase_e::deferred_virtual_output_worker_join);
+    config::join_deferred_virtual_output_reapply_worker();
+    shutdown_phase_state.set(shutdown_phase::phase_e::virtual_display_recovery_monitor_join);
+    VDISPLAY::join_virtual_display_recovery_monitors();
+    shutdown_phase_state.set(shutdown_phase::phase_e::display_helper_watchdog_stop);
+    display_helper_integration::stop_watchdog(true);
+    shutdown_phase_state.set(shutdown_phase::phase_e::retained_display_cleanup);
+    VDISPLAY::cleanup_retained_ensure_display();
+    shutdown_phase_state.set(shutdown_phase::phase_e::virtual_display_device_close);
+    VDISPLAY::closeVDisplayDevice();
+#endif
+    shutdown_phase_state.set(shutdown_phase::phase_e::task_pool_stop);
+    task_pool.stop();
+    shutdown_phase_state.set(shutdown_phase::phase_e::task_pool_join);
+    task_pool.join();
+#ifdef _WIN32
+    platf::restore_mouse_keys_on_shutdown();
+#endif
+  });
+
+#ifdef _WIN32
+  display_helper_integration::start_orphan_recovery_monitor();
+  auto orphan_recovery_monitor_guard = util::fail_guard([]() {
+    display_helper_integration::shutdown_orphan_recovery_monitor();
+  });
+#endif
+
 #ifdef __linux__
   (void) platf::linux_display::backend().initialize();
   auto linux_private_display_guard = util::fail_guard([supervised_machine_host]() {
     if (supervised_machine_host) {
       platf::linux_private_display::request_process_shutdown_preserve();
+      platf::linux_private_display::shutdown_restore_worker(false);
       return;
     }
     (void) platf::linux_display::backend().revert();
+    platf::linux_private_display::shutdown_restore_worker(true);
   });
 #endif
 
@@ -737,12 +882,9 @@ int main(int argc, char *argv[]) {
 #endif
 
 #ifdef _WIN32
-  // Reconcile the Vulkan HDR implicit-layer registration with the configured preference. This makes
-  // the Web UI toggle authoritative over the installer's unconditional registration and self-heals
-  // when the installer's (now best-effort) registration was skipped or failed. Only attempt when
-  // running as SYSTEM, since it writes HKLM; the call short-circuits when already in the desired state.
-  if (platf::is_running_as_system()) {
-    platf::set_vulkan_hdr_layer_enabled(config::video.dd.vulkan_hdr_layer);
+  // The service owns the machine-wide registration and applies the saved preference.
+  if (platf::is_running_as_system() && !platf::set_vulkan_hdr_layer_enabled(config::video.dd.vulkan_hdr_layer)) {
+    BOOST_LOG(warning) << "Could not apply the Vulkan HDR layer setting to the Windows registry.";
   }
 #endif
 
@@ -780,10 +922,11 @@ int main(int argc, char *argv[]) {
 #ifdef _WIN32
   bool startup_probe_succeeded = false;
 #endif
-  auto startup_probe = [&shutdown_event
+  auto startup_probe = [
 #ifdef _WIN32
-                        , &startup_probe_succeeded
-                        , &has_startup_stream_activity
+                         &shutdown_event,
+                         &startup_probe_succeeded,
+                         &has_startup_stream_activity
 #endif
   ]() {
 #ifdef _WIN32
@@ -831,7 +974,7 @@ int main(int argc, char *argv[]) {
 
       VDISPLAY::ensure_display_result encoder_probe_display_result {};
       if (config::video.virtual_display_mode != config::video_t::virtual_display_mode_e::disabled) {
-        encoder_probe_display_result = VDISPLAY::ensure_display(required_adapter_luid);
+        encoder_probe_display_result = VDISPLAY::ensure_display(required_adapter_luid, true);
       }
       auto cleanup_encoder_probe_display = util::fail_guard([&encoder_probe_display_result]() {
         VDISPLAY::cleanup_ensure_display(encoder_probe_display_result);
@@ -1018,12 +1161,78 @@ int main(int argc, char *argv[]) {
   }
 #endif
 
+#ifdef __APPLE__
+  // End streams properly when the Mac is about to sleep, as from Apple menu > Sleep or a low
+  // battery. Otherwise clients just see their stream freeze. The app keeps running, so a client
+  // can resume once the Mac wakes.
+  platf::on_system_will_sleep([]() {
+    const auto sessions = rtsp_stream::get_sessions_snapshot();
+    if (sessions.empty()) {
+      return;
+    }
+    BOOST_LOG(info) << "The Mac is going to sleep; ending "sv << sessions.size() << " stream(s)"sv;
+    for (const auto &session : sessions) {
+      stream::session::graceful_stop(*session);
+    }
+    // Give the end-of-stream messages a moment to go out before the network sleeps.
+    std::this_thread::sleep_for(1s);
+  });
+
+  // By default, closing a MacBook's lid ends its streams and quits the app: a Mac usually sleeps
+  // when its lid closes. With lid_close_ends_streams off, the lid alone changes nothing, and the
+  // streams last as long as macOS or another utility keeps the Mac awake. Sleep is handled above
+  // either way. A stream that ends with the lid closed leaves the built-in display off until it
+  // opens, so it's turned back on then.
+  platf::watch_lid([]() {
+    using platf::macos_display_policy::stream_role_e;
+    const auto sessions = rtsp_stream::get_sessions_snapshot();
+    std::vector<stream_role_e> roles;
+    for (const auto &session : sessions) {
+      const bool remote = stream::session::remote_role_match(*session, remote_session::role_e::monitor) ||
+                          stream::session::remote_role_match(*session, remote_session::role_e::input);
+      roles.push_back(remote ? stream_role_e::remote : stream_role_e::app);
+    }
+    const auto plan = platf::macos_display_policy::plan_lid_close(config::sunshine.lid_close_ends_streams, roles, proc::proc.running() > 0);
+    if (!plan.quit_app && plan.end_streams.empty()) {
+      if (!sessions.empty()) {
+        BOOST_LOG(info) << "The lid was closed; streaming continues while the Mac stays awake (lid_close_ends_streams is off)"sv;
+      }
+      return;
+    }
+    if (plan.quit_app) {
+      // As when an app exits, its clients are told the stream ended.
+      BOOST_LOG(info) << "The lid was closed; quitting the app to end its stream (lid_close_ends_streams is on)"sv;
+      proc::proc.terminate();
+    }
+    // The app's exit leaves Remote Monitor and Remote Input streams running on purpose, so they're
+    // ended here, along with any stream when no app is running.
+    if (!plan.end_streams.empty()) {
+      BOOST_LOG(info) << "The lid was closed; ending "sv << plan.end_streams.size() << " stream(s) (lid_close_ends_streams is on)"sv;
+    }
+    for (const auto index : plan.end_streams) {
+      stream::session::graceful_stop(*sessions[index]);
+    }
+  },
+                   platf::macos_virtual_display::recover_disabled_displays);
+
+  // AppKit only delivers events on the main thread, so it waits here instead: the menu bar and
+  // the virtual display's display configuration both depend on them.
+  platf::macos_virtual_display::recover_disabled_displays();
+  platf::macos_virtual_display::watch_display_changes();
+  platf::run_main_event_loop([&shutdown_event]() {
+    return shutdown_event->peek();
+  });
+#endif
+
   // Wait for shutdown
+  shutdown_phase_state.set(shutdown_phase::phase_e::waiting_for_shutdown_event);
   shutdown_event->view();
 #ifdef __linux__
   if (supervised_machine_host) {
+    shutdown_phase_state.set(shutdown_phase::phase_e::linux_private_display_preserve);
     platf::linux_private_display::request_process_shutdown_preserve();
   }
+  shutdown_phase_state.set(shutdown_phase::phase_e::termination_signal_monitor_stop);
   stop_termination_signal_monitor();
   termination_signal_monitor_guard.disable();
 #endif
@@ -1042,20 +1251,32 @@ int main(int argc, char *argv[]) {
   // Stop the owned lock-screen virtual-output worker before recovery workers
   // can publish more overrides. Both use configuration, the display helper,
   // and mail, all of which remain live until these joins complete.
+  shutdown_phase_state.set(shutdown_phase::phase_e::deferred_virtual_output_shutdown);
   config::request_deferred_virtual_output_reapply_shutdown();
+  shutdown_phase_state.set(shutdown_phase::phase_e::orphan_recovery_monitor_shutdown);
+  display_helper_integration::shutdown_orphan_recovery_monitor();
+  orphan_recovery_monitor_guard.disable();
+  shutdown_phase_state.set(shutdown_phase::phase_e::virtual_display_recovery_shutdown);
   VDISPLAY::request_virtual_display_recovery_shutdown();
+  shutdown_phase_state.set(shutdown_phase::phase_e::deferred_virtual_output_worker_join);
   config::join_deferred_virtual_output_reapply_worker();
+  shutdown_phase_state.set(shutdown_phase::phase_e::virtual_display_recovery_monitor_join);
   VDISPLAY::join_virtual_display_recovery_monitors();
 #endif
 
+  shutdown_phase_state.set(shutdown_phase::phase_e::http_thread_join);
   httpThread.join();
+  shutdown_phase_state.set(shutdown_phase::phase_e::config_thread_join);
   configThread.join();
+  shutdown_phase_state.set(shutdown_phase::phase_e::rtsp_thread_join);
   rtspThread.join();
 
 #ifdef __linux__
+  shutdown_phase_state.set(shutdown_phase::phase_e::lutris_autosync_stop);
   platf::lutris::autosync::stop();
   lutris_autosync_guard.disable();
 #endif
+  shutdown_phase_state.set(shutdown_phase::phase_e::steam_autosync_stop);
   platf::steam::autosync::stop();
   steam_autosync_guard.disable();
 
@@ -1063,32 +1284,46 @@ int main(int argc, char *argv[]) {
   // Full process shutdown cannot leave the paused-session watchdog running.
   // If it survives past main(), CRT teardown can fast-fail while the helper
   // watchdog thread is still unwinding.
+  shutdown_phase_state.set(shutdown_phase::phase_e::display_helper_watchdog_stop);
   display_helper_integration::stop_watchdog(true);
 
   // The virtual display watchdog thread also lives in static storage.
   // Ensure it is joined before CRT on-exit handlers destroy the thread object.
+  shutdown_phase_state.set(shutdown_phase::phase_e::retained_display_cleanup);
   VDISPLAY::cleanup_retained_ensure_display();
+  shutdown_phase_state.set(shutdown_phase::phase_e::virtual_display_device_close);
   VDISPLAY::closeVDisplayDevice();
 #endif
 
+  shutdown_phase_state.set(shutdown_phase::phase_e::task_pool_stop);
   task_pool.stop();
+  shutdown_phase_state.set(shutdown_phase::phase_e::task_pool_join);
   task_pool.join();
+#ifdef _WIN32
+  platf::restore_mouse_keys_on_shutdown();
+#endif
+  runtime_teardown_guard.disable();
 
   // stop system tray
 #if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
+  shutdown_phase_state.set(shutdown_phase::phase_e::system_tray_stop);
   system_tray::end_tray();
+#ifdef _WIN32
+  tray_shutdown_guard.disable();
+#endif
 #endif
 
 #ifdef WIN32
   // Restore global NVIDIA control panel settings
-  if (nvprefs_instance.owning_undo_file() && nvprefs_instance.load()) {
-    nvprefs_instance.restore_global_profile();
-    nvprefs_instance.unload();
-  }
+  shutdown_phase_state.set(shutdown_phase::phase_e::restore_nvprefs);
+  restore_nvprefs();
+  nvprefs_shutdown_guard.disable();
 #endif
 
+  shutdown_phase_state.set(shutdown_phase::phase_e::session_history_shutdown);
   session_history::shutdown();
   session_history_shutdown_guard.disable();
 
+  shutdown_phase_state.set(shutdown_phase::phase_e::main_cleanup_return);
   return lifetime::desired_exit_code;
 }

@@ -39,8 +39,8 @@ build dependencies.
   controller/socket architecture, and managed virtual-display setup **only for
   the file updater on non-Arch systems**. On Arch/CachyOS the native package
   lifecycle creates these prerequisites.
-- Runtime operation targets the native controller's KDE/Wayland seat0 desktop
-  or greeter sessions. On Arch, confirmed installation disables the invoking
+- Runtime operation targets the native controller's seat0 KWin desktop and greeter sessions
+  and the opt-in [UWSM-managed Hyprland desktop](hyprland.md). On Arch, confirmed installation disables the invoking
   user's obsolete Sunshine/Vibeshine/Vibepollo service and imports the selected
   desktop profile into service-owned state. Original profiles remain intact. If
   automatic setup finds multiple desktop accounts, select one with
@@ -69,12 +69,21 @@ selecting `RelWithDebInfo` alone does not reset them. `--skip-build` uses the
 existing artifacts and does not repair or rebuild them.
 
 `--version` overrides the `BUILD_VERSION` environment variable, then the existing
-`build/CMakeCache.txt` version, then an exact Git tag on a clean HEAD checkout
-(an optional `v` prefix is removed from tags). An untagged or modified fresh checkout needs an explicit
-version. Positive-major release versions and numbered alpha/beta/rc/stable
-versions are accepted; the script never invents `0.0.0` or a version from an
-older ancestor tag. The example version above is illustrative, not a pinned
-script default.
+`build/CMakeCache.txt` version, then the nearest reachable release tag (an optional
+`v` prefix is removed). Without `--version`, normal builds append
+`-dirty-<12-character HEAD SHA>` when commits are ahead of that tag or the checkout
+has staged, unstaged, untracked, or submodule changes. For example,
+`1.19.0-beta.5-dirty-012345abcdef` identifies a local build. The SHA identifies
+the base commit, not the contents of uncommitted changes. A cached/environment
+version that differs from the tag, or has no reachable release tag, also receives
+the suffix. An old automatic suffix is replaced rather than accumulated and is
+removed on a matching clean release tag. An explicit `--version` is used unchanged.
+`--skip-build` retains the configured artifact version instead of relabeling old
+binaries from the current checkout. A checkout without release tags or a cached/
+environment version still needs `--version`. Positive-major release versions,
+numbered alpha/beta/rc/stable versions, and these dirty suffixes are accepted;
+the script never invents `0.0.0`. The example version above is illustrative,
+not a pinned script default.
 
 `--cc` and `--cxx` select compiler executables. Otherwise `CC`/`CXX`, existing
 cache settings, and finally CMake defaults apply, in that order. Use a compiler
@@ -141,12 +150,13 @@ Each shutdown/install phase prints progress. Old hashed web
 assets and old versioned executables are backed up and removed from the new
 installation.
 
-Readiness checks use the current host invocation, its Web UI listener, H.264
-discovery, a generation-bound broker
-display-power probe, and active Vibepollo virtual kernel scanout (a working
-physical monitor cannot hide a broken virtual output). They do not prove
-client video delivery or suspend/resume; test those
-with Moonlight afterwards. Capture log messages are not a startup gate: synthetic
+On both deployment paths, readiness checks the current host's session generation,
+Web UI listener and H.264 encoder. For KWin desktops and greeters it also holds a generation-bound
+display-power probe and verifies the managed display pool, which may be dormant
+until a client connects. For a bound Hyprland desktop it verifies that the broker accepts a read-only
+display request for that generation. The compositor may return no display power
+observations. Test physical KMS capture, client video delivery and suspend/resume with
+Moonlight afterwards. Capture log messages are not a startup gate: synthetic
 encoder probes can succeed before a client starts actual KMS capture.
 With no active Wayland seat0 session, an active controller
 can report “waiting for session” instead of pretending a stream was tested.

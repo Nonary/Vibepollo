@@ -1,5 +1,9 @@
 #pragma once
 
+#include "virtual_display_capacity.h"
+#include "display_target_lease.h"
+
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -26,17 +30,28 @@ namespace remote_session {
   inline constexpr std::int32_t secondary_terminate_id = 2147483514;
   inline constexpr std::int32_t secondary_monitor_id = 2147483515;
   inline constexpr std::int32_t secondary_input_id = 2147483516;
-  inline constexpr std::size_t max_client_vdds = 4;
+  inline constexpr std::size_t max_client_vdds = virtual_display_capacity::max_clients;
 
   enum class role_e : std::uint8_t { none, input, monitor, game };
   enum class control_e : std::uint8_t { none, resume, disconnect_monitor, disconnect_input, terminate, monitor, input, running_game };
   enum class permission_e : std::uint8_t { view, launch, terminate };
+  enum class monitor_slot_state_e : std::uint8_t { empty, retained, starting, streaming, stopping };
+  using monitor_slots_t = std::array<monitor_slot_state_e, max_client_vdds>;
+
+  // Resume a retained output before adding another. A launch or teardown in
+  // flight must settle before it can make a second display necessary.
+  [[nodiscard]] std::optional<std::size_t> select_monitor_slot(const monitor_slots_t &slots, bool allow_create);
 
   struct app_t {
     std::int32_t id {};
     std::string uuid;
     std::string title;
     bool synthetic {};
+    bool monitor_profile {};
+    // Retained configured numeric identities participate in synthetic allocation.
+    std::vector<std::string> id_aliases;
+    // Hidden configured rows still occupy their current and retained IDs.
+    bool catalogue_visible {true};
   };
 
   struct game_t {
@@ -52,6 +67,7 @@ namespace remote_session {
     bool ready {};
     bool retryable {};
     std::optional<std::string> output;
+    bool builtin_monitor {};
   };
 
   struct caller_t {
@@ -66,6 +82,34 @@ namespace remote_session {
     bool free {true};
     std::int32_t current_game {};
     std::vector<app_t> catalogue;
+  };
+
+  enum class cached_game_status_e : std::uint8_t { unknown, resolved, unavailable };
+
+  struct cached_game_resolution_t {
+    cached_game_status_e status {cached_game_status_e::unknown};
+    std::optional<app_t> app;
+  };
+
+  // A client may launch an advertised running-game tile after a catalogue
+  // refresh has removed it. Retain its original target for that client.
+  class cached_game_tiles_t {
+  public:
+    void remember(std::string_view client_uuid, std::int32_t tile_id, const app_t &game);
+    [[nodiscard]] cached_game_resolution_t resolve(
+      std::string_view client_uuid,
+      std::int32_t tile_id,
+      std::string_view tile_uuid,
+      const std::vector<app_t> &configured
+    ) const;
+
+  private:
+    struct entry_t {
+      std::int32_t tile_id;
+      app_t game;
+    };
+    mutable std::mutex mutex_;
+    std::unordered_map<std::string, std::vector<entry_t>> clients_;
   };
 
   struct dispatch_t {
@@ -122,6 +166,20 @@ namespace remote_session {
     std::chrono::steady_clock::time_point expires_at {};
   };
 
+  // One selected profile per paired client, matching the protocol's one
+  // Resume/Disconnect pair. Application overrides are copied at acceptance so
+  // editing/deleting a configured profile cannot retarget retained ownership.
+  struct monitor_profile_t {
+    std::string uuid;
+    std::unordered_map<std::string, std::string> app_overrides;
+    std::optional<display_target::descriptor_t> target;
+  };
+
+  [[nodiscard]] std::optional<monitor_profile_t> select_monitor_profile(
+    monitor_profile_t requested,
+    const std::optional<monitor_profile_t> &retained
+  );
+
   struct monitor_runtime_state_t {
     bool accepted {};
     bool ready {};
@@ -129,12 +187,15 @@ namespace remote_session {
     std::string output;
     std::string error;
     bool hdr_enabled = false;
+    std::shared_ptr<void> target_hold;
+    std::optional<display_target::descriptor_t> exact_target;
+    bool conflict = false;
   };
 
   struct monitor_runtime_hooks_t {
     std::function<monitor_runtime_state_t(std::string_view client_uuid, std::string_view client_label, std::string_view requested_mode, bool hdr_requested, std::uint64_t generation)> activate_or_resume;
     std::function<monitor_runtime_state_t(std::string_view client_uuid, std::uint64_t generation)> snapshot;
-    std::function<void(std::string_view client_uuid, std::uint64_t generation, std::string_view reason)> explicit_release;
+    std::function<bool(std::string_view client_uuid, std::uint64_t generation, std::string_view reason)> explicit_release;
     std::function<void(std::string_view client_uuid, std::uint64_t generation)> transport_lost;
     std::function<void(std::string_view client_uuid)> unpair;
     std::function<void()> shutdown;
@@ -159,11 +220,20 @@ namespace remote_session {
 
   [[nodiscard]] bool reserved_name(std::string_view name);
   [[nodiscard]] control_e identify(std::int32_t id, std::string_view uuid = {});
-  [[nodiscard]] control_e identify(std::int32_t id, std::string_view uuid, std::int32_t running_app_id);
+  // All fixed current/legacy controls and configured-ID admission share this policy.
+  [[nodiscard]] bool configured_app_id(std::int32_t id);
+  // Marked profiles require a literal, non-nil UUID outside every fixed control
+  // identity, unique among all configured rows. Existing controls are unmarked.
+  [[nodiscard]] std::string_view monitor_profile_uuid_error(std::string_view uuid, const std::vector<std::string_view> &configured_uuids);
+
+  // Contextual numeric identities must use the same complete configured snapshot
+  // (including aliases) as projection. An explicit configured UUID is never a
+  // contextual running-game identity.
+  [[nodiscard]] control_e identify(std::int32_t id, std::string_view uuid, std::int32_t running_app_id, const std::vector<app_t> &configured);
   [[nodiscard]] std::string synthetic_uuid(control_e control);
   [[nodiscard]] app_t synthetic(control_e control);
-  [[nodiscard]] std::int32_t synthetic_running_game_id(std::int32_t app_id);
-  [[nodiscard]] app_t synthetic_running_game(const app_t &game);
+  [[nodiscard]] std::int32_t synthetic_running_game_id(std::int32_t app_id, const std::vector<app_t> &configured = {});
+  [[nodiscard]] app_t synthetic_running_game(const app_t &game, const std::vector<app_t> &configured = {});
   [[nodiscard]] std::optional<std::string_view> synthetic_artwork_filename(control_e control);
   [[nodiscard]] bool exposes_active_game(
     const caller_t &caller,
@@ -175,11 +245,12 @@ namespace remote_session {
   [[nodiscard]] bool allows_normal_game_cancel(const caller_t &caller, const game_t &game, bool remote_sessions_active);
   [[nodiscard]] projection_t project(const caller_t &caller, const game_t &game, const owner_t &owner, const std::vector<app_t> &configured, bool remote_sessions_active);
   [[nodiscard]] dispatch_t dispatch(const caller_t &caller, const game_t &game, const owner_t &owner, control_e control);
-  /** Join the running game's output while a peer owns it or a paused game retains a capture-ready output. */
+  /** An exclusively verified retained owner may prepare its output; live and peer captures always join. */
   [[nodiscard]] bool joins_existing_game_output(
     role_e role,
     bool stream_active,
-    bool retained_output_ready = false
+    bool retained_output_ready = false,
+    bool exclusive_retained_owner = false
   );
   [[nodiscard]] bool is_secondary_game_client(std::string_view app_owner_uuid, std::string_view caller_uuid);
   [[nodiscard]] std::string_view stream_start_response_key(bool launched_from_applist);
@@ -204,9 +275,12 @@ namespace remote_session {
   };
 
   void register_monitor_runtime_hooks(monitor_runtime_hooks_t hooks);
+  void register_exact_target_probe(display_target::probe_t probe);
+  bool exact_target_still_valid(const std::shared_ptr<void> &hold);
+  monitor_runtime_state_t borrow_monitor_target(std::string_view client, std::uint64_t generation, const display_target::descriptor_t &target, display_target::mode_t mode, std::optional<std::string> requested_output = {});
   [[nodiscard]] monitor_runtime_state_t activate_or_resume_monitor(std::string_view client_uuid, std::string_view client_label, std::string_view requested_mode, bool hdr_requested, std::uint64_t generation);
   [[nodiscard]] monitor_runtime_state_t monitor_runtime_snapshot(std::string_view client_uuid, std::uint64_t generation);
-  void release_monitor(std::string_view client_uuid, std::uint64_t generation, std::string_view reason);
+  [[nodiscard]] bool release_monitor(std::string_view client_uuid, std::uint64_t generation, std::string_view reason);
   void notify_monitor_transport_lost(std::string_view client_uuid, std::uint64_t generation);
   void notify_monitor_unpair(std::string_view client_uuid);
   void notify_monitor_shutdown();

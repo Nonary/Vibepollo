@@ -6,6 +6,7 @@
 #include <boost/locale.hpp>
 #include <inputtino/input.hpp>
 #include <libevdev/libevdev.h>
+#include <cmath>
 
 // local includes
 #include "inputtino_common.h"
@@ -126,14 +127,10 @@ namespace platf::gamepad {
 
     auto gamepad = std::make_shared<joypad_state>(joypad_state {});
     auto on_rumble_fn = [feedback_queue, idx = id.clientRelativeIndex, gamepad](int low_freq, int high_freq) {
-      // Don't resend duplicate rumble data
-      if (gamepad->last_rumble.type == platf::gamepad_feedback_e::rumble && gamepad->last_rumble.data.rumble.lowfreq == low_freq && gamepad->last_rumble.data.rumble.highfreq == high_freq) {
-        return;
-      }
-
-      gamepad_feedback_msg_t msg = gamepad_feedback_msg_t::make_rumble(idx, low_freq, high_freq);
-      feedback_queue->raise(msg);
-      gamepad->last_rumble = msg;
+      // Coalesced admission, deduplicated against the last rumble this backend delivered; the
+      // cache follows acceptance, so a message the mailbox refused is retried by the next
+      // callback instead of being suppressed as already delivered.
+      static_cast<void>(platf::raise_gamepad_feedback_deduped(*feedback_queue, gamepad_feedback_msg_t::make_rumble(idx, low_freq, high_freq), gamepad->last_rumble));
     };
 
     switch (selectedGamepadType) {
@@ -171,15 +168,11 @@ namespace platf::gamepad {
             (*ds4).set_motion(ds4_joypad_t::motion_type_e::acceleration, 0.0f, 9.80665f, 0.0f);
             (*ds4).set_on_rumble(on_rumble_fn);
             (*ds4).set_on_led([feedback_queue, idx = id.clientRelativeIndex, gamepad](int r, int g, int b) {
-              if (gamepad->last_rgb_led.type == platf::gamepad_feedback_e::set_rgb_led && gamepad->last_rgb_led.data.rgb_led.r == r && gamepad->last_rgb_led.data.rgb_led.g == g && gamepad->last_rgb_led.data.rgb_led.b == b) {
-                return;
-              }
-              auto msg = gamepad_feedback_msg_t::make_rgb_led(idx, r, g, b);
-              feedback_queue->raise(msg);
-              gamepad->last_rgb_led = msg;
+              // Coalesced admission; the duplicate cache follows acceptance.
+              static_cast<void>(platf::raise_gamepad_feedback_deduped(*feedback_queue, gamepad_feedback_msg_t::make_rgb_led(idx, r, g, b), gamepad->last_rgb_led));
             });
-            feedback_queue->raise(gamepad_feedback_msg_t::make_motion_event_state(id.clientRelativeIndex, LI_MOTION_TYPE_ACCEL, 100));
-            feedback_queue->raise(gamepad_feedback_msg_t::make_motion_event_state(id.clientRelativeIndex, LI_MOTION_TYPE_GYRO, 100));
+            static_cast<void>(platf::raise_gamepad_feedback(*feedback_queue, gamepad_feedback_msg_t::make_motion_event_state(id.clientRelativeIndex, LI_MOTION_TYPE_ACCEL, 100)));
+            static_cast<void>(platf::raise_gamepad_feedback(*feedback_queue, gamepad_feedback_msg_t::make_motion_event_state(id.clientRelativeIndex, LI_MOTION_TYPE_GYRO, 100)));
             gamepad->joypad = std::make_unique<joypads_t>(std::move(*ds4));
             raw->gamepads[id.globalIndex] = std::move(gamepad);
             return 0;
@@ -192,10 +185,13 @@ namespace platf::gamepad {
           auto ds5 = create_ds5(id.globalIndex);
           if (ds5) {
             (*ds5).set_on_rumble(on_rumble_fn);
-            if (metadata.capabilities & LI_CCAP_HAPTICS_PCM) {
-              auto packetizer = std::make_shared<ds5_haptics_packetizer>();
-              (*ds5).set_on_haptics([feedback_queue, idx = id.clientRelativeIndex, packetizer](const unsigned char *pcm, std::size_t bytes) {
-                packetizer->push(pcm, bytes, [&](std::uint32_t sequence, const auto &samples) {
+            const bool waveform = metadata.capabilities & LI_CCAP_HAPTICS_PCM;
+            const bool speaker = metadata.speaker_owner && controller_speaker_pcm::capable(metadata.type, metadata.capabilities);
+            if (waveform || speaker) {
+              auto packetizer = waveform ? std::make_shared<ds5_haptics_packetizer>() : nullptr;
+              auto speaker_packetizer = speaker ? std::make_shared<ds5_speaker_packetizer>(metadata.speaker_owner) : nullptr;
+              (*ds5).set_on_haptics([feedback_queue, idx = id.clientRelativeIndex, packetizer, speaker_packetizer, on_rumble_fn](const unsigned char *pcm, std::size_t bytes) {
+                if (packetizer) packetizer->push(pcm, bytes, [&](std::uint32_t sequence, const auto &samples) {
                   gamepad_feedback_msg_t msg {};
                   msg.type = gamepad_feedback_e::haptics_pcm;
                   msg.id = idx;
@@ -205,26 +201,55 @@ namespace platf::gamepad {
                   // LED, or stop-rumble messages to make room for audio.
                   feedback_queue->try_raise(std::move(msg));
                 });
+                // Installing a raw PCM callback suppresses Inputtino's RMS
+                // fallback, so preserve it when only the speaker is capable.
+                if (!packetizer && pcm && bytes >= 8 && bytes % 8 == 0) {
+                  double power[2] {};
+                  for (std::size_t offset = 0; offset < bytes; offset += 8) {
+                    for (unsigned channel = 0; channel < 2; ++channel) {
+                      const auto p = pcm + offset + 4 + channel * 2;
+                      const auto sample = static_cast<std::int16_t>(std::uint16_t(p[0]) | (std::uint16_t(p[1]) << 8));
+                      const double value = sample / 32768.0;
+                      power[channel] += value * value;
+                    }
+                  }
+                  const auto magnitude = [frames = bytes / 8](double p) {
+                    return static_cast<int>(std::clamp(std::sqrt(p / frames) * 4.0, 0.0, 1.0) * 65535);
+                  };
+                  on_rumble_fn(magnitude(power[0]), magnitude(power[1]));
+                }
+                if (speaker_packetizer) speaker_packetizer->push(pcm, bytes, ds5_speaker_packetizer::clock::now(), [&](const auto &block, const auto &epoch) {
+                  gamepad_feedback_msg_t msg {};
+                  msg.type = gamepad_feedback_e::speaker_pcm;
+                  msg.id = idx;
+                  msg.speaker_epoch = epoch;
+                  msg.data.speaker = block;
+                  // Inputtino copies the callback on dispatch. Keep one-time
+                  // diagnostic state on the shared producer.
+                  const bool first_nonzero = speaker_packetizer->take_first_nonzero(block);
+                  const bool queued = feedback_queue->raise_recent(std::move(msg), controller_speaker_pcm::pending_blocks, [idx](const gamepad_feedback_msg_t &pending) {
+                    return pending.type == gamepad_feedback_e::speaker_pcm && pending.id == idx;
+                  });
+                  if (first_nonzero) {
+                    BOOST_LOG(debug) << "DualSense speaker PCM " << (queued ? "accepted" : "rejected")
+                                     << " by feedback queue; client-relative controller index=" << unsigned(idx);
+                  }
+                });
               });
             }
             (*ds5).set_on_led([feedback_queue, idx = id.clientRelativeIndex, gamepad](int r, int g, int b) {
-              // Don't resend duplicate LED data
-              if (gamepad->last_rgb_led.type == platf::gamepad_feedback_e::set_rgb_led && gamepad->last_rgb_led.data.rgb_led.r == r && gamepad->last_rgb_led.data.rgb_led.g == g && gamepad->last_rgb_led.data.rgb_led.b == b) {
-                return;
-              }
-
-              auto msg = gamepad_feedback_msg_t::make_rgb_led(idx, r, g, b);
-              feedback_queue->raise(msg);
-              gamepad->last_rgb_led = msg;
+              // Coalesced admission; the duplicate cache follows acceptance.
+              static_cast<void>(platf::raise_gamepad_feedback_deduped(*feedback_queue, gamepad_feedback_msg_t::make_rgb_led(idx, r, g, b), gamepad->last_rgb_led));
             });
 
             (*ds5).set_on_trigger_effect([feedback_queue, idx = id.clientRelativeIndex](const inputtino::PS5Joypad::TriggerEffect &trigger_effect) {
-              feedback_queue->raise(gamepad_feedback_msg_t::make_adaptive_triggers(idx, trigger_effect.event_flags, trigger_effect.type_left, trigger_effect.type_right, trigger_effect.left, trigger_effect.right));
+              // A protected state key per trigger-effect flag: coalesced, never dropped for a full mailbox.
+              static_cast<void>(platf::raise_gamepad_feedback(*feedback_queue, gamepad_feedback_msg_t::make_adaptive_triggers(idx, trigger_effect.event_flags, trigger_effect.type_left, trigger_effect.type_right, trigger_effect.left, trigger_effect.right)));
             });
 
-            // Activate the motion sensors
-            feedback_queue->raise(gamepad_feedback_msg_t::make_motion_event_state(id.clientRelativeIndex, LI_MOTION_TYPE_ACCEL, 100));
-            feedback_queue->raise(gamepad_feedback_msg_t::make_motion_event_state(id.clientRelativeIndex, LI_MOTION_TYPE_GYRO, 100));
+            // Activate the motion sensors (coalesced: one pending request per type)
+            static_cast<void>(platf::raise_gamepad_feedback(*feedback_queue, gamepad_feedback_msg_t::make_motion_event_state(id.clientRelativeIndex, LI_MOTION_TYPE_ACCEL, 100)));
+            static_cast<void>(platf::raise_gamepad_feedback(*feedback_queue, gamepad_feedback_msg_t::make_motion_event_state(id.clientRelativeIndex, LI_MOTION_TYPE_GYRO, 100)));
 
             gamepad->joypad = std::make_unique<joypads_t>(std::move(*ds5));
             raw->gamepads[id.globalIndex] = std::move(gamepad);

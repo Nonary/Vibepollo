@@ -30,7 +30,178 @@ If you experience unusual mouse behavior, try attaching a physical mouse to the 
 ### Web UI Access
 Can't access the web UI?
 
-1. Check firewall rules.
+1. Enter the full **HTTPS** URL. On the host, the default is
+   [https://localhost:47990](https://localhost:47990). From another LAN device, use
+   the host's LAN IP address, for example `https://192.168.1.10:47990` (replace the
+   example address with your host's address). Do not omit `https://`: a bare
+   `192.168.1.10:47990` can make the browser use plain HTTP and display
+   `ERR_EMPTY_RESPONSE` instead of opening the Web UI. The Web UI port accepts HTTPS,
+   not plain HTTP, and does not redirect HTTP requests to HTTPS.
+2. Check the host log. The warning
+   `Configuration HTTPS listener: plain HTTP received on the TLS port; use an https:// URL.`
+   means the request reached the listener using the wrong protocol. Correct the URL;
+   changing `origin_web_ui_allowed` to `wan` or opening firewall ports will not fix
+   that protocol mismatch. If you changed the base `port` setting, use the Web UI
+   port in the `Configuration UI available at` startup message. When connecting
+   from another device, replace a loopback host in that message with the host's LAN
+   IP address, keeping the HTTPS scheme and port.
+3. A certificate warning after switching to HTTPS is a separate trust issue: the
+   default certificate is self-signed. See the [configuration introduction](getting_started.md#configuration).
+   Do not enter credentials if you cannot verify the host's identity. Plain HTTP is
+   not a safe workaround for accessing the authenticated administration interface.
+4. If the correct HTTPS URL still cannot connect, check that Vibepollo is running,
+   that its bind address and `origin_web_ui_allowed` permit the intended LAN access,
+   and that firewall rules allow the configured Web UI port on the intended network.
+
+### Damaged auxiliary state prevents crash dismissal or token saves
+
+The host restores a missing or malformed auxiliary primary from a valid backup
+when it can verify the replacement. If at least one standard separate auxiliary
+file exists and every existing copy is empty or zero-filled, the host archives
+the damaged copies in `.corrupt-*` directories beside the originals and
+creates clean state. The next auxiliary save can retry a temporary failure
+that occurred before the replacement was published. The
+automatic reset requires colocated `sunshine_state.json` and
+`vibeshine_state.json`, with Web UI credentials stored in `sunshine_state.json`.
+
+#### Prepare a separate recovery pair on Windows
+
+1. Stop the host/service, which disconnects active streams. Check the effective
+   `vibeshine_file_state`, `file_state`, and `credentials_file` settings. Confirm
+   that the damaged `vibeshine_state.json` and its `.bak` are separate from pairing
+   and credentials. Keep backups private. Leave both original paths in place,
+   including a primary that cannot be read.
+2. Adjust the executable and file paths below. Use the actual configured
+   auxiliary paths, or verified private copies with the same names.
+
+   **Both files are unusable, or one is missing.** Use `inspect` when every
+   existing file can be read, including truncated JSON. It refuses to reset a
+   usable snapshot. Resetting loses auxiliary metadata and requires a fresh
+   Web UI login and new API tokens. Copy the reported `snapshot_token`.
+
+   ```powershell
+   & 'C:\Program Files\Apollo\sunshine.exe' --auxiliary-recovery inspect 'C:\PrivateRecovery\vibeshine_state.json'
+   & 'C:\Program Files\Apollo\sunshine.exe' --auxiliary-recovery prepare-reset 'C:\PrivateRecovery\vibeshine_state.json' --expect-snapshot TOKEN --accept-token-and-metadata-loss --confirm-separate-auxiliary-state --output 'C:\PrivateRecovery\prepared'
+   ```
+
+   **The primary cannot be read, and the backup can.** Inspect the backup
+   directly. Preparation reads only the supplied backup and preserves a copy.
+   It recovers known display, launch and notification metadata from that
+   snapshot. A fresh login and new API tokens are required because older
+   authorization is unsafe to restore. Copy the reported `snapshot_token`.
+
+   ```powershell
+   & 'C:\Program Files\Apollo\sunshine.exe' --auxiliary-recovery inspect-backup 'C:\PrivateRecovery\vibeshine_state.json.bak'
+   & 'C:\Program Files\Apollo\sunshine.exe' --auxiliary-recovery prepare-restore 'C:\PrivateRecovery\vibeshine_state.json.bak' --expect-snapshot TOKEN --accept-token-loss --confirm-separate-auxiliary-state --output 'C:\PrivateRecovery\prepared'
+   ```
+
+3. Replace `TOKEN` with the inspection token. The output directory must be new.
+   Proceed after the command exits successfully and `recovery.json` says
+   `complete: true`. While the host is still stopped, put the two candidates
+   `vibeshine_state.reset.json` and `vibeshine_state.reset.json.bak` in a new
+   directory under the host's config directory, for example
+   `recovered-auxiliary`, as `vibeshine_state.json` and its `.bak`.
+   Use a directory the host account can read and write. Copy only the two
+   candidates and verify that both files have the `candidate_sha256` hash from
+   the report. Keep the original snapshots and the private evidence directory.
+4. Set `vibeshine_file_state` in the active `sunshine.conf` to the **absolute
+   path** of the new `vibeshine_state.json`, for example
+   `C:\Program Files\Apollo\config\recovered-auxiliary\vibeshine_state.json`.
+   Update any command-line override to use the same new path.
+   Leave `file_state` and `credentials_file` pointing to their original files.
+   Start the host, sign in again, and check that auxiliary saves work. Keep the
+   original paths for investigation; using the new path avoids replacing even
+   an unreadable original.
+
+### Duplicate paired-client records after upgrading from 1.x
+
+Vibeshine 1.x added a new paired-client record every time an already-paired
+Moonlight client paired again, and could re-import legacy certificates the same
+way. It always used the first record for a client certificate: later copies were
+never used for authorization, the client's identity or its settings.
+
+Builds up to 2.0.2-daily.d20261020.4 refused to start with these duplicates
+(`root.named_devices[N].cert duplicates ...`, then "HTTP interface is stopping")
+and the service restarted them in a loop. Startup now collapses them without any
+manual steps:
+
+- The first record for each certificate, the one 1.x used, keeps its UUID, name
+  and settings. Later copies are removed and each removal is logged.
+- If any copy was disabled, the kept record is disabled. Re-enable it in the Web
+  UI, or pair the client again, if that is intended.
+- The original file is saved once as `sunshine_state.json.before-dedupe.bak` next
+  to the pairing state. Do not upload it: it contains credential hashes.
+
+If pairing state cannot be loaded for any other reason, such as malformed JSON
+without a valid recovery copy, the host and Web UI stay up but refuse pairing and
+streaming, log the reason and retry automatically.
+
+#### Choosing a different record offline
+
+To keep a different duplicate than startup would, the offline recovery command
+prepares a separate candidate without starting the host or changing its
+configuration.
+
+1. Arrange a maintenance window and stop the host/service before copying or
+   replacing its state. Stopping the host disconnects active clients. Keep a
+   private backup of the full configuration directory, including credentials,
+   applications, auxiliary state and both pairing-state snapshots.
+2. Work on copies of `sunshine_state.json` and, when present,
+   `sunshine_state.json.bak` in the same private directory. Supply the actual
+   configured pairing-state filename if `file_state` overrides the default.
+   Do not upload these files: they can contain credential hashes and tokens.
+3. Inspect the copies. For example, from PowerShell on Windows:
+
+   ```powershell
+   & 'C:\Program Files\Apollo\sunshine.exe' --pairing-recovery inspect 'C:\PrivateRecovery\sunshine_state.json'
+   ```
+
+   The report lists duplicate groups, existing UUIDs, names and enabled status,
+   plus a `snapshot_token` bound to both input snapshots. It does not print
+   certificates or credentials. Compare each group's original records privately,
+   including per-client settings and any unknown fields, before choosing which
+   existing UUID to retain.
+4. Prepare a candidate, repeating `--keep` once for each duplicate group:
+
+   ```powershell
+   & 'C:\Program Files\Apollo\sunshine.exe' --pairing-recovery prepare 'C:\PrivateRecovery\sunshine_state.json' --expect-snapshot TOKEN --keep EXISTING-UUID --output 'C:\PrivateRecovery\candidate'
+   ```
+
+   Replace `TOKEN` and `EXISTING-UUID` with values from inspection. The output
+   directory must not exist. Changed inputs require a fresh inspection. If any
+   record in a group is disabled, the survivor must also be disabled; intentional
+   reauthorization belongs in the normal pairing flow after recovery.
+5. Review `recovery.json` and `sunshine_state.reconciled.json`. A complete output
+   includes `primary.original.json`, `backup.original.json` when a backup existed,
+   and a manifest marked `complete`. Missing or unreadable files, a missing
+   manifest, or an unexpected hash mean the candidate must not be installed.
+   The original copies remain byte-for-byte unchanged. Credential fields, host
+   identity, unrelated records and unknown JSON values are retained in the
+   candidate; only selected duplicate records and their JSON separators are
+   removed. All other input bytes, including unknown numeric values, survive.
+6. With the host still stopped, verify that live state has not changed since
+   it was copied. Preserve its current primary and backup outside the live
+   filenames. Install the reviewed candidate as the configured primary using
+   the existing owner and file permissions, then restart the host. Do not restore
+   an older backup over newer credentials or revocations. Successful startup
+   refreshes the validated recovery copy through the existing state writer.
+   Verify retained pairings, disabled-client rejection, Web UI credentials and
+   client settings, then restart once more to verify persistence.
+
+The command requires an explicit `--keep` choice for every group of different
+UUIDs. Only an entire byte-identical record repeated under the same UUID is
+collapsed without a choice. Conflicting records under one UUID, invalid
+certificates and malformed state are refused. The command never installs a
+candidate, alters live pairing data or falls back to stale authorization.
+
+Vibepollo also treats a native permission mask with no recognized permissions as
+disabled. An imported `enabled: false` record remains disabled even if its mask
+grants permissions. Recovery retains the selected record's exact permission
+mask, client preferences and unknown fields; it never combines permission masks.
+
+The output directory and files are private to the creating account on POSIX and
+to the owner, Administrators and LocalSystem on Windows. Protect the input copies
+and retained backups with equivalent permissions.
 
 ### Controller works on Steam but not in games
 One trick might be to change Steam settings and check or uncheck the configuration to support Xbox/PlayStation

@@ -1,5 +1,6 @@
 #include "state_storage.h"
 #include "state_storage_policy.h"
+#include "state_storage_migration.h"
 
 #include "config.h"
 #include "crypto.h"
@@ -17,6 +18,7 @@
 #include <cwctype>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <set>
@@ -38,21 +40,16 @@ namespace statefile {
     namespace pt = boost::property_tree;
 
     std::once_flag migration_once;
+    // Protected by state_mutex. Recovery may retry, while legacy metadata
+    // migration remains a startup-only operation.
+    bool auxiliary_startup_recovery_pending = false;
 
     using policy_load_result_e = policy::load_result_e;
 
     void write_json_atomic_direct(const std::string &path, const nlohmann::json &tree);
 
-    /**
-     * @brief Best-effort rename of an unparseable state file out of the way so a
-     *        fresh, valid file can replace it. Preserves the bad copy for forensics.
-     *
-     * Callers hold state_mutex() during their read/modify/write transaction, so this
-     * runs serialized with respect to other writers of the same file.
-     */
-    void quarantine_corrupt_state(const fs::path &path) {
+    fs::path corrupt_snapshot_path(const fs::path &path) {
       static std::atomic<unsigned> sequence {0};
-      std::error_code ec;
       const auto stamp = std::chrono::duration_cast<std::chrono::seconds>(
                            std::chrono::system_clock::now().time_since_epoch()
       )
@@ -61,6 +58,13 @@ namespace statefile {
       // Include a process-unique counter so two corrupt-detections in the same
       // wall-clock second cannot overwrite each other's forensic copy.
       quarantine += ".corrupt-" + std::to_string(stamp) + "-" + std::to_string(sequence.fetch_add(1));
+      return quarantine;
+    }
+
+    /** Best-effort rename for generic state while the caller holds state_mutex(). */
+    void quarantine_corrupt_state(const fs::path &path) {
+      std::error_code ec;
+      const auto quarantine = corrupt_snapshot_path(path);
       fs::rename(path, quarantine, ec);
       if (ec) {
         // The subsequent atomic write replaces the file in place anyway, so this is non-fatal.
@@ -130,52 +134,133 @@ namespace statefile {
         (path == vibeshine_state_path() && share_state_file()));
     }
 
+    std::optional<std::string> primary_certificate_identity(const std::string &pem) {
+      auto parsed = crypto::x509(pem);
+      if (!parsed) return std::nullopt;
+      return crypto::pem(parsed);
+    }
+
     bool valid_primary_snapshot(const pt::ptree &tree, bool allow_bootstrap) {
-      if (!nvhttp::state_policy::valid_primary_tree(tree, allow_bootstrap)) return false;
-      std::set<std::string> identities;
-      const auto certificate = [&identities](const std::string &pem) {
-        auto parsed = crypto::x509(pem);
-        return parsed && identities.insert(crypto::pem(parsed)).second;
-      };
-      if (const auto devices = tree.get_child_optional("root.named_devices")) {
-        for (const auto &[key, device] : *devices) {
-          if (!certificate(device.get<std::string>("cert"))) return false;
-        }
-      }
-      if (const auto devices = tree.get_child_optional("root.devices")) {
-        for (const auto &[key, device] : *devices) {
-          if (const auto certs = device.get_child_optional("certs")) {
-            for (const auto &[cert_key, cert] : *certs) {
-              if (!certificate(cert.get_value<std::string>())) return false;
-            }
-          }
-        }
-      }
-      return true;
+      auto normalized = tree;
+      return policy::normalize_legacy_pairing_state(normalized, primary_certificate_identity) &&
+             nvhttp::state_policy::valid_primary_tree(normalized, allow_bootstrap);
+    }
+
+    std::string primary_snapshot_diagnostic(const pt::ptree &tree) {
+      auto normalized = tree;
+      std::string reason;
+      (void) policy::normalize_legacy_pairing_state(normalized, primary_certificate_identity, &reason);
+      return reason;
     }
 
     bool is_auxiliary_state(const std::string &path) {
       return !path.empty() && path == vibeshine_state_path() && !share_state_file();
     }
 
-    policy_load_result_e load_auxiliary_state(const std::string &path, pt::ptree &out) {
-      const auto result = policy::load_vibeshine_state(
-        path, out, read_state_file,
-        [](const std::string &target, const std::string &contents) {
-          return file_handler::write_file(target.c_str(), contents) == 0;
-        });
+    bool is_unlinked_snapshot_or_missing(const fs::path &path) {
+      std::error_code ec;
+      const auto status = fs::symlink_status(path, ec);
+      if (status.type() == fs::file_type::not_found) {
+        return true;
+      }
+      if (ec || !fs::is_regular_file(status)) {
+        return false;
+      }
+#ifdef _WIN32
+      const auto attributes = GetFileAttributesW(path.c_str());
+      if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        return false;
+      }
+#endif
+      const auto links = fs::hard_link_count(path, ec);
+      return !ec && links == 1;
+    }
+
+    bool has_standard_separate_auxiliary_paths(const fs::path &path) {
+      const fs::path pairing = sunshine_state_path();
+      auto backup = path;
+      backup += ".bak";
+      // Only the standard, colocated files are unambiguous enough to reset
+      // without operator confirmation. Shared/custom paths still fail closed.
+      return path.filename() == "vibeshine_state.json" && pairing.filename() == "sunshine_state.json" &&
+             path.parent_path() == pairing.parent_path() &&
+             config::sunshine.credentials_file == sunshine_state_path() &&
+             is_unlinked_snapshot_or_missing(path) && is_unlinked_snapshot_or_missing(backup);
+    }
+
+    bool archive_zeroed_snapshot(const std::string &path, const std::string &contents) {
+      // Recovery retries run under state_mutex. Reuse verified archives so a
+      // temporary failure to publish the replacement does not consume space on every save.
+      static std::map<std::string, fs::path> archived;
+      if (const auto previous = archived.find(path); previous != archived.end()) {
+        const auto stored = read_state_file(previous->second.string());
+        if (stored.status == policy::read_status_e::failed) {
+          return false;
+        }
+        if (stored.status == policy::read_status_e::loaded && stored.contents == contents) {
+          return true;
+        }
+      }
+      // Reserve a new directory so the atomic writer cannot replace an
+      // earlier archive. It removes its temporary file on an ordinary failure.
+      const auto directory = corrupt_snapshot_path(path);
+      std::error_code ec;
+      if (!fs::create_directory(directory, ec)) {
+        BOOST_LOG(error) << "statefile: could not preserve damaged auxiliary snapshot " << path << ": " << ec.message();
+        return false;
+      }
+      const auto archive = directory / fs::path(path).filename();
+      if (file_handler::write_file(archive.string().c_str(), contents) != 0) {
+        (void) fs::remove(directory, ec);  // Only remove our directory if empty.
+        BOOST_LOG(error) << "statefile: could not archive damaged auxiliary snapshot " << path;
+        return false;
+      }
+      archived.insert_or_assign(path, archive);
+      const auto stored = read_state_file(archive.string());
+      return stored.status == policy::read_status_e::loaded && stored.contents == contents;
+    }
+
+    policy_load_result_e load_auxiliary_state(const std::string &path, pt::ptree &out, bool reset_zeroed_at_startup = false) {
+      const auto write_file = [](const std::string &target, const std::string &contents) {
+        return file_handler::write_file(target.c_str(), contents) == 0;
+      };
+      auto result = policy::load_vibeshine_state(path, out, read_state_file, write_file);
+      const bool allow_zero_reset = reset_zeroed_at_startup || auxiliary_startup_recovery_pending;
+      if (result == policy::load_result_e::failed && allow_zero_reset &&
+          has_standard_separate_auxiliary_paths(path) &&
+          policy::reset_zeroed_auxiliary(path, read_state_file, archive_zeroed_snapshot, write_file)) {
+        BOOST_LOG(warning) << "statefile: reset zero-filled auxiliary state and preserved damaged snapshots beside " << path
+                           << "; sign in again and recreate API tokens. Pairing state and credentials were preserved.";
+        result = policy::load_vibeshine_state(path, out, read_state_file, write_file);
+      }
+      if (allow_zero_reset) {
+        auxiliary_startup_recovery_pending = result == policy::load_result_e::failed;
+      }
       if (result == policy::load_result_e::failed) {
-        BOOST_LOG(error) << "statefile: refusing to replace unavailable auxiliary state " << path;
+        BOOST_LOG(error) << "statefile: refusing to replace unavailable auxiliary state " << path
+                         << "; preserve both files. See auxiliary-state recovery in the troubleshooting guide for an offline reset or backup recovery. Do not replace pairing state or credentials.";
       }
       return result;
     }
 
     policy_load_result_e load_tree_for_update(const fs::path &path, pt::ptree &out) {
       if (is_primary_state_path(path.string())) {
-        return policy::load_primary_state_for_update(sunshine_state_path(), out, read_state_file,
-          [](const std::string &target, const std::string &contents) {
-            return file_handler::write_file(target.c_str(), contents) == 0;
-          }, valid_primary_snapshot, nvhttp::state_policy::valid_primary_json);
+        const auto &primary_path = sunshine_state_path();
+        std::string failure_reason;
+        const auto result = policy::load_primary_state_for_update(primary_path, out, read_state_file, [](const std::string &target, const std::string &contents) {
+          return file_handler::write_file(target.c_str(), contents) == 0;
+        },
+                                                                  valid_primary_snapshot,
+                                                                  [](const std::string &contents) {
+                                                                    return nvhttp::state_policy::valid_primary_json_with_certificates(contents, primary_certificate_identity);
+                                                                  },
+                                                                  &failure_reason,
+                                                                  primary_snapshot_diagnostic);
+        if (result == policy::load_result_e::failed) {
+          BOOST_LOG(error) << "statefile: could not select pairing state " << primary_path
+                           << " or recovery copy " << primary_path + ".bak" << ": " << failure_reason;
+        }
+        return result;
       }
       if (is_auxiliary_state(path.string())) {
         return load_auxiliary_state(path.string(), out);
@@ -494,9 +579,9 @@ namespace statefile {
     }
 #endif
 
-    policy_load_result_e load_tree_for_read(const fs::path &path, pt::ptree &out) {
+    policy_load_result_e load_tree_for_read(const fs::path &path, pt::ptree &out, bool reset_zeroed_at_startup = false) {
       if (is_auxiliary_state(path.string())) {
-        return load_auxiliary_state(path.string(), out);
+        return load_auxiliary_state(path.string(), out, reset_zeroed_at_startup);
       }
       return policy::load_json_for_read(path.string(), out, read_state_file);
     }
@@ -507,7 +592,7 @@ namespace statefile {
     return mutex;
   }
 
-  void write_json_atomic(const std::string &path, const pt::ptree &tree) {
+  void write_json_atomic(const std::string &path, const pt::ptree &tree, auxiliary_backup_policy_e backup_policy) {
     // All callers use this entry point for JSON updates, including credentials
     // and API-token persistence. Route the primary through the paired-state
     // writer so those updates refresh the recovery copy too.
@@ -516,11 +601,18 @@ namespace statefile {
       return;
     }
     if (is_auxiliary_state(path)) {
-      policy::write_vibeshine_state(
-        path, tree,
-        [](const std::string &target, const std::string &contents) {
-          return file_handler::write_file(target.c_str(), contents) == 0;
-        }, read_state_file);
+      try {
+        policy::write_vibeshine_state(
+          path, tree,
+          [](const std::string &target, const std::string &contents) {
+            return file_handler::write_file(target.c_str(), contents) == 0;
+          }, read_state_file);
+      } catch (const policy::auxiliary_backup_error &error) {
+        if (backup_policy == auxiliary_backup_policy_e::required) {
+          throw;
+        }
+        BOOST_LOG(warning) << "statefile: primary auxiliary state saved, but could not refresh " << path << ".bak: " << error.what();
+      }
       return;
     }
     write_json_atomic_direct(path, tree);
@@ -900,14 +992,29 @@ namespace statefile {
     static constexpr std::string_view known_config_files[] {
       "sunshine_state.json"sv,
       "sunshine_state.json.bak"sv,
-      "vibeshine_state.json"sv,
-      "vibeshine_state.json.bak"sv,
       "sunshine.conf"sv,
       "apps.json"sv,
     };
 
+    const fs::path active_auxiliary = config::nvhttp.vibeshine_file_state;
+    const auto auxiliary_root = active_auxiliary.parent_path();
+    const auto pairing_root = fs::path(config::nvhttp.file_state).parent_path();
+    const bool colocated = path_is_at_or_under(auxiliary_root, pairing_root) &&
+                           path_is_at_or_under(pairing_root, auxiliary_root);
     for (const auto &dir : config_roots) {
-      enable_acl_inheritance(dir);
+      const bool can_repair_directory = colocated || !path_is_at_or_under(pairing_root, dir);
+      const auto default_auxiliary = dir / "vibeshine_state.json";
+      const bool default_is_active = path_is_at_or_under(default_auxiliary, active_auxiliary) &&
+                                     path_is_at_or_under(active_auxiliary, default_auxiliary);
+      // Updating a directory DACL can propagate inherited permissions to
+      // retired snapshots, including under a custom subdirectory of the old
+      // pairing root. Repair the explicitly configured files there instead.
+      if (can_repair_directory &&
+          (default_is_active ||
+           (!path_exists_or_may_be_access_denied(default_auxiliary) &&
+            !path_exists_or_may_be_access_denied(dir / "vibeshine_state.json.bak")))) {
+        enable_acl_inheritance(dir);
+      }
       for (const auto name : known_config_files) {
         config_files.insert(dir / std::string {name});
       }
@@ -942,66 +1049,37 @@ namespace statefile {
       // or ever turning malformed host state into an empty metadata snapshot.
       const auto old_load_result = load_tree_for_update(old_path, old_tree);
       if (old_load_result == policy::load_result_e::failed) {
+        auxiliary_startup_recovery_pending = true;
         return;
       }
 
       pt::ptree new_tree;
-      const auto new_load_result = load_tree_for_read(new_path, new_tree);
+      const auto new_load_result = load_tree_for_read(new_path, new_tree, true);
       if (new_load_result == policy::load_result_e::failed) {
         return;
       }
 
-      bool old_modified = false;
-      bool new_modified = false;
-
-      if (old_load_result == policy::load_result_e::loaded) {
-        auto old_root_it = old_tree.find("root");
-        if (old_root_it != old_tree.not_found()) {
-          auto &old_root = old_root_it->second;
-
-          auto move_child = [&](const std::string &key) {
-            auto child_it = old_root.find(key);
-            if (child_it == old_root.not_found()) {
-              return;
-            }
-            auto &new_root = ensure_root(new_tree);
-            if (new_root.find(key) == new_root.not_found()) {
-              new_root.put_child(key, child_it->second);
-              new_modified = true;
-            }
-            old_root.erase(old_root.to_iterator(child_it));
-            old_modified = true;
-          };
-
-          move_child("api_tokens");
-          move_child("session_tokens");
-
-          if (auto last = old_root.get_optional<std::string>("last_notified_version")) {
-            auto &new_root = ensure_root(new_tree);
-            if (!new_root.get_optional<std::string>("last_notified_version")) {
-              new_root.put("last_notified_version", *last);
-              new_modified = true;
-            }
-            old_root.erase("last_notified_version");
-            old_modified = true;
+      (void) migration::migrate_recent_keys(
+        old_tree, new_tree, old_load_result == policy::load_result_e::loaded,
+        [&](const pt::ptree &tree) {
+          try {
+            write_tree(new_path, tree);
+            return true;
+          } catch (const std::exception &e) {
+            BOOST_LOG(error) << "statefile: failed to write "sv << new_path.string() << ": "sv << e.what();
+            return false;
+          }
+        },
+        [&](const pt::ptree &tree) {
+          try {
+            write_tree(old_path, tree);
+            return true;
+          } catch (const std::exception &e) {
+            BOOST_LOG(error) << "statefile: failed to write "sv << old_path.string() << ": "sv << e.what();
+            return false;
           }
         }
-      }
-
-      if (new_modified) {
-        try {
-          write_tree(new_path, new_tree);
-        } catch (const std::exception &e) {
-          BOOST_LOG(error) << "statefile: failed to write "sv << new_path.string() << ": "sv << e.what();
-        }
-      }
-      if (old_modified) {
-        try {
-          write_tree(old_path, old_tree);
-        } catch (const std::exception &e) {
-          BOOST_LOG(error) << "statefile: failed to write "sv << old_path.string() << ": "sv << e.what();
-        }
-      }
+      );
     });
   }
 
@@ -1233,6 +1311,34 @@ namespace statefile {
     return devices;
   }
 
+  void save_display_restore_preference(const bool always_restore_from_golden) {
+    migrate_recent_state_keys();
+    const auto &path_str = vibeshine_state_path();
+    if (path_str.empty()) {
+      return;
+    }
+
+    std::lock_guard<std::mutex> guard(state_mutex());
+    const fs::path path(path_str);
+    pt::ptree root;
+    if (load_tree_for_update(path, root) == policy::load_result_e::failed) {
+      return;
+    }
+
+    auto &root_node = ensure_root(root);
+    const auto previous = root_node.get_child_optional("display_restore_prefer_golden");
+    if (previous && previous->empty() &&
+        previous->data() == (always_restore_from_golden ? "true" : "false")) {
+      return;
+    }
+    root_node.put("display_restore_prefer_golden", always_restore_from_golden);
+    try {
+      write_tree(path, root);
+    } catch (const std::exception &e) {
+      BOOST_LOG(error) << "statefile: failed to write "sv << path.string() << ": "sv << e.what();
+    }
+  }
+
   void save_display_helper_engine(const std::string &engine) {
     if (engine.empty()) {
       return;
@@ -1357,6 +1463,52 @@ namespace statefile {
       BOOST_LOG(warning) << "statefile: failed to read virtual display scale: " << e.what();
     }
     return std::nullopt;
+  }
+
+  bool save_linux_display_snapshot(const std::optional<std::string> &snapshot) {
+    if (snapshot && (snapshot->empty() || snapshot->size() > 1024 * 1024)) {
+      return false;
+    }
+    migrate_recent_state_keys();
+    const auto &path = vibeshine_state_path();
+    if (path.empty()) {
+      return false;
+    }
+    std::lock_guard guard {state_mutex()};
+    pt::ptree tree;
+    if (load_tree_for_update(fs::path {path}, tree) == policy::load_result_e::failed) {
+      return false;
+    }
+    auto &root = ensure_root(tree);
+    if (snapshot) {
+      root.put("linux_display_topology", *snapshot);
+    } else {
+      root.erase("linux_display_topology");
+    }
+    try {
+      write_tree(fs::path {path}, tree);
+      return true;
+    } catch (const std::exception &storage_error) {
+      BOOST_LOG(error) << "statefile: failed to persist Linux display topology: " << storage_error.what();
+      return false;
+    }
+  }
+
+  std::optional<std::string> load_linux_display_snapshot() {
+    migrate_recent_state_keys();
+    const auto &path = vibeshine_state_path();
+    if (path.empty()) {
+      return std::nullopt;
+    }
+    std::lock_guard guard {state_mutex()};
+    pt::ptree tree;
+    if (!load_tree_if_exists(fs::path {path}, tree)) {
+      return std::nullopt;
+    }
+    const auto snapshot = tree.get_optional<std::string>("root.linux_display_topology");
+    return snapshot && !snapshot->empty() && snapshot->size() <= 1024 * 1024 ?
+             std::make_optional(*snapshot) :
+             std::nullopt;
   }
 
   void clear_virtual_display_scales() {

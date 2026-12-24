@@ -19,6 +19,10 @@ namespace platf::linux_display {
     bool owns_output {false};
     std::string output_name;
     std::string error;
+    // A failed attempt must preserve a private connector acquired by an earlier request.
+    bool reused_private_capture {false};
+
+    void rollback(bool resuming_game) const;
   };
 
   struct capabilities_t {
@@ -40,6 +44,8 @@ namespace platf::linux_display {
     // Backends capturing an existing scene own no display topology to mutate.
     virtual bool initialize() const { return true; }
     virtual bool apply_session(rtsp_stream::launch_session_t &) const { return true; }
+    // Desktop restore/reset dispatch to the session helper asynchronously;
+    // true reports request admission, not completed topology verification.
     virtual bool revert() const { return true; }
     virtual bool reset_persistence() const { return true; }
     virtual void schedule_revert(std::chrono::milliseconds, std::string) const {}

@@ -4,6 +4,7 @@
  */
 // standard includes
 #include <thread>
+#include <optional>
 
 // local includes
 #include "cuda.h"
@@ -68,7 +69,8 @@ namespace wl {
       }
       display.roundtrip();
 
-      auto monitor = interface.monitors[0].get();
+      if (interface.monitors.empty()) return -1;
+      auto monitor = interface.monitors.front().get();
 
       if (!display_name.empty()) {
         // Match by xdg_output name first (stable across hotplug, e.g.
@@ -90,6 +92,7 @@ namespace wl {
         }
       }
 
+      captured_connector = monitor->name;
       output = monitor->output;
 
       offset_x = monitor->viewport.offset_x;
@@ -242,6 +245,7 @@ namespace wl {
       gl::ctx.BindTexture(GL_TEXTURE_2D, 0);
 
       img_out->frame_timestamp = current_frame->frame_timestamp;
+      img_out->host_processing_timestamp = current_frame->host_processing_timestamp;
 
       return platf::capture_e::ok;
     }
@@ -363,6 +367,7 @@ namespace wl {
 
       img->sd = current_frame->sd;
       img->frame_timestamp = current_frame->frame_timestamp;
+      img->host_processing_timestamp = current_frame->host_processing_timestamp;
 
       // Prevent dmabuf from closing the file descriptors.
       std::fill_n(current_frame->sd.fds, 4, -1);
@@ -435,18 +440,27 @@ namespace platf {
     return wlr;
   }
 
-  std::vector<std::string> wl_display_names() {
+  static std::vector<std::string> wl_display_names_impl(
+    std::optional<std::chrono::steady_clock::time_point> deadline,
+    const std::function<bool()> &allowed
+  ) {
     std::vector<std::string> display_names;
 
     wl::display_t display;
-    if (display.init()) {
+    if (deadline ? display.init_until(*deadline, allowed) : display.init()) {
       return {};
     }
+
+    const auto roundtrip = [&] {
+      if (deadline) return display.roundtrip_until(*deadline, allowed);
+      display.roundtrip();
+      return true;
+    };
 
     wl::interface_t interface;
     interface.listen(display.registry());
 
-    display.roundtrip();
+    if (!roundtrip()) return {};
 
     if (!interface[wl::interface_t::XDG_OUTPUT]) {
       BOOST_LOG(warning) << "[wlgrab] Missing Wayland wire for xdg_output"sv;
@@ -465,7 +479,7 @@ namespace platf {
       monitor->listen(interface.output_manager);
     }
 
-    display.roundtrip();
+    if (!roundtrip()) return {};
 
     BOOST_LOG(info) << "[wlgrab] -------- Start of Wayland monitor list --------"sv;
 
@@ -483,6 +497,17 @@ namespace platf {
     BOOST_LOG(info) << "[wlgrab] --------- End of Wayland monitor list ---------"sv;
 
     return display_names;
+  }
+
+  std::vector<std::string> wl_display_names() {
+    return wl_display_names_impl(std::nullopt, {});
+  }
+
+  std::vector<std::string> wl_display_names_for_restore(
+    std::chrono::steady_clock::time_point deadline,
+    const std::function<bool()> &allowed
+  ) {
+    return wl_display_names_impl(deadline, allowed);
   }
 
 }  // namespace platf

@@ -1,12 +1,21 @@
 #include "../tests_common.h"
 
+#include "src/video_capture_qualification.h"
 #include "src/video_policy.h"
 #include "src/thread_safe.h"
 
 #include <array>
+#include <chrono>
 #include <map>
 
 namespace {
+  // The parts of platf::converted_frame_t the encode loops' policy reads.
+  struct converted_t {
+    bool repeats_previous = false;
+    std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
+    std::optional<std::chrono::steady_clock::time_point> host_processing_timestamp;
+  };
+
   class FakeEncoderProvider: public video::policy::encoder_capability_provider_t {
   public:
     std::map<std::string, video::policy::encoder_capabilities_t> values;
@@ -15,6 +24,74 @@ namespace {
       return found == values.end() ? video::policy::encoder_capabilities_t {} : found->second;
     }
   };
+}
+
+namespace {
+  struct retirement_observer_t final: platf::capture_qualification_t {
+    unsigned count {};
+
+    void cancel() noexcept override {}
+
+    std::uint32_t submitted(platf::capture_route_e) noexcept override { return 1; }
+    void encoded(std::uint32_t) noexcept override {
+      ++count;
+    }
+  };
+}
+
+TEST(EncodedCaptureQualification, RequiresAnImageFromTheNegotiatingSession) {
+  auto first = std::make_shared<retirement_observer_t>();
+  auto second = std::make_shared<retirement_observer_t>();
+  EXPECT_FALSE(video::matching_qualification({}, {}, platf::capture_route_e::direct));
+  EXPECT_FALSE(video::matching_qualification({}, first, platf::capture_route_e::direct));
+  EXPECT_FALSE(video::matching_qualification(first, {}, platf::capture_route_e::direct));
+  EXPECT_FALSE(video::matching_qualification(first, second, platf::capture_route_e::direct));
+  EXPECT_EQ(video::matching_qualification(second, second, platf::capture_route_e::direct).owner, second);
+}
+
+TEST(EncodedCaptureQualification, DelayedPayloadMustMatchItsOwnInputAndQualifiesOnce) {
+  auto owner = std::make_shared<retirement_observer_t>();
+  auto other = std::make_shared<retirement_observer_t>();
+  video::submitted_qualifications_t submitted;
+
+  submitted.submitted(40, {}); // Encoder warm-up.
+  submitted.submitted(41, video::matching_qualification(owner, other, platf::capture_route_e::direct));
+  submitted.submitted(42, video::matching_qualification(owner, owner, platf::capture_route_e::direct));
+  submitted.submitted(43, {}); // Static repeat with no new image.
+  submitted.submitted(44, video::matching_qualification(owner, owner, platf::capture_route_e::direct));
+  EXPECT_EQ(owner->count, 0u);
+
+  submitted.emitted(43, true);
+  submitted.emitted(40, true);
+  submitted.emitted(41, true);
+  submitted.emitted(-1, true);
+  submitted.emitted(44, false); // The encoder returned no payload.
+  EXPECT_EQ(owner->count, 0u);
+  EXPECT_EQ(other->count, 0u);
+
+  submitted.emitted(42, true);
+  EXPECT_EQ(owner->count, 1u);
+  submitted.emitted(42, true);
+  submitted.emitted(44, true);
+  submitted.submitted(45, {owner, 1});
+  submitted.emitted(45, true);
+  EXPECT_EQ(owner->count, 1u);
+}
+
+TEST(EncodedCaptureQualification, ReinitializedEncoderCannotUsePriorSubmissions) {
+  auto owner = std::make_shared<retirement_observer_t>();
+  {
+    video::submitted_qualifications_t old_encoder;
+    old_encoder.submitted(1, {owner, 1});
+  }
+  video::submitted_qualifications_t new_encoder;
+  new_encoder.emitted(1, true);
+  new_encoder.submitted(2, {});
+  new_encoder.emitted(2, true);
+  EXPECT_EQ(owner->count, 0u);
+  new_encoder.submitted(3, {owner, 1});
+  new_encoder.emitted(3, true);
+  EXPECT_EQ(owner->count, 1u);
 }
 
 TEST(CapturePolicy, ExactAndSyntheticSourcesRejectProcessDisplayOverride) {
@@ -41,6 +118,15 @@ TEST(CapturePolicy, ExactOutputRejectsManualSwitchAndActiveOutputKeepsStableIden
   ASSERT_EQ(selected, "Display-B");
   EXPECT_EQ(video::policy::resolve_display_output(*selected, reordered), 0);
   EXPECT_FALSE(video::policy::resolve_display_output(*selected, std::array<std::string, 1> {"Display-A"}));
+}
+
+TEST(CapturePolicy, PrivateMonitorShortcutRequiresAnEnumeratedIndex) {
+  using selection = video::policy::capture_selection_e;
+  const std::array<std::string, 1> displays {"HDMI-A-1"};
+  EXPECT_FALSE(video::policy::select_manual_display_output(selection::exclusive_private, -1, displays));
+  EXPECT_FALSE(video::policy::select_manual_display_output(selection::exclusive_private, 1, displays));
+  EXPECT_EQ(video::policy::select_manual_display_output(selection::exclusive_private, 0, displays), "HDMI-A-1");
+  EXPECT_EQ(video::policy::select_manual_display_output(selection::process_preferred, 1, displays), "HDMI-A-1");
 }
 
 TEST(CapturePolicy, QueueOverflowRejectsAndSignalsWithoutDiscardingPriorSession) {
@@ -159,4 +245,52 @@ TEST(VideoOutputPolicy, FallsBackToFirstActiveVirtualOutputWithoutConfiguredAffi
     video::policy::select_preferred_virtual_output("", active_outputs, active_outputs),
     "\\\\.\\DISPLAY54"
   );
+}
+
+TEST(ConvertedInputPolicy, NewerFrameReadReplacesTheClaimStamps) {
+  const auto claim = std::chrono::steady_clock::time_point {std::chrono::milliseconds {100}};
+  const auto frame = std::chrono::steady_clock::time_point {std::chrono::milliseconds {108}};
+  const auto host = std::chrono::steady_clock::time_point {std::chrono::milliseconds {110}};
+  const auto input = video::policy::resolve_converted_input(converted_t {false, frame, host}, claim, claim);
+  EXPECT_TRUE(input.encode);
+  EXPECT_EQ(input.frame_timestamp, frame);
+  EXPECT_EQ(input.host_processing_timestamp, host);
+}
+
+TEST(ConvertedInputPolicy, SameFrameKeepsTheClaimStamps) {
+  const auto frame_claim = std::chrono::steady_clock::time_point {std::chrono::milliseconds {100}};
+  const auto host_claim = std::chrono::steady_clock::time_point {std::chrono::milliseconds {102}};
+  const auto input = video::policy::resolve_converted_input(converted_t {}, frame_claim, host_claim);
+  EXPECT_TRUE(input.encode);
+  EXPECT_EQ(input.frame_timestamp, frame_claim);
+  EXPECT_EQ(input.host_processing_timestamp, host_claim);
+
+  // Placeholders and other images without claim stamps stay unstamped.
+  const auto unstamped = video::policy::resolve_converted_input(converted_t {}, std::nullopt, std::nullopt);
+  EXPECT_TRUE(unstamped.encode);
+  EXPECT_FALSE(unstamped.frame_timestamp);
+  EXPECT_FALSE(unstamped.host_processing_timestamp);
+}
+
+// A direct image whose frame record could not be read is reported as
+// repeats_previous, so it takes the same skip-with-no-encode path.
+TEST(ConvertedInputPolicy, RepeatedFrameIsSkippedWithoutStamps) {
+  const auto claim = std::chrono::steady_clock::time_point {std::chrono::milliseconds {100}};
+  const auto input = video::policy::resolve_converted_input(converted_t {true, claim, claim}, claim, claim);
+  EXPECT_FALSE(input.encode);
+  EXPECT_FALSE(input.frame_timestamp);
+  EXPECT_FALSE(input.host_processing_timestamp);
+}
+
+// A skipped repeat must not delay a requested keyframe behind the next capture.
+TEST(ConvertedInputPolicy, RepeatedFrameKeepsARequestedKeyframePending) {
+  const auto claim = std::chrono::steady_clock::time_point {std::chrono::milliseconds {100}};
+  const auto repeated = video::policy::resolve_converted_input(converted_t {true, claim, claim}, claim, claim);
+  EXPECT_TRUE(video::policy::retry_idr_after_repeat(repeated, true));
+  // A repeat without a keyframe request is a plain skip.
+  EXPECT_FALSE(video::policy::retry_idr_after_repeat(repeated, false));
+  // A converted frame carries its own keyframe request; there is nothing to retry.
+  const auto converted = video::policy::resolve_converted_input(converted_t {}, claim, claim);
+  EXPECT_FALSE(video::policy::retry_idr_after_repeat(converted, true));
+  EXPECT_FALSE(video::policy::retry_idr_after_repeat(converted, false));
 }

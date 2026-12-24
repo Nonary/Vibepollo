@@ -58,17 +58,24 @@
 #include "src/platform/common_services.h"
 #include "src/boost_process_shim.h"
 #include "src/config.h"
+#include "capture_target.h"
 #include "src/entry_handler.h"
 #include "src/logging.h"
+#ifdef SUNSHINE_BUILD_DRM
+  #include "kmsgrab.h"
+#endif
 #include "src/platform/common.h"
 #include "src/video.h"
 #include "packaging/linux/vibepollo-session-stream-environment.h"
 #ifdef __linux__
   #include "src/platform/linux/display_backend.h"
-  #include "src/platform/linux/private_display_capture_policy.h"
+  #include "src/platform/linux/display_restore_capture.h"
   #include "src/platform/linux/private_display.h"
+  #include "src/platform/linux/private_display_capture_policy.h"
+  #include "src/platform/linux/process_group.h"
   #include "src/platform/linux/scoped_capability.h"
   #include "src/steam_integration.h"
+  #include "src/lutris_integration.h"
 #endif
 #include "vaapi.h"
 #ifdef SUNSHINE_BUILD_STEAMOS
@@ -411,7 +418,6 @@ namespace platf {
   }
 
   bp::child run_command(bool elevated, bool interactive, const std::string &cmd, boost::filesystem::path &working_dir, const bp::environment &env, FILE *file, std::error_code &ec, bp::group *group) {
-    (void) elevated;
     (void) interactive;
     ec.clear();
 
@@ -424,29 +430,35 @@ namespace platf {
         return bp::child();
       }
       exe_path = v2::filesystem::path("/usr/libexec/vibeshine/vibepollo-session-exec");
-      if (const auto semantic_steam = platf::steam::session_launch_arguments(cmd)) {
+      const auto environment_value = [&env](std::string_view name) {
+        const auto it = std::find_if(env.cbegin(), env.cend(), [name](const auto &entry) {
+          return entry.get_name() == name;
+        });
+        return it == env.cend() ? std::string {} : it->to_string();
+      };
+      const bool wayland_hdr_compatibility =
+        environment_value("SUNSHINE_CLIENT_HDR") == "true" &&
+        environment_value("ENABLE_HDR_WSI") == "1";
+      // The broker resolves an empty directory from the command's executable.
+      const std::string directory = working_dir.is_absolute() ? working_dir.string() : std::string {};
+      if (elevated) {
+        // "Run elevated" runs the exact command as root through the
+        // system manager, like sudo. Everything else runs as the desktop user.
+        args = {"app-elevated", directory, cmd};
+      } else if (const auto semantic_steam = platf::steam::session_launch_arguments(cmd)) {
         // Direct Steam launch is deliberately semantic: the capability-free
         // client sends only validated policy values, and the broker resolves
         // all user-owned metadata after entering the selected desktop UID.
         args = *semantic_steam;
+      } else if (const auto semantic_lutris = platf::lutris::session_launch_arguments(cmd, wayland_hdr_compatibility)) {
+        // Managed Lutris launches carry only a numeric ID. The broker builds
+        // the URI after entering the desktop identity.
+        args = *semantic_lutris;
       } else {
-        // The capability-bearing helper resolves the administrator-authorized
-        // working directory. The network host supplies only the exact command
-        // to match, never a caller-selected filesystem location.
-        const auto environment_value = [&env](std::string_view name) {
-          const auto it = std::find_if(env.cbegin(), env.cend(), [name](const auto &entry) {
-            return entry.get_name() == name;
-          });
-          return it == env.cend() ? std::string {} : it->to_string();
-        };
-        const bool wayland_hdr_compatibility =
-          environment_value("SUNSHINE_CLIENT_HDR") == "true" &&
-          environment_value("ENABLE_HDR_WSI") == "1";
-        args = {wayland_hdr_compatibility ? "app-wayland-hdr" : "app", cmd};
+        args = {wayland_hdr_compatibility ? "app-wayland-hdr" : "app", directory, cmd};
         // The broker clears the network host's environment. Send only the
         // supported stream metadata as literal assignments; user/session and
-        // loader settings remain broker-owned, and cmd still matches the
-        // administrator's exact command manifest.
+        // loader settings remain broker-owned.
         size_t stream_environment_bytes = 0;
         for (const auto &field : vibepollo_stream_environment_fields) {
           const auto it = std::find_if(env.cbegin(), env.cend(), [&field](const auto &entry) {
@@ -457,6 +469,12 @@ namespace platf {
           // Empty optional toggles/numeric settings must not turn a bootstrap
           // request into a failed launch. Text fields preserve empty values.
           if (value.empty() && field.type != VIBEPOLLO_STREAM_TEXT) continue;
+          // This newly exported alias is optional. Existing paired identities
+          // may contain control characters that the broker cannot represent;
+          // omit the alias rather than failing a previously valid app launch.
+          if (std::string_view {field.name} == "SUNSHINE_CLIENT_NAME" &&
+              (value.find('\0') != std::string::npos ||
+               !vibepollo_stream_environment_value_is_safe(&field, value.c_str()))) continue;
           auto assignment = std::string {field.name} + '=' + value;
           if (!vibepollo_stream_environment_entry_is_safe(assignment.c_str(), nullptr) ||
               assignment.size() + 1 > VIBEPOLLO_STREAM_ENVIRONMENT_MAX_BYTES - stream_environment_bytes) {
@@ -469,6 +487,10 @@ namespace platf {
         }
       }
     } else {
+      if (elevated && geteuid() != 0) {
+        // Only the machine service has a root broker to run elevated commands.
+        BOOST_LOG(warning) << "[misc] \"Run elevated\" requires the Vibepollo machine service; running as the current user: "sv << cmd;
+      }
       std::vector<std::string> parts;
       try {
         parts = boost::program_options::split_unix(cmd);
@@ -658,8 +680,10 @@ namespace platf {
     }
   }
 
-  void set_thread_name(const std::string &name) {
-    pthread_setname_np(pthread_self(), name.c_str());
+  void set_thread_name(std::string_view name) {
+    // Truncate name to fit in Linux/FreeBSD kernel's 16 byte limit
+    std::string tr_name {name.substr(0, 15)};
+    pthread_setname_np(pthread_self(), tr_name.c_str());
   }
 
   void enable_mouse_keys() {
@@ -730,7 +754,11 @@ namespace platf {
   }
 
   bool process_group_running(std::uintptr_t native_handle) {
+#ifdef __linux__
+    return linux_process::cached_group_running(static_cast<pid_t>(native_handle));
+#else
     return waitpid(-((pid_t) native_handle), nullptr, WNOHANG) >= 0;
+#endif
   }
 
   struct sockaddr_in to_sockaddr(boost::asio::ip::address_v4 address, uint16_t port) {
@@ -759,6 +787,7 @@ namespace platf {
   }
 
   bool send_batch(batched_send_info_t &send_info) {
+    send_info.socket_error = 0;
     auto sockfd = (int) send_info.native_socket;
     struct msghdr msg = {};
 
@@ -902,7 +931,8 @@ namespace platf {
             pfd.events = POLLOUT;
 
             if (poll(&pfd, 1, -1) != 1) {
-              BOOST_LOG(warning) << "poll() failed: "sv << errno;
+              send_info.socket_error = errno;
+              BOOST_LOG(warning) << "poll() failed: "sv << send_info.socket_error;
               break;
             }
 
@@ -910,7 +940,8 @@ namespace platf {
             continue;
           }
 
-          BOOST_LOG(verbose) << "sendmsg() failed: "sv << errno;
+          send_info.socket_error = errno;
+          BOOST_LOG(verbose) << "sendmsg() failed: "sv << send_info.socket_error;
           break;
         }
 
@@ -926,6 +957,7 @@ namespace platf {
 
     {
       // If GSO is not supported, use sendmmsg() instead.
+      send_info.socket_error = 0;
       std::vector<struct mmsghdr> msgs(send_info.block_count);
       std::vector<struct iovec> iovs(send_info.block_count * (send_info.headers ? 2 : 1));
       int iov_idx = 0;
@@ -964,7 +996,8 @@ namespace platf {
             pfd.events = POLLOUT;
 
             if (poll(&pfd, 1, -1) != 1) {
-              BOOST_LOG(warning) << "poll() failed: "sv << errno;
+              send_info.socket_error = errno;
+              BOOST_LOG(warning) << "poll() failed: "sv << send_info.socket_error;
               break;
             }
 
@@ -972,7 +1005,8 @@ namespace platf {
             continue;
           }
 
-          BOOST_LOG(warning) << "sendmmsg() failed: "sv << errno;
+          send_info.socket_error = errno;
+          BOOST_LOG(warning) << "sendmmsg() failed: "sv << send_info.socket_error;
           return false;
         }
 
@@ -984,6 +1018,7 @@ namespace platf {
   }
 
   bool send(send_info_t &send_info) {
+    send_info.socket_error = 0;
     auto sockfd = (int) send_info.native_socket;
     struct msghdr msg = {};
 
@@ -1085,8 +1120,9 @@ namespace platf {
       pfd.events = POLLOUT;
 
       if (poll(&pfd, 1, -1) != 1) {
-        BOOST_LOG(warning) << "poll() failed: "sv << errno;
-        break;
+        send_info.socket_error = errno;
+        BOOST_LOG(warning) << "poll() failed: "sv << send_info.socket_error;
+        return false;
       }
 
       // Try to send again
@@ -1094,7 +1130,8 @@ namespace platf {
     }
 
     if (bytes_sent < 0) {
-      BOOST_LOG(warning) << "sendmsg() failed: "sv << errno;
+      send_info.socket_error = errno;
+      BOOST_LOG(warning) << "sendmsg() failed: "sv << send_info.socket_error;
       return false;
     }
 
@@ -1254,7 +1291,7 @@ namespace platf {
 #endif
 
 #ifdef SUNSHINE_BUILD_CUDA
-  std::vector<std::string> nvfbc_display_names();
+  std::vector<std::string> nvfbc_display_names(bool connector_names = false);
   std::shared_ptr<display_t> nvfbc_display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config);
 
   bool verify_nvfbc() {
@@ -1264,6 +1301,7 @@ namespace platf {
 
 #ifdef SUNSHINE_BUILD_WAYLAND
   std::vector<std::string> wl_display_names();
+  std::vector<std::string> wl_display_names_for_restore(std::chrono::steady_clock::time_point deadline, const std::function<bool()> &allowed);
   std::shared_ptr<display_t> wl_display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config);
 
   bool verify_wl() {
@@ -1273,7 +1311,6 @@ namespace platf {
 
 #ifdef SUNSHINE_BUILD_DRM
   std::vector<std::string> kms_display_names(mem_type_e hwdevice_type);
-  std::shared_ptr<display_t> kms_display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config);
 
   bool verify_kms() {
     return !kms_display_names(mem_type_e::unknown).empty();
@@ -1281,7 +1318,7 @@ namespace platf {
 #endif
 
 #ifdef SUNSHINE_BUILD_X11
-  std::vector<std::string> x11_display_names();
+  std::vector<std::string> x11_display_names(bool connector_names = false);
   std::shared_ptr<display_t> x11_display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config);
 
   bool verify_x11() {
@@ -1301,6 +1338,7 @@ namespace platf {
 #ifdef SUNSHINE_BUILD_KWIN
   bool kwin_available();
   std::vector<std::string> kwin_display_names();
+  std::vector<std::string> kwin_display_names_for_restore(std::chrono::steady_clock::time_point deadline, const std::function<bool()> &allowed);
   std::shared_ptr<display_t> kwin_display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config);
 
   bool verify_kwin() {
@@ -1318,7 +1356,9 @@ namespace platf {
 #endif
   }
 
-  std::vector<std::string> display_names(mem_type_e hwdevice_type) {
+  static std::vector<std::string> selected_display_names(
+    mem_type_e hwdevice_type, display_switch_source_e *switch_source, const capture_deadline_t &limits = {}
+  ) {
 #ifdef SUNSHINE_BUILD_GAMESCOPE
     if (sources[source::GAMESCOPE]) {
       // Preserve the session's logical target even if Gamescope discovery now
@@ -1329,35 +1369,114 @@ namespace platf {
 #ifdef SUNSHINE_BUILD_CUDA
     // display using NvFBC only supports mem_type_e::cuda
     if (sources[source::NVFBC] && hwdevice_type == mem_type_e::cuda) {
-      return nvfbc_display_names();
+      if (switch_source) *switch_source = display_switch_source_e::indexed;
+      return nvfbc_display_names(switch_source != nullptr);
     }
 #endif
 #ifdef SUNSHINE_BUILD_WAYLAND
     if (sources[source::WAYLAND]) {
+      if (switch_source) return wl_display_names_for_restore(limits.until, limits.allowed);
       return wl_display_names();
     }
 #endif
 #ifdef SUNSHINE_BUILD_DRM
     if (sources[source::KMS]) {
+      if (switch_source) {
+        *switch_source = display_switch_source_e::kms;
+        return kms_capture_targets(hwdevice_type, limits);
+      }
       return kms_display_names(hwdevice_type);
     }
 #endif
 #ifdef SUNSHINE_BUILD_X11
     if (sources[source::X11]) {
-      return x11_display_names();
+      if (switch_source) *switch_source = display_switch_source_e::indexed;
+      return x11_display_names(switch_source != nullptr);
     }
 #endif
 #ifdef SUNSHINE_BUILD_PORTAL
     if (sources[source::PORTAL]) {
+  #ifdef SUNSHINE_BUILD_DRM
+      if (switch_source) {
+        *switch_source = display_switch_source_e::kms;
+        auto labels = portal_display_names();
+        if (!limits.active()) return {};
+        return linux_private_display_capture::qualify_portal_switch_targets(std::move(labels), kms_capture_targets(hwdevice_type, limits));
+      }
+  #endif
       return portal_display_names();
     }
 #endif
 #ifdef SUNSHINE_BUILD_KWIN
     if (sources[source::KWIN]) {
+      if (switch_source) return kwin_display_names_for_restore(limits.until, limits.allowed);
       return kwin_display_names();
     }
 #endif
     return {};
+  }
+
+  std::vector<std::string> display_names(mem_type_e hwdevice_type) {
+    return selected_display_names(hwdevice_type, nullptr);
+  }
+
+  std::vector<std::string> display_switch_targets(mem_type_e hwdevice_type, display_switch_source_e &source, const capture_deadline_t &limits) {
+    source = display_switch_source_e::named;
+    return selected_display_names(hwdevice_type, &source, limits);
+  }
+
+  std::vector<std::string> display_names_for_restore(
+    mem_type_e hwdevice_type,
+    std::chrono::steady_clock::time_point deadline,
+    const std::function<bool()> &allowed
+  ) {
+    const auto valid = [&] {
+      return std::chrono::steady_clock::now() < deadline && (!allowed || allowed());
+    };
+    if (!valid()) return {};
+#ifdef SUNSHINE_BUILD_GAMESCOPE
+    if (sources[source::GAMESCOPE]) return {};
+#endif
+#ifdef SUNSHINE_BUILD_CUDA
+    if (sources[source::NVFBC] && hwdevice_type == mem_type_e::cuda) return {};
+#endif
+    std::vector<std::string> outputs;
+#ifdef SUNSHINE_BUILD_WAYLAND
+    if (sources[source::WAYLAND]) {
+      outputs = wl_display_names_for_restore(deadline, allowed);
+    } else
+#endif
+#ifdef SUNSHINE_BUILD_DRM
+    if (sources[source::KMS]) {
+      outputs = kms_display_names(hwdevice_type);
+    } else
+#endif
+#ifdef SUNSHINE_BUILD_X11
+    if (sources[source::X11]) {
+      outputs = x11_display_names();
+    } else
+#endif
+#ifdef SUNSHINE_BUILD_PORTAL
+    if (sources[source::PORTAL]) {
+      // Preserve backend precedence without opening an interactive session.
+      static std::atomic_bool warned {false};
+      if (!warned.exchange(true, std::memory_order_relaxed)) {
+        BOOST_LOG(warning) << "Linux display restore: portal capture requires interactive discovery; preserving outputs because noninteractive capture readiness is unavailable.";
+      }
+      return {};
+    } else
+#endif
+#ifdef SUNSHINE_BUILD_KWIN
+    if (sources[source::KWIN]) {
+      outputs = kwin_display_names_for_restore(deadline, allowed);
+    } else
+#endif
+    {
+      // Portal enumeration can wait for consent indefinitely. A cleanup
+      // observation must neither open that dialog nor guess capture readiness.
+      return {};
+    }
+    return valid() ? outputs : std::vector<std::string> {};
   }
 
   /**
@@ -1392,7 +1511,8 @@ namespace platf {
       return result;
     };
 #ifdef SUNSHINE_BUILD_DRM
-    if (auto result = try_backend("KMS", [&] { return kms_display_names(hwdevice_type); }, kms_display)) {
+    if (auto result = try_backend("KMS", [&] { return kms_display_names(hwdevice_type); },
+                                  [](auto type, const auto &name, const auto &format) { return kms_display(type, name, format); })) {
       return result;
     }
 #endif
@@ -1400,7 +1520,7 @@ namespace platf {
     // Verified Gamescope discovery imports its Xwayland DISPLAY at startup.
     // X11 supplies the ordinary SDR path on rootless SteamOS installations.
     if (!hdr_required && std::getenv("DISPLAY")) {
-      if (auto result = try_backend("X11", x11_display_names, x11_display)) {
+      if (auto result = try_backend("X11", [] { return x11_display_names(); }, x11_display)) {
         return result;
       }
     }
@@ -1423,22 +1543,16 @@ namespace platf {
 #endif
     // Keep KMS as first element to check before dropping CAP_SYS_ADMIN
 #ifdef SUNSHINE_BUILD_DRM
-    // SteamOS KWin rounds PipeWire refresh rates and converts capture to SDR.
-    // Managed outputs use completed DRM frames for both exact pacing and HDR;
-    // their privileged operations run in the restricted capture helper.
-  #ifdef SUNSHINE_BUILD_STEAMOS
-    const bool require_managed_kms = linux_private_display::is_kernel_output(display_name);
-  #else
-    const bool require_managed_kms = false;
-  #endif
+    const bool private_output = linux_private_display::is_private_output(display_name);
     const bool prefer_private_kms =
-      !sources[source::KMS] &&
-      (require_managed_kms || platf::linux_private_display_capture::prefer_kms(
-        config.dynamicRange,
-        config.force_sdr,
-        config.prefer_sdr_10bit,
-        linux_private_display::is_private_output(display_name)
-      ));
+      !sources[source::KMS] && linux_private_display_capture::prefer_kms(
+        config::video.capture.empty(), private_output
+      );
+    if (private_output && !config::video.capture.empty() && config::video.capture != "kms") {
+      BOOST_LOG(warning) << "Using explicitly selected capture method [" << config::video.capture
+                         << "] for a virtual display. KMS is recommended for maximum compatibility; "
+                         << "other methods may not work properly and do not use Vibepollo's low-latency virtual-display capture.";
+    }
     if (prefer_private_kms) {
       BOOST_LOG(info) << "Capturing the private display through completed DRM frames."sv;
 
@@ -1446,37 +1560,46 @@ namespace platf {
       // state populated by enumeration. This must run while CAP_SYS_ADMIN is
       // still available, before the normal compositor path drops it below.
       const auto kms_outputs = kms_display_names(hwdevice_type);
-      if (kms_outputs.empty()) {
-        BOOST_LOG(error) << "Direct KMS capture is unavailable for private display ["sv
-                         << display_name << "]; refusing a compositor fallback that loses the requested mode or HDR."sv;
-        return nullptr;
-      } else if (auto kms = kms_display(hwdevice_type, display_name, config)) {
-        BOOST_LOG(info) << "Screencasting private display ["sv << display_name << "] with KMS"sv;
-        return kms;
-      } else {
-        BOOST_LOG(error) << "Direct KMS capture failed for private display ["sv
-                         << display_name << "]; refusing a compositor fallback that loses the requested mode or HDR."sv;
-        return nullptr;
+      if (!kms_outputs.empty()) {
+        if (auto kms = kms_display(hwdevice_type, display_name, config)) {
+          BOOST_LOG(info) << "Screencasting private display ["sv << display_name << "] with KMS"sv;
+          return kms;
+        }
       }
+#ifdef SUNSHINE_BUILD_SESSION_KWIN_CAPTURE
+      if (auto recovery = session_kwin_capture::open(hwdevice_type, display_name, config)) return recovery;
+#endif
+      BOOST_LOG(error) << "Could not open the requested capture format on private display ["sv
+                       << display_name << "] after KMS "sv
+                       << (kms_outputs.empty() ? "found no outputs."sv : "failed to open the display."sv);
+      return nullptr;
     }
 
     if (sources[source::KMS]) {
-      BOOST_LOG(info) << "Screencasting with KMS"sv;
       // A dormant private connector is activated immediately before encoder
       // probing. Refresh its connector-to-CRTC map so pre-login capture does
       // not reuse the physical-output enumeration recorded at startup.
       if (linux_private_display::is_private_output(display_name)) {
         (void) kms_display_names(hwdevice_type);
       }
-      return kms_display(hwdevice_type, display_name, config);
+      auto kms = kms_display(hwdevice_type, display_name, config);
+      if (kms) {
+        BOOST_LOG(info) << "Screencasting with KMS"sv;
+      }
+#ifdef SUNSHINE_BUILD_SESSION_KWIN_CAPTURE
+      else if (private_output) {
+        return session_kwin_capture::open(hwdevice_type, display_name, config);
+      }
+#endif
+      return kms;
     }
 #endif
 
-    // Keep a permitted KMS capability when private HDR capture or a Gamescope
+    // Keep a permitted KMS capability when automatic private capture or a Gamescope
     // fallback may need it later. Compositor capture runs with it ineffective.
     if (has_elevated_privileges(false)) {
       bool retain_kms_capability = platf::linux_private_display_capture::retain_kms_capability(
-        linux_private_display::kernel_hdr_pool_available()
+        config::video.capture.empty() && linux_private_display::kernel_pool_available()
       );
 #if defined(SUNSHINE_BUILD_GAMESCOPE) && defined(SUNSHINE_BUILD_DRM)
       retain_kms_capability = retain_kms_capability || sources[source::GAMESCOPE];
@@ -1486,7 +1609,7 @@ namespace platf {
           BOOST_LOG(error) << "Failed to clear effective CAP_SYS_ADMIN while retaining it for KMS capture."sv;
           return nullptr;
         }
-        BOOST_LOG(debug) << "Retaining permitted CAP_SYS_ADMIN for private HDR or Gamescope fallback KMS capture."sv;
+        BOOST_LOG(debug) << "Retaining permitted CAP_SYS_ADMIN for automatic private or Gamescope fallback KMS capture."sv;
       } else {
         if (!drop_elevated_privileges(false)) {
           BOOST_LOG(error) << "Failed to permanently drop CAP_SYS_ADMIN before compositor capture."sv;
@@ -1577,6 +1700,14 @@ namespace platf {
 #else
     bool native_compositor_selected = false;
 #endif
+#ifdef SUNSHINE_BUILD_DRM
+    if (config::video.capture.empty() && sources.none() &&
+        config::video.virtual_display_mode != config::video_t::virtual_display_mode_e::disabled &&
+        linux_private_display::kernel_pool_available()) {
+      sources[source::KMS] = true;
+      BOOST_LOG(info) << "Preferring KMS for managed virtual-display compatibility and low-latency capture."sv;
+    }
+#endif
 #if defined(SUNSHINE_BUILD_STEAMOS) && defined(SUNSHINE_BUILD_KWIN)
     // Desktop Mode provides KWin's native screencast interface. Select it
     // before portal enumeration, which can open an interactive consent dialog.
@@ -1597,19 +1728,6 @@ namespace platf {
       sources[source::WAYLAND] = true;
     }
 #endif
-#if defined(__linux__) && defined(SUNSHINE_BUILD_KWIN)
-    // Managed VKMS framebuffers do not have a render node and are commonly on
-    // a different DRM card than the encoder. Let KWin compose/copy that output
-    // so automatic capture retains hardware encoding on hybrid systems.
-    const bool prefer_kwin_for_private_display =
-      config::video.capture.empty() &&
-      config::video.virtual_display_mode != config::video_t::virtual_display_mode_e::disabled &&
-      linux_private_display::kernel_pool_available();
-    if (prefer_kwin_for_private_display && sources.none() && verify_kwin()) {
-      BOOST_LOG(info) << "Preferring KWin ScreenCast for the managed Linux private display pool."sv;
-      sources[source::KWIN] = true;
-    }
-#endif
 #ifdef SUNSHINE_BUILD_DRM
     if ((config::video.capture.empty() && sources.none()) || config::video.capture == "kms") {
       const bool outputs_available = verify_kms();
@@ -1627,7 +1745,15 @@ namespace platf {
     }
 #endif
 #ifdef SUNSHINE_BUILD_PORTAL
-    if (((config::video.capture.empty() && !native_compositor_selected) || config::video.capture == "portal") && verify_portal()) {
+    if (linux_private_display_capture::probe_portal(
+          config::video.capture.empty(), config::video.capture == "portal",
+          native_compositor_selected,
+#ifdef SUNSHINE_BUILD_DRM
+          sources[source::KMS]
+#else
+          false
+#endif
+        ) && verify_portal()) {
       sources[source::PORTAL] = true;
     }
 #endif

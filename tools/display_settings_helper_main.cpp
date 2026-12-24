@@ -20,6 +20,7 @@
   #include <nlohmann/json.hpp>
 
   #include "tools/display_helper_paths.h"
+  #include "src/platform/windows/display_helper_borrow_native.h"
 
 int run_legacy_helper(int argc, char *argv[]);
 int run_v2_helper(int argc, char *argv[]);
@@ -57,17 +58,21 @@ namespace {
 
 int main(int argc, char *argv[]) {
   std::string engine;
+  bool restore_mode = false;
   constexpr const char *kEnginePrefix = "--engine=";
   for (int i = 1; i < argc; ++i) {
     if (std::strncmp(argv[i], kEnginePrefix, std::strlen(kEnginePrefix)) == 0) {
       engine = argv[i] + std::strlen(kEnginePrefix);
+    } else if (std::strcmp(argv[i], "--restore") == 0) {
+      restore_mode = true;
     }
   }
 
-  if (engine.empty()) {
+  if (engine.empty() && restore_mode) {
     engine = engine_from_state_files().value_or("v2");
   }
 
+  display_helper::borrow::helper_process().store(true, std::memory_order_release);
   if (engine == "legacy") {
     return run_legacy_helper(argc, argv);
   }

@@ -3,6 +3,7 @@
  * @brief Definitions for the configuration of Sunshine.
  */
 // standard includes
+#include "managed_app_focus.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -33,8 +34,10 @@
 #include <nlohmann/json.hpp>
 
 // local includes
+#include "amf/amf_config_policy.h"
 #include "amf/amf_lifecycle.h"
 #include "config.h"
+#include "control_peer_timeout.h"
 #include "virtual_display_scale.h"
 #include "config_key.h"
 #include "config_playnite.h"
@@ -51,6 +54,7 @@
 #include "nvhttp.h"
 #include "platform/common.h"
 #include "process.h"
+#include "process_catalog.h"
 #include "rtsp.h"
 #include "session_history.h"
 #include "state_storage.h"
@@ -62,6 +66,7 @@
 
 #ifdef __linux__
   #include "platform/linux/private_display.h"
+  #include "platform/linux/rtx_hdr_runtime.h"
 #endif
 
 #ifdef _WIN32
@@ -110,6 +115,7 @@ namespace VDISPLAY {
 
 namespace config {
   namespace {
+    void update_base_session_input_config_snapshot(const std::unordered_map<std::string, std::string> &vars);
     void update_base_adapter_config_snapshot(
       const std::unordered_map<std::string, std::string> &vars
     );
@@ -880,9 +886,9 @@ namespace config {
       (int) amd::rc_av1_e::vbr_latency,  // rate control (av1)
       std::nullopt,  // qvbr_quality_level (0/unset = encoder default)
       0,  // enforce_hrd
-      (int) amd::quality_h264_e::balanced,  // quality (h264)
-      (int) amd::quality_hevc_e::balanced,  // quality (hevc)
-      (int) amd::quality_av1_e::balanced,  // quality (av1)
+      (int) amd::quality_h264_e::speed,  // quality (h264)
+      (int) amd::quality_hevc_e::speed,  // quality (hevc)
+      (int) amd::quality_av1_e::speed,  // quality (av1)
       0,  // preanalysis
       1,  // vbaq
       (int) amd::coder_e::_auto,  // coder
@@ -893,6 +899,7 @@ namespace config {
       std::nullopt,  // high_motion_quality_boost (auto)
       std::nullopt,  // av1_screen_content (auto)
       std::nullopt,  // av1_latency_mode (auto)
+      0,  // av1_tiles (preserve client/preset behavior)
     },  // amd
 
     {
@@ -929,7 +936,9 @@ namespace config {
 
     video_t::virtual_display_mode_e::per_client,  // virtual_display_mode
     video_t::virtual_display_layout_e::exclusive,  // virtual_display_layout
+    true,  // virtual_display_keep_while_paused
 
+    4,  // virtual_display_max_clients
     false,  // remote_monitor_mute_audio
     false,  // remote_monitor_disconnect_on_stream_end
     false,  // remote_monitor_disconnect_on_client_disconnect
@@ -945,6 +954,7 @@ namespace config {
       video_t::dd_t::hdr_option_e::automatic,  // hdr_option
       video_t::dd_t::hdr_request_override_e::automatic,  // hdr_request_override
       3s,  // config_revert_delay
+      false,  // remove_virtual_display_after_restore (retain stable identities by default)
       {},  // config_revert_on_disconnect
       7200,  // paused_virtual_display_timeout_secs (2 hours)
       true,  // always_restore_from_golden (uses session fallback until a golden snapshot exists)
@@ -955,6 +965,8 @@ namespace config {
 #else
       0,  // snapshot_restore_hotkey_modifiers
 #endif
+      0,  // end_stream_hotkey (disabled by default)
+      0x7,  // end_stream_hotkey_modifiers (ctrl+alt+shift)
       true,  // use_sunshine_virtual_display_driver
       false,  // activate_virtual_display
       0,  // virtual_display_scale_percent
@@ -969,10 +981,11 @@ namespace config {
     },  // display_device
 
     0,  // max_bitrate
-    20,  // minimum_fps_target (0 = framerate)
+    20,  // minimum_fps_target (FPS; 0 uses the capture/encoder path fallback)
     true,  // wgc_pacing_smoothing
     "1920x1080x60",  // fallback_mode
     false,  // ignore_encoder_probe_failure
+    true  // wgc_direct_encoder_input
   };
 
   audio_t audio {
@@ -992,6 +1005,9 @@ namespace config {
 
     20,  // fecPercentage
     64,  // video_max_batch_size_kb
+    false,  // pacing_batch_demand_limit (experimental per-call demand-based sizing; default off)
+    false,  // pacing_group_demand_limit (experimental per-frame group pacing; default off)
+    false,  // host_adaptive_pacing (experimental loss-responsive packet spacing; default off)
     20,  // pyrowave_critical_fec_percentage
 
     ENCRYPTION_MODE_NEVER,  // lan_encryption_mode
@@ -1019,6 +1035,8 @@ namespace config {
       {0x11, 0xA2},
       {0x12, 0xA4},
     },
+    0,  // guide_button_key (disabled)
+    0,  // guide_button_controller (first controller of the sending client)
     -1ms,  // back_button_timeout
     500ms,  // key_repeat_delay
     std::chrono::duration<double> {1 / 24.9},  // key_repeat_period
@@ -1036,9 +1054,11 @@ namespace config {
     true,  // client gamepads with touchpads are emulated as DS4
     true,  // ds5_inputtino_randomize_mac
     true,  // proton_dualsense_compatibility
+    1.0,  // dualsense_haptics_gain
 
     true,  // keyboard enabled
     true,  // mouse enabled
+    "auto",  // Windows keyboard and mouse input backend
     true,  // controller enabled
     true,  // always send scancodes
     true,  // high resolution scrolling
@@ -1080,7 +1100,7 @@ namespace config {
     #endif
 
     int default_min_log_level() {
-      if (version_compare::is_prerelease_channel(PROJECT_VERSION)) {
+      if (version_compare::is_prerelease_build(PROJECT_BUILD_CHANNEL, PROJECT_VERSION)) {
         return 1;
       }
       return 2;
@@ -1105,7 +1125,7 @@ namespace config {
     "ipv4",  // Address family
     {},  // Bind address
     (platf::appdata() / default_log_filename).string(),  // log file
-    false,  // notify_pre_releases
+    true,  // notify_pre_releases
     false,  // legacy_ordering
     true,  // system_tray
     {},  // prep commands
@@ -1120,8 +1140,16 @@ namespace config {
   };
 
   namespace {
+    // Only completed applies publish this setting; the control thread never
+    // reads the mutable/reset-in-progress configuration objects.
+    std::atomic<std::uint32_t> g_control_peer_timeout_ms {0};
+    std::atomic<bool> g_pyrowave_high_priority {true};
+
+    hardware_metrics_config_t g_hardware_metrics_config;
+
     const video_t default_video = video;
     const audio_t default_audio = audio;
+    std::atomic_bool g_base_stream_audio {default_audio.stream};
     const stream_t default_stream = stream;
     const input_t default_input = input;
     const frame_limiter_t default_frame_limiter = frame_limiter;
@@ -1130,6 +1158,7 @@ namespace config {
     const sunshine_t default_sunshine = sunshine;
 
     std::unordered_map<std::string, std::string> command_line_overrides;
+    std::bitset<flag::FLAG_SIZE> command_line_flag_toggles;
 
     void reset_runtime_config_to_defaults() {
       const auto preserved_username = sunshine.username;
@@ -1154,6 +1183,18 @@ namespace config {
       sunshine.cmd = preserved_cmd;
     }
   }  // namespace
+
+  std::chrono::milliseconds get_control_peer_timeout() {
+    return std::chrono::milliseconds {g_control_peer_timeout_ms.load(std::memory_order_acquire)};
+  }
+
+  bool get_pyrowave_high_priority() {
+    return g_pyrowave_high_priority.load(std::memory_order_acquire);
+  }
+
+  hardware_metrics_settings_t get_hardware_metrics_settings() {
+    return g_hardware_metrics_config.snapshot();
+  }
 
   bool endline(char ch) {
     return ch == '\r' || ch == '\n';
@@ -1435,6 +1476,30 @@ namespace config {
     input = to_bool(tmp);
   }
 
+#ifdef _WIN32
+  bool vulkan_hdr_layer_preference(std::string_view file_content) {
+    auto vars = parse_config(file_content);
+    merge_config_overrides(vars, command_line_overrides);
+    bool enabled = default_video.dd.vulkan_hdr_layer;
+    bool_f(vars, "vulkan_hdr_layer", enabled);
+    return enabled;
+  }
+#endif
+
+  // The merged setting can be empty, in which case bool_f keeps the compiled default.
+  static bool stream_audio_from_vars(const std::unordered_map<std::string, std::string> &vars, bool fallback) {
+    const auto it = vars.find("stream_audio");
+    if (it == vars.end()) {
+      return fallback;
+    }
+    auto value = it->second;
+    return value.empty() ? default_audio.stream : to_bool(value);
+  }
+
+  bool stream_audio_for_session(const std::unordered_map<std::string, std::string> &overrides) {
+    return stream_audio_from_vars(overrides, g_base_stream_audio.load());
+  }
+
   void double_f(std::unordered_map<std::string, std::string> &vars, const std::string &name, double &input) {
     std::string tmp;
     string_f(vars, name, tmp);
@@ -1670,21 +1735,21 @@ namespace config {
     }
   }
 
-  int apply_flags(const char *line) {
+  int apply_flags(const char *line, std::bitset<flag::FLAG_SIZE> &target) {
     int ret = 0;
     while (*line != '\0') {
       switch (*line) {
         case '0':
-          config::sunshine.flags[config::flag::PIN_STDIN].flip();
+          target[flag::PIN_STDIN].flip();
           break;
         case '1':
-          config::sunshine.flags[config::flag::FRESH_STATE].flip();
+          target[flag::FRESH_STATE].flip();
           break;
         case '2':
-          config::sunshine.flags[config::flag::FORCE_VIDEO_HEADER_REPLACE].flip();
+          target[flag::FORCE_VIDEO_HEADER_REPLACE].flip();
           break;
         case 'p':
-          config::sunshine.flags[config::flag::UPNP].flip();
+          target[flag::UPNP].flip();
           break;
         default:
           BOOST_LOG(warning) << "config: Unrecognized flag: ["sv << *line << ']' << std::endl;
@@ -1724,12 +1789,7 @@ namespace config {
 
   void apply_config(std::unordered_map<std::string, std::string> &&vars) {
     reset_runtime_config_to_defaults();
-#ifndef __ANDROID__
-    // TODO: Android can possibly support this
-    if (!fs::exists(stream.file_apps.c_str())) {
-      fs::copy_file(SUNSHINE_ASSETS_DIR "/apps.json", stream.file_apps);
-    }
-#endif
+    std::chrono::milliseconds control_peer_timeout {0};
 
     nv::normalize_split_encode_alias(vars);
     log_config_settings(vars, true);
@@ -1768,6 +1828,8 @@ namespace config {
     int_between_f(vars, "hevc_mode", video.hevc_mode, {0, 3});
     int_between_f(vars, "av1_mode", video.av1_mode, {0, 3});
     bool_f(vars, "pyrowave", video.pyrowave);
+    bool pyrowave_high_priority = true;
+    bool_f(vars, "pyrowave_high_priority", pyrowave_high_priority);
     int_f(vars, "min_threads", video.min_threads);
     int_f(vars, "coop_top_pad", video.coop_top_pad);
     int_f(vars, "coop_pad_rows", video.coop_pad_rows);
@@ -1874,6 +1936,11 @@ namespace config {
     int_f(vars, "amd_high_motion_quality_boost", video.amd.amd_high_motion_quality_boost, amd::tristate_from_view);
     int_f(vars, "amd_av1_screen_content", video.amd.amd_av1_screen_content, amd::tristate_from_view);
     int_f(vars, "amd_av1_latency_mode", video.amd.amd_av1_latency_mode, amd::av1_latency_from_view);
+    int_f(vars, "amd_av1_tiles", video.amd.amd_av1_tiles);
+    if (!amf::config_policy::valid_av1_tiles_override(video.amd.amd_av1_tiles)) {
+      BOOST_LOG(warning) << "config: amd_av1_tiles must be 0, 1, 2 or 4; using auto instead of "sv << video.amd.amd_av1_tiles;
+      video.amd.amd_av1_tiles = 0;
+    }
 
     int_f(vars, "vt_coder", video.vt.vt_coder, vt::coder_from_view);
     int_f(vars, "vt_software", video.vt.vt_allow_sw, vt::allow_software_from_view);
@@ -1895,6 +1962,7 @@ namespace config {
 
     string_f(vars, "capture", video.capture);
     bool_f(vars, "wgc_pacing_smoothing", video.wgc_pacing_smoothing);
+    bool_f(vars, "wgc_direct_encoder_input", video.wgc_direct_encoder_input);
     string_f(vars, "encoder", video.encoder);
     const auto configured_encoder = video.encoder;
     video.encoder = std::string(nvenc::canonical_encoder_name(video.encoder));
@@ -1912,7 +1980,7 @@ namespace config {
     string_f(vars, "output_name", video.output_name);
 
     const auto virtual_display_mode_it = vars.find("virtual_display_mode");
-    const bool virtual_display_mode_specified =
+    [[maybe_unused]] const bool virtual_display_mode_specified =
       virtual_display_mode_it != vars.end() && !virtual_display_mode_it->second.empty();
     generic_f(vars, "virtual_display_mode", video.virtual_display_mode, virtual_display_mode_from_view);
 #ifdef _WIN32
@@ -1934,6 +2002,8 @@ namespace config {
     }
 #endif
     generic_f(vars, "virtual_display_layout", video.virtual_display_layout, virtual_display_layout_from_view);
+    bool_f(vars, "virtual_display_keep_while_paused", video.virtual_display_keep_while_paused);
+    int_between_f(vars, "virtual_display_max_clients", video.virtual_display_max_clients, {1, 8});
     bool_f(vars, "remote_monitor_mute_audio", video.remote_monitor_mute_audio);
     bool_f(vars, "remote_monitor_disconnect_on_stream_end", video.remote_monitor_disconnect_on_stream_end);
     bool_f(vars, "remote_monitor_disconnect_on_client_disconnect", video.remote_monitor_disconnect_on_client_disconnect);
@@ -1954,6 +2024,7 @@ namespace config {
         video.dd.config_revert_delay = std::chrono::milliseconds {value};
       }
     }
+    bool_f(vars, "dd_remove_virtual_display_after_restore", video.dd.remove_virtual_display_after_restore);
     bool_f(vars, "dd_config_revert_on_disconnect", video.dd.config_revert_on_disconnect);
     {
       int value = 0;
@@ -2001,6 +2072,14 @@ namespace config {
       auto it = vars.find("dd_snapshot_restore_hotkey_modifiers");
       if (it != std::end(vars)) {
         video.dd.snapshot_restore_hotkey_modifiers = dd::snapshot_restore_hotkey_modifiers_from_view(it->second);
+        vars.erase(it);
+      }
+    }
+    generic_f(vars, "end_stream_hotkey", video.dd.end_stream_hotkey, dd::snapshot_restore_hotkey_from_view);
+    {
+      auto it = vars.find("end_stream_hotkey_modifiers");
+      if (it != std::end(vars)) {
+        video.dd.end_stream_hotkey_modifiers = dd::snapshot_restore_hotkey_modifiers_from_view(it->second);
         vars.erase(it);
       }
     }
@@ -2116,6 +2195,7 @@ namespace config {
     string_f(vars, "audio_sink", audio.sink);
     string_f(vars, "virtual_sink", audio.virtual_sink);
     bool_f(vars, "stream_audio", audio.stream);
+    string_restricted_f(vars, "audio_format", audio.format, {"opus"sv, "ac3"sv, "eac3"sv});
     bool_f(vars, "audio_sink_capture_only", audio.sink_capture_only);
     bool_f(vars, "install_steam_audio_drivers", audio.install_steam_drivers);
     bool_f(vars, "keep_sink_default", audio.keep_default);
@@ -2155,6 +2235,17 @@ namespace config {
       stream.ping_timeout = std::chrono::milliseconds(to);
     }
 
+    // Parse locally so reset/parse cannot expose a transient policy to CONNECT.
+    // Each completed apply uses default 0 for invalid or missing values.
+    generic_f(vars, "control_peer_timeout", control_peer_timeout, [&](std::string_view value) {
+      const auto timeout = parse_control_peer_timeout(value);
+      if (!timeout) {
+        BOOST_LOG(warning) << "Invalid control_peer_timeout: expected decimal milliseconds from 0 to "sv
+                           << max_control_peer_timeout.count();
+      }
+      return timeout.value_or(control_peer_timeout);
+    });
+
     int_between_f(vars, "lan_encryption_mode", stream.lan_encryption_mode, {0, 2});
     int_between_f(vars, "wan_encryption_mode", stream.wan_encryption_mode, {0, 2});
 
@@ -2171,12 +2262,15 @@ namespace config {
     }
 #endif
 
-    int_between_f(vars, "fec_percentage", stream.fec_percentage, {1, 255});
+    int_between_f(vars, "fec_percentage", stream.fec_percentage, {0, 255});
     int_between_f(vars, "pacing_max_bitrate_kbps", stream.pacing_max_bitrate_kbps, {0, 10000000});
     int_between_f(vars, "packetsize", stream.packetsize, {0, PACKETSIZE_MAX});
     vars.erase("pyrowave_send_rate_mbps");
     int_between_f(vars, "pyrowave_critical_fec_percentage", stream.pyrowave_critical_fec_percentage, {0, 255});
     int_between_f(vars, "video_max_batch_size_kb", stream.video_max_batch_size_kb, {0, 64});
+    bool_f(vars, "pacing_batch_demand_limit", stream.pacing_batch_demand_limit);
+    bool_f(vars, "pacing_group_demand_limit", stream.pacing_group_demand_limit);
+    bool_f(vars, "host_adaptive_pacing", stream.host_adaptive_pacing);
     if (stream.video_max_batch_size_kb == 0) {
       stream.video_max_batch_size_kb = 64;
     } else if (stream.video_max_batch_size_kb != 16 && stream.video_max_batch_size_kb != 32 && stream.video_max_batch_size_kb != 64) {
@@ -2185,6 +2279,8 @@ namespace config {
     }
 
     map_int_int_f(vars, "keybindings"s, input.keybindings);
+    int_between_f(vars, "guide_button_key", input.guide_button_key, {0, 255});
+    int_between_f(vars, "guide_button_controller", input.guide_button_controller, {0, 15});
 
     // This config option will only be used by the UI
     // When editing in the config file itself, use "keybindings"
@@ -2219,10 +2315,12 @@ namespace config {
     bool_f(vars, "ds4_back_as_touchpad_click", input.ds4_back_as_touchpad_click);
     bool_f(vars, "motion_as_ds4", input.motion_as_ds4);
     bool_f(vars, "proton_dualsense_compatibility", input.proton_dualsense_compatibility);
+    double_between_f(vars, "dualsense_haptics_gain", input.dualsense_haptics_gain, {0.0, 4.0});
     bool_f(vars, "touchpad_as_ds4", input.touchpad_as_ds4);
 
     bool_f(vars, "mouse", input.mouse);
     bool_f(vars, "keyboard", input.keyboard);
+    string_restricted_f(vars, "keyboard_mouse_backend", input.keyboard_mouse_backend, {"auto"sv, "sendinput"sv, "vhf"sv});
     bool_f(vars, "controller", input.controller);
 
     bool_f(vars, "always_send_scancodes", input.always_send_scancodes);
@@ -2232,6 +2330,7 @@ namespace config {
     bool_f(vars, "enable_input_only_mode", input.enable_input_only_mode);
 
     bool_f(vars, "system_tray", sunshine.system_tray);
+    bool_f(vars, "lid_close_ends_streams", sunshine.lid_close_ends_streams);
     bool_f(vars, "hide_tray_controls", sunshine.hide_tray_controls);
     bool_f(vars, "enable_pairing", sunshine.enable_pairing);
     bool_f(vars, "enable_discovery", sunshine.enable_discovery);
@@ -2308,6 +2407,7 @@ namespace config {
 
     // Provider settings are cross-platform. Playnite remains Windows-only,
     // while Steam's parser enforces the Linux Steam-only policy.
+    managed_app_focus::settings = managed_app_focus::parse_policy(vars);
     config::apply_steam(vars);
 #ifdef __linux__
     config::apply_lutris(vars);
@@ -2316,9 +2416,10 @@ namespace config {
     config::apply_playnite(vars);
 #endif
 
+    sunshine.flags ^= command_line_flag_toggles;
     auto it = vars.find("flags"s);
     if (it != std::end(vars)) {
-      apply_flags(it->second.c_str());
+      apply_flags(it->second.c_str(), sunshine.flags);
 
       vars.erase(it);
     }
@@ -2359,6 +2460,8 @@ namespace config {
       }
     }
 
+    bool_f(vars, "hardware_metrics", sunshine.hardware_metrics);
+    int_between_f(vars, "hardware_metrics_interval", sunshine.hardware_metrics_interval, {500, 10000});
     bool_f(vars, "realtime_stats_enabled", sunshine.realtime_stats_enabled);
     int_between_f(vars, "realtime_stats_poll_interval_ms", sunshine.realtime_stats_poll_interval_ms, {250, 60000});
 
@@ -2377,6 +2480,10 @@ namespace config {
     }
 
 #ifdef _WIN32
+    platf::hotkey::update_end_stream_hotkey(
+      video.dd.end_stream_hotkey,
+      video.dd.end_stream_hotkey_modifiers
+    );
     platf::hotkey::update_restore_hotkey(
       video.dd.snapshot_restore_hotkey,
       video.dd.snapshot_restore_hotkey_modifiers
@@ -2389,9 +2496,21 @@ namespace config {
       }
     }
 
+    // Publish the completed timeout after configuration parsing and side effects succeed.
+    // A pending CONNECT can keep using the last completed policy during apply.
+    g_control_peer_timeout_ms.store(static_cast<std::uint32_t>(control_peer_timeout.count()), std::memory_order_release);
+    g_pyrowave_high_priority.store(pyrowave_high_priority, std::memory_order_release);
+
+    // Publish only after parsing and apply_config side effects succeed. Reset
+    // and failed applies leave the preceding completed settings visible.
+    g_hardware_metrics_config.publish({sunshine.hardware_metrics, sunshine.hardware_metrics_interval});
+#ifdef __linux__
+    platf::rtx_hdr::notify_live_settings_changed();
+#endif
   }
 
   int parse(int argc, char *argv[]) {
+    std::bitset<flag::FLAG_SIZE> cli_flag_toggles;
     std::unordered_map<std::string, std::string> cmd_vars;
 #ifdef _WIN32
     bool shortcut_launch = false;
@@ -2420,7 +2539,7 @@ namespace config {
 
           break;
         }
-        if (apply_flags(line + 1)) {
+        if (apply_flags(line + 1, cli_flag_toggles)) {
           logging::print_help(*argv);
           return -1;
         }
@@ -2466,19 +2585,26 @@ namespace config {
       auto vars = parse_config(file_handler::read_file(sunshine.config_file.c_str()));
 
       command_line_overrides = cmd_vars;
+      command_line_flag_toggles = cli_flag_toggles;
 
       merge_config_overrides(vars, cmd_vars);
       update_base_adapter_config_snapshot(vars);
+      update_base_session_input_config_snapshot(vars);
 
+      const auto base_stream_audio = stream_audio_from_vars(vars, default_audio.stream);
       // Apply the config. Note: This will try to create any paths
       // referenced in the config, so we may receive exceptions if
       // the path is incorrect or inaccessible.
       apply_config(std::move(vars));
+      g_base_stream_audio.store(base_stream_audio);
       config_loaded = true;
 
       // Persist snapshot exclusion devices to vibeshine_state.json on startup so the display
       // helper can read them directly without depending on IPC from Sunshine.
       statefile::save_snapshot_exclude_devices(video.dd.snapshot_exclude_devices);
+      // Persist the resolved config (including custom files and command-line overrides)
+      // so recovery at next logon does not require a live host/IPC connection.
+      statefile::save_display_restore_preference(video.dd.always_restore_from_golden);
     } catch (const std::filesystem::filesystem_error &err) {
       BOOST_LOG(fatal) << "Failed to apply config: "sv << err.what();
     } catch (const boost::filesystem::filesystem_error &err) {
@@ -2556,6 +2682,7 @@ namespace config {
     std::shared_mutex g_apply_gate;  // writers=apply; readers=session start/resume
     std::shared_mutex g_output_override_mutex;
     std::optional<std::string> g_runtime_output_name_override;
+    std::optional<std::string> g_exclusive_private_capture;
     std::uint64_t g_next_runtime_output_override_lease {0};
     std::uint64_t g_runtime_output_override_lease {0};
 #ifdef _WIN32
@@ -2568,6 +2695,19 @@ namespace config {
     // across hot-apply and deferred reloads while an app is running.
     std::mutex g_runtime_overrides_mutex;
     std::unordered_map<std::string, std::string> g_runtime_config_overrides;
+
+    std::mutex g_session_input_config_mutex;
+    std::unordered_map<std::string, std::string> g_base_guide_button_vars;
+
+    void update_base_session_input_config_snapshot(const std::unordered_map<std::string, std::string> &vars) {
+      std::lock_guard<std::mutex> lock(g_session_input_config_mutex);
+      g_base_guide_button_vars.clear();
+      for (const auto key : {"guide_button_key", "guide_button_controller"}) {
+        if (const auto it = vars.find(key); it != vars.end()) {
+          g_base_guide_button_vars.emplace(*it);
+        }
+      }
+    }
 
     struct adapter_config_pair_t {
       std::string name;
@@ -2661,6 +2801,8 @@ namespace config {
         "motion_as_ds4",
         "touchpad_as_ds4",
         "back_button_timeout",
+        "guide_button_key",
+        "guide_button_controller",
         "keyboard",
         "key_repeat_delay",
         "key_repeat_frequency",
@@ -2672,6 +2814,7 @@ namespace config {
         "keybindings",
         "ds5_inputtino_randomize_mac",
         "proton_dualsense_compatibility",
+        "dualsense_haptics_gain",
 
         // Stream audio/video and display automation
         "audio_sink",
@@ -2708,6 +2851,9 @@ namespace config {
         // Codec / capture negotiation
         "fec_percentage",
         "video_max_batch_size_kb",
+        "pacing_batch_demand_limit",
+        "pacing_group_demand_limit",
+        "host_adaptive_pacing",
         "pyrowave_critical_fec_percentage",
         "qp",
         "min_threads",
@@ -2982,17 +3128,19 @@ namespace config {
     }
 #endif
 
-    std::uint64_t set_runtime_output_name_override_impl(std::optional<std::string> output_name) {
+    std::uint64_t set_runtime_output_name_override_impl(std::optional<std::string> output_name, std::optional<std::string> exclusive_private_capture = std::nullopt, bool replace_private_only = false) {
 #ifdef _WIN32
       bool should_schedule_deferred_reapply = false;
 #endif
       std::uint64_t lease = 0;
 
       std::unique_lock<std::shared_mutex> lock(g_output_override_mutex);
+      if (replace_private_only && !g_exclusive_private_capture) return 0;
       // Increment for every publication or clear. A recovery rollback can
       // therefore clear only the exact override it published, even if a
       // newer session selects the same device id.
       lease = ++g_next_runtime_output_override_lease;
+      g_exclusive_private_capture = std::move(exclusive_private_capture);
       if (!output_name) {
         g_runtime_output_name_override.reset();
         g_runtime_output_override_lease = 0;
@@ -3041,6 +3189,10 @@ namespace config {
   // Acquire a shared lock while preparing/starting sessions.
   std::shared_lock<std::shared_mutex> acquire_apply_read_gate() {
     return std::shared_lock<std::shared_mutex>(g_apply_gate);
+  }
+
+  std::shared_mutex &apply_gate_mutex() {
+    return g_apply_gate;
   }
 
   void record_active_adapter_config() {
@@ -3096,6 +3248,28 @@ namespace config {
     base.insert_or_assign(std::string(adapter_pnp_id_key), adapter_pnp_id->second);
   }
 
+  ::input::guide_button_config_t guide_button_config_for_session(
+    const std::unordered_map<std::string, std::string> &app_overrides,
+    const std::unordered_map<std::string, std::string> &client_overrides
+  ) {
+    std::unordered_map<std::string, std::string> vars;
+    {
+      std::lock_guard<std::mutex> lock(g_session_input_config_mutex);
+      vars = g_base_guide_button_vars;
+    }
+    for (const auto *layer : {&app_overrides, &client_overrides}) {
+      for (const auto key : {"guide_button_key", "guide_button_controller"}) {
+        if (const auto it = layer->find(key); it != layer->end()) {
+          vars.insert_or_assign(it->first, it->second);
+        }
+      }
+    }
+    ::input::guide_button_config_t result;
+    int_between_f(vars, "guide_button_key", result.key, {0, 255});
+    int_between_f(vars, "guide_button_controller", result.controller, {0, 15});
+    return result;
+  }
+
   bool adapter_config_overrides_compatible_with_active(
     const std::unordered_map<std::string, std::string> &requested_overrides
   ) {
@@ -3126,8 +3300,8 @@ namespace config {
     (void) set_runtime_output_name_override_impl(std::move(output_name));
   }
 
-  runtime_output_override_lease_t set_runtime_output_name_override_with_lease(std::string output_name) {
-    return set_runtime_output_name_override_impl(std::move(output_name));
+  runtime_output_override_lease_t set_runtime_output_name_override_with_lease(std::string output_name, std::optional<std::string> exclusive_private_capture) {
+    return set_runtime_output_name_override_impl(std::move(output_name), std::move(exclusive_private_capture));
   }
 
   bool clear_runtime_output_name_override_if_lease(runtime_output_override_lease_t lease) {
@@ -3138,6 +3312,7 @@ namespace config {
     std::unique_lock<std::shared_mutex> lock(g_output_override_mutex);
     bool cleared = false;
     if (g_runtime_output_override_lease == lease) {
+      g_exclusive_private_capture.reset();
       g_runtime_output_name_override.reset();
       g_runtime_output_override_lease = 0;
       cleared = true;
@@ -3180,6 +3355,15 @@ namespace config {
   }
 #endif
 
+  runtime_output_override_lease_t replace_retained_private_capture(std::optional<std::string> physical_output) {
+    return set_runtime_output_name_override_impl(std::move(physical_output), std::nullopt, true);
+  }
+
+  std::optional<std::string> exclusive_private_capture_output() {
+    std::shared_lock<std::shared_mutex> lock(g_output_override_mutex);
+    return g_exclusive_private_capture;
+  }
+
   std::optional<std::string> runtime_output_name_override() {
     std::shared_lock<std::shared_mutex> lock(g_output_override_mutex);
     return g_runtime_output_name_override;
@@ -3193,10 +3377,11 @@ namespace config {
     return video.output_name;
   }
 
-  void apply_config_now() {
+  void apply_config_now(const display_transition::before_mutation_f &before_display_mutation) {
     // Ensure only one apply runs at a time and block session start/resume while applying.
     std::unique_lock<std::shared_mutex> write_gate(g_apply_gate);
     std::unique_lock<std::mutex> apply_once(g_apply_mutex);
+    proc::catalog::config_apply_scope apply_scope;
     try {
       // Capture previous DD configuration state to detect any changes
       const auto prev_dd_config_opt = video.dd.configuration_option;
@@ -3232,7 +3417,9 @@ namespace config {
       auto vars = parse_config(file_handler::read_file(sunshine.config_file.c_str()));
       merge_config_overrides(vars, command_line_overrides);
       update_base_adapter_config_snapshot(vars);
+      update_base_session_input_config_snapshot(vars);
 
+      const auto base_stream_audio = stream_audio_from_vars(vars, default_audio.stream);
       // Apply runtime overrides (per-app) on top of file values so hot-apply and deferred reloads
       // keep the effective config consistent while an app is running.
       const auto runtime_overrides = runtime_overrides_snapshot();
@@ -3241,78 +3428,92 @@ namespace config {
       const int old_min_level = sunshine.min_log_level;
       const std::string old_log_file = sunshine.log_file;
 
-      apply_config(std::move(vars));
-      if (sunshine.session_history_enabled != prev_session_history_enabled && has_active_stream_sessions()) {
-        BOOST_LOG(info) << "Hot-apply: deferring session history enablement change until active sessions end.";
-        sunshine.session_history_enabled = prev_session_history_enabled;
-        g_deferred_reload.store(true, std::memory_order_release);
-      }
-      if (sunshine.realtime_stats_enabled != prev_realtime_stats_enabled ||
-          sunshine.realtime_stats_poll_interval_ms != prev_realtime_stats_poll_interval_ms) {
-        host_stats::configuration_changed();
-      }
-      session_history::reload_settings();
+      auto install_effective_configuration = [&] {
+        apply_config(std::move(vars));
+        g_base_stream_audio.store(base_stream_audio);
+        if (sunshine.session_history_enabled != prev_session_history_enabled && has_active_stream_sessions()) {
+          BOOST_LOG(info) << "Hot-apply: deferring session history enablement change until active sessions end.";
+          sunshine.session_history_enabled = prev_session_history_enabled;
+          g_deferred_reload.store(true, std::memory_order_release);
+        }
+        if (sunshine.realtime_stats_enabled != prev_realtime_stats_enabled || sunshine.realtime_stats_poll_interval_ms != prev_realtime_stats_poll_interval_ms) {
+          host_stats::configuration_changed();
+        }
+        session_history::reload_settings();
 
-      // If only the log level changed, we can reconfigure sinks in place.
-      if (sunshine.min_log_level != old_min_level && sunshine.log_file == old_log_file) {
-        logging::reconfigure_min_log_level(sunshine.min_log_level);
-      }
+        // If only the log level changed, we can reconfigure sinks in place.
+        if (sunshine.min_log_level != old_min_level && sunshine.log_file == old_log_file) {
+          logging::reconfigure_min_log_level(sunshine.min_log_level);
+        }
 
 #ifdef _WIN32
-      const bool rtx_hdr_live_changed =
-        prev_rtx_hdr_enabled != video.rtx_hdr.enabled ||
-        prev_rtx_hdr_sdr_brightness != video.rtx_hdr.sdr_brightness ||
-        prev_rtx_hdr_contrast != video.rtx_hdr.contrast ||
-        prev_rtx_hdr_saturation != video.rtx_hdr.saturation ||
-        prev_rtx_hdr_middle_gray != video.rtx_hdr.middle_gray ||
-        prev_rtx_hdr_peak_brightness != video.rtx_hdr.peak_brightness;
-      if (rtx_hdr_live_changed) {
-        platf::rtx_hdr::notify_live_settings_changed();
-      }
+        const bool rtx_hdr_live_changed =
+          prev_rtx_hdr_enabled != video.rtx_hdr.enabled ||
+          prev_rtx_hdr_sdr_brightness != video.rtx_hdr.sdr_brightness ||
+          prev_rtx_hdr_contrast != video.rtx_hdr.contrast ||
+          prev_rtx_hdr_saturation != video.rtx_hdr.saturation ||
+          prev_rtx_hdr_middle_gray != video.rtx_hdr.middle_gray ||
+          prev_rtx_hdr_peak_brightness != video.rtx_hdr.peak_brightness;
+        if (rtx_hdr_live_changed) {
+          platf::rtx_hdr::notify_live_settings_changed();
+        }
 #endif
 
-      // Persist snapshot exclusion devices to vibeshine_state.json so the display helper
-      // can read them directly without depending on IPC from Sunshine.
-      // This is done unconditionally to ensure the state file is always up-to-date.
-      statefile::save_snapshot_exclude_devices(video.dd.snapshot_exclude_devices);
+        // Persist snapshot exclusion devices to vibeshine_state.json so the display helper
+        // can read them directly without depending on IPC from Sunshine.
+        // This is done unconditionally to ensure the state file is always up-to-date.
+        statefile::save_snapshot_exclude_devices(video.dd.snapshot_exclude_devices);
+        // Persist the resolved config (including custom files and command-line overrides)
+        // so recovery at next logon does not require a live host/IPC connection.
+        statefile::save_display_restore_preference(video.dd.always_restore_from_golden);
 
-      // Check if any DD configuration changed and handle hot-apply when no active sessions
-      using dd_cfg_e = config::video_t::dd_t::config_option_e;
-      const bool dd_disabled_now = (video.dd.configuration_option == dd_cfg_e::disabled);
-      const bool dd_was_enabled = (prev_dd_config_opt != dd_cfg_e::disabled);
+        // Check if any DD configuration changed and handle hot-apply when no active sessions
+        using dd_cfg_e = config::video_t::dd_t::config_option_e;
+        const bool dd_disabled_now = (video.dd.configuration_option == dd_cfg_e::disabled);
+        const bool dd_was_enabled = (prev_dd_config_opt != dd_cfg_e::disabled);
 
-      // Detect if any DD settings changed
-      const bool dd_config_changed = (prev_dd_config_opt != video.dd.configuration_option) ||
-                                     (prev_dd_resolution_opt != video.dd.resolution_option) ||
-                                     (prev_dd_refresh_rate_opt != video.dd.refresh_rate_option) ||
-                                     (prev_dd_hdr_opt != video.dd.hdr_option) ||
-                                     (prev_dd_hdr_req_override != video.dd.hdr_request_override) ||
-                                     (prev_dd_manual_resolution != video.dd.manual_resolution) ||
-                                     (prev_dd_manual_refresh_rate != video.dd.manual_refresh_rate) ||
-                                     (prev_dd_revert_delay != video.dd.config_revert_delay) ||
-                                     (prev_dd_revert_on_disconnect != video.dd.config_revert_on_disconnect) ||
-                                     (prev_dd_paused_virtual_display_timeout_secs != video.dd.paused_virtual_display_timeout_secs) ||
-                                     (prev_dd_use_sunshine_virtual_display_driver != video.dd.use_sunshine_virtual_display_driver) ||
-                                     (prev_dd_activate_virtual_display != video.dd.activate_virtual_display) ||
-                                     (prev_dd_virtual_display_scale_percent != video.dd.virtual_display_scale_percent) ||
-                                     (prev_dd_virtual_display_permanent_count != video.dd.virtual_display_permanent_count) ||
-                                     (prev_dd_virtual_display_permanent_count_configured != video.dd.virtual_display_permanent_count_configured) ||
-                                     (prev_virtual_display_outputs != video.dd.virtual_display_outputs) ||
-                                     (prev_dd_snapshot_exclude_devices != video.dd.snapshot_exclude_devices) ||
-                                     (prev_dd_dummy_plug != video.dd.wa.dummy_plug_hdr10);
-
-      // If any DD settings changed and there are no active sessions, revert to clear cached state
-      if (dd_config_changed && !has_active_stream_sessions() && runtime_overrides.empty()) {
+        // Detect if any DD settings changed
+        const bool dd_config_changed = (prev_dd_config_opt != video.dd.configuration_option) ||
+                                       (prev_dd_resolution_opt != video.dd.resolution_option) ||
+                                       (prev_dd_refresh_rate_opt != video.dd.refresh_rate_option) ||
+                                       (prev_dd_hdr_opt != video.dd.hdr_option) ||
+                                       (prev_dd_hdr_req_override != video.dd.hdr_request_override) ||
+                                       (prev_dd_manual_resolution != video.dd.manual_resolution) ||
+                                       (prev_dd_manual_refresh_rate != video.dd.manual_refresh_rate) ||
+                                       (prev_dd_revert_delay != video.dd.config_revert_delay) ||
+                                       (prev_dd_revert_on_disconnect != video.dd.config_revert_on_disconnect) ||
+                                       (prev_dd_paused_virtual_display_timeout_secs != video.dd.paused_virtual_display_timeout_secs) ||
+                                       (prev_dd_use_sunshine_virtual_display_driver != video.dd.use_sunshine_virtual_display_driver) ||
+                                       (prev_dd_activate_virtual_display != video.dd.activate_virtual_display) ||
+                                       (prev_dd_virtual_display_scale_percent != video.dd.virtual_display_scale_percent) ||
+                                       (prev_dd_virtual_display_permanent_count != video.dd.virtual_display_permanent_count) ||
+                                       (prev_dd_virtual_display_permanent_count_configured != video.dd.virtual_display_permanent_count_configured) ||
+                                       (prev_virtual_display_outputs != video.dd.virtual_display_outputs) ||
+                                       (prev_dd_snapshot_exclude_devices != video.dd.snapshot_exclude_devices) ||
+                                       (prev_dd_dummy_plug != video.dd.wa.dummy_plug_hdr10);
+        return display_transition::state_t {dd_config_changed, runtime_overrides.empty(), dd_was_enabled, dd_disabled_now};
+      };
+      auto revert_after_configuration = [&](const display_transition::state_t &state) {
         stream::session::cleanup_reservation_t cleanup_reservation;
         BOOST_LOG(info) << "Hot-apply: DD configuration changed with no active sessions; reverting cached display state.";
+#ifdef _WIN32
+        display_helper_integration::revert(true, false, state.allow_disabled_recovery());
+#else
         display_helper_integration::revert();
+#endif
 
-        if (dd_was_enabled && dd_disabled_now) {
+        if (state.allow_disabled_recovery()) {
           BOOST_LOG(info) << "Hot-apply: DD configuration changed to disabled.";
-        } else if (!dd_disabled_now) {
+        } else if (!state.dd_disabled_now) {
           BOOST_LOG(info) << "Hot-apply: DD configuration updated. New settings will take effect on next stream.";
         }
-      }
+      };
+      display_transition::apply(
+        install_effective_configuration,
+        [] { return has_active_stream_sessions(); },
+        before_display_mutation,
+        revert_after_configuration
+      );
     } catch (const std::exception &e) {
       BOOST_LOG(warning) << "Hot apply_config_now failed: "sv << e.what();
     }

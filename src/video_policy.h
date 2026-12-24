@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -10,6 +11,51 @@
 #include <utility>
 
 namespace video::policy {
+  // Some encoders express the target in an unsigned 32-bit bits-per-second field.
+  constexpr int MAX_ENCODER_BITRATE_KBPS = std::numeric_limits<std::uint32_t>::max() / 1000;
+
+  /**
+   * What an encode loop does with an image after convert(): whether to encode it,
+   * and the timestamps to encode it with.
+   */
+  struct converted_input_t {
+    bool encode = true;
+    std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
+    std::optional<std::chrono::steady_clock::time_point> host_processing_timestamp;
+  };
+
+  /**
+   * A conversion that read pixels this session already sent is skipped, not
+   * encoded again. Otherwise the frame the conversion actually read decides the
+   * timestamps; an image whose pixels were not replaced keeps the stamps its
+   * capture claimed. `Converted` is platf::converted_frame_t.
+   */
+  template<class Converted>
+  converted_input_t resolve_converted_input(
+    const Converted &converted,
+    const std::optional<std::chrono::steady_clock::time_point> &claimed_frame_timestamp,
+    const std::optional<std::chrono::steady_clock::time_point> &claimed_host_processing_timestamp
+  ) {
+    if (converted.repeats_previous) {
+      return {false, std::nullopt, std::nullopt};
+    }
+    return {
+      true,
+      converted.frame_timestamp ? converted.frame_timestamp : claimed_frame_timestamp,
+      converted.host_processing_timestamp ? converted.host_processing_timestamp : claimed_host_processing_timestamp,
+    };
+  }
+
+  /**
+   * A repeated input is skipped, which must not swallow a keyframe requested in
+   * the same pass: the request is carried forward so the last input is encoded as
+   * the IDR without waiting for another capture. A repeat with no request is a
+   * plain skip, and an input that was converted never needs a retry.
+   */
+  inline bool retry_idr_after_repeat(const converted_input_t &input, bool idr_requested) {
+    return !input.encode && idr_requested;
+  }
+
   template<class Queue, class Context, class ShutdownSignal, class JoinSignal>
   bool try_admit_capture_session(
     Queue &queue,
@@ -26,7 +72,7 @@ namespace video::policy {
     return false;
   }
 
-  enum class capture_selection_e : std::uint8_t { process_preferred, exact_output, synthetic_black };
+  enum class capture_selection_e : std::uint8_t { process_preferred, exact_output, synthetic_black, exclusive_private };
 
   [[nodiscard]] bool may_apply_process_display_preference(capture_selection_e selection);
 

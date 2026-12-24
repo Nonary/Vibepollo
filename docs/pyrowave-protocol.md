@@ -5,10 +5,9 @@ Arntzen's intra-only GPU wavelet codec, over its normal video stream. To use
 PyroWave or VRR playback with Vibepollo, install Nonary's
 [VRR Moonlight Client fork](https://github.com/Nonary/moonlight-qt). Select PyroWave
 explicitly in that client's codec settings; stock Moonlight does not support it.
-Every frame is independently decodable, so a lost frame costs one frame and never
-needs a keyframe request. PyroWave trades bandwidth for latency: encode and decode
-take well under a millisecond, but a clean picture needs hundreds of Mbps, so it is
-meant for wired LANs.
+Every frame decodes independently, so a lost frame never needs a keyframe request.
+PyroWave needs substantial bandwidth and is intended for wired LANs; processing
+and delivery costs depend on the device, format, and scene.
 
 The same document lives in both repositories (`moonlight-qt/docs/pyrowave-protocol.md`
 and `Vibepollo/docs/pyrowave-protocol.md`). Change both together.
@@ -17,15 +16,15 @@ and `Vibepollo/docs/pyrowave-protocol.md`). Change both together.
 
 Both ends vendor upstream PyroWave at the same commit through
 `pyrowave/vendor-pyrowave.ps1` (moonlight-qt) and `third-party/pyrowave`
-(Vibepollo); see `VENDOR.txt`. The PyroWave bitstream has no version field, so the
-host advertises the vendored commit (below) and the client warns on a mismatch.
+(Vibepollo); see `VENDOR.txt`. The current library implements the frozen upstream v1 bitstream. Hosts and clients retain the original wire identifier so previously deployed peers can negotiate the same format.
 
 | Name | Value |
 |---|---|
-| `PYROWAVE_BITSTREAM_ID` | `186f0393` (first 8 hex digits of the vendored pyrowave commit) |
+| `PYROWAVE_BITSTREAM_ID` | `186f0393` (GameStream compatibility identifier for this bitstream) |
 
-Local patches (buffer pool, 4:4:4 payload sizing, zero-length block guard) do not
-change the bitstream.
+Local patches retain the native bitstream layout. The deterministic-padding encoder patch
+initializes unused sign bits and word-alignment bytes so identical coefficients
+produce identical records; decoded coefficient values remain unchanged.
 
 ## Negotiation
 
@@ -40,15 +39,26 @@ on the capture adapter:
 
 For a paired HTTPS `/serverinfo` request, a capable host also returns
 `PyroWaveHostLinkMbps` (zero if its outbound route is not a known physical wired
-link) and `PyroWaveBandwidthProbeBytes=33554432`. The link number is the host's
+link), `PyroWaveBandwidthProbeBytes=33554432`, and
+`PyroWaveCriticalFecPercentage` (the configured 0..255% critical-block parity
+rate, including 0 for disabled). The link number is the host's
 local transmit speed, not measured end-to-end throughput. Linux and Windows
 resolve the route to the requesting client; Linux ignores virtual, wireless,
 half-duplex and inactive interfaces.
 
-The paired client can GET `/pyrowave-bandwidth-probe` over its pinned HTTPS
+The legacy 32 MiB HTTPS download probe remains available for old clients.
+New calibration uses authenticated UDP probes to measure loss and stability;
+see [FEC-inclusive recommendations](#fec-inclusive-recommendations-and-udp-calibration).
+
+An older paired client can GET `/pyrowave-bandwidth-probe` over its pinned HTTPS
 connection. It receives exactly 32 MiB of fixed binary payload
-to time. The client discards a warm-up and uses the slowest of three measurements,
-then reserves 20% for protocol overhead and contention. The result is a bulk
+to time. Its HTTPS calibration discards a warm-up and uses the slowest of three measurements,
+then reserves 20% for record padding, audio, input and contention. It separately
+deducts critical-block parity at the selected FPS and packet wire overhead
+before grading the remaining video bitrate. Parity is bounded by the host's
+255-shard Reed-Solomon block and two-parity minimum. An older host without the
+FEC field uses the maximum parity across all supported settings; the summary
+labels the unknown setting. The result is a bulk
 host-to-client throughput estimate. It does not prove that live UDP bursts will
 avoid packet loss, so calibration remains a recommendation rather than a stream
 quality guarantee.
@@ -108,12 +118,16 @@ chosen automatically, since it needs a wired link with hundreds of Mbps to spare
 |---|---|---|
 | `0x1` | `PYROWAVE_FEATURE_RECORD_FRAMING` | Client parses record framing with padding records. |
 
-`0x2` was once reserved for partial-frame decoding. No bit is needed: record-framed
-frames use the partial-recovery layout when the negotiated packet size supports
+`0x2` was once reserved for partial-frame decoding. No bit is needed: ordinary
+record-framed frames use the partial-recovery layout when the negotiated packet size supports
 record alignment (see "Record framing"), and Vibepollo ignores `0x2`.
 
 The host rejects `bitStreamFormat=3` with `400 BAD REQUEST` when PyroWave is
-unavailable, like HEVC/AV1.
+unavailable, like HEVC/AV1. The former compression and Hybrid transports are
+retired: the host no longer advertises `PyroWaveCompressionVersion`, and explicit
+nonzero `pyrowaveCompression` or `pyrowaveHybrid` requests are rejected. Clients
+must use native PyroWave framing. The former feature bits `0x4` and `0x8` do not
+enable a transport mode.
 
 Colour: the stock `x-nv-video[0].encoderCscMode` selects range and SDR matrix
 exactly as for the other codecs. 10-bit streams on an HDR display use BT.2020 PQ
@@ -124,18 +138,35 @@ The host keeps sending the usual HDR mode and metadata control messages.
 
 PyroWave frames use Vibepollo's existing video transport: RTP, the
 `NV_VIDEO_PACKET` header and FEC block layout (up to four blocks), optional
-AES-GCM, and the 8-byte short frame header in front of the first payload. The frame
+AES-GCM, and a short frame header in front of the first payload. The base header
+is 8 bytes, with an optional timestamp when both peers negotiate capture timing. The frame
 header `frameType` is always `2` (IDR). moonlight-common-c trims the last payload
 to `lastPayloadLen` as it does for AV1. The host ignores IDR and
 reference-invalidation requests for PyroWave sessions.
 
-Every frame is independent, so a lost packet costs at most that frame, and with
-record framing usually only the detail it carried (see "Partial frames"). The
-coarsest wavelet level is required for decoding. With aligned record framing and
+### Capture timing
+
+The host advertises `x-ss-video.captureTiming:1` in DESCRIBE. The client opts
+in with `x-ml-video.captureTiming:1` in ANNOUNCE. For any codec, the opt-in
+appends an unsigned little-endian 64-bit host-monotonic capture-start timestamp
+to the eight-byte short frame header. The timestamp is in microseconds, with
+zero for unavailable. The extra bytes count toward payload length, shard
+alignment, FEC, and encryption. The RTP timestamp retains its presentation
+semantics.
+
+On the session control channel, unsequenced message `0x5510` carries the
+client's monotonic send timestamp. The `0x5511` reply carries that timestamp
+followed by host receive and send timestamps from the same clock as capture.
+Each field is an unsigned little-endian 64-bit microsecond count. The client
+records its own receipt time to estimate the host clock offset.
+
+Every PyroWave frame is independent, so a lost packet costs at most
+that frame, and with record framing usually only the detail it carried (see
+"Partial frames"). The coarsest wavelet level is required for decoding. With aligned record framing and
 `pyrowave_critical_fec_percentage > 0`, its leading shards receive parity at that
 percentage, with at least two parity shards. Protection is skipped if the critical
 data and parity cannot fit in one Reed-Solomon block of 255 shards. Length-prefixed
-frames and record frames without shard alignment have no critical prefix and
+frames and ordinary record frames without shard alignment have no critical prefix and
 receive no parity. `fec_percentage` does not apply to PyroWave. Finer detail
 normally has no parity, but the host can protect it alongside the critical data
 when sustained low frame rates make loss-induced flicker more visible.
@@ -188,6 +219,11 @@ also disables adaptive detail FEC; length-prefixed clients keep their existing
 behavior. The debug statistic `PyroWave: detail packets protected` reports actual
 coverage after budget and block limits, rather than just the requested rate.
 
+The last two bytes of the 8-byte short frame header carry the little-endian
+critical-packet count, zero when unknown. In record framing,
+`NV_VIDEO_PACKET.extraFlags` bit `0x80` marks payloads beginning with a record;
+the first packet always does. Unknown clients ignore these extensions.
+
 The frame is split into at most four blocks. The host caps a frame at 3000
 packets when critical FEC is on and 4000 when it is off. The codec budget and
 record padding honor this limit and the negotiated packet size. PyroWave
@@ -201,8 +237,9 @@ completes, and other sessions keep their queue positions.
 
 ### Record framing (host default for PyroWave-aware clients)
 
-Used when the client sent `x-ss-video[0].pyrowaveAdaptiveFec` or
-`pyrowaveFeatures & 0x1`. The frame payload is a concatenation of 32-bit
+Used when the client sent
+`x-ss-video[0].pyrowaveAdaptiveFec` or `pyrowaveFeatures & 0x1`. The frame payload
+is a concatenation of 32-bit
 little-endian records:
 
 1. A PyroWave `BitstreamSequenceHeader` (8 bytes, `extended = 1`, `code = 0`),
@@ -282,11 +319,30 @@ discarding frames after four or more consecutive network drops.
 
 ### Partial frames
 
-Our client decodes a record-framed frame that lost packets. moonlight-common-c
+Our client decodes a record-framed frame that lost packets, including independently
+compressed detail groups.
+moonlight-common-c
 first repairs what parity can (critical packets and any protected detail). It does not drop a PyroWave
 frame whose FEC block cannot complete: once the next block or frame starts
 arriving, each missing data packet is replaced by zeros and delivered as a
-`BUFFER_TYPE_LOST` buffer. The frame is still dropped when its first packet
+`BUFFER_TYPE_LOST` buffer. Once its final data packet has arrived, a final block
+without parity can also complete after 1 ms of packet silence, without waiting
+for the next frame. The final packet is identified by its sequence position in
+the announced data-packet count; an EOF flag on an earlier packet is insufficient. When the client
+reports that the frame's VRR slot is nearer than that
+(`LiSetVideoReassemblyDeadlineCallback()`), the silence shrinks to the slot, but
+never below 250 us after the last unique packet. This requires a
+record-start flag, the short frame header's nonzero critical packet count, and
+all packets in that critical prefix to be present. Unique arrivals renew the
+deadline, including reordered packets; duplicates do not. The receiver drains
+queued socket data before expiring the deadline. If the final data packet is
+absent, no silence deadline is armed: the frame waits for its remaining data or
+the next frame boundary. This prevents host batch/pacing gaps from becoming
+artificial loss. A genuinely lost tail may therefore delay partial delivery
+until the next frame. Interior detail arriving after expiry is discarded,
+trading a bounded reorder allowance for prompt partial-frame delivery. Parity-bearing
+blocks and unknown or incomplete critical prefixes retain boundary-based
+recovery. The frame is still dropped when its first packet
 (sequence header) or a whole FEC block is missing, which parity on the critical
 block makes rare. Packets flagged `0x80` arrive as `BUFFER_TYPE_RECORD_START`
 buffers, and the critical packet count as `DECODE_UNIT.pyrowaveCriticalPackets`.
@@ -301,9 +357,9 @@ above makes a record boundary; before that the rest of the frame is given up.
 
 The coarsest level is intact when none of the announced critical packets was lost
 (without an announcement: when no loss came before the first finer record). The
-frame is then decoded if more than 90% of its records arrived
-(`pyrowave_decoder_decode_is_ready_with_sideband` with no pristine-band
-requirement); missing finer blocks decode as zero coefficients, which blurs their
+frame is then decoded however many finer records were lost
+(`pyrowave_decoder_decode_is_ready_with_sideband` with no pristine-band or
+received-ratio requirement); missing finer blocks decode as zero coefficients, which blurs their
 area for that frame. Losing the packets right after the critical ones blurs the
 most, since they hold the next-coarsest level. PyroWave's own pristine-band check
 is not used because it cannot tell a lost block from an all-zero block that was
@@ -320,9 +376,13 @@ Output planes are three single-channel UNORM images (R8 for 8-bit streams, R16 f
 
 ## Rate control
 
-The client's configured bitrate (`x-ml-video.configuredBitrateKbps`) is used exactly
-as for the other codecs; the host subtracts audio and control overhead, but not
-FEC. The initial per-frame byte budget uses the negotiated frame rate. With record
+Moonlight sends the total wire budget in `x-ml-video.configuredBitrateKbps`.
+The host reserves negotiated audio, audio parity and control at RTSP setup. Record-framed encoders then reduce the image budget to reserve
+baseline critical FEC, whole-packet rounding, and packet headers (conservatively
+including IPv6 and encryption). Only the critical block's maximum feasible parity
+is reserved; finer detail is not charged the critical FEC percentage. Record padding fits within the reduced image
+budget; if padding cannot fit, coarse records still lead the frame and retain FEC.
+The initial per-frame byte budget uses the negotiated frame rate. With record
 framing and FEC enabled, subsequent image budgets use the smaller of that interval
 and the elapsed time between encoding attempts, including repeated images.
 Slower submissions therefore keep the same encoded image ceiling and make room
@@ -331,18 +391,40 @@ framing retains elapsed-time image budgets. Dynamic bitrate changes update the
 ceiling using the new bitrate and the original negotiated FPS. The negotiated
 transport capacity also bounds the budget. Budgets are rounded
 down to codec words; a budget too small for the codec headers skips that attempt.
-Framing and network headers still add overhead to the codec bitrate.
+Length-prefixed compatibility framing retains its existing overhead accounting.
 
-When no new capture arrives, the host re-encodes the last image. By default the
-wait is one negotiated frame interval, so a static screen can recover promptly
-from a lost frame. An explicit `minimum_fps_target` can reduce the repeat cadence
-and is capped at the negotiated frame rate. Capture mutex waits are also bounded
-by the negotiated frame interval. Packetizer storage follows the codec's reported
-bitstream buffer size plus its sequence header.
+When no new capture arrives, the host re-encodes the last image. The default
+`minimum_fps_target` is 20 FPS, capped at the negotiated frame rate. At stream
+rates of 20 FPS or higher, this gives a 50 ms capture wait. Explicitly setting
+`minimum_fps_target = 0` uses one negotiated frame interval instead; positive
+values set the target, capped at the negotiated frame rate. These are capture
+wait budgets, not guarantees of exact frame arrival timing. Capture mutex waits
+are also bounded by the negotiated frame interval. Packetizer storage follows
+the codec's reported bitstream buffer size plus its sequence header.
 
-Guidance: about 1.6 bits per pixel is visually clean for 4:2:0 SDR (Themaister's
-reference point, 200 Mbps at 1080p60). 4:4:4 costs about 1.6x, and 10-bit about
-1.15x.
+The author's 35 dB PSNR-HVS-M-H curve estimates the **encoded image bitrate**
+at a viewing distance of twice the screen height. Moonlight also applies his
+approximate 1.2× HDR10 allowance. The image target scales with FPS.
+[Themaister's bitrate evaluation](https://github.com/Themaister/pyrowave/blob/master/eval-results/objective-bitrate-evaluation.md)
+
+Moonlight's bitrate setting is the **total wire budget**. The automatic default
+rounds the image target up to the 5 Mbps calibration step, budgets critical
+parity and transport overhead, then rounds up to the next supported wire rate.
+These examples use 1392-byte LAN packets, 20% critical FEC, at least two parity
+shards, and the conservative audio/control reserve. The calculation allows for
+both clear and encrypted packet layouts and the capture timestamp.
+
+| Format | Model image rate | Moonlight default |
+|---|---:|---:|
+| 1080p60 4:2:0 SDR | 220 Mbps | 285 Mbps |
+| 1440p60 4:2:0 SDR | 289 Mbps | 360 Mbps |
+| 4K60 4:2:0 SDR | 291 Mbps | 365 Mbps |
+| 4K116 4:4:4 HDR10 | 728 Mbps | 880 Mbps |
+| 4K120 4:4:4 HDR10 | 753 Mbps | 910 Mbps |
+
+At launch, automatic bitrate uses the host's advertised critical FEC and the
+estimated packet size for the route. Calibration also checks the capacity of
+the connection and decoder. Manual and calibrated rates already include overhead.
 
 ## Compatibility
 
@@ -352,3 +434,90 @@ reference point, 200 Mbps at 1080p60). 4:4:4 costs about 1.6x, and 10-bit about
 | Aurora client | Negotiates PyroWave, record framing. Its decoder is an older WiVRn-derived PyroWave; frames decode only if its bitstream matches `186f0393`. |
 | Xbox / azafrob-protocol client | Negotiates PyroWave, length-prefixed framing. Bitstream compatibility depends on its PyroWave commit. |
 | Stock Moonlight | Never sees PyroWave; negotiates H.264/HEVC/AV1 as before. |
+
+## FEC-inclusive recommendations and UDP calibration
+
+Paired server info advertises `PyroWaveWireBudgetVersion=1`,
+`PyroWaveCriticalFecPercentage`, `PyroWaveMinParityShards=2`, and
+`PyroWaveUdpProbeVersion=1` and `PyroWaveUdpHandshakeVersion=1`. The bitrate applied by calibration is a total
+wire allowance. `pyrowavebandwidth.h` (Moonlight) and `pyrowave_bandwidth.h`
+(Vibeshine) share the conversion between it and the image allowance: reserve
+one maximum feasible critical FEC block, packet rounding, IPv6, encryption,
+Ethernet overhead, and 3572 kbps for up to eight high-quality audio channels,
+audio parity and control. Adaptive detail parity spends unused cadence budget
+inside this allowance; it is not another blanket 50% charge. Quality labels
+use the remaining image allowance against the author's 35 dB recommendation.
+
+The paired client requests `/pyrowave-udp-probe?kbps=...&port=...&packetsize=...&token=...`
+over pinned HTTPS. Parameters are 5000–3000000 kbps, a nonprivileged UDP port,
+a 256–1392 byte packet size, and a fresh 32-character lowercase hex token.
+The destination IP is always the authenticated HTTPS peer's IP; this is a
+LAN probe. New Windows clients request `handshake=1`: the host binds its UDP
+sender, sends an ungraded 32-byte token warmup, and flushes
+`X-PyroWave-Udp-Port` over paired HTTPS while its final XML body remains
+pending. The client sends the token from its receiving socket to that port.
+The host retries warmups every 100 ms and allows at most 1500 ms for a matching
+token from the authenticated HTTPS peer's IP. It uses the observed UDP source
+port for the measured return traffic. This establishes outbound UDP state on
+both peers without unsolicited inbound allowances. Warmups and handshake time
+are excluded from delivery scores. The final XML uses connection-close framing;
+handshake failures after the initial headers return XML with `status_code=500`
+and a failure message. Missing or zero `handshake` retains the legacy probe.
+The host refuses probes during stream activity and serializes them with stream
+operations on the existing blocking worker. Each probe lasts two seconds and
+paces whole packets in 1 ms groups. Its UDP payload is `packetsize + 48` bytes:
+ASCII token at bytes 0–31, big-endian sequence at bytes 32–35, then filler.
+Each packet is charged `packetsize + 134` wire bytes, matching the conservative
+IPv6/encrypted streaming budget. HTTPS returns XML `expected`, `sent`, and
+`elapsedMs`; reliable counts include lost final packets. Duplicates, foreign
+packets, and previous probes cannot inflate delivery. Sequence IDs tolerate
+reordering; a 100 ms drain still charges tail delay against the send schedule.
+
+Calibration offers four targets: Minimum is half the developer's recommended
+image bitrate rounded down to 5 Mbps (at least 5 Mbps), Recommended is the full
+image recommendation, Moderate aims for 60% of the slower known link speed (never below
+Recommended, lowered to the stable budget when the path cannot carry it),
+and Maximum uses the full stable budget. Applied rates include FEC and overhead;
+Moderate's 60% includes those costs.
+
+The UDP search starts at the ceiling bounded by known routed endpoint link
+speeds and the 3 Gbps UI limit. For Minimum and Recommended, the ceiling also
+stops at the largest quality target in the matrix, allowing applied rounding
+and the 5% confirmation margin. Failed ceilings are bisected to 5 Mbps. A pass requires at least 98% of planned packets sent
+(unsent packets count as lost), under 2% aggregate loss and under 5% in any
+100 ms window, finite timing measurements, delay growth at most 2 ms, and sender duration within
+2% of the requested duration. These are calibration policy thresholds, not FEC
+recovery guarantees. The highest passing rate is reduced by 5% where possible
+and measured twice afresh. Failed confirmation reduces the rate by 20% and
+retests; persistent loss, blocked UDP, malformed responses, or an unsupported
+host do not produce a rate. Cancellation abandons the current result.
+The separate strict diagnostic grade retains the 4 ms p99 transit-variation
+threshold. It does not gate the usable budget or produce a calibration warning;
+result colors reflect whether the selected image-quality target is met.
+
+Each GPU format tests its chosen image target directly within that confirmed
+wire budget. A passing ceiling stops the search; no lower successful probes are
+needed first. After a failure, the author guide can establish a lower bracket
+for bandwidth targets. The existing lower-quality floor probe and 10% GPU-cost
+saving check govern recovery below the guide. At most six bitrate bisections
+refine the device boundary. Every passing candidate uses the same full timed
+measurement as before (at least 300 frames or three seconds of frames, p99),
+with the same warmup and system-stall retry. UDP duration, loss/delay thresholds,
+5 Mbps search precision and two fresh confirmations are unchanged.
+Results show the applied total Mbps, visible reduced/low quality, and image Mbps
+in the details. Format measurements use the selected packet size and respect
+the sender's frame capacity. Rates round up to 5 Mbps only when they still fit
+the confirmed budget.
+
+Moonlight announces `x-ss-video[0].pyrowaveLinkMbps` when the routed client wired
+link speed is known. Host packet pacing uses the smaller known host/client link
+speed, preventing a faster host from sending oversized groups into a slower
+receiver. The host limits the total budget at physical link capacity; it no
+longer silently applies a second 20% reduction to an already tested allowance.
+Calibration results are not cached or silently reapplied at a later launch.
+
+This tests fresh UDP delivery and synthetic GPU work separately. It does not
+prove sustained gameplay smoothness, host encoding speed, frame-burst delivery,
+or physical scanout. The older 32 MiB HTTPS download endpoint remains available
+for older clients; new calibration does not use its loss-hidden throughput as
+proof of stability.

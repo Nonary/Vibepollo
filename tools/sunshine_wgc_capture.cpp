@@ -137,7 +137,10 @@ static platf::dxgi::config_data_t g_config = {0, 0, 0, L"", {0, 0}, 10000, 60, 1
 static std::mutex g_config_mutex;
 static std::condition_variable g_config_cv;
 static std::atomic<int32_t> g_activity_admission_fps {120};
+// Even generations expose a complete FPS snapshot; odd generations mean the
+// single pipe-reader writer is publishing a replacement value.
 static std::atomic<uint32_t> g_activity_admission_generation {0};
+static std::atomic<bool> g_cursor_visible {true};
 
 /**
  * @brief Flag indicating whether configuration data has been received from main process.
@@ -320,8 +323,9 @@ public:
   /**
    * @brief Sets GPU scheduling priority for optimal capture performance under high GPU load.
    *
-   * Configures the process GPU scheduling priority to REALTIME. This is critical for maintaining
-   * capture performance when the GPU is under heavy load from games or other applications.
+   * Tries REALTIME, then HIGH if the first request fails (for example, when the
+   * interactive user's token lacks the privilege required for REALTIME).
+   * Priority boosts are optional; capture can continue at the existing priority.
    *
    * @return true if GPU priority was successfully set, false otherwise.
    */
@@ -338,18 +342,20 @@ public:
       return false;
     }
 
-    auto priority = static_cast<LONG>(D3DKMT_SchedulingPriorityClass::REALTIME);
+    for (const auto priority : {D3DKMT_SchedulingPriorityClass::REALTIME, D3DKMT_SchedulingPriorityClass::HIGH}) {
+      const auto priority_name = priority == D3DKMT_SchedulingPriorityClass::REALTIME ? "REALTIME" : "HIGH";
+      const LONG status = d3dkmt_set_process_priority(GetCurrentProcess(), static_cast<LONG>(priority));
+      if (status >= 0) {
+        BOOST_LOG(info) << "GPU scheduling priority set to " << priority_name << " for optimal capture performance";
+        _gpu_priority_set = true;
+        return true;
+      }
 
-    HRESULT hr = d3dkmt_set_process_priority(GetCurrentProcess(), priority);
-    if (FAILED(hr)) {
-      BOOST_LOG(warning) << "Failed to set GPU scheduling priority to REALTIME: " << hr
-                         << " (may require administrator privileges for optimal performance)";
-      return false;
+      BOOST_LOG(warning) << "Failed to set GPU scheduling priority to " << priority_name << ": " << status;
     }
 
-    BOOST_LOG(info) << "GPU scheduling priority set to REALTIME for optimal capture performance";
-    _gpu_priority_set = true;
-    return true;
+    BOOST_LOG(warning) << "GPU scheduling priority boost unavailable; continuing capture at the existing priority";
+    return false;
   }
 
   /**
@@ -375,14 +381,15 @@ public:
    * - MMCSS characteristics setup
    * - WinRT apartment initialization
    *
-   * DPI awareness is best-effort because Windows may have already selected it for the process.
+   * DPI awareness and GPU scheduling priority are best-effort. Windows may have
+   * already selected DPI awareness, and the user's token may deny GPU priority boosts.
    * @return true if all required initialization steps succeeded, false if any required step failed.
    */
   bool initialize_all() {
     bool success = true;
     initialize_dpi_awareness();
     success &= initialize_thread_priority();
-    success &= initialize_gpu_scheduling_priority();
+    initialize_gpu_scheduling_priority();
     success &= initialize_mmcss_characteristics();
     success &= initialize_winrt_apartment();
     return success;
@@ -1045,11 +1052,18 @@ struct WgcCaptureDependencies {
 
 class WgcCaptureManager {
 private:
+  struct frame_callback_state_t {
+    std::mutex mutex;
+    std::condition_variable drained;
+    WgcCaptureManager *owner = nullptr;
+    std::size_t active = 0;
+    bool shutting_down = false;
+  };
+
   enum class scratch_state_e {
     free,
     reserved,
-    pending,
-    delivering
+    pending
   };
 
   struct scratch_texture_t {
@@ -1067,8 +1081,10 @@ private:
   static constexpr auto WGC_DRAIN_LOG_INTERVAL = std::chrono::seconds(5);
 
   std::atomic<bool> _shutting_down {false};
+  std::shared_ptr<frame_callback_state_t> _frame_callback_state;
   Direct3D11CaptureFramePool _frame_pool = nullptr;  ///< WinRT frame pool for capture operations
   GraphicsCaptureSession _capture_session = nullptr;  ///< WinRT capture session for monitor/window capture
+  std::optional<bool> _last_cursor_capture_request;  ///< Avoid repeated WinRT calls/logs for unchanged requests.
   winrt::event_token _frame_arrived_token {};  ///< Event token for frame arrival notifications
   std::optional<WgcCaptureDependencies> _deps;  ///< Dependencies for frame processing
 
@@ -1093,9 +1109,11 @@ private:
   std::atomic<uint64_t> _slow_shared_mutex_holds {0};
   std::atomic<uint64_t> _slow_copy_submissions {0};
   std::atomic<uint64_t> _published_frames {0};
+  std::atomic<uint64_t> _direct_published_frames {0};  ///< Frames copied straight into the shared texture.
   std::atomic<uint64_t> _activity_rate_limited_frames {0};
   uint64_t _last_diagnostics_captured_frames = 0;
   uint64_t _last_diagnostics_published_frames = 0;
+  uint64_t _last_diagnostics_direct_published_frames = 0;
   uint64_t _last_diagnostics_empty_drops = 0;
   uint64_t _last_diagnostics_drained_frames = 0;
   uint64_t _last_diagnostics_replaced_frames = 0;
@@ -1105,10 +1123,18 @@ private:
   uint64_t _last_diagnostics_slow_hold = 0;
   uint64_t _last_diagnostics_slow_copy = 0;
   uint64_t _last_diagnostics_activity_rate_limited = 0;
+  // Serialize pool reads and publication decisions with the delayed tail.
+  // Lock order is frame -> delivery -> D3D. Never wait for IPC ownership here.
+  std::mutex _frame_mutex;
+  Direct3D11CaptureFrame _deferred_frame = nullptr;
+  bool _deferred_pool_pressure = false;
+  uint64_t _deferred_qpc = 0;
   uint32_t _activity_admission_generation = 0;
-  std::chrono::steady_clock::time_point _last_activity_admitted {};
+  platf::dxgi::wgc_policy::source_admission_t _activity_admission;
   std::mutex _delivery_mutex;
   std::condition_variable _delivery_cv;
+  std::optional<std::chrono::steady_clock::time_point> _deferred_due;  // Protected by _delivery_mutex.
+  std::atomic<bool> _delivery_failed {false};
   std::jthread _delivery_thread;
   std::optional<delivery_frame_t> _pending_delivery_frame;
   bool _delivery_stop = false;
@@ -1139,6 +1165,8 @@ public:
       _capture_format(capture_format),
       _height(height),
       _width(width) {
+    _frame_callback_state = std::make_shared<frame_callback_state_t>();
+    _frame_callback_state->owner = this;
     _max_buffer_size = std::clamp<uint32_t>(
       g_config.max_frame_buffer_size ? g_config.max_frame_buffer_size : ABSOLUTE_MAX_BUFFER_SIZE,
       1,
@@ -1157,7 +1185,16 @@ public:
     _last_diagnostics_log_us = std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count();
 
     _delivery_thread = std::jthread([this](std::stop_token stop_token) {
+      // The idle-tail path can now access a WinRT frame on this worker.
+      try {
+        winrt::init_apartment(winrt::apartment_type::multi_threaded);
+      } catch (const winrt::hresult_error &ex) {
+        BOOST_LOG(error) << "Failed to initialize WGC delivery thread: " << ex.code();
+        _delivery_failed.store(true, std::memory_order_release);
+        return;
+      }
       delivery_thread_proc(stop_token);
+      winrt::uninit_apartment();
     });
   }
 
@@ -1170,28 +1207,43 @@ public:
     shutdown();
   }
 
+  bool delivery_failed() const noexcept {
+    return _delivery_failed.load(std::memory_order_acquire);
+  }
+
   void shutdown() noexcept {
     if (_shutting_down.exchange(true, std::memory_order_acq_rel)) {
       return;
     }
 
-    cleanup_capture_session();
-    cleanup_frame_pool();
+    const auto callback_state = _frame_callback_state;
+    {
+      std::lock_guard lock(callback_state->mutex);
+      callback_state->shutting_down = true;
+    }
+    revoke_frame_arrived_handler();
 
-    // Ensure any in-flight FrameArrived callbacks have finished before destructing.
-    // This avoids use-after-free on shutdown paths triggered by display reinit/HDR changes.
-    auto last_log = std::chrono::steady_clock::now();
-    while (_outstanding_frames.load(std::memory_order_acquire) > 0) {
-      auto now = std::chrono::steady_clock::now();
-      if (now - last_log > std::chrono::seconds(2)) {
-        last_log = now;
-        BOOST_LOG(warning) << "Waiting for " << _outstanding_frames.load(std::memory_order_relaxed)
-                           << " in-flight frame(s) to finish before shutdown...";
+    // The handler captures callback_state by shared ownership. A callback that
+    // was dispatched before revocation may still enter after this object is
+    // destroyed, but it will observe shutting_down without touching owner.
+    // Callbacks admitted before shutdown keep owner valid until they leave.
+    {
+      std::unique_lock lock(callback_state->mutex);
+      while (callback_state->active != 0) {
+        if (!callback_state->drained.wait_for(lock, std::chrono::seconds(2), [&]() {
+              return callback_state->active == 0;
+            })) {
+          BOOST_LOG(warning) << "Waiting for " << callback_state->active
+                             << " in-flight frame(s) to finish before shutdown...";
+        }
       }
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      callback_state->owner = nullptr;
     }
 
     stop_delivery_thread();
+    _deferred_frame = nullptr;
+    cleanup_capture_session();
+    cleanup_frame_pool();
   }
 
 private:
@@ -1225,13 +1277,23 @@ private:
     }
   }
 
+  void revoke_frame_arrived_handler() noexcept {
+    try {
+      if (_frame_pool && _frame_arrived_token.value != 0) {
+        _frame_pool.FrameArrived(_frame_arrived_token);
+        _frame_arrived_token.value = 0;
+      }
+    } catch (const winrt::hresult_error &ex) {
+      BOOST_LOG(error) << "Exception removing FrameArrived handler: " << ex.code() << " - " << winrt::to_string(ex.message());
+    } catch (...) {
+      BOOST_LOG(error) << "Unknown exception removing FrameArrived handler";
+    }
+  }
+
   void cleanup_frame_pool() noexcept {
     try {
       if (_frame_pool) {
-        if (_frame_arrived_token.value != 0) {
-          _frame_pool.FrameArrived(_frame_arrived_token);  // Remove handler
-          _frame_arrived_token.value = 0;
-        }
+        revoke_frame_arrived_handler();
         _frame_pool.Close();
         _frame_pool = nullptr;
       }
@@ -1310,6 +1372,10 @@ public:
    * @param sender The frame pool that triggered the event.
    */
   void process_frame(Direct3D11CaptureFramePool const &sender) {
+    std::lock_guard frame_lock(_frame_mutex);
+    if (_shutting_down.load(std::memory_order_acquire)) {
+      return;
+    }
     // Track callback invocations
     static std::atomic<uint64_t> callback_count {0};
     auto cc = ++callback_count;
@@ -1351,8 +1417,6 @@ public:
     } else {
       // Frame successfully retrieved
       try {
-        auto surface = frame.Surface();
-
         // Get frame timing information from the WGC frame. The consumer treats
         // it as QPC ticks, so convert from the TimeSpan's 100 ns units.
         static const int64_t qpc_frequency = [] {
@@ -1360,14 +1424,13 @@ public:
           QueryPerformanceFrequency(&frequency);
           return static_cast<int64_t>(frequency.QuadPart);
         }();
+        const auto source_time_100ns = frame.SystemRelativeTime().count();
         uint64_t frame_qpc = platf::dxgi::wgc_policy::system_relative_time_to_qpc(
-          frame.SystemRelativeTime().count(),
+          source_time_100ns,
           qpc_frequency
         );
         record_frame_arrival(drained_frames);
-        if (admit_activity_frame()) {
-          queue_frame_for_delivery(std::move(frame), surface, frame_qpc);
-        }
+        schedule_activity_frame(std::move(frame), source_time_100ns, frame_qpc);
       } catch (const winrt::hresult_error &ex) {
         // Log error
         BOOST_LOG(error) << "WinRT error in frame processing: " << ex.code() << " - " << winrt::to_string(ex.message());
@@ -1449,6 +1512,7 @@ private:
 
       const auto captured = _captured_frames.load(std::memory_order_relaxed);
       const auto published = _published_frames.load(std::memory_order_relaxed);
+      const auto direct_published = _direct_published_frames.load(std::memory_order_relaxed);
       const auto empty_drops = _frame_pool_empty_drops.load(std::memory_order_relaxed);
       const auto drained = _drained_pool_frames.load(std::memory_order_relaxed);
       const auto replaced = _delivery_replaced_frames.load(std::memory_order_relaxed);
@@ -1461,6 +1525,7 @@ private:
 
       const auto captured_delta = captured - _last_diagnostics_captured_frames;
       const auto published_delta = published - _last_diagnostics_published_frames;
+      const auto direct_published_delta = direct_published - _last_diagnostics_direct_published_frames;
       const auto empty_drop_delta = empty_drops - _last_diagnostics_empty_drops;
       const auto drained_delta = drained - _last_diagnostics_drained_frames;
       const auto replaced_delta = replaced - _last_diagnostics_replaced_frames;
@@ -1473,6 +1538,7 @@ private:
 
       _last_diagnostics_captured_frames = captured;
       _last_diagnostics_published_frames = published;
+      _last_diagnostics_direct_published_frames = direct_published;
       _last_diagnostics_empty_drops = empty_drops;
       _last_diagnostics_drained_frames = drained;
       _last_diagnostics_replaced_frames = replaced;
@@ -1488,7 +1554,9 @@ private:
                       << " approx_extra_pool_latency_ms=" << approximate_extra_pool_latency_ms(_current_buffer_size)
                       << " capture_fps=" << (static_cast<double>(captured_delta) / interval_s)
                       << " publish_fps=" << (static_cast<double>(published_delta) / interval_s)
+                      << " direct_published=" << direct_published_delta
                       << " drained=" << drained_delta
+                      << " admission_fps=" << g_activity_admission_fps.load(std::memory_order_relaxed)
                       << " activity_rate_limited=" << activity_rate_limited_delta
                       << " empty_drops=" << empty_drop_delta
                       << " delivery_replaced=" << replaced_delta
@@ -1501,28 +1569,82 @@ private:
     }
   }
 
-  bool admit_activity_frame() {
-    const auto generation = g_activity_admission_generation.load(std::memory_order_acquire);
+  void schedule_activity_frame(Direct3D11CaptureFrame frame, int64_t source_time_100ns, uint64_t frame_qpc) {
+    uint32_t generation;
+    int32_t admission_fps;
+    for (;;) {
+      generation = g_activity_admission_generation.load(std::memory_order_acquire);
+      if ((generation & 1u) != 0) {
+        std::this_thread::yield();
+        continue;
+      }
+      admission_fps = g_activity_admission_fps.load(std::memory_order_relaxed);
+      if (generation == g_activity_admission_generation.load(std::memory_order_acquire)) {
+        break;
+      }
+    }
     if (generation != _activity_admission_generation) {
       _activity_admission_generation = generation;
-      _last_activity_admitted = {};
-    }
-
-    const auto admission_fps = g_activity_admission_fps.load(std::memory_order_relaxed);
-    if (admission_fps <= 0) {
-      return true;
+      _activity_admission = {};
     }
 
     const auto now = std::chrono::steady_clock::now();
-    const auto minimum_interval = std::chrono::nanoseconds(std::chrono::seconds(1)) / admission_fps;
-    if (_last_activity_admitted.time_since_epoch().count() != 0 &&
-        now - _last_activity_admitted < minimum_interval) {
+    const auto delay = _activity_admission.reserve(
+      admission_fps, source_time_100ns, std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch())
+    );
+    const bool replacing = static_cast<bool>(_deferred_frame);
+    if (replacing) {
+      // Only a superseded frame was actually lost. Never replay an older
+      // deferred frame behind a newer immediate publication or rate change.
+      _deferred_frame = nullptr;
       _activity_rate_limited_frames.fetch_add(1, std::memory_order_relaxed);
-      return false;
+    }
+    if (delay > std::chrono::nanoseconds::zero()) {
+      _deferred_frame = std::move(frame);
+      _deferred_qpc = frame_qpc;
+      // A checked-out frame occupies a pool slot. Allow another update to
+      // replace it on adaptive sessions, respecting the single-slot VRR limit.
+      _deferred_pool_pressure = true;
+      record_frame_pool_pressure(now);
+      {
+        std::lock_guard lock(_delivery_mutex);
+        const auto due = now + std::chrono::ceil<std::chrono::steady_clock::duration>(delay);
+        if (!_deferred_due || due < *_deferred_due) {
+          _deferred_due = due;
+        }
+      }
+      _delivery_cv.notify_one();
+      return;
     }
 
-    _last_activity_admitted = now;
-    return true;
+    if (replacing) {
+      std::lock_guard lock(_delivery_mutex);
+      _deferred_due.reset();
+    }
+    auto surface = frame.Surface();
+    queue_frame_for_delivery(std::move(frame), surface, frame_qpc);
+  }
+
+  // A final desktop change must reach the host even if WGC goes idle. The
+  // delivery worker drops its lock before entering here. Recheck the deadline
+  // in case a newer callback ran between the timeout and acquiring _frame_mutex.
+  void flush_deferred_frame() {
+    std::lock_guard frame_lock(_frame_mutex);
+    {
+      std::lock_guard lock(_delivery_mutex);
+      if (!_deferred_due || std::chrono::steady_clock::now() < *_deferred_due ||
+          _shutting_down.load(std::memory_order_acquire)) {
+        return;
+      }
+      _deferred_due.reset();
+    }
+    {
+      auto frame = std::exchange(_deferred_frame, nullptr);
+      auto surface = frame.Surface();
+      _activity_admission.commit();
+      queue_frame_for_delivery(std::move(frame), surface, _deferred_qpc);
+    }
+    check_and_adjust_frame_buffer();
   }
 
   /**
@@ -1541,9 +1663,11 @@ private:
    * @return true if buffer was increased, false otherwise.
    */
   bool try_increase_buffer_size(const std::chrono::steady_clock::time_point &now) {
-    if (_drop_timestamps.size() >= 2 && _current_buffer_size < _max_buffer_size) {
+    const bool needs_spare = std::exchange(_deferred_pool_pressure, false) && _current_buffer_size == 1;
+    if ((needs_spare || _drop_timestamps.size() >= 2) && _current_buffer_size < _max_buffer_size) {
       uint32_t new_buffer_size = _current_buffer_size + 1;
-      BOOST_LOG(info) << "Detected " << _drop_timestamps.size() << " frame drops in 5s window, increasing buffer from "
+      BOOST_LOG(info) << "WGC frame pool pressure (empty=" << _drop_timestamps.size()
+                      << ", deferred=" << needs_spare << "), increasing buffer from "
                       << _current_buffer_size << " to " << new_buffer_size
                       << " (approx_extra_pool_latency_ms=" << approximate_extra_pool_latency_ms(new_buffer_size) << ")";
       create_or_adjust_frame_pool(new_buffer_size);
@@ -1718,6 +1842,54 @@ private:
   }
 
   /**
+   * @brief Publish a WGC frame straight into the shared texture when nothing is in the way.
+   * @details The scratch handoff exists so this callback never waits on the shared keyed
+   *          mutex. Most frames arrive while the host is not holding that mutex and no older
+   *          frame is queued; those need one GPU copy instead of two (WGC -> scratch -> shared).
+   *          Every GPU submission here competes with the host's conversion for the graphics
+   *          queue, so halving them shortens the host's encode latency tail. Anything busy
+   *          falls back to the scratch path without waiting for shared ownership.
+   * @return true if the frame was published.
+   */
+  bool try_publish_directly(const winrt::com_ptr<ID3D11Texture2D> &frame_tex, uint64_t frame_qpc) {
+    std::unique_lock delivery_lock(_delivery_mutex);
+    if (!platf::dxgi::wgc_policy::may_publish_directly(
+          _delivery_stop || _shutting_down.load(std::memory_order_acquire),
+          _pending_delivery_frame.has_value())) {
+      return false;
+    }
+
+    std::unique_lock context_lock(_d3d_context_mutex, std::try_to_lock);
+    if (!context_lock.owns_lock()) {
+      return false;
+    }
+
+    const auto &keyed_mutex = _deps->resource_manager.get_keyed_mutex();
+    const HRESULT hr = keyed_mutex ? keyed_mutex->AcquireSync(0, 0) : E_FAIL;
+    if (hr != S_OK && hr != WAIT_ABANDONED) {
+      return false;
+    }
+    if (hr == WAIT_ABANDONED) {
+      BOOST_LOG(error) << "Keyed mutex was abandoned; continuing with lock held";
+    }
+
+    _deps->d3d_context->CopyResource(_deps->resource_manager.get_shared_texture().get(), frame_tex.get());
+    _deps->resource_manager.publish_frame_metadata(frame_qpc);
+    const HRESULT release_hr = keyed_mutex->ReleaseSync(0);
+    context_lock.unlock();
+    delivery_lock.unlock();
+    if (FAILED(release_hr)) {
+      BOOST_LOG(warning) << "Failed to release mutex key 0: " << std::format(": 0x{:08X}", release_hr);
+      return true;
+    }
+
+    _deps->resource_manager.signal_frame_ready();
+    _published_frames.fetch_add(1, std::memory_order_relaxed);
+    _direct_published_frames.fetch_add(1, std::memory_order_relaxed);
+    return true;
+  }
+
+  /**
    * @brief Copies the next WGC frame into helper-owned scratch storage and queues it for delivery.
    * @param frame The WGC frame object; it is released before the shared IPC mutex can block.
    * @param surface The captured D3D11 surface.
@@ -1739,6 +1911,10 @@ private:
     winrt::com_ptr<ID3D11Texture2D> frame_tex;
     if (FAILED(ia->GetInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<::IUnknown **>(frame_tex.put_void())))) {
       BOOST_LOG(error) << "Failed to get ID3D11Texture2D from interface";
+      return;
+    }
+
+    if (try_publish_directly(frame_tex, frame_qpc)) {
       return;
     }
 
@@ -1785,78 +1961,121 @@ private:
     }
 
     for (;;) {
-      std::optional<delivery_frame_t> frame;
+      bool flush = false;
       {
         std::unique_lock lock(_delivery_mutex);
-        _delivery_cv.wait(lock, [&]() {
-          return _delivery_stop || stop_token.stop_requested() || _pending_delivery_frame.has_value();
-        });
-
-        if (_delivery_stop || stop_token.stop_requested()) {
+        const auto stopping = [&] {
+          return _delivery_stop || stop_token.stop_requested() || _shutting_down.load(std::memory_order_acquire);
+        };
+        while (!stopping()) {
+          if (_deferred_due && std::chrono::steady_clock::now() >= *_deferred_due) {
+            flush = true;
+            break;
+          }
+          if (_pending_delivery_frame) {
+            break;
+          }
+          if (_deferred_due) {
+            const auto due = *_deferred_due;
+            _delivery_cv.wait_until(lock, due);
+          } else {
+            _delivery_cv.wait(lock, [&] {
+              return stopping() || _pending_delivery_frame || _deferred_due;
+            });
+          }
+        }
+        if (stopping()) {
           break;
         }
-
-        frame = std::move(_pending_delivery_frame);
-        _pending_delivery_frame.reset();
-        if (frame && frame->scratch_index < _scratch_textures.size()) {
-          _scratch_textures[frame->scratch_index].state = scratch_state_e::delivering;
-        }
-      }
-      _delivery_cv.notify_all();
-
-      if (!frame || !frame->texture) {
-        continue;
       }
 
       try {
-        copy_frame_to_shared_texture(frame->texture, frame->frame_qpc);
+        if (flush) {
+          flush_deferred_frame();
+        } else {
+          copy_pending_frame_to_shared_texture();
+        }
       } catch (const winrt::hresult_error &ex) {
         BOOST_LOG(error) << "WinRT error in WGC delivery thread: " << ex.code() << " - " << winrt::to_string(ex.message());
       } catch (...) {
         BOOST_LOG(error) << "Unknown error in WGC delivery thread";
       }
-
-      {
-        std::lock_guard lock(_delivery_mutex);
-        if (frame->scratch_index < _scratch_textures.size() &&
-            _scratch_textures[frame->scratch_index].state == scratch_state_e::delivering) {
-          _scratch_textures[frame->scratch_index].state = scratch_state_e::free;
-        }
-      }
     }
   }
 
   /**
-   * @brief Copies the captured texture to the shared texture and signals the main process.
-   * @param frame_tex The captured D3D11 texture.
-   * @param frame_qpc The QPC timestamp from when the frame was captured.
+   * @brief Publishes the newest queued scratch frame once shared ownership is available.
    */
-  void copy_frame_to_shared_texture(const winrt::com_ptr<ID3D11Texture2D> &frame_tex, uint64_t frame_qpc) {
-    if (!_deps || !frame_tex) {
-      return;
+  void copy_pending_frame_to_shared_texture() {
+    // Keep the pending slot replaceable during the keyed mutex wait. A timeout
+    // leaves it queued so the worker retries even if no more callbacks arrive.
+    // Give shared ownership back before waiting for either helper-local lock.
+    const auto &keyed_mutex = _deps->resource_manager.get_keyed_mutex();
+    const auto acquire_start = std::chrono::steady_clock::now();
+    const auto acquire_deadline = acquire_start + std::chrono::milliseconds(200);
+    std::unique_lock delivery_lock(_delivery_mutex, std::defer_lock);
+    std::unique_lock context_lock(_d3d_context_mutex, std::defer_lock);
+    std::chrono::steady_clock::duration delivery_wait {};
+    std::chrono::steady_clock::duration context_wait {};
+    HRESULT hr = WAIT_TIMEOUT;
+    for (;;) {
+      if (_shutting_down.load(std::memory_order_acquire)) {
+        return;
+      }
+
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= acquire_deadline) {
+        hr = WAIT_TIMEOUT;
+        break;
+      }
+      const auto remaining_ms = std::chrono::ceil<std::chrono::milliseconds>(acquire_deadline - now).count();
+      hr = keyed_mutex->AcquireSync(0, static_cast<DWORD>(remaining_ms));
+      if (hr != S_OK && hr != WAIT_ABANDONED) {
+        break;
+      }
+
+      // Match the callback's local lock order. With both local locks held
+      // the newest committed scratch frame cannot be replaced or reused.
+      const int busy_lock = std::try_lock(delivery_lock, context_lock);
+      if (busy_lock == -1) {
+        break;
+      }
+
+      // std::try_lock returned with neither local lock held. Give the
+      // texture back before waiting so a preempted callback cannot stall
+      // the host's conversion.
+      const HRESULT handback_hr = keyed_mutex->ReleaseSync(0);
+      if (FAILED(handback_hr)) {
+        hr = handback_hr;
+        break;
+      }
+      const auto local_wait_start = std::chrono::steady_clock::now();
+      {
+        std::lock_guard wait_for_local_work(busy_lock == 0 ? _delivery_mutex : _d3d_context_mutex);
+      }
+      auto &local_wait = busy_lock == 0 ? delivery_wait : context_wait;
+      local_wait += std::chrono::steady_clock::now() - local_wait_start;
     }
-
-    // Take the helper-local D3D context lock before the cross-process keyed
-    // mutex. The callback thread also uses this context for scratch copies; if
-    // GPU load makes that copy slow, waiting here must not block Sunshine from
-    // acquiring the shared WGC texture.
-    const auto context_wait_start = std::chrono::steady_clock::now();
-    std::unique_lock context_lock(_d3d_context_mutex);
-    const auto context_wait = std::chrono::steady_clock::now() - context_wait_start;
-
-    const auto mutex_wait_start = std::chrono::steady_clock::now();
-    HRESULT hr = _deps->resource_manager.get_keyed_mutex()->AcquireSync(0, 200);
-    const auto mutex_wait = std::chrono::steady_clock::now() - mutex_wait_start;
+    const auto mutex_wait = std::chrono::steady_clock::now() - acquire_start - delivery_wait - context_wait;
     if (hr == WAIT_TIMEOUT) {
       const auto slow_mutex_count = _slow_mutex_waits.fetch_add(1, std::memory_order_relaxed) + 1;
       if (slow_mutex_count <= 5 || slow_mutex_count % 120 == 0) {
-        BOOST_LOG(debug) << "Timed out acquiring keyed mutex for WGC frame copy; dropping frame"
+        BOOST_LOG(debug) << "Timed out acquiring keyed mutex for WGC frame copy; retaining pending frame"
                          << " (count=" << slow_mutex_count << ")";
       }
       return;
     }
     if (hr != S_OK && hr != WAIT_ABANDONED) {
-      BOOST_LOG(error) << "Failed to acquire mutex key 0: " << std::format(": 0x{:08X}", hr);
+      // A failed mutex operation may never succeed. Wait for a new frame
+      // instead of retrying a broken resource in a tight loop.
+      {
+        std::lock_guard lock(_delivery_mutex);
+        if (_pending_delivery_frame) {
+          _scratch_textures[_pending_delivery_frame->scratch_index].state = scratch_state_e::free;
+          _pending_delivery_frame.reset();
+        }
+      }
+      BOOST_LOG(error) << "Failed to acquire or release mutex key 0: " << std::format(": 0x{:08X}", hr);
       return;
     }
     if (hr == WAIT_ABANDONED) {
@@ -1871,15 +2090,26 @@ private:
       }
     });
 
-    // Copy frame data while holding the keyed mutex. The main process acquires
-    // the same mutex before snapshotting this shared texture into a pool-owned frame.
+    if (_delivery_stop || _shutting_down.load(std::memory_order_acquire) || !_pending_delivery_frame) {
+      return;
+    }
+    // A newer frame may have become eligible during AcquireSync. Return
+    // ownership before letting it replace the obsolete scratch copy.
+    if (_deferred_due && shared_mutex_hold_start >= *_deferred_due) {
+      return;
+    }
+    auto frame = std::move(*_pending_delivery_frame);
+    _pending_delivery_frame.reset();
+    _scratch_textures[frame.scratch_index].state = scratch_state_e::free;
+
+    // The host takes the same keyed mutex before reading these pixels.
     const auto copy_start = std::chrono::steady_clock::now();
-    _deps->d3d_context->CopyResource(_deps->resource_manager.get_shared_texture().get(), frame_tex.get());
+    _deps->d3d_context->CopyResource(_deps->resource_manager.get_shared_texture().get(), frame.texture.get());
     const auto copy_submit = std::chrono::steady_clock::now() - copy_start;
 
     // Publish the metadata while still holding the shared keyed mutex so the
     // consumer can never lock a newer texture while reading an older frame id.
-    _deps->resource_manager.publish_frame_metadata(frame_qpc);
+    _deps->resource_manager.publish_frame_metadata(frame.frame_qpc);
 
     const HRESULT rel_hr = _deps->resource_manager.get_keyed_mutex()->ReleaseSync(0);
     release_shared_mutex.disable();
@@ -1889,12 +2119,14 @@ private:
     }
     const auto shared_mutex_hold = std::chrono::steady_clock::now() - shared_mutex_hold_start;
     context_lock.unlock();
+    delivery_lock.unlock();
 
     // Signal only after releasing the mutex so a woken consumer can acquire the
     // frame without waiting on the producer's normal release path.
     _deps->resource_manager.signal_frame_ready();
     _published_frames.fetch_add(1, std::memory_order_relaxed);
 
+    const auto delivery_wait_ms = std::chrono::duration<double, std::milli>(delivery_wait).count();
     const auto context_wait_ms = std::chrono::duration<double, std::milli>(context_wait).count();
     const auto mutex_wait_ms = std::chrono::duration<double, std::milli>(mutex_wait).count();
     const auto shared_mutex_hold_ms = std::chrono::duration<double, std::milli>(shared_mutex_hold).count();
@@ -1913,7 +2145,8 @@ private:
       const bool should_log_slow_hold = slow_shared_hold && (slow_hold_count <= 5 || slow_hold_count % 120 == 0);
       const bool should_log_slow_copy = slow_copy && (slow_copy_count <= 5 || slow_copy_count % 120 == 0);
       if (should_log_slow_context || should_log_slow_mutex || should_log_slow_hold || should_log_slow_copy) {
-        BOOST_LOG(debug) << "WGC helper copy timing: context_wait_ms=" << context_wait_ms
+        BOOST_LOG(debug) << "WGC helper copy timing: delivery_wait_ms=" << delivery_wait_ms
+                         << " context_wait_ms=" << context_wait_ms
                          << " mutex_wait_ms=" << mutex_wait_ms
                          << " shared_mutex_hold_ms=" << shared_mutex_hold_ms
                          << " copy_submit_ms=" << copy_submit_ms
@@ -1947,30 +2180,33 @@ public:
       return false;
     }
 
-    _frame_arrived_token = _frame_pool.FrameArrived([this](Direct3D11CaptureFramePool const &sender, winrt::Windows::Foundation::IInspectable const &) {
-      if (_shutting_down.load(std::memory_order_acquire)) {
-        return;
-      }
-
-      struct outstanding_guard_t {
-        std::atomic<int> &counter;
-        const int value;
-
-        explicit outstanding_guard_t(std::atomic<int> &c):
-            counter(c),
-            value(c.fetch_add(1, std::memory_order_acq_rel) + 1) {}
-
-        ~outstanding_guard_t() {
-          counter.fetch_sub(1, std::memory_order_acq_rel);
+    const auto callback_state = _frame_callback_state;
+    _frame_arrived_token = _frame_pool.FrameArrived([callback_state](Direct3D11CaptureFramePool const &sender, winrt::Windows::Foundation::IInspectable const &) {
+      WgcCaptureManager *owner = nullptr;
+      {
+        std::lock_guard lock(callback_state->mutex);
+        if (callback_state->shutting_down || !callback_state->owner) {
+          return;
         }
-      } guard {_outstanding_frames};
-
-      int prev_peak = _peak_outstanding.load(std::memory_order_relaxed);
-      while (guard.value > prev_peak &&
-             !_peak_outstanding.compare_exchange_weak(prev_peak, guard.value, std::memory_order_release, std::memory_order_relaxed)) {
+        ++callback_state->active;
+        owner = callback_state->owner;
       }
 
-      process_frame(sender);
+      const int value = owner->_outstanding_frames.fetch_add(1, std::memory_order_acq_rel) + 1;
+      auto outstanding_guard = util::fail_guard([callback_state, owner]() {
+        owner->_outstanding_frames.fetch_sub(1, std::memory_order_acq_rel);
+        std::lock_guard lock(callback_state->mutex);
+        if (--callback_state->active == 0) {
+          callback_state->drained.notify_all();
+        }
+      });
+
+      int prev_peak = owner->_peak_outstanding.load(std::memory_order_relaxed);
+      while (value > prev_peak &&
+             !owner->_peak_outstanding.compare_exchange_weak(prev_peak, value, std::memory_order_release, std::memory_order_relaxed)) {
+      }
+
+      owner->process_frame(sender);
     });
 
     try {
@@ -1987,6 +2223,9 @@ public:
       BOOST_LOG(error) << "Failed to create GraphicsCaptureSession (returned null)";
       return false;
     }
+
+    _last_cursor_capture_request.reset();
+    update_cursor_capture();
 
     auto session3 = _capture_session.try_as<winrt::Windows::Graphics::Capture::IGraphicsCaptureSession3>();
     if (!session3) {
@@ -2014,6 +2253,32 @@ public:
   }
 
   /**
+   * @brief Apply cursor inclusion on the helper owner thread, before startup or during capture.
+   */
+  void update_cursor_capture() {
+    if (!_capture_session) {
+      return;
+    }
+    const bool visible = g_cursor_visible.load(std::memory_order_acquire);
+    if (_last_cursor_capture_request == visible) {
+      return;
+    }
+    _last_cursor_capture_request = visible;
+    try {
+      auto session2 = _capture_session.try_as<winrt::Windows::Graphics::Capture::IGraphicsCaptureSession2>();
+      if (!session2) {
+        BOOST_LOG(warning) << "IGraphicsCaptureSession2 not available; keeping WGC cursor inclusion at its system default";
+        return;
+      }
+      session2.IsCursorCaptureEnabled(visible);
+    } catch (const winrt::hresult_error &ex) {
+      BOOST_LOG(warning) << "IsCursorCaptureEnabled failed (continuing capture): " << ex.code() << " - " << winrt::to_string(ex.message());
+    } catch (...) {
+      BOOST_LOG(warning) << "IsCursorCaptureEnabled threw an unknown exception (continuing capture)";
+    }
+  }
+
+  /**
    * @brief Starts the capture session if available.
    */
   void start_capture() const {
@@ -2033,6 +2298,11 @@ private:
       return;
     }
 
+    // Recreate invalidates checked-out pool surfaces. Retry after the
+    // deferred frame is replaced or published, even if WGC goes idle.
+    if (_deferred_frame) {
+      return;
+    }
     _last_buffer_check = now;
 
     // 1) Prune old drop timestamps (older than 5 seconds)
@@ -2146,6 +2416,19 @@ std::string get_temp_log_path() {
  *
  */
 void handle_ipc_message(std::span<const uint8_t> message) {
+  if (message.size() == sizeof(platf::dxgi::cursor_visibility_data_t)) {
+    platf::dxgi::cursor_visibility_data_t update {};
+    memcpy(&update, message.data(), sizeof(update));
+    if (update.magic == platf::dxgi::WGC_CURSOR_VISIBILITY_MESSAGE_MAGIC) {
+      if (update.visible > 1) {
+        BOOST_LOG(warning) << "Ignoring invalid WGC cursor visibility update";
+        return;
+      }
+      g_cursor_visible.store(update.visible != 0, std::memory_order_release);
+      return;
+    }
+  }
+
   if (message.size() == sizeof(platf::dxgi::activity_admission_data_t)) {
     platf::dxgi::activity_admission_data_t update {};
     memcpy(&update, message.data(), sizeof(update));
@@ -2154,8 +2437,9 @@ void handle_ipc_message(std::span<const uint8_t> message) {
       return;
     }
 
-    g_activity_admission_fps.store(update.admission_fps, std::memory_order_release);
     g_activity_admission_generation.fetch_add(1, std::memory_order_acq_rel);
+    g_activity_admission_fps.store(update.admission_fps, std::memory_order_relaxed);
+    g_activity_admission_generation.fetch_add(1, std::memory_order_release);
     BOOST_LOG(info) << "WGC activity admission updated to " << update.admission_fps << "fps";
     return;
   }
@@ -2169,8 +2453,10 @@ void handle_ipc_message(std::span<const uint8_t> message) {
 
     memcpy(&g_config, message.data(), sizeof(platf::dxgi::config_data_t));
     g_config_received = true;
-    g_activity_admission_fps.store(g_config.activity_admission_fps, std::memory_order_release);
+    g_cursor_visible.store((g_config.flags & platf::dxgi::WGC_IPC_FLAG_HIDE_CURSOR) == 0, std::memory_order_release);
     g_activity_admission_generation.fetch_add(1, std::memory_order_acq_rel);
+    g_activity_admission_fps.store(g_config.activity_admission_fps, std::memory_order_relaxed);
+    g_activity_admission_generation.fetch_add(1, std::memory_order_release);
     // If log_level in config differs from current, update log filter
     if (INITIAL_LOG_LEVEL != g_config.log_level) {
       // Update log filter to new log level
@@ -2196,6 +2482,35 @@ void handle_ipc_message(std::span<const uint8_t> message) {
 }
 
 /**
+ * @brief Reconstruct WGC control records from arbitrary byte-pipe reads.
+ */
+class WgcControlStream {
+public:
+  // AnonymousPipeFactory supplies a byte stream, not message boundaries. Keep
+  // the existing wire format: one config followed by fixed-size live updates.
+  void receive(std::span<const uint8_t> bytes) {
+    static_assert(sizeof(platf::dxgi::cursor_visibility_data_t) == sizeof(platf::dxgi::activity_admission_data_t));
+    while (!bytes.empty()) {
+      const auto message_size = _configured ? sizeof(platf::dxgi::activity_admission_data_t) : sizeof(platf::dxgi::config_data_t);
+      const auto count = std::min(bytes.size(), message_size - _buffered);
+      std::copy_n(bytes.data(), count, _buffer.data() + _buffered);
+      _buffered += count;
+      bytes = bytes.subspan(count);
+      if (_buffered == message_size) {
+        handle_ipc_message(std::span<const uint8_t>(_buffer.data(), message_size));
+        _configured = true;
+        _buffered = 0;
+      }
+    }
+  }
+
+private:
+  std::array<uint8_t, sizeof(platf::dxgi::config_data_t)> _buffer {};
+  size_t _buffered = 0;
+  bool _configured = false;
+};
+
+/**
  * @brief Helper function to setup the communication pipe with the main process.
  *
  * Configures the AsyncNamedPipe with callback functions for message handling:
@@ -2207,8 +2522,10 @@ void handle_ipc_message(std::span<const uint8_t> message) {
  * @return true if the pipe was successfully configured and started, false otherwise.
  */
 bool setup_pipe_callbacks(AsyncNamedPipe &pipe) {
-  auto on_message = [](std::span<const uint8_t> message) {
-    handle_ipc_message(message);
+  // Each connection owns its accumulator. Retiring the pipe discards an
+  // incomplete tail instead of carrying it into the next helper generation.
+  auto on_message = [stream = WgcControlStream {}](std::span<const uint8_t> message) mutable {
+    stream.receive(message);
   };
 
   auto on_error = [](std::string_view /*err*/) {
@@ -2486,7 +2803,12 @@ int main(int argc, char *argv[]) {
       break;
     }
 
+    if (wgc_capture_manager.delivery_failed()) {
+      pipe_shared->stop();
+      return 1;
+    }
     poll_pending_secure_desktop_transition();
+    wgc_capture_manager.update_cursor_capture();
 
     std::this_thread::sleep_for(std::chrono::milliseconds(1));  // Reduced from 5ms for lower IPC jitter
   }

@@ -12,6 +12,18 @@ set(CPACK_WIX_PROGRAM_MENU_FOLDER "Vibepollo")
 # NOTE: Do not change once released, or upgrades will break.
 set(CPACK_WIX_UPGRADE_GUID "{E3FA501A-85F8-4187-85A7-D6E6BDC7EDA1}")
 
+# Validation packages share service/file locations with released builds, so a
+# second UpgradeCode would not make side-by-side installation safe. Permit a
+# clean-machine test install, but reject replacement of any related product.
+# Maintenance of an already installed validation product remains possible.
+set(CPACK_WIX_VALIDATION_CONDITION "")
+if(PROJECT_VERSION_FULL MATCHES "-pr-validation($|[.+])")
+  string(CONCAT CPACK_WIX_VALIDATION_CONDITION
+    "<Condition Message='PR validation packages cannot replace an existing "
+    "Vibepollo installation. Use a clean test machine.'>"
+    "Installed OR NOT WIX_UPGRADE_DETECTED</Condition>")
+endif()
+
 # Generate a fresh sortable ProductCode for every CPack WiX invocation.  The
 # Upgrade GUID above intentionally remains stable so Windows Installer still
 # treats all Vibepollo MSIs as the same product family.
@@ -51,6 +63,38 @@ set(CPACK_WIX_CANDLE_EXTRA_FLAGS
   "-dVibeshineSemVer=${PROJECT_VERSION_FULL}"
 )
 
+# Daily packages forbid unattended trust changes; production defaults stay zero.
+set(SUNSHINE_DAILY_UNSIGNED_DRIVER_POLICY 0)
+if(PROJECT_BUILD_CHANNEL STREQUAL "nightly" OR
+   PROJECT_VERSION_FULL MATCHES "-(daily|nightly)[.]")
+  set(SUNSHINE_DAILY_UNSIGNED_DRIVER_POLICY 1)
+endif()
+list(APPEND CPACK_WIX_CANDLE_EXTRA_FLAGS "-dDailyUnsignedDriverPolicy=${SUNSHINE_DAILY_UNSIGNED_DRIVER_POLICY}")
+
+# Display the exact bundled certificate identity before optional recipient trust.
+set(SUNSHINE_LOCAL_GAMEPAD_CERT_THUMBPRINT "none")
+set(SUNSHINE_LOCAL_GAMEPAD_CERT_SUBJECT "No local gamepad certificate")
+set(SUNSHINE_LOCAL_GAMEPAD_DRIVER_VERSION "none")
+if(SUNSHINE_ALLOW_LOCAL_VHF_GAMEPAD_TEST_PACKAGE)
+  execute_process(
+    COMMAND powershell.exe -NoLogo -NoProfile -NonInteractive -File
+      "${CMAKE_SOURCE_DIR}/scripts/read_gamepad_certificate_identity.ps1"
+      -PackageRoot "${SUNSHINE_EFFECTIVE_LIBVIRTUALGAMEPAD_PREBUILT_DIR}"
+    RESULT_VARIABLE _certificate_result OUTPUT_VARIABLE _certificate_json ERROR_VARIABLE _certificate_error)
+  if(NOT _certificate_result EQUAL 0)
+    message(FATAL_ERROR "Cannot bind gamepad consent to its bundled certificate: ${_certificate_error}")
+  endif()
+  string(JSON SUNSHINE_LOCAL_GAMEPAD_CERT_THUMBPRINT GET "${_certificate_json}" thumbprint)
+  string(JSON SUNSHINE_LOCAL_GAMEPAD_CERT_SUBJECT GET "${_certificate_json}" subject)
+  string(JSON SUNSHINE_LOCAL_GAMEPAD_DRIVER_VERSION GET "${_certificate_json}" driver_ver)
+  string(REPLACE "&" "&amp;" SUNSHINE_LOCAL_GAMEPAD_CERT_SUBJECT "${SUNSHINE_LOCAL_GAMEPAD_CERT_SUBJECT}")
+  string(REPLACE "<" "&lt;" SUNSHINE_LOCAL_GAMEPAD_CERT_SUBJECT "${SUNSHINE_LOCAL_GAMEPAD_CERT_SUBJECT}")
+  string(REPLACE "\"" "&quot;" SUNSHINE_LOCAL_GAMEPAD_CERT_SUBJECT "${SUNSHINE_LOCAL_GAMEPAD_CERT_SUBJECT}")
+endif()
+list(APPEND CPACK_WIX_CANDLE_EXTRA_FLAGS
+  "-dLocalGamepadCertificateThumbprint=${SUNSHINE_LOCAL_GAMEPAD_CERT_THUMBPRINT}"
+  "-dLocalGamepadCertificateSubject=${SUNSHINE_LOCAL_GAMEPAD_CERT_SUBJECT}"
+  "-dLocalGamepadDriverVersion=${SUNSHINE_LOCAL_GAMEPAD_DRIVER_VERSION}")
 # The patch fragment needs build-time defaults so it never invokes a missing
 # VHF package from an MSI built before the first signed driver release.
 if(NOT DEFINED SUNSHINE_VHF_GAMEPAD_WIX_BUNDLED)
@@ -59,9 +103,13 @@ endif()
 if(NOT DEFINED SUNSHINE_VHF_GAMEPAD_WIX_ALLOW_LOCAL_TEST)
   set(SUNSHINE_VHF_GAMEPAD_WIX_ALLOW_LOCAL_TEST 0)
 endif()
+if(NOT DEFINED SUNSHINE_USBIP_WIX_BUNDLED)
+  set(SUNSHINE_USBIP_WIX_BUNDLED 0)
+endif()
 list(APPEND CPACK_WIX_CANDLE_EXTRA_FLAGS
   "-dVhfGamepadDriverBundled=${SUNSHINE_VHF_GAMEPAD_WIX_BUNDLED}"
   "-dVhfGamepadAllowLocalTest=${SUNSHINE_VHF_GAMEPAD_WIX_ALLOW_LOCAL_TEST}"
+  "-dUsbIpTransportBundled=${SUNSHINE_USBIP_WIX_BUNDLED}"
 )
 
 
@@ -81,7 +129,8 @@ set(CPACK_WIX_TEMPLATE "${CMAKE_SOURCE_DIR}/packaging/windows/wix/WIX.template.i
 
 
 # ----------------------------------------------------------------------------
-# Sanitize version for WiX: must be x.x.x.x with integers [0,65534]
+# Sanitize version for WiX: major/minor are [0,255], patch/revision are
+# [0,65534]; the third field uses a packed patch/ordinal allocator below.
 # ----------------------------------------------------------------------------
 # Windows Installer only compares the FIRST THREE ProductVersion fields when
 # deciding whether a package upgrades an installed one (the 4th field is
@@ -151,7 +200,8 @@ if(PROJECT_VERSION_FULL MATCHES "-([A-Za-z]+)(\\.([0-9]+))?")
     math(EXPR _WIX_PRERELEASE_ORDINAL "60 + ${_pre_num}")
   elseif(_pre_tag STREQUAL "stable")
     # Stable respins remain in the stable channel. Their sortable ProductCodes
-    # distinguish stable.N packages that share this MSI ProductVersion.
+    # distinguish packages in setup UI only; the unbounded Upgrade table
+    # authored by AllowDowngrades enables transactional equal-version replacement.
     set(_WIX_PRERELEASE_ORDINAL 99)
   else()
     # Unknown prerelease tag: rank below stable but above rc.
@@ -159,16 +209,23 @@ if(PROJECT_VERSION_FULL MATCHES "-([A-Za-z]+)(\\.([0-9]+))?")
   endif()
 endif()
 
+foreach(_v IN ITEMS _WIX_MAJ _WIX_MIN)
+  if(${_v} GREATER 255)
+    message(FATAL_ERROR "WiX ProductVersion field ${_v}=${${_v}} exceeds the allowed maximum 255.")
+  endif()
+endforeach()
+
 if(_WIX_PAT GREATER 654)
   # 654 * 100 + 99 = 65499 <= 65534 (WiX field limit); anything larger overflows.
   message(FATAL_ERROR "Patch version ${_WIX_PAT} cannot be ordinal-encoded into the WiX ProductVersion third field (max 654).")
 endif()
 math(EXPR _WIX_PAT "${_WIX_PAT} * 100 + ${_WIX_PRERELEASE_ORDINAL}")
 
-# Clamp to WiX allowed maximum 65534
+# Reject out-of-range ProductVersion fields instead of clamping them into a
+# value that could collide with a different source version.
 foreach(_v IN ITEMS _WIX_MAJ _WIX_MIN _WIX_PAT _WIX_REV)
   if(${_v} GREATER 65534)
-    set(${_v} 65534)
+    message(FATAL_ERROR "WiX ProductVersion field ${_v}=${${_v}} exceeds the allowed maximum 65534.")
   endif()
 endforeach()
 

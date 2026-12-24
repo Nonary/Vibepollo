@@ -19,9 +19,12 @@ export interface HostMetadata extends ReadinessMetadata {
     dedicated_video_memory?: number | string;
   }>;
   prerelease?: string;
+  channel?: 'stable' | 'nightly' | 'prerelease' | 'legacy';
+  rtx_hdr_supported?: boolean;
   windows_build_number?: number;
   windows_major_version?: number;
   platform?: string;
+  architecture?: string;
   status?: boolean;
   version?: string;
   commit?: string;
@@ -103,13 +106,16 @@ export const useSystemStore = defineStore('system', () => {
     return result;
   }
 
+  let hostRefresh: Promise<void> | undefined;
+
   async function refreshHost(): Promise<void> {
-    if (loadingHost.value || needsLogin.value || needsSetup.value) return;
+    if (needsLogin.value || needsSetup.value) return;
+    if (hostRefresh) return hostRefresh;
     loadingHost.value = true;
-    try {
+    hostRefresh = (async () => {
       const [metadataResult, sessionResult] = await Promise.allSettled([
-        apiGet<HostMetadata>('/api/metadata'),
-        apiGet<SessionStatus>('/api/session/status'),
+        apiGet<HostMetadata>('/api/metadata', { signal: AbortSignal.timeout(5000) }),
+        apiGet<SessionStatus>('/api/session/status', { signal: AbortSignal.timeout(5000) }),
       ]);
       if (metadataResult.status === 'fulfilled') metadata.value = metadataResult.value;
       if (sessionResult.status === 'fulfilled') session.value = sessionResult.value;
@@ -119,7 +125,11 @@ export const useSystemStore = defineStore('system', () => {
       );
       error.value = failure ? 'ui.system.host_status_unavailable' : '';
       lastUpdatedAt.value = Date.now();
+    })();
+    try {
+      await hostRefresh;
     } finally {
+      hostRefresh = undefined;
       loadingHost.value = false;
     }
   }
@@ -130,7 +140,9 @@ export const useSystemStore = defineStore('system', () => {
     applyTheme();
     try {
       await fetchAuthStatus();
-      await refreshHost();
+      // Display capability discovery can wait on the driver during pause or
+      // topology changes. Authentication is sufficient to open the UI.
+      void refreshHost();
     } catch {
       error.value = 'ui.system.unreachable';
     } finally {
@@ -146,7 +158,7 @@ export const useSystemStore = defineStore('system', () => {
     });
     clearCsrfToken();
     await fetchAuthStatus();
-    await refreshHost();
+    void refreshHost();
   }
 
   async function createCredentials(

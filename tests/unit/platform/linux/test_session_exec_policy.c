@@ -49,12 +49,199 @@ static int broker_fixture_execv(const char *path, char *const arguments[]) {
   return execv(arguments[index + 3], &arguments[index + 3]);
 }
 
+#include "test_session_display_request.h"
+#include "../../../../packaging/linux/vibepollo-session-capture-client.h"
+
 #define CHECK(expression) do { \
   if (!(expression)) { \
     fprintf(stderr, "FAIL: %s:%d: %s\n", __FILE__, __LINE__, #expression); \
     return 1; \
   } \
 } while (0)
+
+static int check_kwin_capture_channel(void) {
+  CHECK(vibepollo_session_capture_mode_valid(4096, 2160, 120));
+  CHECK(vibepollo_session_capture_mode_valid(2160, 4096, 120));
+  CHECK(!vibepollo_session_capture_mode_valid(4096, 2161, 30));
+  CHECK(!vibepollo_session_capture_mode_valid(UINT32_MAX, UINT32_MAX, 1));
+  struct session_identity identity = {0};
+  strcpy(identity.backend, "kwin");
+  strcpy(identity.role, "desktop");
+  char *argv[] = {"broker", "kwin-capture", "Virtual-8", "3840", "2160", "120", NULL};
+  CHECK(kwin_capture_request(6, argv, &identity));
+  argv[2] = "DP-1";
+  CHECK(!kwin_capture_request(6, argv, &identity));
+  argv[2] = "Virtual-01";
+  CHECK(!kwin_capture_request(6, argv, &identity));
+  argv[2] = "Virtual-1";
+  argv[3] = "99999";
+  CHECK(!kwin_capture_request(6, argv, &identity));
+  argv[3] = "1920";
+  strcpy(identity.role, "greeter");
+  CHECK(!kwin_capture_request(6, argv, &identity));
+  strcpy(identity.role, "desktop");
+  strcpy(identity.backend, "hyprland-kms");
+  CHECK(!kwin_capture_request(6, argv, &identity));
+
+  int control[2], frame[2];
+  CHECK(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, control));
+  CHECK(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, frame));
+  CHECK(send_capture_channel(control[1], frame[1], 42));
+  CHECK(vibepollo_receive_capture_channel(control[0], 43) < 0);
+  int untyped[2];
+  CHECK(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, untyped));
+  CHECK(send_capture_channel(control[1], untyped[0], 42));
+  CHECK(vibepollo_receive_capture_channel(control[0], 42) < 0);
+  close(untyped[0]);
+  close(untyped[1]);
+  CHECK(send_capture_channel(control[1], frame[1], 42));
+  int received = vibepollo_receive_capture_channel(control[0], 42);
+  CHECK(received >= 0 && (fcntl(received, F_GETFD) & FD_CLOEXEC));
+  close(frame[1]);
+  char sample;
+  CHECK(write(frame[0], "F", 1) == 1 && read(received, &sample, 1) == 1 && sample == 'F');
+  CHECK(write(received, "A", 1) == 1 && read(frame[0], &sample, 1) == 1 && sample == 'A');
+  close(received);
+  close(frame[0]);
+  close(control[0]);
+  close(control[1]);
+  return 0;
+}
+
+static int check_capture_slot_resolution(void) {
+  char path[] = "/tmp/vibepollo-capture-slots-XXXXXX", slot[24];
+  CHECK(mkdtemp(path));
+  int pool = open(path, O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+  CHECK(pool >= 0 && !mkdirat(pool, "Virtual-1", 0700));
+  int name = openat(pool, "Virtual-1/drm_name", O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+  CHECK(name >= 0 && write(name, "Virtual-9\n", 10) == 10);
+  close(name);
+  CHECK(resolve_capture_slot(path, "Virtual-9", slot) && !strcmp(slot, "Virtual-1"));
+  CHECK(!resolve_capture_slot(path, "Virtual-1", slot));
+  CHECK(!mkdirat(pool, "Virtual-2", 0700));
+  name = openat(pool, "Virtual-2/drm_name", O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+  CHECK(name >= 0 && write(name, "Virtual-9\n", 10) == 10);
+  close(name);
+  CHECK(!resolve_capture_slot(path, "Virtual-9", slot));
+  int lease = openat(pool, "Virtual-1.owner", O_CREAT | O_RDONLY | O_CLOEXEC, 0600);
+  CHECK(lease >= 0 && capture_lease_current(lease));
+  CHECK(!unlinkat(pool, "Virtual-1.owner", 0));
+  int reassigned = openat(pool, "Virtual-1.owner", O_CREAT | O_RDONLY | O_CLOEXEC, 0600);
+  CHECK(reassigned >= 0 && !capture_lease_current(lease) && capture_lease_current(reassigned));
+  close(reassigned);
+  close(lease);
+  CHECK(!unlinkat(pool, "Virtual-1.owner", 0));
+  CHECK(!unlinkat(pool, "Virtual-1/drm_name", 0) && !unlinkat(pool, "Virtual-1", AT_REMOVEDIR));
+  CHECK(!unlinkat(pool, "Virtual-2/drm_name", 0) && !unlinkat(pool, "Virtual-2", AT_REMOVEDIR));
+  close(pool);
+  CHECK(!rmdir(path));
+  return 0;
+}
+
+static bool signal_test_worker(pid_t target, int signal_number) {
+  return !kill(target, signal_number) || errno == ESRCH;
+}
+
+static int check_display_cancellation(void) {
+  int ready[2];
+  CHECK(!pipe(ready));
+  const pid_t worker = fork();
+  CHECK(worker >= 0);
+  if (!worker) {
+    close(ready[0]);
+    if (setpgid(0, 0) || signal(SIGTERM, SIG_IGN) == SIG_ERR) _exit(1);
+    if (write(ready[1], "r", 1) != 1) _exit(1);
+    close(ready[1]);
+    for (;;) pause();
+  }
+  close(ready[1]);
+  char byte;
+  CHECK(read(ready[0], &byte, 1) == 1);
+  close(ready[0]);
+  bool exited = false;
+  int status = 0;
+  const uint64_t started = monotonic_milliseconds();
+  CHECK(terminate_display_worker(worker, &exited, &status, signal_test_worker));
+  CHECK(exited && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+  CHECK(display_worker_completion_status(status, true, true) == VIBEPOLLO_SESSION_COMPLETION_UNKNOWN);
+  CHECK(display_worker_completion_status(status, false, true) == VIBEPOLLO_SESSION_COMPLETION_UNKNOWN);
+  CHECK(display_worker_completion_status(status, true, false) == 126);
+  CHECK(display_worker_completion_status(0, false, true) == 0);
+  CHECK(display_worker_completion_status(1 << 8, false, true) == 1);
+  CHECK(monotonic_milliseconds() - started < 1000);
+  errno = 0;
+  CHECK(waitpid(worker, &status, WNOHANG) < 0 && errno == ECHILD);
+  return 0;
+}
+
+static int check_display_request_limits(void) {
+  struct display_request_fixture fixture;
+  struct decoded_request request;
+  unsigned char *packet = malloc(VIBEPOLLO_SESSION_PROTOCOL_MAX_MESSAGE + 1);
+  CHECK(packet);
+  CHECK(compose_eight_client_display_request(&fixture));
+  CHECK(fixture.argc == 67); // three retained physical outputs plus eight clients
+  const size_t composed_length = encode_display_request(&fixture, packet, VIBEPOLLO_SESSION_PROTOCOL_MAX_MESSAGE);
+  CHECK(composed_length == fixture.message_length);
+  CHECK(decode_request(packet, composed_length, &request));
+  CHECK(request.argc == fixture.argc && request.header.argument_count == 66);
+  CHECK(request.header.payload_length + sizeof(request.header) == composed_length);
+  CHECK(request.header.generation == 42 && !request.argv[request.argc]);
+  CHECK(display_apply_arguments_are_safe(request.argc, request.argv));
+  for (int index = 1; index < request.argc; ++index) CHECK(!strcmp(request.argv[index], fixture.argv[index]));
+
+  while (fixture.argc < TEST_DISPLAY_MAX_PROPERTIES + 2) {
+    CHECK(append_display_property(&fixture, "output.Virtual-8.enable"));
+  }
+  CHECK(display_apply_arguments_are_safe(fixture.argc, fixture.argv));
+  size_t length = encode_display_request(&fixture, packet, VIBEPOLLO_SESSION_PROTOCOL_MAX_MESSAGE);
+  CHECK(length == fixture.message_length && decode_request(packet, length, &request));
+  CHECK(request.argc == TEST_DISPLAY_MAX_PROPERTIES + 2 && !request.argv[request.argc]);
+  CHECK(display_apply_arguments_are_safe(request.argc, request.argv));
+  CHECK(append_display_property(&fixture, "output.Virtual-8.enable"));
+  CHECK(!display_apply_arguments_are_safe(fixture.argc, fixture.argv));
+  length = encode_display_request(&fixture, packet, VIBEPOLLO_SESSION_PROTOCOL_MAX_MESSAGE);
+  CHECK(length && !decode_request(packet, length, &request));
+  // Unsafe properties remain forbidden at the larger property budget.
+  fixture.argc--;
+  fixture.argv[fixture.argc] = NULL;
+  fixture.argv[fixture.argc - 1] = "output.Virtual-8.enable;touch /tmp/untrusted";
+  CHECK(!display_apply_arguments_are_safe(fixture.argc, fixture.argv));
+  CHECK(!display_apply_arguments_are_safe(2, fixture.argv));
+  CHECK(!display_apply_arguments_are_safe(3, NULL));
+
+  // Check transport capacity for the maximum persisted restore shape;
+  // property authorization remains independent of framing and count limits.
+  CHECK(compose_maximum_restore_request(&fixture));
+  length = encode_display_request(&fixture, packet, VIBEPOLLO_SESSION_PROTOCOL_MAX_MESSAGE);
+  CHECK(length == fixture.message_length && length < VIBEPOLLO_SESSION_PROTOCOL_MAX_MESSAGE);
+  CHECK(decode_request(packet, length, &request));
+  CHECK(request.argc == TEST_DISPLAY_MAX_PROPERTIES + 2 && !request.argv[request.argc]);
+
+  // A syntactically complete frame at the byte limit decodes; adding a byte
+  // remains forbidden even though the request has only two wire arguments.
+  const size_t half_payload = (VIBEPOLLO_SESSION_PROTOCOL_MAX_MESSAGE - sizeof(request.header)) / 2;
+  struct vibepollo_session_message header = {
+    .magic = VIBEPOLLO_SESSION_PROTOCOL_MAGIC,
+    .version = VIBEPOLLO_SESSION_PROTOCOL_VERSION,
+    .type = VIBEPOLLO_SESSION_REQUEST,
+    .payload_length = (uint32_t) (half_payload * 2),
+    .argument_count = 2,
+    .generation = 42,
+  };
+  memcpy(packet, &header, sizeof(header));
+  memset(packet + sizeof(header), 'A', half_payload * 2);
+  packet[sizeof(header) + half_payload - 1] = 0;
+  packet[VIBEPOLLO_SESSION_PROTOCOL_MAX_MESSAGE - 1] = 0;
+  CHECK(decode_request(packet, VIBEPOLLO_SESSION_PROTOCOL_MAX_MESSAGE, &request));
+  header.payload_length++;
+  memcpy(packet, &header, sizeof(header));
+  packet[VIBEPOLLO_SESSION_PROTOCOL_MAX_MESSAGE - 1] = 'A';
+  packet[VIBEPOLLO_SESSION_PROTOCOL_MAX_MESSAGE] = 0;
+  CHECK(!decode_request(packet, VIBEPOLLO_SESSION_PROTOCOL_MAX_MESSAGE + 1, &request));
+  free(packet);
+  return 0;
+}
 
 int main(void) {
   char *stream_environment[] = {
@@ -73,7 +260,8 @@ int main(void) {
     "APOLLO_CLIENT_HDR=true", "APOLLO_CLIENT_GCMAP=65535",
     "APOLLO_CLIENT_HOST_AUDIO=false", "APOLLO_CLIENT_ENABLE_SOPS=true",
     "APOLLO_CLIENT_AUDIO_CONFIGURATION=7.1", "APOLLO_CLIENT_AUDIO_SURROUND_PARAMS=85301234567",
-    "PROTON_KEEP_SONY_AUDIO_ENDPOINT_VISIBLE=1", "PROTON_SONY_WINDOWS_DEVICE_NAMES=0"
+    "PROTON_KEEP_SONY_AUDIO_ENDPOINT_VISIBLE=1", "PROTON_SONY_WINDOWS_DEVICE_NAMES=0",
+    "SUNSHINE_CLIENT_NAME=Paired Client = $HOME; $(false)"
   };
   CHECK(sizeof(stream_environment) / sizeof(stream_environment[0]) == VIBEPOLLO_STREAM_ENVIRONMENT_FIELD_COUNT);
   CHECK(vibepollo_stream_environment_is_safe(VIBEPOLLO_STREAM_ENVIRONMENT_FIELD_COUNT, stream_environment));
@@ -98,7 +286,7 @@ int main(void) {
     "SUNSHINE_CLIENT_WIDTH", "=value", "PATH=/tmp/untrusted", "HOME=/tmp/untrusted",
     "LD_PRELOAD=/tmp/untrusted.so", "BASH_ENV=/tmp/untrusted", "SYSTEMD_UNIT_PATH=/tmp/untrusted",
     "XDG_RUNTIME_DIR=/tmp/untrusted", "ENABLE_HDR_WSI=1", "SUNSHINE_UNKNOWN=value",
-    "APOLLO_APP_NAME=bad\nname", "APOLLO_CLIENT_NAME=bad\tname", "APOLLO_CLIENT_UUID=bad\177id",
+    "SUNSHINE_CLIENT_NAME=bad\nname", "APOLLO_APP_NAME=bad\nname", "APOLLO_CLIENT_NAME=bad\tname", "APOLLO_CLIENT_UUID=bad\177id",
     "APOLLO_APP_STATUS=STOPPED", "APOLLO_CLIENT_HDR=1", "SUNSHINE_CLIENT_AUDIO_CONFIGURATION=9.1",
     "SUNSHINE_CLIENT_FPS=60.0000000", "SUNSHINE_CLIENT_FPS=0.000", "SUNSHINE_CLIENT_FPS=NaN",
     "SUNSHINE_CLIENT_FPS=60.", "SUNSHINE_CLIENT_FPS=.5", "SUNSHINE_CLIENT_FPS=+60",
@@ -152,6 +340,7 @@ int main(void) {
     "test \"$APOLLO_CLIENT_RENDER_WIDTH/$APOLLO_CLIENT_RENDER_HEIGHT/$APOLLO_CLIENT_FPS\" = 1920/1080/59940 && "
     "test \"$APOLLO_CLIENT_UUID\" = unknown && test \"$APOLLO_CLIENT_NAME\" = 'Steam Deck = OLED' && "
     "test \"$SUNSHINE_APP_NAME\" = 'Literal $HOME; $(false) name=ok' && test \"$APOLLO_APP_NAME\" = \"$SUNSHINE_APP_NAME\" && "
+    "test \"$SUNSHINE_CLIENT_NAME\" = 'Paired Client = $HOME; $(false)' && "
     "test \"$APOLLO_CLIENT_AUDIO_CONFIGURATION/$APOLLO_CLIENT_AUDIO_SURROUND_PARAMS\" = 7.1/85301234567 && "
     "test \"$SUNSHINE_CLIENT_HDR/$APOLLO_CLIENT_HDR\" = true/true && "
     "test \"$PROTON_KEEP_SONY_AUDIO_ENDPOINT_VISIBLE/$PROTON_SONY_WINDOWS_DEVICE_NAMES\" = 1/0 && "
@@ -170,6 +359,57 @@ int main(void) {
   CHECK(!getenv("APOLLO_CLIENT_FPS") && !getenv("ENABLE_HDR_WSI"));
   user_service_fixture = false;
 
+  CHECK(!check_kwin_capture_channel());
+  CHECK(!check_capture_slot_resolution());
+  CHECK(!check_display_cancellation());
+  char *observe_request[] = {"broker", "display-observe", NULL};
+  CHECK(display_observe_arguments_are_safe(2, observe_request));
+  CHECK(!display_observe_arguments_are_safe(3, observe_request));
+  observe_request[1] = "display-observe-extra";
+  CHECK(!display_observe_arguments_are_safe(2, observe_request));
+  observe_request[1] = "display-observe";
+  CHECK(display_request_uses_bounded_reply(2, observe_request));
+  CHECK(!display_request_is_mutating(observe_request[1]));
+  observe_request[1] = "display-observe-events";
+  CHECK(display_observe_arguments_are_safe(2, observe_request));
+  CHECK(!display_observe_arguments_are_safe(3, observe_request));
+  CHECK(!display_request_uses_bounded_reply(2, observe_request));
+  CHECK(!display_request_is_mutating(observe_request[1]));
+  CHECK(display_request_is_mutating("display-apply"));
+  char *focus_request[] = {"broker", "managed-focus", "steam", "42", "3", "15", "0", NULL};
+  CHECK(managed_focus_arguments_are_safe(7, focus_request));
+  CHECK(!managed_focus_arguments_are_safe(6, focus_request));
+  focus_request[2] = "playnite";
+  CHECK(!managed_focus_arguments_are_safe(7, focus_request));
+  focus_request[2] = "lutris";
+  CHECK(managed_focus_arguments_are_safe(7, focus_request));
+  focus_request[3] = "42; /bin/true";
+  CHECK(!managed_focus_arguments_are_safe(7, focus_request));
+  focus_request[3] = "0";
+  CHECK(!managed_focus_arguments_are_safe(7, focus_request));
+  focus_request[3] = "42";
+  focus_request[4] = "101";
+  CHECK(!managed_focus_arguments_are_safe(7, focus_request));
+  focus_request[4] = "3";
+  focus_request[5] = "301";
+  CHECK(!managed_focus_arguments_are_safe(7, focus_request));
+  focus_request[5] = "15";
+  focus_request[6] = "2";
+  CHECK(!managed_focus_arguments_are_safe(7, focus_request));
+  focus_request[6] = "0";
+  struct session_identity focus_greeter = {0};
+  strcpy(focus_greeter.role, "greeter");
+  CHECK(execute_request(7, focus_request, &focus_greeter, getgid()) == 126);
+
+  CHECK(!check_display_request_limits());
+  CHECK(touch_map_arguments_are_safe("event27", "Virtual-1"));
+  CHECK(touch_map_arguments_are_safe("event0", "DP-3"));
+  CHECK(!touch_map_arguments_are_safe("event27/../event1", "Virtual-1"));
+  CHECK(!touch_map_arguments_are_safe("event", "Virtual-1"));
+  CHECK(!touch_map_arguments_are_safe("event27", ""));
+  CHECK(!touch_map_arguments_are_safe("event27", "Virtual-1;rm"));
+  CHECK(!touch_map_arguments_are_safe("event27", "../Virtual-1"));
+
   CHECK(!strcmp(steam_big_picture_uri("setsid steam steam://open/bigpicture"), "steam://open/bigpicture"));
   CHECK(!strcmp(steam_big_picture_uri("setsid steam steam://close/bigpicture"), "steam://close/bigpicture"));
   CHECK(!steam_big_picture_uri(NULL));
@@ -185,12 +425,58 @@ int main(void) {
   CHECK(!steam_big_picture_request(NULL, "setsid steam steam://open/bigpicture"));
   struct session_identity greeter_identity = {0};
   strcpy(greeter_identity.role, "greeter");
-  char *big_picture_request[] = {"broker", "app", "setsid steam steam://open/bigpicture", NULL};
-  CHECK(execute_request(3, big_picture_request, &greeter_identity, getgid()) == 126);
-  big_picture_request[2] = "setsid steam steam://close/bigpicture";
-  CHECK(execute_request(3, big_picture_request, &greeter_identity, getgid()) == 126);
-  char *hdr_big_picture_request[] = {"broker", "app-wayland-hdr", "setsid steam steam://open/bigpicture", NULL};
-  CHECK(execute_request(3, hdr_big_picture_request, &greeter_identity, getgid()) == 126);
+  char *big_picture_request[] = {"broker", "app", "", "setsid steam steam://open/bigpicture", NULL};
+  CHECK(execute_request(4, big_picture_request, &greeter_identity, getgid()) == 126);
+  big_picture_request[3] = "setsid steam steam://close/bigpicture";
+  CHECK(execute_request(4, big_picture_request, &greeter_identity, getgid()) == 126);
+  char *hdr_big_picture_request[] = {"broker", "app-wayland-hdr", "", "setsid steam steam://open/bigpicture", NULL};
+  CHECK(execute_request(4, hdr_big_picture_request, &greeter_identity, getgid()) == 126);
+
+  // Application requests carry <working-directory> <command>; no allowlist.
+  char *app_request[] = {"broker", "app", "/opt/Game Folder", "/opt/Game Folder/run.sh --flag", NULL};
+  CHECK(application_request_is_safe(4, app_request));
+  app_request[2] = "";
+  CHECK(application_request_is_safe(4, app_request));
+  app_request[2] = "relative/dir";
+  CHECK(!application_request_is_safe(4, app_request));
+  app_request[2] = "/opt/game\nmore";
+  CHECK(!application_request_is_safe(4, app_request));
+  app_request[2] = "/opt/game\001";
+  CHECK(!application_request_is_safe(4, app_request));
+  app_request[2] = "";
+  app_request[3] = "";
+  CHECK(!application_request_is_safe(4, app_request));
+  app_request[3] = "/usr/bin/true";
+  CHECK(!application_request_is_safe(3, app_request));
+  // Old two-argument requests and greeter sessions are rejected outright.
+  char *legacy_app_request[] = {"broker", "app", "/usr/bin/true", NULL};
+  CHECK(execute_request(3, legacy_app_request, &greeter_identity, getgid()) == 126);
+  char *elevated_request[] = {"broker", "app-elevated", "", "/usr/bin/true", NULL};
+  char *metadata_request[] = {"broker", "app", "", "/usr/bin/true", "APOLLO_APP_STATUS=TERMINATING", NULL};
+  CHECK(application_request_is_safe(5, metadata_request));
+  struct session_identity metadata_greeter = {0};
+  strcpy(metadata_greeter.role, "greeter");
+  CHECK(execute_request(5, metadata_request, &metadata_greeter, getgid()) == 126);
+  metadata_request[1] = "app-wayland-hdr";
+  CHECK(execute_request(5, metadata_request, &metadata_greeter, getgid()) == 126);
+  metadata_request[1] = "app";
+  metadata_request[4] = "LD_PRELOAD=unsafe";
+  CHECK(!application_request_is_safe(5, metadata_request));
+  metadata_request[1] = "app-elevated";
+  metadata_request[4] = "APOLLO_APP_STATUS=TERMINATING";
+  CHECK(!application_request_is_safe(5, metadata_request));
+  CHECK(execute_request(4, elevated_request, &greeter_identity, getgid()) == 126);
+
+  char resolved_directory[PATH_MAX] = {0};
+  resolve_application_directory("/srv/games", "/usr/bin/true", resolved_directory,
+                                sizeof(resolved_directory));
+  CHECK(!strcmp(resolved_directory, "/srv/games"));
+  resolve_application_directory("", "\"/opt/Game Folder/bin/game\" --flag", resolved_directory,
+                                sizeof(resolved_directory));
+  CHECK(!strcmp(resolved_directory, "/opt/Game Folder/bin"));
+  resolve_application_directory("", "https://example.invalid/game", resolved_directory,
+                                sizeof(resolved_directory));
+  CHECK(!resolved_directory[0]);
 
   CHECK(artwork_request_is_safe("provider-steam-artwork:42", "provider-steam-artwork:", UINT32_MAX));
   CHECK(!artwork_request_is_safe("provider-steam-artwork:0", "provider-steam-artwork:", UINT32_MAX));
@@ -392,7 +678,12 @@ int main(void) {
           "LoadState=not-found\nMainPID=1\nControlGroup=\n", "/sys/fs/cgroup"));
   CHECK(!unit_state_is_quiescent(
           "LoadState=loaded\nMainPID=0\nControlGroup=\n", "/sys/fs/cgroup"));
-  CHECK(!stop_user_service_using("/usr/bin/true", "--all", 100));
+  CHECK(!stop_service_using("/usr/bin/true", "--user", "--all", 100));
+  CHECK(!stop_service_using("/usr/bin/true", "--system", "--all", 100));
+  CHECK(!stop_service_using("/usr/bin/true", "--global", "vibeshine-app-7-1.service", 100));
+  CHECK(service_manager_is_valid("--user") && service_manager_is_valid("--system"));
+  CHECK(!service_manager_is_valid("--global") && !service_manager_is_valid(NULL));
+  CHECK(application_cgroup_path_is_safe("/system.slice/vibeshine-app-7-1.service"));
 
   char cgroup_root[] = "/tmp/vibepollo-broker-cgroup.XXXXXX";
   CHECK(mkdtemp(cgroup_root));
@@ -484,9 +775,27 @@ int main(void) {
     "output.Virtual-2.vrrpolicy.always",
     "output.Virtual-2.hdr.enable",
     "output.Virtual-2.hdr.disable",
+    "output.Virtual-2.wcg.enable",
+    "output.Virtual-2.wcg.disable",
+    "output.DP-3.rotation.none",
+    "output.DP-3.rotation.left",
+    "output.DP-3.rotation.inverted",
+    "output.DP-3.rotation.right",
+    "output.DP-3.rotation.flipped",
+    "output.DP-3.rotation.flipped90",
+    "output.DP-3.rotation.flipped180",
+    "output.DP-3.rotation.flipped270",
     "output.Virtual-2.scale.1.250000",
     "output.Virtual-2.position.-3840,0",
     "output.Virtual-2.priority.2",
+    "output.HDMI-A-1.rotation.none",
+    "output.HDMI-A-1.rotation.left",
+    "output.HDMI-A-1.rotation.inverted",
+    "output.HDMI-A-1.rotation.right",
+    "output.HDMI-A-1.rotation.flipped",
+    "output.HDMI-A-1.rotation.flipped90",
+    "output.HDMI-A-1.rotation.flipped180",
+    "output.HDMI-A-1.rotation.flipped270",
     "output.Virtual-2.addCustomMode.3840.2160.120000.reduced",
   };
   for (size_t index = 0; index < sizeof(valid_display_arguments) / sizeof(valid_display_arguments[0]); ++index) {
@@ -494,14 +803,30 @@ int main(void) {
   }
 
   const char *invalid_display_arguments[] = {
+    "output.DP-1.wcg.enable",
+    "output.Virtual-0.wcg.enable",
+    "output.Virtual-2.wcg.toggle",
+    "output.Virtual-2.wcg.enable.extra",
     "output.Virtual-1.enable;touch /tmp/x",
     "output.Virtual-1.scale.-1",
     "output.DP-1.rotation.foo",
     "output.DP-1.rotation.none;touch /tmp/x",
+    "output.HDMI-A-1.rotation.90",
+    "output.HDMI-A-1.rotation.flipped360",
+    "output.HDMI-A-1.rotation.left.extra",
+    "output.HDMI-A-1.rotation.none;touch /tmp/x",
+    "output.HDMI-A-1.rotation.none\noutput.eDP-1.enable",
     "output.Virtual-1.mode../../bin/sh",
     "output.Virtual-1.addCustomMode.0.2160.120000.reduced",
     "output.Virtual-1.addCustomMode.3840.2160.0.reduced",
     "output.Virtual-1.position.0,0\noutput.Virtual-2.enable",
+    "output.DP-3.rotation.foo",
+    "output.DP-3.rotation.NONE",
+    "output.DP-3.rotation.",
+    "output.DP-3.rotation.none.extra",
+    "output.DP-3.rotation.none;touch /tmp/x",
+    "output.DP-3.rotation.none\noutput.Virtual-2.enable",
+    "output.DP-3.rotation.none ",
     "--help",
   };
   for (size_t index = 0; index < sizeof(invalid_display_arguments) / sizeof(invalid_display_arguments[0]); ++index) {

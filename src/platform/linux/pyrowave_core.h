@@ -2,10 +2,12 @@
  * @brief Vulkan PyroWave encoder, independent of capture and network lifetimes.
  */
 #pragma once
-#include "dmabuf_surface.h"
+#include "gpu_snapshot.h"
+#include "truehdr.h"
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -16,15 +18,25 @@ namespace pyrowave::linux_gpu {
     bool yuv444 = false, ten_bit = false, hdr = false;
     std::array<float, 12> matrix {};
     std::string render_device;
+    std::string truehdr_runtime;
+    bool truehdr_external_sync = true;  // False selects the compatibility CPU-fence path.
+    bool high_queue_priority = false;
   };
 
   struct source_t {
     const egl::surface_descriptor_t *surface = nullptr;
+    std::function<bool(const egl::surface_descriptor_t &, const egl::gpu_snapshot_t::import_t &)> gpu_snapshot;
     // RAM capture and test images are BGRA8. Stride is in bytes.
     const std::uint8_t *pixels = nullptr;
     int width = 0, height = 0, stride = 0;
     int offset_x = 0, offset_y = 0;
     bool y_invert = false;
+    // Capture color state is independent of framebuffer component precision.
+    // An 8-bit KMS framebuffer can already contain BT.2020/PQ pixels.
+    bool hdr10 = false;
+    bool truehdr_enabled = false;
+    int sdr_brightness = 0;
+    platf::linux_truehdr::settings_t truehdr_settings {};
     const std::uint8_t *cursor = nullptr;
     int cursor_width = 0, cursor_height = 0;
     int cursor_x = 0, cursor_y = 0, cursor_dst_width = 0, cursor_dst_height = 0;
@@ -38,7 +50,11 @@ namespace pyrowave::linux_gpu {
   class core_t {
   public:
     static std::unique_ptr<core_t> create(const config_t &config, std::string &error);
+    // Called after stream/probe users drain, while the process deadline is live.
+    static void shutdown();
     ~core_t();
+    bool using_high_queue_priority() const;
+    bool using_truehdr_external_sync() const;
     bool encode(const source_t &source, std::size_t budget, std::size_t boundary, std::vector<std::uint8_t> &bitstream, std::vector<packet_t> &packets, std::string &error);
 
   private:

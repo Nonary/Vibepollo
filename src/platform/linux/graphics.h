@@ -15,6 +15,9 @@
 
 // local includes
 #include "dmabuf_surface.h"
+#if defined(__linux__)
+  #include "gpu_snapshot.h"
+#endif
 #include "misc.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
@@ -255,6 +258,33 @@ namespace egl {
       const surface_descriptor_t &xrgb
     );
 
+#if defined(__linux__)
+  // A Vulkan encoder opens EGL on its selected DRM node only after direct import fails.
+  class snapshot_device_t {
+  public:
+    bool copy(gpu_snapshot_t &snapshot, const std::string &node, const surface_descriptor_t &source, const gpu_snapshot_t::import_t &import);
+
+  private:
+    std::chrono::steady_clock::time_point retry_after {};
+    file_t fd;
+    gbm::gbm_t gbm;
+    display_t display;
+  };
+#endif
+
+  // Keep the fallback state on the encoder/capture GL owner thread.
+  class rgb_import_t {
+  public:
+    std::optional<rgb_t> prepare(display_t::pointer display, gbm::device *device, const surface_descriptor_t &surface);
+
+  private:
+#if defined(__linux__)
+    gpu_snapshot_t snapshot;
+    bool snapshot_logged = false;
+    bool direct_logged = false;
+#endif
+  };
+
   rgb_t create_blank(platf::img_t &img);
 
   std::optional<nv12_t> import_target(
@@ -294,6 +324,7 @@ namespace egl {
 
     void reset() {
       reset_surface(sd);
+      borrowed_dmabuf = false;
     }
 
     surface_descriptor_t sd;
@@ -312,6 +343,9 @@ namespace egl {
     bool y_invert {false};
 
     // PipeWire metadata
+    // PipeWire or its snapshot pool can immediately reuse this storage after
+    // the last reader drops the frame. Finish GPU reads before returning it.
+    bool borrowed_dmabuf = false;
     std::optional<uint64_t> pts;
     std::optional<uint64_t> seq;
     std::optional<bool> pw_damage;

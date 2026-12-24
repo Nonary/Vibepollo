@@ -4,13 +4,12 @@
  */
 #include <gtest/gtest.h>
 
-#ifdef _WIN32
-  #include <virtual_display_package_contract.generated.h>
+#include <virtual_display_package_contract.generated.h>
 
-  #include <algorithm>
-  #include <array>
-  #include <ranges>
-  #include <string_view>
+#include <algorithm>
+#include <array>
+#include <ranges>
+#include <string_view>
 
 namespace contract = sunshine::virtual_display_package_contract;
 
@@ -47,6 +46,8 @@ TEST(SunshineVirtualDisplayPackaging, RequiredPayloadIsTypedAndInstalledInDedica
 TEST(SunshineVirtualDisplayPackaging, VulkanHdrLayerContractIsOptOutAndCoLocated) {
   EXPECT_TRUE(contains(contract::vulkan_layer_files, "vulkan-layer/VkLayer_sunshine_hdr.dll"));
   EXPECT_TRUE(contains(contract::vulkan_layer_files, "vulkan-layer/VkLayer_sunshine_hdr.json"));
+  EXPECT_TRUE(contains(contract::vulkan_layer_files, "vulkan-layer/VkLayer_sunshine_hdr_x86.dll"));
+  EXPECT_TRUE(contains(contract::vulkan_layer_files, "vulkan-layer/VkLayer_sunshine_hdr_x86.json"));
   EXPECT_EQ(contract::vulkan_layer_name, "VK_LAYER_SUNSHINE_virtual_hdr");
   EXPECT_EQ(contract::vulkan_layer_library, ".\\VkLayer_sunshine_hdr.dll");
   EXPECT_EQ(contract::vulkan_layer_disable_environment, "DISABLE_SUNSHINE_VIRTUAL_HDR");
@@ -81,8 +82,9 @@ TEST(SunshineVirtualDisplayPackaging, WixUsesSystem64PowerShellAndSemanticAction
   EXPECT_EQ(contract::installer_powershell_architecture, "system64");
   EXPECT_LT(position(contract::install_sequence, "install_files"), position(contract::install_sequence, "reset_acls"));
   EXPECT_LT(position(contract::install_sequence, "install_sudovda"), position(contract::install_sequence, "install_sunshine_driver"));
-  EXPECT_LT(position(contract::install_sequence, "install_sunshine_driver"), position(contract::install_sequence, "register_vulkan_layer"));
-  EXPECT_LT(position(contract::install_sequence, "register_vulkan_layer"), position(contract::install_sequence, "migrate_config"));
+  EXPECT_LT(position(contract::install_sequence, "reset_acls"), position(contract::install_sequence, "clear_vulkan_layer_before_host_start"));
+  EXPECT_LT(position(contract::install_sequence, "clear_vulkan_layer_before_host_start"), position(contract::install_sequence, "install_sunshine_driver"));
+  EXPECT_LT(position(contract::install_sequence, "install_sunshine_driver"), position(contract::install_sequence, "migrate_config"));
 }
 
 TEST(SunshineVirtualDisplayPackaging, UninstallUnregistersLayersAndDriversBeforeFileRemoval) {
@@ -148,7 +150,7 @@ TEST(SunshineVirtualDisplayPackaging, RenderAdapterSelectionUsesConfiguredThenDe
 
 TEST(SunshineVirtualDisplayPackaging, DriverRefreshConsumesPinnedLibvirtualdisplayRelease) {
   EXPECT_EQ(contract::libvirtualdisplay_repository, "Nonary/libvirtualdisplay");
-  EXPECT_EQ(contract::libvirtualdisplay_release_tag, "v1.6.3");
+  EXPECT_EQ(contract::libvirtualdisplay_release_tag, "v1.6.5");
 }
 
 TEST(SunshineVirtualDisplayPackaging, DriverRefreshUsesThePinnedReleasePayload) {
@@ -173,5 +175,3 @@ TEST(SunshineVirtualDisplayPackaging, InstallerKeepsSudoVdaRollbackAndSunshineDr
   EXPECT_TRUE(contract::install_selection_seeds_runtime_flag);
   EXPECT_TRUE(contract::cli_preserves_driver_selection);
 }
-
-#endif
