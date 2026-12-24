@@ -417,8 +417,8 @@ namespace platf::dxgi {
   // Re-assert the mode the session already applied. CDS_RESET re-applies even when the mode is
   // unchanged, which drops an exclusive-fullscreen owner back to the desktop mode -- the game is
   // forced into this session's geometry and the stream comes up, instead of the endless ~1.85 s
-  // re-open churn. Bounded and self-disarming: at most AURORA_MAX_REASSERTS attempts, and the
-  // budget is restored the moment a frame arrives.
+  // re-open churn. Bounded and self-disarming: at most AURORA_MAX_REASSERTS attempts for
+  // the life of the process; a delivered frame does not restore them (see the ok case in capture()).
   //
   // The counters live at namespace scope on purpose: the display object is destroyed and rebuilt
   // on EVERY reinit (video.cpp captureThread), so a member would reset each cycle and never reach
