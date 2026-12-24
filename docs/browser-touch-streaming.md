@@ -20,19 +20,34 @@ STUN discloses the connecting address to its operator and may not establish conn
 
 ## Optional Windows audio workaround for FxSound
 
-Use this only if Steam Streaming Speakers is installed and the host log repeatedly reports a default endpoint change followed by audio capture reinitialization. First try exiting FxSound manually during a stream. If that resolves the issue, the following preparation commands can automate it.
+Use this only if Steam Streaming Speakers is installed and the host log repeatedly reports default endpoint changes and capture reinitialization. First verify that closing FxSound manually fixes the problem. Save presets before testing. The [helper](../scripts/StreamAudio.ps1) **terminates FxSound** and can discard unsaved changes.
 
-The [PowerShell example](../scripts/StreamAudio.ps1) **terminates FxSound**, which can discard unsaved settings. Save presets first. It targets the standard installation in the current interactive Windows session, remembers whether FxSound was open in the current user's registry, and relaunches it on undo. It does not install a driver or change startup settings. It is not executed by default.
+### Migration from application commands
 
-1. Back up the current settings. Copy the reviewed script into an administrator-controlled folder, for example `C:\Program Files\Apollo\tools`.
-2. Select `Steam Streaming Speakers` as the virtual sink and disable capture-only mode. This routes stream audio to the virtual device even if local playback is requested.
-3. Add a preparation command pair for the desired application. Leave elevation **off**. Use these commands for **Do** and **Undo**, respectively.
+Remove only the old StreamAudio.ps1 pairs from preparation and pause/resume commands. Leave unrelated commands intact. A browser desktop stream can skip application launch entirely, while a failed preparation command can abort a Moonlight launch with Windows error 740. Do not elevate these commands.
 
-```text
-C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -File "C:\Program Files\Apollo\tools\StreamAudio.ps1" Start
-C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -File "C:\Program Files\Apollo\tools\StreamAudio.ps1" Restore
-```
+### Run in the Windows user session
 
-4. Start the application, play audio, and end the application fully. Verify remote audio and local restoration. A disconnected but retained application can keep its preparation active. For a missed undo after a crash, run the Restore command in the same Windows session.
+1. Save your existing sound settings. Select Steam Streaming Speakers as the virtual sink and disable capture-only mode. This routes stream audio to the virtual device even if local playback is requested.
+2. Keep [WatchSteamAudio.ps1](../scripts/WatchSteamAudio.ps1) and StreamAudio.ps1 together in a trusted directory. Review both before running. Start the watcher from that directory in a normal Windows PowerShell session.
 
-To undo the setup, end the app, remove the pair and restore the previous audio settings. Keep the normal PowerShell execution policy. If scripts are disallowed, use manual switching.
+~~~powershell
+.\WatchSteamAudio.ps1
+~~~
+
+For a custom installation, pass -LogDirectory followed by the path to the host's log directory. The watcher requires one present Steam Streaming Speakers endpoint, readable information-level logs and the standard FxSound installation. It runs only in the current interactive session. It reads local logs and never sends them anywhere.
+
+3. Start a browser desktop stream or Moonlight session. Verify that Steam receives the audio and that the repeated default changes stop. End the application completely. The watcher waits two seconds after the host releases the audio device before restoring FxSound if it was running. A retained app can keep audio until it ends. Reconnection cancels a pending restore.
+4. Optionally add a shortcut in the current user's Startup folder that runs powershell.exe with -NoProfile -File followed by the quoted full path to WatchSteamAudio.ps1. Do not run both the watcher and the old command pairs. Keep the system's normal execution policy in place.
+
+Stop with Ctrl+C. To revert, remove any startup shortcut and restore your original audio settings. After a crash, run the following in the same Windows session to restore FxSound if the helper recorded it as previously running.
+
+~~~powershell
+.\StreamAudio.ps1 Restore
+~~~
+
+The watcher depends on the log messages emitted by the current Windows host. If those messages change, stop it and switch manually. Run the synthetic regression tests from the repository root with the following command. They do not control any real audio process.
+
+~~~powershell
+.\scripts\tests\test_stream_audio.ps1
+~~~
