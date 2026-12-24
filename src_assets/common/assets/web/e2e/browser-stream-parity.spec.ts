@@ -2,7 +2,10 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { localRoute, test, expect, type Page } from './fixtures';
 
-const screenshotDirectory = process.env.VIBEPOLLO_TEST_OUTPUT || process.env.VIBESHINE_TEST_OUTPUT || join(tmpdir(), 'vibepollo-ui-results');
+const screenshotDirectory =
+  process.env.VIBEPOLLO_TEST_OUTPUT ||
+  process.env.VIBESHINE_TEST_OUTPUT ||
+  join(tmpdir(), 'vibepollo-ui-results');
 
 type SessionPayload = Record<string, unknown>;
 
@@ -1004,4 +1007,84 @@ test('v2 touch drag survives secondary capture loss and releases on cancellation
     'mouse_move',
     'mouse_up',
   ]);
+});
+
+test('touch controller stays hidden on desktop', async ({ page }) => {
+  await startTouchStream(page);
+  await expect(page.locator('#vp-pad')).toHaveCount(0);
+});
+
+test.describe('touch controller', () => {
+  test.use({ hasTouch: true });
+  for (const physical of [true, false]) {
+    test(
+      physical ? 'shares the stream with a physical controller' : 'works without Gamepad API',
+      async ({ page }) => {
+        await page.setViewportSize(
+          physical ? { width: 1180, height: 820 } : { width: 390, height: 844 },
+        );
+        await startTouchStream(page);
+        if (!physical)
+          await page.evaluate(() =>
+            Object.defineProperty(navigator, 'getGamepads', { value: undefined }),
+          );
+        const pad = page.locator('#vp-pad');
+        const key = (name: string) => pad.locator(`[data-k="${name}"]`);
+        await expect(key('toggle')).toHaveAccessibleName('Show gamepad');
+        await key('toggle').tap();
+        await expect(key('lock')).toHaveAttribute('aria-pressed', 'true');
+        await key('lock').tap();
+        await expect(key('lock')).toHaveAttribute('aria-pressed', 'false');
+        for (const profile of ['Mobile', 'iPad', 'Xbox']) {
+          await key('mode').tap();
+          await key(profile).tap();
+          await expect(key('mode')).toBeFocused();
+          await expect(key('mode')).toContainText(profile);
+        }
+        const state = () =>
+          page.evaluate(
+            (id) =>
+              (window as any).__browserStreamInputs.findLast(
+                (event: Record<string, unknown>) =>
+                  event.type === 'gamepad_state' && event.id === id,
+              ),
+            physical ? 1 : 0,
+          );
+
+        await key('1').evaluate((button) => {
+          for (const type of ['keydown', 'keyup'])
+            button.dispatchEvent(new KeyboardEvent(type, { bubbles: true, key: 'Enter' }));
+        });
+        await expect
+          .poll(() =>
+            page.evaluate(
+              (id) =>
+                (window as any).__browserStreamInputs.some(
+                  (input: Record<string, unknown>) =>
+                    input.type === 'gamepad_state' && input.id === id && input.buttons === 8192,
+                ),
+              physical ? 1 : 0,
+            ),
+          )
+          .toBe(true);
+        await expect.poll(state).toMatchObject({ buttons: 0 });
+        await key('LS').scrollIntoViewIfNeeded();
+        const stick = (await key('LS').boundingBox())!;
+        await page.mouse.move(stick.x + stick.width * 0.8, stick.y + stick.height * 0.5);
+        await page.mouse.down();
+        await expect.poll(async () => (await state()).lsX).toBeGreaterThan(20000);
+        await key('LS').dispatchEvent('pointercancel', { pointerId: 1 });
+        await expect.poll(state).toMatchObject({ lsX: 0 });
+        await page.mouse.up();
+        await key('0').focus();
+        await page.keyboard.down('Space');
+        await expect.poll(state).toMatchObject({ buttons: 4096, activeMask: physical ? 3 : 1 });
+        await page.keyboard.up('Space');
+        await expect.poll(state).toMatchObject({ buttons: 0 });
+        await key('toggle').tap();
+        await expect(key('0')).toBeHidden();
+        expect(await pointerMessages(page)).toEqual([]);
+      },
+    );
+  }
 });

@@ -1,0 +1,23 @@
+{
+  "ui": {
+    "browser_stream": {
+      "gamepad": {
+        "name": "Manette",
+        "show": "Afficher la manette",
+        "hide": "Masquer la manette",
+        "layout": "Disposition de la manette",
+        "tablet": "iPad / Tablette",
+        "lock": "Bloquer le balayage de sortie",
+        "unlock": "Autoriser le balayage de sortie",
+        "left_stick": "Stick gauche",
+        "right_stick": "Stick droit",
+        "view": "Affichage / Select",
+        "start": "Menu / Start",
+        "up": "Haut",
+        "down": "Bas",
+        "left": "Gauche",
+        "right": "Droite"
+      }
+    }
+  }
+}

@@ -13,7 +13,9 @@ export interface BrowserGamepadCapture {
   stop: () => void;
 }
 
+type Controller = Pick<Gamepad, 'id' | 'index' | 'connected' | 'buttons' | 'axes'>;
 interface GamepadCaptureOptions {
+  touch?: () => Omit<Controller, 'index'> | null;
   enabled?: () => boolean;
 }
 
@@ -106,7 +108,7 @@ const STANDARD_BUTTON_MAP = new Map<number, number>([
   [17, GAMEPAD_BUTTONS.miscButton],
 ]);
 
-const activeGamepads = new Map<number, Gamepad>();
+const activeGamepads = new Map<number, Controller>();
 const motionRequestState = new Map<number, { gyro: boolean; accel: boolean }>();
 
 function browserGamepadApi(): (() => (Gamepad | null)[]) | null {
@@ -131,11 +133,11 @@ function getGamepads(): (Gamepad | null)[] {
   }
 }
 
-function gamepadConnected(gamepad: Gamepad): boolean {
+function gamepadConnected(gamepad: Controller): boolean {
   return typeof gamepad.connected === 'boolean' ? gamepad.connected : true;
 }
 
-function resolveGamepadType(gamepad: Gamepad): number {
+function resolveGamepadType(gamepad: Controller): number {
   const id = (gamepad.id || '').toLowerCase();
   if (id.includes('nintendo') || id.includes('switch') || id.includes('joy-con')) {
     return GAMEPAD_TYPE.nintendo;
@@ -154,7 +156,7 @@ function resolveGamepadType(gamepad: Gamepad): number {
   return GAMEPAD_TYPE.unknown;
 }
 
-function resolveButtonMap(gamepad: Gamepad, type: number): Map<number, number> {
+function resolveButtonMap(gamepad: Controller, type: number): Map<number, number> {
   const map = new Map(STANDARD_BUTTON_MAP);
   // Standard Gamepad mapping has no touchpad bit. Use the extra button only
   // when the browser exposes one, and advertise motion only when data exists.
@@ -182,7 +184,7 @@ function toUint8(value: number): number {
   return Math.round(Math.min(1, Math.max(0, value)) * 255);
 }
 
-function readButtons(gamepad: Gamepad, buttonMap: Map<number, number>): number {
+function readButtons(gamepad: Controller, buttonMap: Map<number, number>): number {
   let mask = 0;
   buttonMap.forEach((bit, index) => {
     if (gamepad.buttons[index]?.pressed) mask |= bit;
@@ -190,7 +192,7 @@ function readButtons(gamepad: Gamepad, buttonMap: Map<number, number>): number {
   return mask;
 }
 
-function readState(gamepad: Gamepad, buttonMap: Map<number, number>): GamepadSnapshot {
+function readState(gamepad: Controller, buttonMap: Map<number, number>): GamepadSnapshot {
   const axes = gamepad.axes || [];
   return {
     buttons: readButtons(gamepad, buttonMap),
@@ -211,7 +213,7 @@ function readVector(value: unknown): GamepadVector | undefined {
   return vector.every(Number.isFinite) ? vector : undefined;
 }
 
-function readMotion(gamepad: Gamepad): { gyro?: GamepadVector; accel?: GamepadVector } {
+function readMotion(gamepad: Controller): { gyro?: GamepadVector; accel?: GamepadVector } {
   // The standard browser Gamepad API does not expose motion. Support browser
   // extensions that provide it, but never claim motion from controller type.
   const candidate = gamepad as Gamepad & {
@@ -236,7 +238,7 @@ function vectorChanged(previous: GamepadVector | undefined, next: GamepadVector)
   );
 }
 
-function ensureMeta(gamepad: Gamepad, metadata: Map<number, GamepadMeta>): GamepadMeta {
+function ensureMeta(gamepad: Controller, metadata: Map<number, GamepadMeta>): GamepadMeta {
   const existing = metadata.get(gamepad.index);
   if (existing) return existing;
   const type = resolveGamepadType(gamepad);
@@ -316,14 +318,14 @@ export function attachBrowserGamepadCapture(
   options: GamepadCaptureOptions = {},
 ): BrowserGamepadCapture | null {
   const read = browserGamepadApi();
-  if (!read || typeof window === 'undefined') return null;
+  if ((!read && !options.touch) || typeof window === 'undefined') return null;
   const enabled = options.enabled ?? (() => true);
   const states = new Map<number, GamepadSnapshot>();
   const metadata = new Map<number, GamepadMeta>();
   let rafId: number | undefined;
   let stopped = false;
 
-  const sendConnect = (pad: Gamepad, meta: GamepadMeta): boolean =>
+  const sendConnect = (pad: Controller, meta: GamepadMeta): boolean =>
     sent(send, {
       type: 'gamepad_connect',
       id: pad.index,
@@ -406,7 +408,7 @@ export function attachBrowserGamepadCapture(
     const seen = new Set<number>();
     let activeMask = 0;
     if (enabled()) {
-      const connectedPads: Array<{ index: number; pad: Gamepad }> = [];
+      const connectedPads: Array<{ index: number; pad: Controller }> = [];
       for (const [position, pad] of pads.entries()) {
         if (!pad || !gamepadConnected(pad)) continue;
         const index = Number.isFinite(pad.index) ? pad.index : position;
@@ -415,7 +417,26 @@ export function attachBrowserGamepadCapture(
         activeMask |= 1 << index;
         connectedPads.push({ index, pad });
       }
+
+      const touch = options.touch?.();
+      if (touch) {
+        let index = 0;
+        while (seen.has(index)) index++;
+        if (index < MAX_GAMEPADS) {
+          seen.add(index);
+          activeMask |= 1 << index;
+          connectedPads.push({ index, pad: { ...touch, index } });
+        }
+      }
       for (const { index, pad } of connectedPads) {
+        // A newly attached physical pad can take the previous touch slot.
+        const previousPad = activeGamepads.get(index);
+        if (previousPad && previousPad.id !== pad.id) {
+          sendDisconnect(index, activeMask & ~(1 << index));
+          metadata.delete(index);
+          states.delete(index);
+          motionRequestState.delete(index);
+        }
         activeGamepads.set(index, pad);
         const meta = ensureMeta(pad, metadata);
         if (!meta.connected && sendConnect(pad, meta)) {
