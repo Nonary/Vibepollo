@@ -549,8 +549,10 @@ struct Capture {
         stopping = true;
         return;
       }
+      auto wait_end = retry_now + delay;
       const auto reinit_at = wait_start + reinit_after;
-      if (capture.attempts == reinit_attempt && retry_now < reinit_at && retry_now + delay >= reinit_at) {
+      if (capture.attempts == reinit_attempt && retry_now < reinit_at && wait_end >= reinit_at) {
+        retry_now = reinit_at;
         // Model reinit completing before the next poll once the only lease
         // belongs to the capture worker.
         leases_at_reinit = capture.producer_display.use_count();
@@ -592,7 +594,6 @@ struct Capture {
           capture.kms.queue_after_rejected_import = true;
         }
       }
-      auto wait_end = retry_now + delay;
       if (oversleep_at == wait_end) {
         wait_end += 6ms;
       }
@@ -839,7 +840,10 @@ int main(int argc, char **argv) {
     capture.shutdown.reinit_attempt = 2;
     capture.reexport_on_reinit = reassigned_crtc ? Capture::Reexport::new_crtc :
       Capture::Reexport::new_timestamp;
-    if (mode == "kms-recycled-crtc-retained-at-open") capture.reexport_on_reinit = Capture::Reexport::retained;
+    if (mode == "kms-recycled-crtc-retained-at-open" || mode == "kms-recycled-crtc-retained" ||
+        mode == "kms-recycled-crtc-descheduled") {
+      capture.reexport_on_reinit = Capture::Reexport::retained;
+    }
     capture.shutdown.cancel_at = Clock::time_point {800ms};
   }
   if (mode.starts_with("kms-reassigned-crtc-") || recycled_crtc || live_crtc) {
@@ -1288,11 +1292,14 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
                 ("kms-reassigned-crtc-retained", (3, [100, 10], [], [])),  # Publish only 1.
                 ("kms-recycled-crtc-fresh", (4, [100, 10], [pts], [112])),
                 ("kms-recycled-crtc-coalesced", (4, [100, 10], [pts], [111])),
-                ("kms-recycled-crtc-descheduled", (4, [100, 10], [pts], [111])),
+                ("kms-recycled-crtc-descheduled", (4, [100, 10], [pts], [12])),  # Retained 11 ms, then new 12 ms.
                 ("kms-recycled-crtc-equal", (4, [100, 10], [pts], [120])),  # Publish the new sequence 11.
                 ("kms-recycled-crtc-equal-at-open", (4, [100, 10], [pts], [110])),
                 ("kms-recycled-crtc-one-at-open", (4, [100, 10], [pts], [110])),
                 ("kms-recycled-crtc-retained-at-open", (3, [100, 10, 200], [], [])),
+                # The sequence restarts at 1 after rejection of 11. Only a new
+                # presentation timestamp makes that first queued image fresh.
+                ("kms-recycled-crtc-reset-at-open", (4, [100, 10], [pts], [110])),
                 ("kms-recycled-crtc-retained", (3, [100, 10, 200], [], [])),
                 ("kms-live-crtc", (4, [100, 10], [pts], [110])),  # Observe and publish sequence 12.
             ):

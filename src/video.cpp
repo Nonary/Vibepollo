@@ -1738,11 +1738,6 @@ namespace video {
                                        initial_presentation_sequence < rejected.sequence;
         if (rejected_crtc_id == crtc_id && !counter_restarted) {
           wait_after_sequence = rejected.sequence;
-          // A reopened counter can already match the rejected sequence. The
-          // source timestamp distinguishes a new presentation from a re-export.
-          newer_at_reopen = initial_presentation_sequence == rejected.sequence &&
-                            img->presentation_sequence == rejected.sequence &&
-                            img->frame_timestamp && rejected.timestamp && *img->frame_timestamp > *rejected.timestamp;
         } else {
           // The first delivery can already be newer than the completed
           // presentation observed when the replacement capture opened.
@@ -1751,6 +1746,13 @@ namespace video {
           }
           wait_after_sequence = first_replacement_sequence;
         }
+        // A recreated counter can start at or below the last rejection. On the
+        // same CRTC a newer source timestamp distinguishes its first real
+        // presentation from another export of the rejected framebuffer.
+        newer_at_reopen = rejected_crtc_id == crtc_id && initial_presentation_sequence != 0 &&
+                          initial_presentation_sequence <= rejected.sequence &&
+                          img->presentation_sequence == initial_presentation_sequence &&
+                          img->frame_timestamp && rejected.timestamp && *img->frame_timestamp > *rejected.timestamp;
       }
       if (!first_newer_frame_at && (newer_at_reopen || (wait_after_sequence && img->presentation_sequence > wait_after_sequence))) {
         first_newer_frame_at = published_at;
