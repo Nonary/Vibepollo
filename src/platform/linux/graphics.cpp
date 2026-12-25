@@ -1147,8 +1147,9 @@ namespace egl {
     }
 
     auto loc_width_i = gl::ctx.GetUniformLocation(sws.program[1].handle(), "width_i");
-    if (loc_width_i < 0) {
-      BOOST_LOG(error) << "Couldn't find uniform [width_i]"sv;
+    sws.chroma_scale_location = gl::ctx.GetUniformLocation(sws.program[1].handle(), "chroma_scale");
+    if (loc_width_i < 0 || sws.chroma_scale_location < 0) {
+      BOOST_LOG(error) << "Couldn't find chroma sampling uniforms"sv;
       return std::nullopt;
     }
 
@@ -1345,7 +1346,22 @@ namespace egl {
 #endif
 
       gl::ctx.UseProgram(program[x].handle());
-      gl::ctx.Viewport(offsetX / (x + 1), offsetY / (x + 1), out_width / (x + 1), out_height / (x + 1));
+      int viewport_width = out_width / (x + 1);
+      int viewport_height = out_height / (x + 1);
+      if (x == 1) {
+        // Extend only at a visible frame edge that the image fills. Keep
+        // the existing viewport along any axis with letterboxing.
+        const bool extend_x = offsetX == 0 && out_width == chroma_target_width && out_width % 2;
+        const bool extend_y = offsetY == 0 && out_height == chroma_target_height && out_height % 2;
+        // Counteract the change in viewport size for the existing samples.
+        // The extra sample lands past the edge and the RGB texture clamps it.
+        const float scale_x = extend_x && viewport_width > 0 ? (viewport_width + 1.0f) / viewport_width : 1.0f;
+        const float scale_y = extend_y && viewport_height > 0 ? (viewport_height + 1.0f) / viewport_height : 1.0f;
+        gl::ctx.Uniform2f(chroma_scale_location, scale_x, scale_y);
+        viewport_width += extend_x;
+        viewport_height += extend_y;
+      }
+      gl::ctx.Viewport(offsetX / (x + 1), offsetY / (x + 1), viewport_width, viewport_height);
       gl::ctx.DrawArrays(GL_TRIANGLES, 0, 3);
     }
 

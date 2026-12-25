@@ -1693,8 +1693,157 @@ namespace video {
   using encode_session_ctx_queue_t = safe::queue_t<sync_session_ctx_t>;
   using encode_e = platf::capture_e;
 
+  // Each subscription survives encoder rebuilds and has its own retry budget.
+  struct capture_images_t: img_event_t::element_type {
+    static constexpr int vaapi_failure_limit = 3;
+
+    struct presentation_t {
+      std::uint64_t sequence = 0;
+      std::optional<std::chrono::steady_clock::time_point> timestamp;
+
+      bool operator==(const presentation_t &) const = default;
+    };
+
+    capture_images_t(bool track_vaapi_publications, std::chrono::steady_clock::time_point subscription_started):
+        vaapi_startup_recovery_deadline {subscription_started + 9s},
+        track_vaapi_publications {track_vaapi_publications} {}
+
+    // The encoder owns the retry budget. The capture worker also reads the
+    // last rejection when tracking arrivals, under publication_mutex.
+    int consecutive_vaapi_failures = 0;
+    int distinct_vaapi_failures = 0;
+    bool vaapi_has_captured_output = false;
+    bool vaapi_final_frame_retry_used = false;
+    std::string vaapi_capture_output;
+    // An attributed rejection can come from a capture without a DRM sequence.
+    std::optional<presentation_t> rejected_vaapi_presentation;
+    // CRTC and original presentation metadata within the selected output.
+    std::optional<std::pair<std::uint32_t, presentation_t>> last_rejected_vaapi_presentation;
+    // Leave time to encode and send the frame before Moonlight's 10-second
+    // first-video timeout. Initial encoder creation and backoff share this window.
+    const std::chrono::steady_clock::time_point vaapi_startup_recovery_deadline;
+    // Zero means no request. Other values carry the observed image generation plus one.
+    std::atomic_uint64_t refresh_requested {0};
+
+    void raise(const std::shared_ptr<platf::img_t> &img, std::uint32_t crtc_id, std::uint64_t initial_presentation_sequence) {
+      if (!track_vaapi_publications || !img) {
+        img_event_t::element_type::raise(img);
+        return;
+      }
+
+      // Timestamp admission to the slot under the same lock the retry uses.
+      std::lock_guard lock {publication_mutex};
+      const auto published_at = std::chrono::steady_clock::now();
+      img_event_t::element_type::raise(img);
+      // The image slot keeps only the latest publication. Keep the first
+      // qualifying arrival time even if another frame replaces its image.
+      if (img->presentation_sequence == 0) {
+        // Capture sources without DRM presentation identity prove progress
+        // by publishing another snapshot after the encoder claims one.
+        if (last_consumed_sequence == 0 && !first_newer_frame_at) {
+          first_newer_frame_at = published_at;
+        }
+        return;
+      }
+      auto wait_after_sequence = last_consumed_sequence.value_or(0);
+      bool newer_at_reopen = false;
+      if (!wait_after_sequence && last_rejected_vaapi_presentation) {
+        const auto &[rejected_crtc_id, rejected] = *last_rejected_vaapi_presentation;
+        // A recreated DRM device can reuse the CRTC ID with a restarted counter.
+        const bool counter_restarted = initial_presentation_sequence != 0 &&
+                                       initial_presentation_sequence < rejected.sequence;
+        if (rejected_crtc_id == crtc_id && !counter_restarted) {
+          wait_after_sequence = rejected.sequence;
+        } else {
+          // The first delivery can already be newer than the completed
+          // presentation observed when the replacement capture opened.
+          if (!first_replacement_sequence) {
+            first_replacement_sequence = initial_presentation_sequence ? initial_presentation_sequence : img->presentation_sequence;
+          }
+          wait_after_sequence = first_replacement_sequence;
+        }
+        // The counter may have restarted or belong to another CRTC. At the
+        // replacement's initial sequence, compare completed presentation timestamps.
+        newer_at_reopen = initial_presentation_sequence != 0 &&
+                          (rejected_crtc_id != crtc_id || initial_presentation_sequence <= rejected.sequence) &&
+                          img->presentation_sequence == initial_presentation_sequence &&
+                          img->frame_timestamp && rejected.timestamp && *img->frame_timestamp > *rejected.timestamp;
+      }
+      if (!first_newer_frame_at && (newer_at_reopen || (wait_after_sequence && img->presentation_sequence > wait_after_sequence))) {
+        first_newer_frame_at = published_at;
+      }
+    }
+
+    std::shared_ptr<platf::img_t> pop_vaapi_frame(auto delay) {
+      // Wait without the publication lock so capture can fill the slot. The
+      // encoder is its only consumer. Claim the image and advance the arrival
+      // baseline together, before conversion, submission or teardown.
+      if (!peek() && !view(delay)) {
+        return {};
+      }
+      std::unique_lock lock {publication_mutex, std::defer_lock};
+      if (delay > decltype(delay)::zero()) {
+        lock.lock();
+      } else if (!lock.try_lock()) {
+        return {};
+      }
+      auto img = img_event_t::element_type::pop(0ms);
+      if (img) {
+        last_consumed_sequence = img->presentation_sequence;
+        first_newer_frame_at.reset();
+      }
+      return img;
+    }
+
+    bool vaapi_frame_published_by(std::chrono::steady_clock::time_point deadline, bool require_unsequenced_input = false) {
+      std::lock_guard lock {publication_mutex};
+      return (!require_unsequenced_input || last_consumed_sequence == 0) &&
+             first_newer_frame_at && *first_newer_frame_at <= deadline;
+    }
+
+    void discard() {
+      std::lock_guard lock {publication_mutex};
+      img_event_t::element_type::discard();
+      // Invalidate the old capture's publications before the new capture starts.
+      last_consumed_sequence.reset();
+      first_replacement_sequence = 0;
+      first_newer_frame_at.reset();
+    }
+
+    void remember_vaapi_rejection(const std::pair<std::uint32_t, presentation_t> &presentation) {
+      std::lock_guard lock {publication_mutex};
+      last_rejected_vaapi_presentation = presentation;
+    }
+
+    void reset_vaapi_failures() {
+      consecutive_vaapi_failures = 0;
+      distinct_vaapi_failures = 0;
+      vaapi_final_frame_retry_used = false;
+      std::lock_guard lock {publication_mutex};
+      last_rejected_vaapi_presentation.reset();
+      if (!last_consumed_sequence) {
+        first_newer_frame_at.reset();
+      }
+    }
+
+    void set_vaapi_capture_output(const std::string &output) {
+      if (vaapi_capture_output == output) {
+        return;
+      }
+      vaapi_capture_output = output;
+      reset_vaapi_failures();
+    }
+
+  private:
+    const bool track_vaapi_publications;
+    std::mutex publication_mutex;
+    std::optional<std::uint64_t> last_consumed_sequence;
+    std::uint64_t first_replacement_sequence = 0;
+    std::optional<std::chrono::steady_clock::time_point> first_newer_frame_at;
+  };
+
   struct capture_ctx_t {
-    img_event_t images;
+    std::shared_ptr<capture_images_t> images;
     config_t config;
     safe::mail_raw_t::event_t<input::touch_port_t> touch_port_events;
   };
@@ -3457,7 +3606,18 @@ namespace video {
       return;
     }
 
-    display_wp = disp;
+    auto publish_display = [&]() {
+#ifdef __linux__
+      if (disp->capture_output_id.empty()) {
+        disp->capture_output_id = disp->captured_connector;
+      }
+#endif
+      if (disp->capture_output_id.empty() && display_p >= 0 && static_cast<std::size_t>(display_p) < display_names.size()) {
+        disp->capture_output_id = display_names[display_p];
+      }
+      display_wp = disp;
+    };
+    publish_display();
 
     constexpr auto capture_buffer_size = 12;
     std::list<std::shared_ptr<platf::img_t>> imgs(capture_buffer_size);
@@ -3628,18 +3788,14 @@ namespace video {
           observe_recovery_capture_frame(display_names[display_p], disp->recovery_capture_instance);
         }
 #endif
+        bool refresh_needed = false;
         if (event_driven_capture) {
-          bool new_context_needs_frame = false;
           while (auto pending_context = capture_ctx_queue->pop(0ms)) {
             auto new_context = std::move(*pending_context);
             if (!frame_captured && new_context.images->running()) {
-              new_context_needs_frame = true;
+              refresh_needed = true;
             }
             capture_ctxs.emplace_back(std::move(new_context));
-          }
-
-          if (new_context_needs_frame) {
-            disp->request_refresh();
           }
         }
 
@@ -3651,11 +3807,23 @@ namespace video {
           }
 
           if (frame_captured) {
-            capture_ctx->images->raise(img);
+            capture_ctx->images->raise(img, disp->capture_crtc_id, disp->initial_presentation_sequence);
+          } else {
+            // A newer frame satisfies the request even if the encoder already
+            // consumed it before this idle callback.
+            const auto requested = capture_ctx->images->refresh_requested.exchange(0, std::memory_order_relaxed);
+            if (event_driven_capture && requested &&
+                requested == capture_ctx->images->generation() + 1 && !capture_ctx->images->peek()) {
+              refresh_needed = true;
+            }
           }
 
           ++capture_ctx;
         })
+
+        if (refresh_needed) {
+          disp->request_refresh();
+        }
 
         if (!capture_ctx_queue->running()) {
           return false;
@@ -3737,6 +3905,18 @@ namespace video {
 #endif
             release_image_pool();
 
+            // Discard old images on the capture owner before publishing any
+            // replacement, even when no encoder still holds the old display.
+            KITTY_WHILE_LOOP(auto capture_ctx = std::begin(capture_ctxs), capture_ctx != std::end(capture_ctxs), {
+              if (!capture_ctx->images->running()) {
+                capture_ctx = capture_ctxs.erase(capture_ctx);
+                continue;
+              }
+
+              capture_ctx->images->discard();
+              ++capture_ctx;
+            });
+
             // display_wp is modified in this thread only
             // Wait for the other shared_ptr's of display to be destroyed.
             // New displays will only be created in this thread.
@@ -3753,21 +3933,6 @@ namespace video {
 #endif
                 return;
               }
-
-              // Free images that weren't consumed by the encoders. These can reference the display and prevent
-              // the ref count from reaching 1. We do this here rather than on the encoder thread to avoid race
-              // conditions where the encoding loop might free a good frame after reinitializing if we capture
-              // a new frame here before the encoder has finished reinitializing.
-              KITTY_WHILE_LOOP(auto capture_ctx = std::begin(capture_ctxs), capture_ctx != std::end(capture_ctxs), {
-                if (!capture_ctx->images->running()) {
-                  capture_ctx = capture_ctxs.erase(capture_ctx);
-                  continue;
-                }
-
-                while (capture_ctx->images->pop(0ms)) {}
-
-                ++capture_ctx;
-              });
 
               std::this_thread::sleep_for(20ms);
             }
@@ -3878,7 +4043,7 @@ namespace video {
               return;
             }
 
-            display_wp = disp;
+            publish_display();
 
             reinit_event.reset();
             continue;
@@ -3904,7 +4069,9 @@ namespace video {
     std::optional<std::chrono::steady_clock::time_point> capture_timestamp,
     std::optional<std::chrono::steady_clock::time_point> host_processing_timestamp,
     const frame_qualification_t &qualification = {},
-    const bool drain = false
+    const bool drain = false,
+    int64_t *latest_output_pts = nullptr,
+    bool *input_rejected = nullptr
   ) {
     auto &frame = session.device->frame;
     frame->pts = frame_nr;
@@ -3917,6 +4084,9 @@ namespace video {
     // send the frame to the encoder, or with drain, the end of input so it emits what it holds
     auto ret = avcodec_send_frame(ctx.get(), drain ? nullptr : frame);
     if (ret < 0) {
+      if (input_rejected) {
+        *input_rejected = true;
+      }
       char err_str[AV_ERROR_MAX_STRING_SIZE] {0};
       BOOST_LOG(error) << "Could not send a frame for encoding: "sv << av_make_error_string(err_str, AV_ERROR_MAX_STRING_SIZE, ret);
 
@@ -3985,6 +4155,9 @@ namespace video {
       const bool has_payload = packet->data_size() != 0;
       packets->raise(std::move(packet));
       session.submitted_qualifications.emitted(packet_pts, has_payload);
+      if (latest_output_pts && has_payload) {
+        *latest_output_pts = std::max(*latest_output_pts, packet_pts);
+      }
     }
 
     return 0;
@@ -4109,13 +4282,15 @@ namespace video {
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp,
     std::optional<std::chrono::steady_clock::time_point> capture_timestamp,
     std::optional<std::chrono::steady_clock::time_point> host_processing_timestamp,
-    const frame_qualification_t &qualification = {}
+    const frame_qualification_t &qualification = {},
+    int64_t *latest_output_pts = nullptr,
+    bool *input_rejected = nullptr
   ) {
     thread_local logging::min_max_avg_periodic_logger<double> encode_duration_logger(debug, "Video encode call duration", "ms");
     const auto encode_start = std::chrono::steady_clock::now();
     int result = -1;
     if (auto avcodec_session = dynamic_cast<avcodec_encode_session_t *>(&session)) {
-      result = encode_avcodec(frame_nr, *avcodec_session, packets, channel_data, frame_timestamp, capture_timestamp, host_processing_timestamp, qualification);
+      result = encode_avcodec(frame_nr, *avcodec_session, packets, channel_data, frame_timestamp, capture_timestamp, host_processing_timestamp, qualification, false, latest_output_pts, input_rejected);
     } else if (auto nvenc_session = dynamic_cast<nvenc_encode_session_t *>(&session)) {
       result = encode_nvenc(frame_nr, *nvenc_session, packets, channel_data, frame_timestamp, capture_timestamp, host_processing_timestamp, qualification);
     } else if (auto amf_session = dynamic_cast<amf_encode_session_t *>(&session)) {
@@ -5349,6 +5524,8 @@ namespace video {
     completed,
     native_nvenc_identity_failed,
     native_amf_failed,
+    vaapi_runtime_failed,
+    vaapi_bootstrap_submission_failed,
     temporarily_busy,
     initialization_failed,
   };
@@ -5356,7 +5533,7 @@ namespace video {
   encode_run_result_e encode_run(
     int &frame_nr,  // Store progress of the frame number
     safe::mail_t mail,
-    img_event_t images,
+    std::shared_ptr<capture_images_t> images,
     config_t &config,
     std::shared_ptr<platf::display_t> disp,
     std::unique_ptr<platf::encode_device_t> encode_device,
@@ -5372,6 +5549,7 @@ namespace video {
     rtx_hdr_metadata_refresh_state_t &rtx_hdr_metadata_refresh
   ) {
     const encoder_t *session_encoder = &encoder;
+    const bool vaapi_session = encoder.platform_formats->dev_type == platf::mem_type_e::vaapi;
     const int effective_encoding_framerate_milli_fps = framerate_policy::effective_encoding_framerate_milli_fps(
       config.encodingFramerate,
       config.framerate
@@ -5632,7 +5810,7 @@ namespace video {
       // in a separate scope.
       auto dummy_img = disp->alloc_img();
       if (!dummy_img || disp->dummy_img(dummy_img.get()) || session->convert(*dummy_img)) {
-        return native_amf_failure();
+        return vaapi_session ? encode_run_result_e::initialization_failed : native_amf_failure();
       }
     }
 
@@ -5653,7 +5831,7 @@ namespace video {
       const auto dummy_frame_index = static_cast<uint64_t>(frame_nr++);
       if (encode(dummy_frame_index, *session, packets, channel_data, now, now, now)) {
         BOOST_LOG(error) << "Could not encode dummy video packet"sv;
-        return native_amf_failure();
+        return vaapi_session ? encode_run_result_e::vaapi_runtime_failed : native_amf_failure();
       }
 #ifdef __APPLE__
       // VideoToolbox emits asynchronously, so a frame's packet only comes out of a later call.
@@ -5716,7 +5894,19 @@ namespace video {
       }
     }
 
+    // Only the initial retries can request another export. After that,
+    // a sparse source must publish a frame independently.
+    if (vaapi_session && images->consecutive_vaapi_failures > 0 &&
+        images->consecutive_vaapi_failures < capture_images_t::vaapi_failure_limit) {
+      const auto generation = images->generation();
+      if (!images->peek()) {
+        images->refresh_requested.store(generation + 1, std::memory_order_relaxed);
+      }
+    }
+
     std::optional<std::chrono::steady_clock::time_point> encode_frame_timestamp;
+    std::optional<int64_t> first_vaapi_capture_pts;
+    capture_images_t::presentation_t vaapi_input_presentation {};
     encode_bootstrap_state_t bootstrap_state {.allow_placeholder_before_first_real = frame_nr <= 1};
 
     auto deliver_ready_amf_output = [&]() {
@@ -5891,7 +6081,8 @@ namespace video {
           image_wait_budget = std::min(image_wait_budget, remaining_tail_budget);
         }
 
-        auto img = images->pop(image_wait_budget);
+        auto img = vaapi_session ?
+          images->pop_vaapi_frame(image_wait_budget) : images->pop(image_wait_budget);
         raise_touch_port_if_geometry_changed(touch_port_event, disp.get(), config);
         // Completion can race the pre-wait drain, including when capture and
         // output become ready together. Send the older packet before acquiring
@@ -5917,8 +6108,17 @@ namespace video {
           }
           if (session->convert(*img)) {
             BOOST_LOG(error) << "Could not convert image"sv;
+            if (vaapi_session) {
+              if (!placeholder_input) {
+                images->rejected_vaapi_presentation = capture_images_t::presentation_t {img->presentation_sequence, img->frame_timestamp};
+              }
+              return encode_run_result_e::vaapi_runtime_failed;
+            }
             native_amf_runtime_failed = native_amf_session;
             break;
+          }
+          if (vaapi_session) {
+            vaapi_input_presentation = {img->presentation_sequence, img->frame_timestamp};
           }
 
           // Direct WGC input reads the helper's live frame, so the conversion reports
@@ -5989,8 +6189,33 @@ namespace video {
         continue;
       }
 
-      if (encode(frame_nr++, *session, packets, channel_data, frame_timestamp, capture_timestamp, host_processing_timestamp, qualification)) {
+      if (vaapi_session && !placeholder_input && !first_vaapi_capture_pts) {
+        first_vaapi_capture_pts = frame_nr;
+      }
+      int64_t output_pts = AV_NOPTS_VALUE;
+      bool input_rejected = false;
+      const auto encode_error = encode(
+        frame_nr++, *session, packets, channel_data, frame_timestamp,
+        capture_timestamp, host_processing_timestamp, qualification,
+        vaapi_session ? &output_pts : nullptr, vaapi_session ? &input_rejected : nullptr
+      );
+      // FFmpeg can accept input without output, or emit an earlier placeholder.
+      if (first_vaapi_capture_pts && output_pts >= *first_vaapi_capture_pts) {
+        images->reset_vaapi_failures();
+        images->vaapi_has_captured_output = true;
+      }
+      if (encode_error) {
         BOOST_LOG(error) << "Could not encode video packet"sv;
+        if (vaapi_session) {
+          // A receive error may concern a different frame already in FFmpeg.
+          if (input_rejected) {
+            if (placeholder_input) {
+              return encode_run_result_e::vaapi_bootstrap_submission_failed;
+            }
+            images->rejected_vaapi_presentation = vaapi_input_presentation;
+          }
+          return encode_run_result_e::vaapi_runtime_failed;
+        }
         native_amf_runtime_failed = native_amf_session;
         break;
       }
@@ -6911,7 +7136,7 @@ namespace video {
     auto shutdown_event = mail->event<bool>(mail::shutdown);
     auto touch_port_event = mail->event<input::touch_port_t>(mail::touch_port);
 
-    auto images = std::make_shared<img_event_t::element_type>();
+    const auto subscription_started = std::chrono::steady_clock::now();
     // DXGI allows only one duplication per process/output. Normal mirror
     // clients must share that producer, including WGC's secure-desktop fallback.
     // Exact Remote Monitor outputs and synthetic Input stay session-local.
@@ -6925,6 +7150,9 @@ namespace video {
       return;
     }
     auto &source_ctx = *source.get();
+    auto images = std::make_shared<capture_images_t>(
+      source_ctx.selection.encoder->platform_formats->dev_type == platf::mem_type_e::vaapi, subscription_started
+    );
     auto lg = util::fail_guard([&]() {
       images->stop();
       shutdown_event->raise(true);
@@ -7120,6 +7348,10 @@ namespace video {
         return;
       }
       auto &session_encoder = *enc_ptr;
+      const auto reinit_generation = source_ctx.reinit_event.generation();
+      if (session_encoder.platform_formats->dev_type == platf::mem_type_e::vaapi) {
+        images->set_vaapi_capture_output(display->capture_output_id);
+      }
 
       // absolute mouse coordinates require that the dimensions of the screen are known
       publish_touch_port(touch_port_event, make_port(display.get(), config));
@@ -7149,6 +7381,145 @@ namespace video {
         // was lost. The capture scope's guard stops images and signals shutdown.
         BOOST_LOG(error) << "NvEnc: ending stream after output picture identity failure"sv;
         return;
+      }
+      // Charge a failed rebuild to the same budget as a runtime failure.
+      if (session_encoder.platform_formats->dev_type == platf::mem_type_e::vaapi &&
+          (encode_result == encode_run_result_e::vaapi_runtime_failed ||
+           encode_result == encode_run_result_e::vaapi_bootstrap_submission_failed ||
+           encode_result == encode_run_result_e::initialization_failed)) {
+        const auto rejected = std::exchange(images->rejected_vaapi_presentation, {});
+        const auto rejected_sequence = rejected ? rejected->sequence : 0;
+        const auto capture_interrupted = [&]() {
+          return initialization_cancelled() || source_ctx.reinit_event.generation() != reinit_generation;
+        };
+        if (capture_interrupted()) {
+          continue;
+        }
+        const auto crtc_id = display->capture_crtc_id;
+        const int failures = ++images->consecutive_vaapi_failures;
+        if (rejected_sequence == 0) {
+          // Failures without a DRM sequence count separately and preserve the last identified rejection.
+          ++images->distinct_vaapi_failures;
+        } else {
+          const auto presentation = std::pair {crtc_id, *rejected};
+          if (presentation != images->last_rejected_vaapi_presentation) {
+            ++images->distinct_vaapi_failures;
+            images->remember_vaapi_rejection(presentation);
+          }
+        }
+        const auto framebuffer_gap = display->framebuffer_gap_progress();
+        // encode_run has torn down the encoder. Drop our display lease before
+        // waiting so the shared capture worker can finish a concurrent reinit.
+        display.reset();
+        if (failures >= capture_images_t::vaapi_failure_limit) {
+          const auto startup_deadline = images->vaapi_has_captured_output ?
+            std::chrono::steady_clock::time_point::max() : images->vaapi_startup_recovery_deadline;
+          if (rejected_sequence == 0 || images->distinct_vaapi_failures >= capture_images_t::vaapi_failure_limit ||
+              images->vaapi_final_frame_retry_used) {
+            const auto &last_rejected = images->last_rejected_vaapi_presentation;
+            const bool failed_rebuild = encode_result == encode_run_result_e::initialization_failed;
+            const bool attributed_recovery = rejected ||
+                (last_rejected && (failed_rebuild || encode_result == encode_run_result_e::vaapi_bootstrap_submission_failed));
+            // A failed rebuild before the next pop can use publication evidence
+            // after a sequence-free snapshot, even without a remembered rejection.
+            const bool can_retry_queued_frame = !images->vaapi_final_frame_retry_used && (attributed_recovery || failed_rebuild);
+            // The extra wait is reserved for a same-CRTC rebuild with budget left.
+            const auto frame_wait = can_retry_queued_frame && failed_rebuild &&
+                images->distinct_vaapi_failures < capture_images_t::vaapi_failure_limit &&
+                crtc_id != 0 && last_rejected && last_rejected->first == crtc_id ? 200ms : 0ms;
+            const auto wait_started = std::chrono::steady_clock::now();
+            const auto frame_deadline = std::min(wait_started + frame_wait, startup_deadline);
+            const auto publication_deadline = frame_wait == 0ms ? startup_deadline : frame_deadline;
+            bool retry_queued_frame = false;
+            while (!capture_interrupted()) {
+              // Sample time before inspecting progress so a timeout sees any
+              // timely publication or gap that arrived while this thread paused.
+              const auto now = std::chrono::steady_clock::now();
+              const bool frame_ready = can_retry_queued_frame &&
+                  images->vaapi_frame_published_by(publication_deadline, !attributed_recovery);
+              auto deadline = frame_deadline;
+              const auto last_observation = framebuffer_gap ? framebuffer_gap->load(std::memory_order_relaxed) :
+                                                              std::chrono::steady_clock::time_point::min();
+              if (last_observation != std::chrono::steady_clock::time_point::min()) {
+                // KMS owns the gap limit and may observe recovery or expiry
+                // after its next scheduled snapshot. Bound capture inactivity.
+                deadline = std::max(wait_started, last_observation) + 5s;
+              } else if (frame_ready) {
+                retry_queued_frame = true;
+                break;
+              }
+              const auto remaining = deadline - now;
+              if (remaining <= std::chrono::steady_clock::duration::zero()) {
+                break;
+              }
+              shutdown_event->view(std::min<std::chrono::steady_clock::duration>(remaining, 10ms));
+            }
+            if (capture_interrupted()) {
+              continue;
+            }
+            if (retry_queued_frame) {
+              images->vaapi_final_frame_retry_used = true;
+              continue;
+            }
+            BOOST_LOG(error) << "VAAPI: ending stream after " << failures << " consecutive failures without captured video output"sv;
+            return;
+          }
+          // Two retries can re-export the same retained framebuffer. Wait for
+          // fresh input before creating another encoder. Bound the startup
+          // wait even if no refresh is published.
+          const auto wait_started = std::chrono::steady_clock::now();
+          const auto deadline = startup_deadline;
+          const auto allow_refresh_at = wait_started + 500ms;
+          BOOST_LOG(warning) << "VAAPI: waiting for a usable KMS frame"sv;
+          while (!capture_interrupted()) {
+            const auto now = std::chrono::steady_clock::now();
+            const auto pending = images->view(0ms);
+            const auto remaining = deadline - now;
+            if ((remaining <= std::chrono::steady_clock::duration::zero() ||
+                 (pending && pending->presentation_sequence > rejected_sequence)) &&
+                images->vaapi_frame_published_by(deadline)) {
+              break;
+            }
+            const auto last_observation = framebuffer_gap ? framebuffer_gap->load(std::memory_order_relaxed) :
+                                                            std::chrono::steady_clock::time_point::min();
+            if (last_observation != std::chrono::steady_clock::time_point::min()) {
+              // Capture owns gap recovery. Bound inactivity even if the gap
+              // began early in the first-video window.
+              const auto gap_remaining = last_observation + 5s - now;
+              if (gap_remaining > std::chrono::steady_clock::duration::zero()) {
+                shutdown_event->view(std::min<std::chrono::steady_clock::duration>(gap_remaining, 10ms));
+                continue;
+              }
+            } else if (remaining > std::chrono::steady_clock::duration::zero()) {
+              // The failed export has already been popped. A peer can publish
+              // another export of the same presentation without desktop motion.
+              // Rate-limit these retries and leave the startup deadline fixed.
+              if (pending && pending->presentation_sequence == rejected_sequence && now >= allow_refresh_at) {
+                break;
+              }
+              shutdown_event->view(std::min<std::chrono::steady_clock::duration>(remaining, 10ms));
+              continue;
+            }
+            if (capture_interrupted()) {
+              break;
+            }
+            BOOST_LOG(error) << "VAAPI: timed out waiting for a usable KMS frame at stream startup"sv;
+            return;
+          }
+          continue;
+        }
+
+        const auto retry_delay = failures == 1 ? 100ms : 200ms;
+        BOOST_LOG(warning) << "VAAPI: retrying encoder in " << retry_delay.count() << "ms"sv;
+        const auto deadline = std::chrono::steady_clock::now() + retry_delay;
+        while (!capture_interrupted()) {
+          const auto remaining = deadline - std::chrono::steady_clock::now();
+          if (remaining <= std::chrono::steady_clock::duration::zero()) {
+            break;
+          }
+          shutdown_event->view(std::min<std::chrono::steady_clock::duration>(remaining, 10ms));
+        }
+        continue;
       }
 #ifdef _WIN32
       if (encode_result == encode_run_result_e::native_amf_failed && &session_encoder == &amdvce_experimental) {

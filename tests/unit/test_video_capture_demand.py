@@ -94,11 +94,17 @@ struct config_t {
   video::capture_source_e capture_source = video::capture_source_e::active_output;
 };
 namespace platf {
-struct img_t { int capture_id; };
+struct img_t {
+  int capture_id;
+  std::uint64_t presentation_sequence = 0;
+  std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
+};
 int active = 0, peak_active = 0, generations = 0;
 DXGI_RATIONAL desktop_refresh {0, 1};
 int desktop_refresh_rounded = 0;
 struct display_t {
+  std::uint32_t capture_crtc_id = 0;
+  std::uint64_t initial_presentation_sequence = 0;
   int client_frame_rate = 0;
   DXGI_RATIONAL client_frame_rate_strict {0, 0};
   DXGI_RATIONAL display_refresh_rate {0, 1};
@@ -124,8 +130,9 @@ std::shared_ptr<display_t> display(int, const std::string &, const config_t &con
 void reset_display(std::shared_ptr<platf::display_t> &disp, int type, const std::string &name, const config_t &config) {
   disp = platf::display(type, name, config);
 }
-using image_event_t = safe::event_t<std::shared_ptr<platf::img_t>>;
-struct capture_ctx_t { std::shared_ptr<image_event_t> images; config_t config; };
+using img_event_t = std::shared_ptr<safe::event_t<std::shared_ptr<platf::img_t>>>;
+''' + block(video, '  struct capture_images_t:') + r''';
+struct capture_ctx_t { std::shared_ptr<capture_images_t> images; config_t config; };
 using video::capture_config_for_consumers;
 using video::same_capture_pacing;
 using video::same_capture_demand;
@@ -146,7 +153,7 @@ struct run_t {
   bool event_driven_capture;
   bool artificial_reinit = false;
   auto add(int fps, int x100 = 0) {
-    auto images = std::make_shared<image_event_t>();
+    auto images = std::make_shared<capture_images_t>();
     config_t config {fps, x100, fps * 1000};
     if (capture_ctxs.empty() && !disp) capture_ctxs.push_back({images, config});
     else check(capture_ctx_queue->try_raise(capture_ctx_t {images, config}), "admit consumer");

@@ -163,6 +163,9 @@ namespace platf {
     std::atomic<std::shared_ptr<capture_qualification_t>> input_geometry_owner;
     std::uint64_t recovery_capture_instance = 0;
     std::string captured_connector;
+    std::string capture_output_id;
+    std::uint32_t capture_crtc_id = 0;
+    std::uint64_t initial_presentation_sequence = 0;
     virtual ~display_t() = default;
     virtual bool is_hdr() = 0;
     virtual bool get_hdr_metadata(SS_HDR_METADATA&) = 0;
@@ -231,6 +234,7 @@ namespace platf {
       struct { void reset() {} } presentation_rate_limiter;
       display_probe_t() { probe::initial_phase=true; initialize(); probe::initial_phase=false; }
       void initialize() {
+        const std::string filestring = "card4";
 @@KMS_INITIALIZE@@
       }
 @@KMS_STRICT@@
@@ -280,9 +284,17 @@ namespace video {
   constexpr unsigned YUV444_SUPPORT=1;
   namespace logging { auto bracket(auto value) { return value; } }
 @@MAKE_ENCODE_DEVICE@@
+  struct capture_images_t: safe::queue_t<std::shared_ptr<platf::img_t>> {
+    std::atomic_uint64_t refresh_requested {0};
+    void raise(const std::shared_ptr<platf::img_t> &img, std::uint32_t, std::uint64_t) {
+      safe::queue_t<std::shared_ptr<platf::img_t>>::raise(img);
+    }
+    std::uint64_t generation() const { return probe::deliveries; }
+    void discard() { if (probe::on_pop) probe::on_pop(); items.clear(); }
+  };
   struct capture_ctx_t {
     config_t config;
-    std::shared_ptr<safe::queue_t<std::shared_ptr<platf::img_t>>> images;
+    std::shared_ptr<capture_images_t> images;
     safe::mail_raw_t::event_t<input::touch_port_t> touch_port_events;
   };
   struct capture_pacing_context_t {};
@@ -499,7 +511,7 @@ int main(int argc,char **argv) {
     expected_generations = expected_hdr = 2;
   }
   video::test_queue=std::make_shared<safe::queue_t<video::capture_ctx_t>>();
-  auto images=std::make_shared<safe::queue_t<std::shared_ptr<platf::img_t>>>();
+  auto images=std::make_shared<video::capture_images_t>();
   video::test_queue->items.push_back({video::test_config,images});
   probe::on_pop=[] {
     if (probe::reinitializing) { video::old_encoder_display.reset(); probe::old_encoder_live=false; }

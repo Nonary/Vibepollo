@@ -354,9 +354,9 @@ namespace va {
 
         sd.fourcc = layer.drm_format;
 
-        // UV plane is subsampled
-        sd.width = prime.width / (plane == 0 ? 1 : 2);
-        sd.height = prime.height / (plane == 0 ? 1 : 2);
+        // The final partial 2x2 block still has a UV sample.
+        sd.width = plane == 0 ? prime.width : prime.width / 2 + prime.width % 2;
+        sd.height = plane == 0 ? prime.height : prime.height / 2 + prime.height % 2;
 
         // The modifier must be the same for all planes
         sd.modifier = prime.objects[layer.object_index[0]].drm_format_modifier;
@@ -380,6 +380,9 @@ namespace va {
       }
 
       this->sws = std::move(*sws_opt);
+      // The exported surface can include padding beyond the visible frame.
+      sws.chroma_target_width = frame->width;
+      sws.chroma_target_height = frame->height;
       this->nv12 = std::move(*nv12_opt);
 
       return 0;

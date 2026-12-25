@@ -593,6 +593,8 @@ namespace platf {
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
     std::optional<std::chrono::steady_clock::time_point> host_processing_timestamp;
     std::optional<std::chrono::steady_clock::time_point> capture_pacing_timestamp;
+    // Source presentation identity, preserved across re-exports. Zero when unavailable.
+    std::uint64_t presentation_sequence = 0;
     // Set only by a backend that obtained a real frame from the reserved connector.
     std::shared_ptr<capture_qualification_t> capture_qualification;
     capture_route_e capture_route = capture_route_e::direct;
@@ -893,6 +895,12 @@ namespace platf {
       return false;
     }
 
+    // The last observation of a framebuffer gap, shared without keeping the
+    // display alive. A minimum time point means there is no hold.
+    [[nodiscard]] virtual std::shared_ptr<const std::atomic<std::chrono::steady_clock::time_point>> framebuffer_gap_progress() const {
+      return {};
+    }
+
     virtual bool get_hdr_metadata(SS_HDR_METADATA &metadata) {
       std::memset(&metadata, 0, sizeof(metadata));
       return false;
@@ -927,6 +935,12 @@ namespace platf {
     int width, height;
     int logical_width, logical_height;
     std::string input_output_name;
+    // Identity of the selected output, stable across rebuilds of that output.
+    std::string capture_output_id;
+    // KMS CRTC that owns the presentation sequence. Zero for other backends.
+    std::uint32_t capture_crtc_id = 0;
+    // Completed presentation observed during KMS initialization. Zero when unavailable.
+    std::uint64_t initial_presentation_sequence = 0;
 #ifdef __linux__
     // Connector actually opened, used to verify explicit switches before delivering frames.
     std::string captured_connector;
