@@ -3,6 +3,9 @@ name: CI-macOS
 permissions: {}
 
 on:
+  # Validate native Apple Silicon on the integrated commit, outside the PR queue.
+  push:
+    branches: [canary]
   # Build just the macOS DMGs by hand, for example on a fork with no Apple signing secrets.
   workflow_dispatch:
     inputs:
@@ -57,23 +60,24 @@ env:
 
 jobs:
   build_dmg:
-    name: ${{ matrix.name }}
+    name: macOS-${{ matrix.arch }}
     permissions:
       contents: read
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'macos-15' || 'macos-15-intel' }}
     outputs:
       notarytool_submission_id_arm64: ${{ steps.notarize_submit.outputs.submission_id_arm64 }}
       notarytool_submission_id_x86_64: ${{ steps.notarize_submit.outputs.submission_id_x86_64 }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: "macos-15"
-            name: "macOS-arm64"
-            arch: "arm64"
-          - os: "macos-15-intel"
-            name: "macOS-x86_64"
-            arch: "x86_64"
+        # PRs keep the Intel build and packaged-app smoke test. Only the
+        # canary push uses ARM alone. Tags and manual builds require both.
+        arch: >-
+          ${{ fromJSON(
+            github.event_name == 'pull_request' && '["x86_64"]' ||
+            github.event_name == 'push' && github.ref == 'refs/heads/canary' && '["arm64"]' ||
+            '["arm64","x86_64"]'
+          ) }}
     steps:
       - name: Install Apple certificate
         uses: apple-actions/import-codesign-certs@5142e029c445c10ffc7149d172e540235a065466  # v7.0.0
@@ -152,7 +156,7 @@ jobs:
 
       - name: Configure
         env:
-          APPLE_CODESIGN_IDENTITY: ${{ secrets.APPLE_CODESIGN_IDENTITY }}
+          APPLE_CODESIGN_IDENTITY: ${{ inputs.publish_release == 'true' && secrets.APPLE_CODESIGN_IDENTITY || '' }}
         run: |
           # Without a Developer ID identity, sign ad hoc ("-"): bundling rewrites the libraries,
           # and an unsigned build won't launch on Apple Silicon.
@@ -180,8 +184,8 @@ jobs:
 
       - name: Package DMG
         env:
-          APPLE_CODESIGN_IDENTITY: ${{ secrets.APPLE_CODESIGN_IDENTITY }}
-          MATRIX_NAME: ${{ matrix.name }}
+          APPLE_CODESIGN_IDENTITY: ${{ inputs.publish_release == 'true' && secrets.APPLE_CODESIGN_IDENTITY || '' }}
+          MATRIX_NAME: macOS-${{ matrix.arch }}
           # Always sign: with the Developer ID identity when releasing, otherwise ad hoc.
           SHOULD_SIGN: 'true'
         run: |
@@ -209,7 +213,7 @@ jobs:
 
       - name: Smoke test
         env:
-          MATRIX_NAME: ${{ matrix.name }}
+          MATRIX_NAME: macOS-${{ matrix.arch }}
         run: |
           # Check the packaged app, not the build tree: its signature, the oldest macOS it
           # supports, and that it starts and serves its web UI and serverinfo.
@@ -234,6 +238,7 @@ jobs:
           (yes || true) | PAGER=cat hdiutil attach -nobrowse -readonly -mountpoint "${mnt}" "${dmg}" > /dev/null
           app="${mnt}/Vibepollo.app"
           codesign --verify --deep --strict --verbose=2 "${app}"
+          lipo "${app}/Contents/MacOS/Vibepollo" -verify_arch "${{ matrix.arch }}"
 
           min_macos="$(for f in "${app}"/Contents/MacOS/* "${app}"/Contents/Frameworks/*; do
             vtool -show-build "${f}" 2>/dev/null | awk '/minos/ {print $2}'
@@ -314,7 +319,7 @@ jobs:
       - name: Upload Artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
-          name: ${{ steps.artifact_prefix.outputs.prefix }}-${{ matrix.name }}
+          name: ${{ steps.artifact_prefix.outputs.prefix }}-macOS-${{ matrix.arch }}
           path: artifacts/
           if-no-files-found: error
 
