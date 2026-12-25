@@ -29,6 +29,7 @@ HARNESS = r"""
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string_view>
 #include <thread>
 #include <utility>
@@ -76,6 +77,7 @@ struct Driver {
   Step step;
   int64_t pts = 0;
   bool emitted = false;
+  std::function<void()> on_submit;
 };
 int avcodec_send_frame(Driver *driver, Frame *frame) {
   if (!frame) {
@@ -84,6 +86,7 @@ int avcodec_send_frame(Driver *driver, Frame *frame) {
   }
   driver->pts = frame->pts;
   driver->emitted = false;
+  if (driver->on_submit) std::exchange(driver->on_submit, {})();
   return driver->step == "submit" ? -1 : 0;
 }
 int avcodec_receive_packet(Driver *driver, Packet *packet) {
@@ -156,6 +159,7 @@ namespace cbs {
 @AVCODEC@
 @ENCODE@
 @RESULT@
+@BOOTSTRAP_STATE@
 
 int drain_captured_frame() {
   struct Ticket : platf::capture_qualification_t {
@@ -467,6 +471,7 @@ encode_run_result_e attempt(
   }
   request_retry_image(kms, vaapi_session);
   @PROGRESS@
+  @BOOTSTRAP_INIT@
   for (auto step : steps) {
     if (step == "rebuild" || step == "display") return encode_run_result_e::completed;
     if (step == "idle-callback") {
@@ -478,6 +483,7 @@ encode_run_result_e attempt(
     const bool queued = step.starts_with("queued-");
     const bool start_gap = step.starts_with("gap-");
     const bool retained = step.starts_with("retained-");
+    const bool bootstrap_submit = step.starts_with("bootstrap-");
     std::shared_ptr<platf::img_t> img;
     if (retained) kms.export_presentation();  // A peer refreshes the retained frame.
     if (moving || queued || start_gap || retained || step.starts_with("idle-")) {
@@ -492,14 +498,24 @@ encode_run_result_e attempt(
       }
     } else {
       img = std::make_shared<platf::img_t>();
+      if (bootstrap_submit) {
+        if (!bootstrap_state.should_encode_placeholder() || images->pop_vaapi_frame(0ms)) {
+          throw std::logic_error("bootstrap submission requires an empty mailbox before first video");
+        }
+        step.remove_prefix(std::string_view("bootstrap-").size());
+      }
     }
     if (step.ends_with("-with-fresh")) {
       step.remove_suffix(std::string_view("-with-fresh").size());
-      kms.present_next_frame();  // Capture publishes while the rejected input is in flight.
+      if (step == "submit") {
+        driver_session.avcodec_ctx->on_submit = [&] { kms.present_next_frame(); };
+      } else {
+        kms.present_next_frame();  // Capture publishes while the rejected input is in flight.
+      }
     }
     frame_timestamp = capture_timestamp = img->frame_timestamp;
     driver_session.avcodec_ctx->step = step;
-    [[maybe_unused]] const bool placeholder_input = step == "buffer-placeholder";
+    const bool placeholder_input = bootstrap_submit || step == "buffer-placeholder";
     img->step = step;
     if (step == "import" && std::exchange(kms.queue_after_rejected_import, false)) {
       ++kms.presentation_sequence;
@@ -512,7 +528,7 @@ encode_run_result_e attempt(
 }
 
 struct Capture {
-  enum class Reexport { none, retained, new_crtc, new_timestamp, discard_old_frame };
+  enum class Reexport { none, retained, new_crtc, new_crtc_retained, new_timestamp, discard_old_frame };
 
   struct SourceContext {
     struct {
@@ -572,7 +588,8 @@ struct Capture {
         }
         capture.producer_display = std::make_shared<Display>(*capture.producer_display);
         if (capture.reexport_on_reinit != Reexport::none && capture.reexport_on_reinit != Reexport::discard_old_frame) {
-          if (capture.reexport_on_reinit == Reexport::new_crtc) {
+          if (capture.reexport_on_reinit == Reexport::new_crtc ||
+              capture.reexport_on_reinit == Reexport::new_crtc_retained) {
             ++capture.producer_display->capture_crtc_id;
             capture.kms.capture_crtc_id = capture.producer_display->capture_crtc_id;
           }
@@ -740,6 +757,8 @@ int main(int argc, char **argv) {
   capture.shutdown.stop_on_wait = mode == "stop";
   if (mode == "kms-fresh") capture.shutdown.fresh_at = Clock::time_point {800ms};
   if (mode == "kms-late") capture.shutdown.fresh_at = Clock::time_point {2000ms};
+  if (mode == "kms-six-seconds") capture.shutdown.fresh_at = Clock::time_point {6000ms};
+  if (mode == "kms-after-startup-deadline") capture.shutdown.fresh_at = Clock::time_point {9001ms};
   if (mode.starts_with("kms-peer")) {
     capture.shutdown.peer_joins[0] = Clock::time_point {mode == "kms-peer-early" ? 400ms : 800ms};
     capture.shutdown.cancel_at = Clock::time_point {2500ms};
@@ -752,18 +771,18 @@ int main(int argc, char **argv) {
   if (mode == "kms-startup-peer-failure") capture.shutdown.peer_joins[0] = Clock::time_point {4000ms};
   if (mode.starts_with("kms-startup-teardown-") || mode.starts_with("kms-startup-reinit-") ||
       mode.starts_with("kms-startup-reassigned-")) {
-    // The third retained rejection starts the startup wait at 300 ms.
-    capture.shutdown.fresh_at = Clock::time_point {mode.ends_with("-late-only") ? 5305ms : 5295ms};
-    if (mode.ends_with("-replaced")) capture.shutdown.replacement_at = Clock::time_point {5305ms};
+    // The startup window ends at 9000 ms, including the 300 ms of backoff.
+    capture.shutdown.fresh_at = Clock::time_point {mode.ends_with("-late-only") ? 9005ms : 8995ms};
+    if (mode.ends_with("-replaced")) capture.shutdown.replacement_at = Clock::time_point {9005ms};
     if (mode.starts_with("kms-startup-teardown-")) {
-      capture.shutdown.peer_joins[0] = Clock::time_point {5200ms};
+      capture.shutdown.peer_joins[0] = Clock::time_point {8900ms};
       capture.teardown_time = 110ms;
     } else {
       capture.shutdown.reinit_attempt = 3;
-      capture.shutdown.reinit_after = 4900ms;
+      capture.shutdown.reinit_after = 8600ms;
       capture.reexport_on_reinit = mode.starts_with("kms-startup-reassigned-") ?
         Capture::Reexport::new_crtc : Capture::Reexport::discard_old_frame;
-      capture.observe_replacement_at = Clock::time_point {5310ms};
+      capture.observe_replacement_at = Clock::time_point {9010ms};
     }
   }
   if (mode.starts_with("kms-failed-rebuild-")) {
@@ -805,25 +824,25 @@ int main(int argc, char **argv) {
     }
     if (mode.starts_with("kms-failed-rebuild-startup-deadline")) {
       if (!mode.ends_with("-initialized") && !mode.ends_with("-new-capture")) {
-        capture.shutdown.peer_joins[1] = Clock::time_point {5200ms};
+        capture.shutdown.peer_joins[1] = Clock::time_point {8900ms};
       }
       capture.shutdown.fresh_at = Clock::time_point {
-        mode.ends_with("-late") ? 5305ms : mode.ends_with("-deadline") ? 5310ms : 5295ms
+        mode.ends_with("-late") ? 9005ms : mode.ends_with("-deadline") ? 9010ms : 8995ms
       };
       if (mode.ends_with("-replaced") || mode.ends_with("-initialized")) {
-        capture.shutdown.replacement_at = Clock::time_point {5305ms};
+        capture.shutdown.replacement_at = Clock::time_point {9005ms};
       }
       if (mode.ends_with("-new-capture")) {
         capture.shutdown.reinit_attempt = 3;
         capture.reexport_on_reinit = Capture::Reexport::discard_old_frame;
-        capture.shutdown.fresh_at = Clock::time_point {5305ms};
-        capture.slow_init_time = 5000ms;
+        capture.shutdown.fresh_at = Clock::time_point {9005ms};
+        capture.slow_init_time = 8700ms;
       }
     }
   }
   if (mode == "kms-startup-contended") {
-    capture.shutdown.fresh_at = Clock::time_point {5291ms};
-    capture.shutdown.replacement_at = Clock::time_point {5300ms};
+    capture.shutdown.fresh_at = Clock::time_point {8991ms};
+    capture.shutdown.replacement_at = Clock::time_point {9000ms};
     capture.shutdown.contend_replacement = true;
   }
   if (mode == "kms-two-rejected" || mode == "kms-retained-reinit") {
@@ -840,6 +859,9 @@ int main(int argc, char **argv) {
     capture.shutdown.reinit_attempt = 2;
     capture.reexport_on_reinit = reassigned_crtc ? Capture::Reexport::new_crtc :
       Capture::Reexport::new_timestamp;
+    if (mode == "kms-reassigned-crtc-retained") {
+      capture.reexport_on_reinit = Capture::Reexport::new_crtc_retained;
+    }
     if (mode == "kms-recycled-crtc-retained-at-open" || mode == "kms-recycled-crtc-retained" ||
         mode == "kms-recycled-crtc-descheduled") {
       capture.reexport_on_reinit = Capture::Reexport::retained;
@@ -879,9 +901,9 @@ int main(int argc, char **argv) {
     capture.switch_output = mode == "kms-display-switch";
   }
   if (mode.starts_with("kms-startup-gap")) {
-    capture.shutdown.gap_at = Clock::time_point {4500ms};
+    capture.shutdown.gap_at = Clock::time_point {mode.ends_with("-early") ? 1000ms : 4500ms};
     capture.shutdown.cancel_at = Clock::time_point {30s};
-    if (mode == "kms-startup-gap-stalled") {
+    if (mode.starts_with("kms-startup-gap-stalled")) {
       capture.shutdown.restore_at = Clock::time_point::max();
     } else if (mode == "kms-startup-gap-boundary") {
       capture.shutdown.gap_poll_interval = 16ms;
@@ -977,6 +999,8 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
             "AVCODEC": between(source, "  int encode_avcodec(", "  int encode_nvenc("),
             "ENCODE": between(source, "  int encode(\n", "#ifdef SUNSHINE_ENABLE_NV_TRUEHDR"),
             "RESULT": between(source, "  enum class encode_run_result_e", "  encode_run_result_e encode_run("),
+            "BOOTSTRAP_STATE": between(source, "    struct encode_bootstrap_state_t", "    struct probe_cache_key_t"),
+            "BOOTSTRAP_INIT": between(run, "    encode_bootstrap_state_t bootstrap_state", "    auto deliver_ready_amf_output"),
             "PROGRESS": between(run, "    std::optional<int64_t> first_vaapi_capture_pts;", "    encode_bootstrap_state_t bootstrap_state"),
             "POP_CAPTURE_IMAGE": between(run, "        auto img = ", "        raise_touch_port_if_geometry_changed(touch_port_event"),
             "CONVERT_FAILURE": between(run, "          if (session->convert(*img))", "          // Direct WGC input"),
@@ -1216,7 +1240,7 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
                 "moving-import", "idle-import", "idle-import", "init", "idle-frame",
                 mode="kms-failed-rebuild-startup-deadline",
             ),
-            (4, [100, 200, 4900, 100], []),
+            (4, [100, 200, 8600, 100], []),
         )
         for timing, packets in (("timely", [1]), ("replaced", [1]), ("late", [])):
             with self.subTest(timing=timing):
@@ -1225,12 +1249,12 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
                         "moving-import", "idle-import", "idle-import", "slow-init", "idle-frame",
                         mode=f"kms-failed-rebuild-startup-deadline-{timing}",
                     ),
-                    (5 if packets else 4, [100, 200, 4900], packets),
+                    (5 if packets else 4, [100, 200, 8600], packets),
                 )
 
     def test_failed_rebuild_frame_wait_clears_old_arrival_evidence(self):
         for timing, extra_steps, wait in (
-            ("initialized", ("idle-buffer,rebuild",), 5000),
+            ("initialized", ("idle-buffer,rebuild",), 8700),
             ("new-capture", (), 10),
         ):
             with self.subTest(timing=timing):
@@ -1252,7 +1276,7 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
                             f"moving-{failure}", *[f"idle-{failure}"] * 3, "idle-frame",
                             mode=f"kms-startup-teardown-{timing}",
                         ),
-                        (5 if packets else 4, [100, 200, 4900], packets),
+                        (5 if packets else 4, [100, 200, 8600], packets),
                     )
 
     def test_startup_arrival_survives_capture_reinit(self):
@@ -1264,7 +1288,7 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
                     "moving-import", "idle-import", "idle-import", "init", "idle-frame",
                     mode=f"kms-startup-reinit-{timing}",
                 )
-                self.assertEqual((output, leases), ((5 if packets else 4, [100, 200, 4900], packets), 1))
+                self.assertEqual((output, leases), ((5 if packets else 4, [100, 200, 8600], packets), 1))
 
     def test_failed_rebuild_with_queued_frame_keeps_distinct_failure_limit(self):
         for third_failure in ("init", "idle-import"):
@@ -1289,7 +1313,8 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
                 ("kms-reassigned-crtc-fresh", (4, [100, 10], [pts], [112])),  # Publish 1, 2 and 3.
                 ("kms-reassigned-crtc-coalesced", (4, [100, 10], [pts], [111])),  # Publish only 2.
                 ("kms-reassigned-crtc-descheduled", (4, [100, 10], [pts], [111])),
-                ("kms-reassigned-crtc-retained", (3, [100, 10], [], [])),  # Publish only 1.
+                ("kms-reassigned-crtc-first", (4, [100, 10], [pts], [110])),
+                ("kms-reassigned-crtc-retained", (3, [100, 10], [], [])),  # Retained at 11 ms.
                 ("kms-recycled-crtc-fresh", (4, [100, 10], [pts], [112])),
                 ("kms-recycled-crtc-coalesced", (4, [100, 10], [pts], [111])),
                 ("kms-recycled-crtc-descheduled", (4, [100, 10], [pts], [12])),  # Retained 11 ms, then new 12 ms.
@@ -1321,8 +1346,17 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
                         "moving-import", "idle-import", "idle-import", "init", "idle-frame",
                         mode=f"kms-startup-reassigned-{timing}",
                     ),
-                    (5 if packets else 4, [100, 200, 4900], packets),
+                    (5 if packets else 4, [100, 200, 8600], packets),
                 )
+
+    def test_reassigned_crtc_with_successful_encoder_rebuild(self):
+        attempts, waits, packets, _, _, captures = self.run_fixture(
+            "kms-reassigned-crtc-first", "moving-import", "idle-import", "idle-frame",
+        )
+        self.assertEqual(
+            (attempts, waits.split(), packets.split(), captures.split()),
+            ("3", ["100", "10"], ["1"], ["110"]),
+        )
 
     def test_queued_fresh_frame_does_not_bypass_gap_handoff_after_failed_rebuild(self):
         steps = ("moving-import", "idle-import-with-fresh", "init-gap", "idle-frame")
@@ -1405,6 +1439,46 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
                         (3, [100, 200], [1]),
                     )
 
+    def test_third_rejection_with_queued_fresh_frame_gets_one_bounded_attempt(self):
+        for failure in ("import", "submit"):
+            for established in (False, True):
+                prefix = ("moving-frame," if established else "") + f"moving-{failure}"
+                steps = (prefix, f"moving-{failure}", f"moving-{failure}-with-fresh")
+                for replacement in ("idle-frame", f"idle-{failure}-with-fresh"):
+                    with self.subTest(failure=failure, established=established, replacement=replacement):
+                        tail = () if replacement == "idle-frame" else ("idle-frame",)
+                        attempts, waits, _, _, _, captures = self.run_fixture(
+                            "kms", *steps, replacement, *tail,
+                        )
+                        expected = [1] if established else []
+                        if replacement == "idle-frame":
+                            expected.append(5 if established else 4)
+                        self.assertEqual(
+                            (int(attempts), list(map(int, waits.split())), list(map(int, captures.split()))),
+                            (4, [100, 200], expected),
+                        )
+
+    def test_failed_bootstrap_submission_retries_only_with_a_queued_fresh_frame(self):
+        steps = ("moving-import", "idle-import")
+        self.assertEqual(
+            self.run_script(*steps, "bootstrap-submit-with-fresh", "idle-frame", mode="kms"),
+            (4, [100, 200], [2]),
+        )
+        self.assertEqual(
+            self.run_script(*steps, "bootstrap-submit", "moving-frame", mode="kms"),
+            (3, [100, 200], []),
+        )
+
+    def test_third_retained_rejection_preserves_a_queued_fresh_frame(self):
+        for failure, pts in (("import", 1), ("submit", 4)):
+            with self.subTest(failure=failure):
+                self.assertEqual(
+                    self.run_script(
+                        f"moving-{failure}", f"idle-{failure}", f"idle-{failure}-with-fresh", "idle-frame", mode="kms",
+                    ),
+                    (4, [100, 200], [pts]),
+                )
+
     def test_terminal_gap_wait_is_cancelable_and_bounded(self):
         for mode, wait in (("kms-gap-cancel", 70), ("kms-gap-stalled", 5000)):
             with self.subTest(mode=mode):
@@ -1414,7 +1488,7 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
                 )
 
     def test_startup_recovers_on_a_fresh_presentation(self):
-        for mode, wait in (("kms-fresh", 500), ("kms-late", 1700), ("kms-startup-contended", 5000)):
+        for mode, wait in (("kms-fresh", 500), ("kms-late", 1700), ("kms-startup-contended", 8700)):
             for failure, pts in (("import", 1), ("submit", 4)):
                 with self.subTest(mode=mode, failure=failure):
                     output, (_, refreshes, idle_callbacks) = self.run_with_metrics(
@@ -1422,11 +1496,23 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
                     )
                     self.assertEqual((output, refreshes, idle_callbacks), ((4, [100, 200, wait], [pts]), 2, 2))
 
-    def test_startup_wait_for_a_fresh_presentation_times_out(self):
-        self.assertEqual(
-            self.run_script("moving-import", "idle-import", "idle-import", "moving-frame", mode="kms"),
-            (3, [100, 200, 5000], []),
+    def test_startup_accepts_fresh_input_at_six_seconds(self):
+        output, (_, refreshes, idle_callbacks) = self.run_with_metrics(
+            "moving-submit", "idle-submit", "idle-submit", "idle-frame", mode="kms-six-seconds",
         )
+        self.assertEqual((output, refreshes, idle_callbacks), ((4, [100, 200, 5700], [4]), 2, 2))
+
+    def test_healthy_vaapi_startup_emits_without_recovery_wait(self):
+        output, (_, refreshes, idle_callbacks) = self.run_with_metrics("moving-frame", mode="kms-six-seconds")
+        self.assertEqual((output, refreshes, idle_callbacks), ((1, [], [1]), 0, 0))
+
+    def test_startup_wait_for_a_fresh_presentation_times_out(self):
+        for mode in ("kms", "kms-after-startup-deadline"):
+            with self.subTest(mode=mode):
+                self.assertEqual(
+                    self.run_script("moving-import", "idle-import", "idle-import", "moving-frame", mode=mode),
+                    (3, [100, 200, 8700], []),
+                )
 
     def test_startup_gap_started_during_retained_frame_wait(self):
         # The 16 ms snapshots see the restored framebuffer at 9508 ms.
@@ -1439,15 +1525,16 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
                     self.assertEqual((output, leases), ((4, [100, 200, wait], [pts]), 1))
 
     def test_startup_gap_stalls_during_retained_frame_wait(self):
-        for failure in ("import", "submit"):
-            with self.subTest(failure=failure):
-                self.assertEqual(
-                    self.run_script(
-                        f"moving-{failure}", f"idle-{failure}", f"idle-{failure}", "idle-frame",
-                        mode="kms-startup-gap-stalled",
-                    ),
-                    (3, [100, 200, 9200], []),
-                )
+        for mode, wait in (("kms-startup-gap-stalled", 9200), ("kms-startup-gap-stalled-early", 5700)):
+            for failure in ("import", "submit"):
+                with self.subTest(mode=mode, failure=failure):
+                    self.assertEqual(
+                        self.run_script(
+                            f"moving-{failure}", f"idle-{failure}", f"idle-{failure}", "idle-frame",
+                            mode=mode,
+                        ),
+                        (3, [100, 200, wait], []),
+                    )
 
     def test_rejected_independent_refresh_does_not_extend_startup_wait(self):
         self.assertEqual(
@@ -1455,7 +1542,7 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
                 "moving-import", "idle-import", "idle-import", "idle-import", "moving-frame",
                 mode="kms-startup-peer-failure",
             ),
-            (4, [100, 200, 3700, 1300], []),
+            (4, [100, 200, 3700, 5000], []),
         )
 
     def test_shutdown_interrupts_startup_wait_for_a_fresh_presentation(self):
