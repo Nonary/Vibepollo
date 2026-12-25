@@ -217,7 +217,7 @@ struct KmsSource {
   };
   using img_event_t = std::shared_ptr<ImageEvent>;
   @CAPTURE_IMAGES@
-  capture_images_t images;
+  capture_images_t images {true, retry_now};
   bool presentation_pending = false;
   std::optional<std::chrono::steady_clock::time_point> presentation_timestamp;
   Clock::time_point retained_timestamp {};
@@ -297,9 +297,9 @@ struct KmsSource {
 
   void export_presentation(std::shared_ptr<platf::img_t> img = std::make_shared<platf::img_t>()) {
     img->sequence = ++capture_sequence;
+    img->frame_timestamp = retained_timestamp;
     if (presentation_mode.event_capture_enabled()) {
       img->presentation_sequence = presentation_sequence;
-      img->frame_timestamp = retained_timestamp;
     }
     tick(std::move(img), true);
   }
@@ -387,7 +387,7 @@ RtpFrame send_frame(RtpSession *session, Stamp source_stamp, Clock::time_point r
 }
 
 int idle_vaapi_retry_after_synthetic_repeat(bool fresh_presentation) {
-  KmsSource::capture_images_t healthy_images;
+  KmsSource::capture_images_t healthy_images {true, retry_now};
   KmsSource kms;
   kms.presentation_mode.activate();
   kms.capture_ctxs.push_back({&healthy_images});
@@ -548,7 +548,7 @@ struct Capture {
     Clock::time_point restore_at {};
     std::chrono::nanoseconds gap_poll_interval {};
     std::array<Stamp, 2> peer_joins;
-    std::array<KmsSource::capture_images_t, 2> peers;
+    std::array<KmsSource::capture_images_t, 2> peers {{{true, retry_now}, {true, retry_now}}};
     int reinit_attempt = 0, leases_at_reinit = 0;
     std::chrono::milliseconds reinit_after {10ms};
     std::vector<int> delays;
@@ -754,6 +754,11 @@ struct Capture {
 int main(int argc, char **argv) {
   Capture capture;
   const Step mode = argv[1];
+  if (mode == "non-kms") {
+    capture.kms.capture_crtc_id = 0;
+    capture.producer_display->capture_crtc_id = 0;
+    capture.producer_display->gap.reset();
+  }
   capture.shutdown.stop_on_wait = mode == "stop";
   if (mode == "kms-fresh") capture.shutdown.fresh_at = Clock::time_point {800ms};
   if (mode == "kms-late") capture.shutdown.fresh_at = Clock::time_point {2000ms};
@@ -1485,6 +1490,64 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
                     f"moving-{failure}", f"moving-{failure}-with-fresh", "idle-frame", mode="fixed",
                 )
                 self.assertEqual((output, refreshes), ((3, [100, 200], [pts]), 0))
+
+    def assert_sequence_free_recovery(self, mode, steps, attempts, captured):
+        count, waits, _, _, _, captures = self.run_fixture(mode, *steps)
+        self.assertEqual(
+            (int(count), list(map(int, waits.split())), list(map(int, captures.split()))),
+            (attempts, [100, 200], captured),
+        )
+
+    def test_fixed_rate_queued_frame_after_failed_rebuild(self):
+        for failure in ("import", "submit"):
+            for established in (False, True):
+                with self.subTest(failure=failure, established=established):
+                    first = ("moving-frame," if established else "") + f"moving-{failure}"
+                    steps = (first, f"moving-{failure}-with-fresh", "init", "idle-frame")
+                    captured = [1, 4] if established else [3]
+                    self.assert_sequence_free_recovery("fixed", steps, 4, captured)
+
+    def test_fixed_rate_failed_rebuild_requires_queued_frame_and_stops_after_one_retry(self):
+        for failure in ("import", "submit"):
+            rejected = f"moving-{failure}"
+            with self.subTest(failure=failure, replacement="absent"):
+                steps = (rejected, rejected, "init", "moving-frame")
+                self.assert_sequence_free_recovery("fixed", steps, 3, [])
+            for final_failure in (f"idle-{failure}-with-fresh", "init"):
+                with self.subTest(failure=failure, final_failure=final_failure):
+                    steps = (rejected, f"{rejected}-with-fresh", "init", final_failure, "idle-frame")
+                    self.assert_sequence_free_recovery("fixed", steps, 4, [])
+
+    def test_fixed_rate_queued_frame_with_failed_rebuild_between_rejections(self):
+        for failure in ("import", "submit"):
+            with self.subTest(failure=failure):
+                steps = (f"moving-{failure}", "init", f"moving-{failure}-with-fresh", "idle-frame")
+                self.assert_sequence_free_recovery("fixed", steps, 4, [3])
+
+    def test_non_kms_queued_frame_after_third_failure(self):
+        for failure in ("import", "submit"):
+            for established in (False, True):
+                with self.subTest(failure=failure, established=established):
+                    first = ("moving-frame," if established else "") + f"moving-{failure}"
+                    steps = (first, f"moving-{failure}", f"moving-{failure}-with-fresh", "idle-frame")
+                    captured = [1, 5] if established else [4]
+                    self.assert_sequence_free_recovery("non-kms", steps, 4, captured)
+
+    def test_non_kms_terminal_rejection_needs_queued_frame_and_stops_after_one_retry(self):
+        for failure in ("import", "submit"):
+            rejected = f"moving-{failure}"
+            with self.subTest(failure=failure, replacement="absent"):
+                steps = (rejected, rejected, rejected, "moving-frame")
+                self.assert_sequence_free_recovery("non-kms", steps, 3, [])
+            with self.subTest(failure=failure, replacement="rejected"):
+                steps = (rejected, rejected, f"{rejected}-with-fresh", f"idle-{failure}-with-fresh", "idle-frame")
+                self.assert_sequence_free_recovery("non-kms", steps, 4, [])
+
+    def test_non_kms_queued_frame_with_retry_budget_left(self):
+        for failure in ("import", "submit"):
+            with self.subTest(failure=failure):
+                steps = (f"moving-{failure}", f"moving-{failure}-with-fresh", "idle-frame")
+                self.assert_sequence_free_recovery("non-kms", steps, 3, [3])
 
     def test_queued_frame_after_distinct_rejections_and_failed_rebuild(self):
         for failure in ("import", "submit"):

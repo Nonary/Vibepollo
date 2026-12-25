@@ -1704,6 +1704,10 @@ namespace video {
       bool operator==(const presentation_t &) const = default;
     };
 
+    capture_images_t(bool track_vaapi_publications, std::chrono::steady_clock::time_point subscription_started):
+        vaapi_startup_recovery_deadline {subscription_started + 9s},
+        track_vaapi_publications {track_vaapi_publications} {}
+
     // The encoder owns the retry budget. The capture worker also reads the
     // last rejection when tracking arrivals, under publication_mutex.
     int consecutive_vaapi_failures = 0;
@@ -1711,18 +1715,18 @@ namespace video {
     bool vaapi_has_captured_output = false;
     bool vaapi_final_frame_retry_used = false;
     std::string vaapi_capture_output;
-    // An attributed rejection can have sequence zero on fixed-rate KMS.
+    // An attributed rejection can come from a capture without a DRM sequence.
     std::optional<presentation_t> rejected_vaapi_presentation;
     // CRTC and original presentation metadata within the selected output.
     std::optional<std::pair<std::uint32_t, presentation_t>> last_rejected_vaapi_presentation;
     // Leave time to encode and send the frame before Moonlight's 10-second
     // first-video timeout. Initial encoder creation and backoff share this window.
-    const std::chrono::steady_clock::time_point vaapi_startup_recovery_deadline = std::chrono::steady_clock::now() + 9s;
+    const std::chrono::steady_clock::time_point vaapi_startup_recovery_deadline;
     // Zero means no request. Other values carry the observed image generation plus one.
     std::atomic_uint64_t refresh_requested {0};
 
     void raise(const std::shared_ptr<platf::img_t> &img, std::uint32_t crtc_id, std::uint64_t initial_presentation_sequence) {
-      if (!img || (crtc_id == 0 && img->presentation_sequence == 0)) {
+      if (!track_vaapi_publications || !img) {
         img_event_t::element_type::raise(img);
         return;
       }
@@ -1734,8 +1738,8 @@ namespace video {
       // The image slot keeps only the latest publication. Keep the first
       // qualifying arrival time even if another frame replaces its image.
       if (img->presentation_sequence == 0) {
-        // Fixed-rate KMS has no DRM presentation identity. A publication
-        // after claiming a snapshot is evidence of another capture attempt.
+        // Capture sources without DRM presentation identity prove progress
+        // by publishing another snapshot after the encoder claims one.
         if (last_consumed_sequence == 0 && !first_newer_frame_at) {
           first_newer_frame_at = published_at;
         }
@@ -1791,9 +1795,10 @@ namespace video {
       return img;
     }
 
-    bool vaapi_frame_published_by(std::chrono::steady_clock::time_point deadline) {
+    bool vaapi_frame_published_by(std::chrono::steady_clock::time_point deadline, bool require_unsequenced_input = false) {
       std::lock_guard lock {publication_mutex};
-      return first_newer_frame_at && *first_newer_frame_at <= deadline;
+      return (!require_unsequenced_input || last_consumed_sequence == 0) &&
+             first_newer_frame_at && *first_newer_frame_at <= deadline;
     }
 
     void discard() {
@@ -1830,6 +1835,7 @@ namespace video {
     }
 
   private:
+    const bool track_vaapi_publications;
     std::mutex publication_mutex;
     std::optional<std::uint64_t> last_consumed_sequence;
     std::uint64_t first_replacement_sequence = 0;
@@ -6075,7 +6081,7 @@ namespace video {
           image_wait_budget = std::min(image_wait_budget, remaining_tail_budget);
         }
 
-        auto img = vaapi_session && disp->capture_crtc_id ?
+        auto img = vaapi_session ?
           images->pop_vaapi_frame(image_wait_budget) : images->pop(image_wait_budget);
         raise_touch_port_if_geometry_changed(touch_port_event, disp.get(), config);
         // Completion can race the pre-wait drain, including when capture and
@@ -7130,7 +7136,7 @@ namespace video {
     auto shutdown_event = mail->event<bool>(mail::shutdown);
     auto touch_port_event = mail->event<input::touch_port_t>(mail::touch_port);
 
-    auto images = std::make_shared<capture_images_t>();
+    const auto subscription_started = std::chrono::steady_clock::now();
     // DXGI allows only one duplication per process/output. Normal mirror
     // clients must share that producer, including WGC's secure-desktop fallback.
     // Exact Remote Monitor outputs and synthetic Input stay session-local.
@@ -7144,6 +7150,9 @@ namespace video {
       return;
     }
     auto &source_ctx = *source.get();
+    auto images = std::make_shared<capture_images_t>(
+      source_ctx.selection.encoder->platform_formats->dev_type == platf::mem_type_e::vaapi, subscription_started
+    );
     auto lg = util::fail_guard([&]() {
       images->stop();
       shutdown_event->raise(true);
@@ -7409,15 +7418,15 @@ namespace video {
               images->vaapi_final_frame_retry_used) {
             const auto &last_rejected = images->last_rejected_vaapi_presentation;
             const bool failed_rebuild = encode_result == encode_run_result_e::initialization_failed;
-            // Published progress can justify one final attempt even after
-            // exhausting the failure budget. A failed rebuild leaves it queued.
-            const bool queued_progress_eligible = rejected ||
+            const bool attributed_recovery = rejected ||
                 (last_rejected && (failed_rebuild || encode_result == encode_run_result_e::vaapi_bootstrap_submission_failed));
-            const bool can_retry_queued_frame = !images->vaapi_final_frame_retry_used && crtc_id != 0 && queued_progress_eligible;
+            // A failed rebuild before the next pop can use publication evidence
+            // after a sequence-free snapshot, even without a remembered rejection.
+            const bool can_retry_queued_frame = !images->vaapi_final_frame_retry_used && (attributed_recovery || failed_rebuild);
             // The extra wait is reserved for a same-CRTC rebuild with budget left.
             const auto frame_wait = can_retry_queued_frame && failed_rebuild &&
                 images->distinct_vaapi_failures < capture_images_t::vaapi_failure_limit &&
-                last_rejected && last_rejected->first == crtc_id ? 200ms : 0ms;
+                crtc_id != 0 && last_rejected && last_rejected->first == crtc_id ? 200ms : 0ms;
             const auto wait_started = std::chrono::steady_clock::now();
             const auto frame_deadline = std::min(wait_started + frame_wait, startup_deadline);
             const auto publication_deadline = frame_wait == 0ms ? startup_deadline : frame_deadline;
@@ -7426,7 +7435,8 @@ namespace video {
               // Sample time before inspecting progress so a timeout sees any
               // timely publication or gap that arrived while this thread paused.
               const auto now = std::chrono::steady_clock::now();
-              const bool frame_ready = can_retry_queued_frame && images->vaapi_frame_published_by(publication_deadline);
+              const bool frame_ready = can_retry_queued_frame &&
+                  images->vaapi_frame_published_by(publication_deadline, !attributed_recovery);
               auto deadline = frame_deadline;
               const auto last_observation = framebuffer_gap ? framebuffer_gap->load(std::memory_order_relaxed) :
                                                               std::chrono::steady_clock::time_point::min();
