@@ -1458,6 +1458,72 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
                             (4, [100, 200], expected),
                         )
 
+    def test_fixed_rate_queued_frame_after_third_failure(self):
+        for failure in ("import", "submit"):
+            for established in (False, True):
+                for replacement in ("idle-frame", f"idle-{failure}-with-fresh"):
+                    with self.subTest(failure=failure, established=established, replacement=replacement):
+                        prefix = ("moving-frame," if established else "") + f"moving-{failure}"
+                        output = [1] if established else []
+                        tail = ()
+                        if replacement == "idle-frame":
+                            output.append(1 + int(established) + (3 if failure == "submit" else 0))
+                        else:
+                            tail = ("idle-frame",)
+                        self.assertEqual(
+                            self.run_script(
+                                prefix, f"moving-{failure}", f"moving-{failure}-with-fresh",
+                                replacement, *tail, mode="fixed",
+                            ),
+                            (4, [100, 200], output),
+                        )
+
+    def test_fixed_rate_queued_frame_with_retry_budget_left(self):
+        for failure, pts in (("import", 1), ("submit", 3)):
+            with self.subTest(failure=failure):
+                output, (_, refreshes, _) = self.run_with_metrics(
+                    f"moving-{failure}", f"moving-{failure}-with-fresh", "idle-frame", mode="fixed",
+                )
+                self.assertEqual((output, refreshes), ((3, [100, 200], [pts]), 0))
+
+    def test_queued_frame_after_distinct_rejections_and_failed_rebuild(self):
+        for failure in ("import", "submit"):
+            for established in (False, True):
+                for order in ("init-last", "init-between"):
+                    with self.subTest(failure=failure, established=established, order=order):
+                        prefix = ("moving-frame," if established else "") + f"moving-{failure}"
+                        second = f"moving-{failure}-with-fresh"
+                        steps = (second, "init") if order == "init-last" else ("init", second)
+                        output = ([1] if established else []) + [1 + int(established) + (2 if failure == "submit" else 0)]
+                        self.assertEqual(
+                            self.run_script(prefix, *steps, "idle-frame", mode="kms"),
+                            (4, [100, 200], output),
+                        )
+
+    def test_exhausted_rebuild_needs_queued_progress_and_spends_only_one_attempt(self):
+        for second, replacement, attempts in (
+            ("moving-import", "moving-frame", 3),
+            ("moving-import-with-fresh", "idle-import-with-fresh", 4),
+            ("moving-import-with-fresh", "init", 4),
+        ):
+            with self.subTest(second=second, replacement=replacement):
+                self.assertEqual(
+                    self.run_script("moving-import", second, "init", replacement, "idle-frame", mode="kms"),
+                    (attempts, [100, 200], []),
+                )
+        self.assertEqual(
+            self.run_script("moving-import", "moving-import", "init", "idle-frame", mode="kms-failed-rebuild-after"),
+            (3, [100, 200], []),
+        )
+
+    def test_queued_frame_after_distinct_rejections_and_successful_rebuild(self):
+        for failure, pts in (("import", 1), ("submit", 3)):
+            with self.subTest(failure=failure):
+                self.assertEqual(
+                    self.run_script(f"moving-{failure}", f"moving-{failure}-with-fresh", "idle-frame", mode="kms"),
+                    (3, [100, 200], [pts]),
+                )
+
     def test_failed_bootstrap_submission_retries_only_with_a_queued_fresh_frame(self):
         steps = ("moving-import", "idle-import")
         self.assertEqual(

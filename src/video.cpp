@@ -1711,7 +1711,8 @@ namespace video {
     bool vaapi_has_captured_output = false;
     bool vaapi_final_frame_retry_used = false;
     std::string vaapi_capture_output;
-    presentation_t rejected_vaapi_presentation {};
+    // An attributed rejection can have sequence zero on fixed-rate KMS.
+    std::optional<presentation_t> rejected_vaapi_presentation;
     // CRTC and original presentation metadata within the selected output.
     std::optional<std::pair<std::uint32_t, presentation_t>> last_rejected_vaapi_presentation;
     // Leave time to encode and send the frame before Moonlight's 10-second
@@ -1721,7 +1722,7 @@ namespace video {
     std::atomic_uint64_t refresh_requested {0};
 
     void raise(const std::shared_ptr<platf::img_t> &img, std::uint32_t crtc_id, std::uint64_t initial_presentation_sequence) {
-      if (!img || img->presentation_sequence == 0) {
+      if (!img || (crtc_id == 0 && img->presentation_sequence == 0)) {
         img_event_t::element_type::raise(img);
         return;
       }
@@ -1732,7 +1733,15 @@ namespace video {
       img_event_t::element_type::raise(img);
       // The image slot keeps only the latest publication. Keep the first
       // qualifying arrival time even if another frame replaces its image.
-      auto wait_after_sequence = last_consumed_sequence;
+      if (img->presentation_sequence == 0) {
+        // Fixed-rate KMS has no DRM presentation identity. A publication
+        // after claiming a snapshot is evidence of another capture attempt.
+        if (last_consumed_sequence == 0 && !first_newer_frame_at) {
+          first_newer_frame_at = published_at;
+        }
+        return;
+      }
+      auto wait_after_sequence = last_consumed_sequence.value_or(0);
       bool newer_at_reopen = false;
       if (!wait_after_sequence && last_rejected_vaapi_presentation) {
         const auto &[rejected_crtc_id, rejected] = *last_rejected_vaapi_presentation;
@@ -1791,7 +1800,7 @@ namespace video {
       std::lock_guard lock {publication_mutex};
       img_event_t::element_type::discard();
       // Invalidate the old capture's publications before the new capture starts.
-      last_consumed_sequence = 0;
+      last_consumed_sequence.reset();
       first_replacement_sequence = 0;
       first_newer_frame_at.reset();
     }
@@ -1822,7 +1831,7 @@ namespace video {
 
   private:
     std::mutex publication_mutex;
-    std::uint64_t last_consumed_sequence = 0;
+    std::optional<std::uint64_t> last_consumed_sequence;
     std::uint64_t first_replacement_sequence = 0;
     std::optional<std::chrono::steady_clock::time_point> first_newer_frame_at;
   };
@@ -6094,7 +6103,9 @@ namespace video {
           if (session->convert(*img)) {
             BOOST_LOG(error) << "Could not convert image"sv;
             if (vaapi_session) {
-              images->rejected_vaapi_presentation = {img->presentation_sequence, img->frame_timestamp};
+              if (!placeholder_input) {
+                images->rejected_vaapi_presentation = capture_images_t::presentation_t {img->presentation_sequence, img->frame_timestamp};
+              }
               return encode_run_result_e::vaapi_runtime_failed;
             }
             native_amf_runtime_failed = native_amf_session;
@@ -7368,7 +7379,7 @@ namespace video {
            encode_result == encode_run_result_e::vaapi_bootstrap_submission_failed ||
            encode_result == encode_run_result_e::initialization_failed)) {
         const auto rejected = std::exchange(images->rejected_vaapi_presentation, {});
-        const auto rejected_sequence = rejected.sequence;
+        const auto rejected_sequence = rejected ? rejected->sequence : 0;
         const auto capture_interrupted = [&]() {
           return initialization_cancelled() || source_ctx.reinit_event.generation() != reinit_generation;
         };
@@ -7376,12 +7387,14 @@ namespace video {
           continue;
         }
         const auto crtc_id = display->capture_crtc_id;
-        const auto presentation = std::pair {crtc_id, rejected};
         const int failures = ++images->consecutive_vaapi_failures;
-        if (rejected_sequence == 0 || presentation != images->last_rejected_vaapi_presentation) {
+        if (rejected_sequence == 0) {
+          // Failures without a DRM sequence count separately and preserve the last identified rejection.
           ++images->distinct_vaapi_failures;
-          // An unidentified failure consumes budget without replacing the last known rejection.
-          if (rejected_sequence != 0) {
+        } else {
+          const auto presentation = std::pair {crtc_id, *rejected};
+          if (presentation != images->last_rejected_vaapi_presentation) {
+            ++images->distinct_vaapi_failures;
             images->remember_vaapi_rejection(presentation);
           }
         }
@@ -7395,17 +7408,16 @@ namespace video {
           if (rejected_sequence == 0 || images->distinct_vaapi_failures >= capture_images_t::vaapi_failure_limit ||
               images->vaapi_final_frame_retry_used) {
             const auto &last_rejected = images->last_rejected_vaapi_presentation;
-            const bool can_retry_failed_rebuild = encode_result == encode_run_result_e::initialization_failed &&
-                images->distinct_vaapi_failures < capture_images_t::vaapi_failure_limit;
-            // A rejected capture or bootstrap submission gets one last attempt
-            // if capture has already published a newer presentation.
-            const bool can_retry_queued_frame = !images->vaapi_final_frame_retry_used &&
-                crtc_id != 0 && last_rejected &&
-                (can_retry_failed_rebuild || rejected_sequence != 0 ||
-                 encode_result == encode_run_result_e::vaapi_bootstrap_submission_failed);
-            // Wait only after a failed initialization on the same CRTC.
-            const auto frame_wait = can_retry_queued_frame && can_retry_failed_rebuild &&
-                last_rejected->first == crtc_id ? 200ms : 0ms;
+            const bool failed_rebuild = encode_result == encode_run_result_e::initialization_failed;
+            // Published progress can justify one final attempt even after
+            // exhausting the failure budget. A failed rebuild leaves it queued.
+            const bool queued_progress_eligible = rejected ||
+                (last_rejected && (failed_rebuild || encode_result == encode_run_result_e::vaapi_bootstrap_submission_failed));
+            const bool can_retry_queued_frame = !images->vaapi_final_frame_retry_used && crtc_id != 0 && queued_progress_eligible;
+            // The extra wait is reserved for a same-CRTC rebuild with budget left.
+            const auto frame_wait = can_retry_queued_frame && failed_rebuild &&
+                images->distinct_vaapi_failures < capture_images_t::vaapi_failure_limit &&
+                last_rejected && last_rejected->first == crtc_id ? 200ms : 0ms;
             const auto wait_started = std::chrono::steady_clock::now();
             const auto frame_deadline = std::min(wait_started + frame_wait, startup_deadline);
             const auto publication_deadline = frame_wait == 0ms ? startup_deadline : frame_deadline;
@@ -7436,9 +7448,7 @@ namespace video {
               continue;
             }
             if (retry_queued_frame) {
-              if (!can_retry_failed_rebuild) {
-                images->vaapi_final_frame_retry_used = true;
-              }
+              images->vaapi_final_frame_retry_used = true;
               continue;
             }
             BOOST_LOG(error) << "VAAPI: ending stream after " << failures << " consecutive failures without captured video output"sv;
