@@ -700,6 +700,36 @@ class TrayTests(unittest.TestCase):
                         run.assert_not_called()
 
 
+class TrayRequestTimeoutTests(unittest.TestCase):
+    def test_stop_can_wait_for_retained_audio_cleanup(self):
+        with patch.object(tray, "PinnedConnection") as connection_type:
+            connection = connection_type.return_value
+            response_timeout = 5
+
+            def settimeout(value):
+                nonlocal response_timeout
+                response_timeout = value
+
+            def getresponse():
+                if response_timeout <= 7.32:
+                    raise TimeoutError("retained audio cleanup still in progress")
+                return types.SimpleNamespace(status=200, read=lambda _: b'{"status": true}')
+
+            connection.sock.settimeout.side_effect = settimeout
+            connection.getresponse.side_effect = getresponse
+            self.assertTrue(tray.api_request(1, "pin", "fixture", "/api/apps/close", "POST")["status"])
+            connection.close.assert_called_once()
+
+    def test_status_keeps_ordinary_response_timeout(self):
+        with patch.object(tray, "PinnedConnection") as connection_type:
+            connection = connection_type.return_value
+            connection.getresponse.return_value = types.SimpleNamespace(
+                status=200, read=lambda _: b'{"status": true, "activeSessions": 0, "appRunning": false, "appName": ""}'
+            )
+            tray.api_request(1, "pin", "fixture", "/api/session/status")
+            connection.sock.settimeout.assert_not_called()
+
+
 class TrayPackagingTests(unittest.TestCase):
     def test_arch_package_requires_the_tray_runtime(self):
         metadata = subprocess.run(["bash", "-c",

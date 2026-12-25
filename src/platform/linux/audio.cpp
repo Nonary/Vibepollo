@@ -3,23 +3,28 @@
  * @brief Definitions for audio control on Linux.
  */
 // standard includes
+#include <algorithm>
 #include <bitset>
+#include <charconv>
 #include <optional>
+#include <regex>
 #include <sstream>
 #include <thread>
 
 // lib includes
-#include <boost/regex.hpp>
 #include <gio/gio.h>
+#include <nlohmann/json.hpp>
 #include <pulse/error.h>
 #include <pulse/pulseaudio.h>
 #include <pulse/simple.h>
 
 // local includes
+#include "packaging/linux/vibepollo-session-protocol.h"
 #include "src/config.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
 #include "audio_sink_status.h"
+#include "display_helper_process.h"
 #include "src/thread_safe.h"
 
 namespace platf {
@@ -85,6 +90,8 @@ namespace platf {
 
     struct session_command_result_t {
       bool success {false};
+      bool completion_unknown {false};
+      bool timed_out {false};
       std::string stdout_text;
       std::string stderr_text;
     };
@@ -98,8 +105,7 @@ namespace platf {
       return value.substr(first, last - first + 1);
     }
 
-    session_command_result_t run_session_command(const std::vector<std::string> &command) {
-      session_command_result_t result;
+    GSubprocess *spawn_session_command(const std::vector<std::string> &command, GError **error) {
       std::vector<const gchar *> argv;
       argv.reserve(command.size() + 2);
       argv.push_back(session_exec_path);
@@ -108,18 +114,34 @@ namespace platf {
       }
       argv.push_back(nullptr);
 
-      GError *error = nullptr;
-      auto *process = g_subprocess_newv(
+      return g_subprocess_newv(
         argv.data(),
         static_cast<GSubprocessFlags>(G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_PIPE),
-        &error
+        error
       );
+    }
+
+    session_command_result_t run_session_command(const std::vector<std::string> &command,
+                                                  std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt) {
+      session_command_result_t result;
+      if (deadline && std::chrono::steady_clock::now() >= *deadline) {
+        result.timed_out = true;
+        return result;
+      }
+      GError *error = nullptr;
+      auto *process = spawn_session_command(command, &error);
       if (!process) {
         if (error) {
           result.stderr_text = error->message;
           g_error_free(error);
         }
         return result;
+      }
+      if (deadline) {
+        auto reply = linux_private_display::helper_process::communicate_until(process, *deadline, true);
+        g_object_unref(process);
+        return {reply.success, reply.completion_unknown, reply.timed_out,
+                std::move(reply.stdout_text), std::move(reply.stderr_text)};
       }
 
       gchar *stdout_text = nullptr;
@@ -143,8 +165,290 @@ namespace platf {
         g_error_free(error);
       }
       result.success = communicated && g_subprocess_get_successful(process);
+      result.completion_unknown = !communicated || !g_subprocess_get_if_exited(process) ||
+        g_subprocess_get_exit_status(process) == VIBEPOLLO_SESSION_COMPLETION_UNKNOWN;
       g_object_unref(process);
       return result;
+    }
+
+    auto query_session_audio(const std::vector<std::string> &command, std::chrono::steady_clock::time_point deadline) {
+      auto arguments = command;
+      arguments.insert(arguments.begin(), session_exec_path);
+      return audio_sink_status::query_until(arguments, deadline);
+    }
+
+    constexpr auto session_routing_first_attempt = std::chrono::milliseconds {300};
+    constexpr auto session_routing_retry = std::chrono::milliseconds {600};
+    constexpr auto session_inventory_final_attempt = std::chrono::milliseconds {1200};
+    constexpr auto session_ownership_read_budget = std::chrono::milliseconds {2100};
+    // Preference operations can take longer than pactl calls. Include time
+    // for the broker to relay completion after the desktop worker replies.
+    constexpr auto session_preference_budget = std::chrono::milliseconds {2200};
+    constexpr auto session_sink_info_budget = std::chrono::milliseconds {1800};
+    constexpr auto session_index_lookup_budget = std::chrono::milliseconds {2200};
+    constexpr auto session_index_resolution_budget =
+      session_routing_first_attempt + session_inventory_final_attempt + 2 * session_sink_info_budget;
+    constexpr auto session_ownership_retry_interval = std::chrono::milliseconds {50};
+    constexpr auto session_cleanup_command_budget = std::chrono::milliseconds {1800};
+    constexpr auto session_restore_budget = std::chrono::seconds {13} - session_cleanup_command_budget;
+
+    auto session_routing_deadline(bool retry = false) {
+      // The broker can poll for another 200 ms after draining a worker's output.
+      return std::chrono::steady_clock::now() + (retry ? session_routing_retry : session_routing_first_attempt);
+    }
+
+    std::optional<std::string> configured_session_sink(std::chrono::steady_clock::time_point deadline) {
+      const auto result = query_session_audio({"audio-default-preference"}, deadline);
+      std::istringstream lines {result.stdout_text};
+      std::string line;
+      if (!result.success || !std::getline(lines, line) || !line.starts_with("Found \"default\" metadata ")) {
+        return std::nullopt;
+      }
+      if (!std::getline(lines, line)) {
+        // The metadata object exists and has no configured audio sink.
+        return std::string {};
+      }
+
+      // Accept the single-name value emitted by PipeWire and WirePlumber,
+      // using the same sink-name alphabet as the broker.
+      static const std::regex entry {
+        R"pw(^update: id:0 key:'default\.configured\.audio\.sink' value:'\{\s*"name"\s*:\s*"([A-Za-z0-9_.@-]{1,127})"\s*\}' type:'Spa:String:JSON'$)pw"
+      };
+      std::smatch match;
+      if (!std::regex_match(line, match, entry)) {
+        return std::nullopt;
+      }
+      return match.str(1);
+    }
+
+    std::optional<std::string> observe_session_sink(bool configured, std::chrono::steady_clock::time_point deadline) {
+      if (configured) {
+        return configured_session_sink(deadline);
+      }
+      const auto result = query_session_audio({"audio-get-default"}, deadline);
+      if (result.success) {
+        auto sink = trim_session_output(result.stdout_text);
+        if (!sink.empty()) {
+          return sink;
+        }
+      }
+      return std::nullopt;
+    }
+
+    std::optional<std::string> current_session_sink(
+      bool configured, bool confirmed_assignment = false,
+      std::chrono::steady_clock::time_point limit = std::chrono::steady_clock::time_point::max()
+    ) {
+      const auto now = std::chrono::steady_clock::now();
+      auto deadline = std::min(limit, now + (configured ? session_preference_budget : session_ownership_read_budget));
+      // Keep a separate retry window for metadata. Give the first PulseAudio
+      // read the whole window so a slow reply can complete.
+      const auto retry_deadline = configured ? std::min(limit, now + session_preference_budget + session_routing_first_attempt) : deadline;
+      for (int attempt = 0; std::chrono::steady_clock::now() < deadline; ++attempt) {
+        if (auto sink = observe_session_sink(configured, deadline)) {
+          return sink;
+        }
+        if (!confirmed_assignment && attempt == 1) {
+          break;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (confirmed_assignment && now < deadline) {
+          std::this_thread::sleep_until(std::min(now + session_ownership_retry_interval, retry_deadline));
+        }
+        deadline = retry_deadline;
+      }
+      return std::nullopt;
+    }
+
+    bool session_inventory_contains(const std::string &inventory, const std::string &sink) {
+      std::istringstream lines {inventory};
+      for (std::string line; std::getline(lines, line);) {
+        const auto first_tab = line.find('\t');
+        const auto second_tab = first_tab == std::string::npos ? std::string::npos : line.find('\t', first_tab + 1);
+        if (first_tab != std::string::npos && second_tab != std::string::npos &&
+            line.substr(first_tab + 1, second_tab - first_tab - 1) == sink) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    enum class sink_route_e {
+      absent,
+      available,
+      unavailable,
+      unknown,
+    };
+
+    sink_route_e port_availability(const nlohmann::json &port) {
+      if (port.contains("availability") && port["availability"].is_string()) {
+        const auto &availability = port["availability"];
+        if (availability == "not available") {
+          return sink_route_e::unavailable;
+        }
+        // WirePlumber can select a route whose availability is explicitly unknown.
+        if (availability == "available" || availability == "availability unknown") {
+          return sink_route_e::available;
+        }
+      }
+      return sink_route_e::unknown;
+    }
+
+    sink_route_e active_sink_route(const nlohmann::json &entry) {
+      if (!entry.contains("active_port") || !entry.contains("ports") || !entry["ports"].is_array()) {
+        return sink_route_e::unknown;
+      }
+      const auto &active = entry["active_port"];
+      const auto &ports = entry["ports"];
+      if (active.is_null()) {
+        if (ports.empty()) {
+          // Virtual sinks can be selected without a device port.
+          return sink_route_e::available;
+        }
+        // Without a current route, WirePlumber considers the enumerated routes.
+        bool selectable = false;
+        for (const auto &port : ports) {
+          if (!port.is_object() || !port.contains("name") || !port["name"].is_string() || port["name"] == "") {
+            return sink_route_e::unknown;
+          }
+          const auto availability = port_availability(port);
+          if (availability == sink_route_e::unknown) {
+            return sink_route_e::unknown;
+          }
+          selectable = selectable || availability == sink_route_e::available;
+        }
+        return selectable ? sink_route_e::available : sink_route_e::unavailable;
+      }
+      if (!active.is_string()) {
+        return sink_route_e::unknown;
+      }
+      for (const auto &port : ports) {
+        if (port.is_object() && port.contains("name") && port["name"].is_string() && port["name"] == active) {
+          return port_availability(port);
+        }
+      }
+      return sink_route_e::unknown;
+    }
+
+    sink_route_e session_sink_route(const nlohmann::json &inventory, const std::string &sink) {
+      if (!inventory.is_array()) {
+        return sink_route_e::unknown;
+      }
+      for (const auto &entry : inventory) {
+        if (!entry.is_object() || !entry.contains("name") || !entry["name"].is_string()) {
+          return sink_route_e::unknown;
+        }
+        if (entry["name"] == sink) {
+          return active_sink_route(entry);
+        }
+      }
+      return sink_route_e::absent;
+    }
+
+    nlohmann::json session_sink_inventory(std::chrono::steady_clock::time_point limit) {
+      for (int attempt = 0; attempt < 3; ++attempt) {
+        const auto deadline = attempt == 2 ? std::chrono::steady_clock::now() + session_inventory_final_attempt :
+                                            session_routing_deadline(attempt != 0);
+        const auto result = query_session_audio({"audio-list-sinks", "details"}, std::min(deadline, limit));
+        if (result.success) {
+          return nlohmann::json::parse(result.stdout_text, nullptr, false);
+        }
+      }
+      return {};
+    }
+
+    struct session_sink_info_t {
+      std::string name;
+      bool available;
+    };
+
+    std::optional<session_sink_info_t> query_session_sink_info(const std::string &kind, const std::string &selector,
+                                                              std::chrono::steady_clock::time_point deadline) {
+      const auto result = query_session_audio({"audio-sink-info", kind, selector}, deadline);
+      if (!result.success) {
+        return std::nullopt;
+      }
+      std::istringstream lines {result.stdout_text};
+      std::string name, route, extra;
+      if (!std::getline(lines, name) || name.empty() || !std::getline(lines, route) || std::getline(lines, extra)) {
+        return std::nullopt;
+      }
+      return session_sink_info_t {std::move(name), route == "available"};
+    }
+
+    bool session_host_route_available(const std::string &sink, std::chrono::steady_clock::time_point limit) {
+      const auto route = session_sink_route(session_sink_inventory(limit), sink);
+      if (route == sink_route_e::unknown) {
+        // A targeted read can verify the port when the full inventory fails.
+        const auto info = query_session_sink_info("name", sink, std::min(limit, std::chrono::steady_clock::now() + session_sink_info_budget));
+        return info && info->name == sink && info->available;
+      }
+      return route == sink_route_e::available;
+    }
+
+    std::optional<std::string> resolve_session_sink(const std::string &sink) {
+      std::uint32_t index {};
+      const auto end = sink.data() + sink.size();
+      const auto parsed = std::from_chars(sink.data(), end, index);
+      if (parsed.ptr != end || parsed.ec == std::errc::invalid_argument) {
+        return sink;
+      }
+      if (parsed.ec != std::errc {} || index == PA_INVALID_INDEX) {
+        return std::nullopt;
+      }
+
+      // Allow longer individual reads without extending the total startup
+      // budget when several broker queries time out in succession.
+      const auto deadline = std::chrono::steady_clock::now() + session_index_resolution_budget;
+      auto inventory = query_session_audio({"audio-list-sinks"}, session_routing_deadline());
+      if (!inventory.success) {
+        inventory = query_session_audio({"audio-list-sinks"}, std::chrono::steady_clock::now() + session_inventory_final_attempt);
+      }
+      if (!inventory.success) {
+        // Resolve to a name before writing if the broker can still return a
+        // detailed list. A later index-to-name lookup could see a reused index.
+        const auto details = query_session_audio(
+          {"audio-list-sinks", "details"}, std::min(deadline, std::chrono::steady_clock::now() + session_index_lookup_budget)
+        );
+        if (details.success) {
+          const auto sinks = nlohmann::json::parse(details.stdout_text, nullptr, false);
+          if (sinks.is_array()) {
+            for (const auto &entry : sinks) {
+              if (entry.contains("index") && entry["index"].is_number_unsigned() &&
+                  entry["index"].get<std::uint64_t>() == index &&
+                  entry.contains("name") && entry["name"].is_string()) {
+                auto name = entry["name"].get<std::string>();
+                return name.find_first_not_of("0123456789") == std::string::npos ?
+                  std::nullopt : std::optional<std::string> {std::move(name)};
+              }
+            }
+            return std::nullopt;
+          }
+        }
+        // Query by index before assigning by name. After the write the
+        // index could already refer to a different sink.
+        if (auto info = query_session_sink_info(
+              "index", std::to_string(index), std::min(deadline, std::chrono::steady_clock::now() + session_index_lookup_budget)
+            );
+            info && info->name.find_first_not_of("0123456789") != std::string::npos) {
+          return std::move(info->name);
+        }
+        return std::nullopt;
+      }
+      const auto prefix = std::to_string(index) + '\t';
+      std::istringstream lines {inventory.stdout_text};
+      for (std::string line; std::getline(lines, line);) {
+        if (line.starts_with(prefix)) {
+          const auto name_end = line.find('\t', prefix.size());
+          if (name_end != std::string::npos && name_end != prefix.size()) {
+            auto name = line.substr(prefix.size(), name_end - prefix.size());
+            if (name.find_first_not_of("0123456789") != std::string::npos) {
+              return name;
+            }
+          }
+        }
+      }
+      return std::nullopt;
     }
 
     std::optional<std::string> session_channel_mapping(const std::uint8_t *mapping, const int channels) {
@@ -205,13 +509,158 @@ namespace platf {
 
     class session_audio_control_t final: public audio_control_t {
     public:
+      bool defer_capture_release_until_join() const override { return true; }
+
       int set_sink(const std::string &sink) override {
-        const auto result = run_session_command({"audio-set-default", sink});
-        if (!result.success) {
-          BOOST_LOG(error) << "Couldn't set session default sink [" << sink << "]: " << result.stderr_text;
+        return set_sink_when(sink, [] { return true; });
+      }
+
+      int set_sink_when(const std::string &sink, const std::function<bool()> &claim) override {
+        auto target = resolve_session_sink(sink);
+        if (!target) {
+          if (!claim()) {
+            return 0;
+          }
+          BOOST_LOG(error) << "Couldn't resolve session audio sink index [" << sink << "]";
           return -1;
         }
-        return 0;
+
+        auto server = query_session_audio({"audio-server-info"}, session_routing_deadline());
+        if (!server.success) {
+          server = query_session_audio({"audio-server-info"}, session_routing_deadline());
+        }
+        std::optional<std::string> preference;
+        if (server.success && server.stdout_text.find("\nServer Name: PulseAudio (on PipeWire ") != std::string::npos) {
+          // The configured output can survive a display transition even when
+          // the effective default has already changed to auto_null.
+          const auto first_deadline = session_routing_deadline();
+          preference = configured_session_sink(first_deadline);
+          if (!preference) {
+            preference = configured_session_sink(std::min(first_deadline + session_routing_retry, session_routing_deadline(true)));
+          }
+        }
+
+        const bool clearing = *target == "@NONE@";
+        if (!claim()) {
+          return 0;
+        }
+        const auto result = write_default_sink(*target);
+        if (clearing && !preference) {
+          // Honor automatic routing. Without preference metadata, the
+          // effective default cannot distinguish policy from a newer choice.
+          return result.success ? 0 : -1;
+        }
+        auto expected = clearing ? std::string {} : std::move(*target);
+        if (!result.success && !result.completion_unknown) {
+          return -1;
+        }
+        bool confirmed = result.success;
+        if (result.completion_unknown) {
+          const bool configured = preference.has_value();
+          auto current = current_session_sink(configured);
+          if (current && *current != expected && *current == preference.value_or(host_sink_)) {
+            // The broker lost the acknowledgement. The old route can still
+            // be visible while the single assignment is taking effect.
+            current = observe_session_sink(configured, session_routing_deadline(true));
+          }
+          if (current && *current != expected) {
+            return -1;
+          }
+          // Keep the snapshot for terminal cleanup if the broker is still
+          // unreachable. The assignment itself remains unconfirmed.
+          confirmed = current.has_value();
+        }
+        configured_before_ = std::move(preference);
+        restore_if_current_ = std::move(expected);
+        assignment_confirmed_ = confirmed;
+        return confirmed ? 0 : -1;
+      }
+
+      int restore_sink(const std::string &sink) override {
+        if (!restore_if_current_) {
+          return 0;
+        }
+        // Leave time for module removal and subsequent process/display teardown
+        // before the supervised host's shutdown watchdog expires.
+        const auto limit = std::chrono::steady_clock::now() + session_restore_budget;
+        // PulseAudio and older brokers only expose the effective default.
+        auto original = configured_before_.value_or(sink);
+        const bool can_restore_host = !host_sink_.empty() && host_sink_ != "auto_null" && !owns_null_sink(sink);
+        if (configured_before_ && (original == "auto_null" || owns_null_sink(original))) {
+          // A placeholder or a virtual sink we recreated is a stale preference.
+          original = can_restore_host ? sink : std::string {};
+        }
+        if (original == *restore_if_current_ || (!configured_before_ && (sink.empty() || sink == "auto_null"))) {
+          return 0;
+        }
+        bool restore_host_first = false;
+        if (configured_before_ && can_restore_host && !original.empty() && original != sink &&
+            sink != *restore_if_current_) {
+          // Keep the captured fallback above the streaming output in
+          // WirePlumber history, even if the preferred device has returned.
+          restore_host_first = session_host_route_available(sink, limit);
+        }
+
+        auto current = current_session_sink(configured_before_.has_value(), assignment_confirmed_, limit);
+        if (!current) {
+          BOOST_LOG(warning) << "Couldn't verify session audio routing before restore";
+          return -1;
+        }
+        if (*current != *restore_if_current_) {
+          return 0;
+        }
+
+        if (!configured_before_) {
+          return write_default_sink(sink, cleanup_command_deadline(limit)).success ? 0 : -1;
+        }
+
+        const auto &target = restore_host_first ? sink : original;
+        auto restored = write_configured_sink(target, limit);
+        if (restored.timed_out) {
+          return -1;
+        }
+        if (!restored.success && !restored.completion_unknown) {
+          // pactl can also clear the preference or assign the captured host.
+          // An intermediate host write already checked that host's route.
+          if (!target.empty() && (!can_restore_host || target != sink ||
+                                  (!restore_host_first && !session_host_route_available(sink, limit)))) {
+            return -1;
+          }
+          current = current_session_sink(true, false, limit);
+          if (!current) {
+            return -1;
+          }
+          if (current != restore_if_current_) {
+            return 0;
+          }
+          restored = write_default_sink(target.empty() ? "@NONE@" : target, cleanup_command_deadline(limit));
+          if (restored.timed_out || (!restored.success && !restored.completion_unknown)) {
+            return -1;
+          }
+        }
+        if (!restore_host_first) {
+          return restored.success ? 0 : -1;
+        }
+
+        // The host write may have taken effect even if its acknowledgement
+        // was lost. A different preference prevents the second write.
+        current = current_session_sink(true, false, limit);
+        if (!current) {
+          BOOST_LOG(warning) << "Couldn't verify session audio routing after restoring the host output";
+          return -1;
+        }
+        if (*current != sink) {
+          return restored.success ? 0 : -1;
+        }
+        return write_configured_sink(original, limit).success ? 0 : -1;
+      }
+
+      void reset_default_device(const std::string &sink) override {
+        if (sink.empty()) {
+          // The shared context skips restore_sink when it has no effective
+          // default to pass. We can still restore a configured preference.
+          restore_sink(sink);
+        }
       }
 
       std::unique_ptr<mic_t> microphone(
@@ -229,12 +678,7 @@ namespace platf {
         }
         // Capture below uses @DEFAULT_MONITOR@ in the selected session. Read
         // that session's actual sink without changing the user's audio policy.
-        audio_sink_status::inspect_session_capture(
-          [](const std::vector<std::string> &command, auto deadline) {
-            auto arguments = command;
-            arguments.insert(arguments.begin(), session_exec_path);
-            return audio_sink_status::query_until(arguments, deadline);
-          }, warn_silent_capture_sink);
+        audio_sink_status::inspect_session_capture(query_session_audio, warn_silent_capture_sink);
         std::vector<std::string> owned_argv {
           session_exec_path,
           "audio-capture",
@@ -269,19 +713,7 @@ namespace platf {
 
       bool is_sink_available(const std::string &sink) override {
         const auto result = run_session_command({"audio-list-sinks"});
-        if (!result.success) {
-          return false;
-        }
-        std::istringstream lines {result.stdout_text};
-        for (std::string line; std::getline(lines, line);) {
-          const auto first_tab = line.find('\t');
-          const auto second_tab = first_tab == std::string::npos ? std::string::npos : line.find('\t', first_tab + 1);
-          if (first_tab != std::string::npos && second_tab != std::string::npos &&
-              line.substr(first_tab + 1, second_tab - first_tab - 1) == sink) {
-            return true;
-          }
-        }
-        return false;
+        return result.success && session_inventory_contains(result.stdout_text, sink);
       }
 
       std::optional<sink_t> sink_info() override {
@@ -293,37 +725,96 @@ namespace platf {
 
         sink_t sink;
         sink.host = trim_session_output(default_sink.stdout_text);
+        host_sink_ = sink.host;
         const bool stereo = ensure_null_sink(
-          "sink-sunshine-stereo", speaker::map_stereo, sizeof(speaker::map_stereo), index_.stereo
+          stereo_name, speaker::map_stereo, sizeof(speaker::map_stereo), index_.stereo
         );
         const bool surround51 = ensure_null_sink(
-          "sink-sunshine-surround51", speaker::map_surround51, sizeof(speaker::map_surround51), index_.surround51
+          surround51_name, speaker::map_surround51, sizeof(speaker::map_surround51), index_.surround51
         );
         const bool surround71 = ensure_null_sink(
-          "sink-sunshine-surround71", speaker::map_surround71, sizeof(speaker::map_surround71), index_.surround71
+          surround71_name, speaker::map_surround71, sizeof(speaker::map_surround71), index_.surround71
         );
         if (stereo && surround51 && surround71) {
-          sink.null = sink_t::null_t {
-            "sink-sunshine-stereo",
-            "sink-sunshine-surround51",
-            "sink-sunshine-surround71",
-          };
+          sink.null = sink_t::null_t {stereo_name, surround51_name, surround71_name};
         }
         return sink;
       }
 
       ~session_audio_control_t() override {
-        unload_null(index_.stereo);
-        unload_null(index_.surround51);
-        unload_null(index_.surround71);
+        // Each owned module has its own broker worker. Start them together so
+        // a stalled removal cannot use the other modules' time.
+        namespace helper = linux_private_display::helper_process;
+        const auto deadline = std::chrono::steady_clock::now() + session_cleanup_command_budget;
+        const std::optional<std::uint32_t> indices[] {index_.stereo, index_.surround51, index_.surround71};
+        GSubprocess *processes[std::size(indices)] {};
+        for (std::size_t i = 0; i < std::size(indices); ++i) {
+          if (indices[i]) {
+            processes[i] = spawn_session_command({"audio-remove-null", std::to_string(*indices[i])}, nullptr);
+          }
+        }
+        for (std::size_t i = 0; i < std::size(indices); ++i) {
+          if (!indices[i]) {
+            continue;
+          }
+          auto *process = processes[i];
+          const auto result = process ? helper::communicate_until(process, deadline, true) : helper::result_t {};
+          if (process) {
+            g_object_unref(process);
+          }
+          if (!result.success) {
+            BOOST_LOG(warning) << "Couldn't confirm removal of session audio module [" << *indices[i] << "]: " << result.stderr_text;
+          }
+        }
       }
 
     private:
+      static constexpr auto stereo_name = "sink-sunshine-stereo";
+      static constexpr auto surround51_name = "sink-sunshine-surround51";
+      static constexpr auto surround71_name = "sink-sunshine-surround71";
+
+      std::optional<std::string> configured_before_;
+      std::optional<std::string> restore_if_current_;
+      bool assignment_confirmed_ {false};
+      std::string host_sink_;
+
+      static std::chrono::steady_clock::time_point cleanup_command_deadline(std::chrono::steady_clock::time_point limit) {
+        return std::min(limit, std::chrono::steady_clock::now() + session_cleanup_command_budget);
+      }
+
+      session_command_result_t write_configured_sink(const std::string &sink, std::chrono::steady_clock::time_point limit) {
+        const auto deadline = std::min(limit, std::chrono::steady_clock::now() + session_preference_budget);
+        auto result = run_session_command({"audio-default-preference", sink}, deadline);
+        if (result.completion_unknown) {
+          BOOST_LOG(warning) << "Couldn't confirm the session's configured audio output: " << result.stderr_text;
+        } else if (!result.success) {
+          BOOST_LOG(error) << "Couldn't restore the session's configured audio output: " << result.stderr_text;
+        }
+        return result;
+      }
+
+      session_command_result_t write_default_sink(const std::string &sink,
+                                                  std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt) {
+        auto result = run_session_command({"audio-set-default", sink}, deadline);
+        if (result.completion_unknown) {
+          BOOST_LOG(warning) << "Couldn't confirm session default sink [" << sink << "]: " << result.stderr_text;
+        } else if (!result.success) {
+          BOOST_LOG(error) << "Couldn't set session default sink [" << sink << "]: " << result.stderr_text;
+        }
+        return result;
+      }
+
       struct {
         std::optional<std::uint32_t> stereo;
         std::optional<std::uint32_t> surround51;
         std::optional<std::uint32_t> surround71;
       } index_;
+
+      bool owns_null_sink(const std::string &sink) const {
+        return (index_.stereo && sink == stereo_name) ||
+               (index_.surround51 && sink == surround51_name) ||
+               (index_.surround71 && sink == surround71_name);
+      }
 
       bool ensure_null_sink(
         const char *name,
@@ -355,13 +846,6 @@ namespace platf {
         } catch (const std::exception &) {
           return false;
         }
-      }
-
-      void unload_null(const std::optional<std::uint32_t> index) {
-        if (!index) {
-          return;
-        }
-        (void) run_session_command({"audio-remove-null", std::to_string(*index)});
       }
     };
   }  // namespace

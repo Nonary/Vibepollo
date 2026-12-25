@@ -603,7 +603,7 @@ if relay_worker.index("display_borrow_clear_uncertainty(mutation_lock)") > relay
     raise AssertionError("durable mutation marker must be retired before clean completion is acknowledged")
 require(broker, "if (!worker_exited) return VIBEPOLLO_SESSION_COMPLETION_UNKNOWN", "no acknowledgement before reap")
 require(broker, "terminate_display_worker(worker, worker_exited, status, signal_cross_uid_worker)", "display cancellation before acknowledgement")
-require(broker, "display_mutating && (cancelled || WIFSIGNALED(status))", "interrupted compositor mutations remain uncertain")
+require(broker, "mutating && (cancelled || WIFSIGNALED(status))", "interrupted session mutations remain uncertain")
 for method, handler in (("GET", "getClientDisplayLayout"), ("PUT", "putClientDisplayLayout")):
     require(confighttp, f'register_blocking_api_route("^/api/clients/display-layout$", "{method}", {handler})', "display queries outside HTTPS loop")
 initialize_body = private_display.split("\n  bool initialize() {", 1)[1].split(
@@ -1227,7 +1227,13 @@ require(rpm, "%attr(0755,root,root) %{_prefix}/libexec/vibeshine/vibepollo-app-s
 require(rpm, "%attr(0755,root,root) %{_prefix}/libexec/vibeshine/vibepollo-steam-launch", "RPM deterministic manifest")
 require(rpm, "%attr(0755,root,root) %{_prefix}/libexec/vibeshine/vibepollo-kwin-session-environment", "RPM deterministic manifest")
 require(rpm, "%attr(0750,root,vibepollo) %caps(cap_sys_admin,cap_sys_nice+p) %{_prefix}/libexec/vibeshine/vibepollo-host", "RPM deterministic manifest")
-require(rpm, "%attr(0700,root,root) %caps(cap_kill,cap_setgid,cap_setuid+p) %{_prefix}/libexec/vibeshine/vibepollo-session-broker", "RPM deterministic manifest")
+rpm_files = rpm.split("\n%files\n", 1)[1]
+for metadata, binary in (
+    ("%attr(0755,root,root)", "vibepollo-session-exec"),
+    ("%attr(0700,root,root) %caps(cap_kill,cap_setgid,cap_setuid+p)", "vibepollo-session-broker"),
+    ("%attr(0755,root,root)", "vibepollo-session-audio-query"),
+):
+    require(rpm_files, f"\n{metadata} %{{_prefix}}/libexec/vibeshine/{binary}\n", "COPR session helper manifest")
 require(rpm, "%global build_semver %{lua:", "RPM application SemVer")
 require(rpm, "%global rpm_version %{lua:", "RPM native version normalization")
 require(rpm, "Version: %{rpm_version}", "RPM native version normalization")

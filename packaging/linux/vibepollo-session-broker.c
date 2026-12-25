@@ -1469,7 +1469,7 @@ static int execute_request(int argc, char **argv,
   if (argc < 2) return 2;
   enum operation {
     DISPLAY_QUERY, DISPLAY_APPLY, DISPLAY_OBSERVE, DISPLAY_POWER, DISPLAY_WAKE, DISPLAY_INHIBIT, DISPLAY_RETAIN, TOUCH_MAP, AUDIO_GET_DEFAULT, AUDIO_LIST_SINKS, AUDIO_SET_DEFAULT,
-    AUDIO_CREATE_NULL, AUDIO_REMOVE_NULL, AUDIO_CAPTURE, STEAM, STEAM_BIG_PICTURE, STEAM_DIRECT, GLOBAL_LIMITER, LUTRIS, LUTRIS_WAYLAND_HDR, MANAGED_FOCUS,
+    AUDIO_SERVER_INFO, AUDIO_DEFAULT_PREFERENCE, AUDIO_SINK_INFO, AUDIO_CREATE_NULL, AUDIO_REMOVE_NULL, AUDIO_CAPTURE, STEAM, STEAM_BIG_PICTURE, STEAM_DIRECT, GLOBAL_LIMITER, LUTRIS, LUTRIS_WAYLAND_HDR, MANAGED_FOCUS,
     PROVIDER_STEAM_SCAN, PROVIDER_LUTRIS_SCAN, PROVIDER_STEAM_ARTWORK, PROVIDER_LUTRIS_ARTWORK, RTX_HDR_FOREGROUND, APP, APP_WAYLAND_HDR,
     APP_ELEVATED, KWIN_CAPTURE
   } operation;
@@ -1500,8 +1500,14 @@ static int execute_request(int argc, char **argv,
            touch_map_arguments_are_safe(argv[2], argv[3])) operation = TOUCH_MAP;
   else if (!strcmp(argv[1], "display-apply") && display_apply_arguments_are_safe(argc, argv)) operation = DISPLAY_APPLY;
   else if (!strcmp(argv[1], "audio-get-default") && argc == 2) operation = AUDIO_GET_DEFAULT;
+  else if (!strcmp(argv[1], "audio-server-info") && argc == 2) operation = AUDIO_SERVER_INFO;
+  else if (!strcmp(argv[1], "audio-default-preference") &&
+           (argc == 2 || (argc == 3 && (!argv[2][0] || sink_name_is_safe(argv[2]))))) operation = AUDIO_DEFAULT_PREFERENCE;
   else if (!strcmp(argv[1], "audio-list-sinks") &&
            (argc == 2 || (argc == 3 && !strcmp(argv[2], "details")))) operation = AUDIO_LIST_SINKS;
+  else if (!strcmp(argv[1], "audio-sink-info") && argc == 4 &&
+           ((!strcmp(argv[2], "name") && sink_name_is_safe(argv[3])) ||
+            (!strcmp(argv[2], "index") && parse_number(argv[3], 0, UINT32_MAX - 1, &first_number)))) operation = AUDIO_SINK_INFO;
   else if (!strcmp(argv[1], "audio-set-default") && argc == 3 && sink_name_is_safe(argv[2])) operation = AUDIO_SET_DEFAULT;
   else if (!strcmp(argv[1], "audio-create-null") && argc == 4 &&
            (audio_channel_count = layout_channel_count(argv[2])) &&
@@ -1628,10 +1634,37 @@ static int execute_request(int argc, char **argv,
       execv("/usr/bin/pactl", arguments);
       break;
     }
+    case AUDIO_SERVER_INFO: {
+      char *const arguments[] = {"pactl", "info", NULL};
+      execv("/usr/bin/pactl", arguments);
+      break;
+    }
+    case AUDIO_DEFAULT_PREFERENCE: {
+      const char *key = "default.configured.audio.sink";
+      char value[160];
+      if (argc == 3 && argv[2][0]) {
+        // sink_name_is_safe restricts the value to literal JSON string bytes.
+        if (snprintf(value, sizeof(value), "{\"name\":\"%s\"}", argv[2]) >= (int) sizeof(value)) return 126;
+        char *const arguments[] = {"pw-metadata", "0", (char *) key, value, "Spa:String:JSON", NULL};
+        execv("/usr/bin/pw-metadata", arguments);
+      } else if (argc == 3) {
+        char *const arguments[] = {"pw-metadata", "-d", "0", (char *) key, NULL};
+        execv("/usr/bin/pw-metadata", arguments);
+      } else {
+        char *const arguments[] = {"pw-metadata", "0", (char *) key, NULL};
+        execv("/usr/bin/pw-metadata", arguments);
+      }
+      break;
+    }
     case AUDIO_LIST_SINKS: {
       char *const arguments[] = {"pactl", argc == 3 ? "--format=json" : "list",
                                  argc == 3 ? "list" : "short", "sinks", NULL};
       execv("/usr/bin/pactl", arguments);
+      break;
+    }
+    case AUDIO_SINK_INFO: {
+      char *const arguments[] = {"vibepollo-session-audio-query", argv[2], argv[3], NULL};
+      execv("/usr/libexec/vibeshine/vibepollo-session-audio-query", arguments);
       break;
     }
     case AUDIO_SET_DEFAULT: {
@@ -1984,16 +2017,15 @@ static bool terminate_display_worker(pid_t worker, bool *worker_exited, int *sta
   return *worker_exited;
 }
 
-static bool terminate_worker(pid_t worker, bool *worker_exited, int *status, bool display_request) {
+static bool terminate_worker(pid_t worker, bool *worker_exited, int *status, bool stop_immediately) {
   if (*worker_exited) return true;
   // The worker has already changed to the selected session UID. CAP_KILL is
   // therefore the broker supervisor's only capability beyond SETUID/SETGID,
   // and is required solely to cancel this direct descendant on disconnect or
   // generation change. It is never inherited past drop_to_session().
-  if (display_request) {
-    // KScreen has no application teardown to drain. Stop the entire helper
-    // group and reap before acknowledging cancellation to the host, which
-    // holds the topology serialization fence until that acknowledgement.
+  if (stop_immediately) {
+    // Session helpers have no application teardown to drain. Stop the
+    // entire worker group and reap before acknowledging cancellation.
     return terminate_display_worker(worker, worker_exited, status, signal_cross_uid_worker);
   }
   if (!signal_cross_uid_worker(worker, SIGTERM)) return false;
@@ -2029,16 +2061,21 @@ static bool forward_output(int socket_fd, int *pipe_fd, uint16_t type,
   return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
 }
 
-static int display_worker_completion_status(int status, bool cancelled, bool display_mutating) {
-  // A killed Wayland/D-Bus client cannot retract a mutation already delivered
-  // to KWin. Reaping the client proves only process completion.
-  if (display_mutating && (cancelled || WIFSIGNALED(status))) return VIBEPOLLO_SESSION_COMPLETION_UNKNOWN;
+static bool request_is_mutating(int argc, char **argv) {
+  return argc >= 2 && (display_request_is_mutating(argv[1]) ||
+                      (argc == 3 && (!strcmp(argv[1], "audio-set-default") ||
+                                     !strcmp(argv[1], "audio-default-preference"))));
+}
+
+static int worker_completion_status(int status, bool cancelled, bool mutating) {
+  // Reaping a worker cannot retract a mutation it already sent to the server.
+  if (mutating && (cancelled || WIFSIGNALED(status))) return VIBEPOLLO_SESSION_COMPLETION_UNKNOWN;
   return cancelled ? 126 : wait_status_exit_code(status);
 }
 
 static int relay_worker(int socket_fd, pid_t worker, int output_fd[2],
                         const struct session_identity *identity,
-                        gid_t service_gid, bool display_request, bool display_mutating,
+                        gid_t service_gid, bool display_request, bool mutating,
                         int mutation_lock, bool native_mutation, int capture_lease_fd) {
   bool worker_exited = false;
   int status = 126 << 8;
@@ -2119,14 +2156,14 @@ static int relay_worker(int socket_fd, pid_t worker, int output_fd[2],
     }
   }
 
-  if (!worker_exited) (void) terminate_worker(worker, &worker_exited, &status, display_request || capture_lease_fd >= 0);
+  if (!worker_exited) (void) terminate_worker(worker, &worker_exited, &status, display_request || mutating || capture_lease_fd >= 0);
   if (output_fd[0] >= 0) close(output_fd[0]);
   if (output_fd[1] >= 0) close(output_fd[1]);
   if (!client_connected) return 126;
   // A failed reap must never look like completion. Closing the connection
   // makes session-exec report unknown completion and the host fail closed.
   if (!worker_exited) return VIBEPOLLO_SESSION_COMPLETION_UNKNOWN;
-  int exit_code = display_worker_completion_status(status, cancellation_reason != NULL, display_mutating);
+  int exit_code = worker_completion_status(status, cancellation_reason != NULL, mutating);
   if(native_mutation) {
     if(exit_code==0) {
       // The helper's clean result is known before retiring the durable marker.
@@ -2252,7 +2289,7 @@ int main(int argc, char **argv) {
     close(mutation_lock);close(DISPLAY_BORROW_LOCK_FD);free(packet);return result;
   }
   const bool display_request = display_request_uses_bounded_reply(request.argc, request.argv);
-  const bool display_mutating = request.argc >= 2 && display_request_is_mutating(request.argv[1]);
+  const bool mutating = request_is_mutating(request.argc, request.argv);
   if (capture_lease_fd >= 0) {
     const int flags = fcntl(STDIN_FILENO, F_GETFL);
     /* Send only the channel created before fork. The capture worker retains
@@ -2271,7 +2308,7 @@ int main(int argc, char **argv) {
     output_fd[0] = -1;
   }
   const int result = relay_worker(STDIN_FILENO, worker, output_fd, &identity, service_gid,
-                                 display_request, display_mutating, mutation_lock, native_mutation, capture_lease_fd);
+                                 display_request, mutating, mutation_lock, native_mutation, capture_lease_fd);
   if (capture_lease_fd >= 0) close(capture_lease_fd);
   if(mutation_lock>=0) {
     close(mutation_lock);close(DISPLAY_BORROW_LOCK_FD);

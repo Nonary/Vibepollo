@@ -4,6 +4,7 @@
  */
 #pragma once
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -44,6 +45,12 @@ namespace platf {
   public:
     virtual int set_sink(const std::string &sink) = 0;
 
+    // Claim the assignment immediately before changing routing. Backends that
+    // need to resolve the target can do read-only work before calling this.
+    virtual int set_sink_when(const std::string &sink, const std::function<bool()> &claim) {
+      return claim() ? set_sink(sink) : 0;
+    }
+
     // Select a loopback endpoint without changing system routing, when supported.
     virtual int set_capture_sink([[maybe_unused]] const std::string &sink) {
       return -1;
@@ -59,6 +66,9 @@ namespace platf {
     virtual bool is_sink_available(const std::string &sink) = 0;
 
     virtual std::optional<sink_t> sink_info() = 0;
+
+    // Opt in when terminal routing and module cleanup have their own deadlines.
+    virtual bool defer_capture_release_until_join() const { return false; }
 
     /**
      * @brief Restores the host audio sink after streaming stops.
