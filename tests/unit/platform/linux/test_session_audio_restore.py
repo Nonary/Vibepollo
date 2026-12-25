@@ -50,6 +50,14 @@ class SessionAudioRestore(unittest.TestCase):
         (build / "app_metadata_type.inc").write_text(
             function(process_header, "  struct app_metadata_t") + ";\n" if has_app_metadata else ""
         )
+        has_snapshot = "class app_metadata_snapshot_t" in process_header
+        cls.baseline_without_snapshot = source_root.resolve() != root.resolve() and not has_snapshot
+        (build / "app_metadata_snapshot.inc").write_text(
+            function(process_header, "  class app_metadata_snapshot_t") + ";\n" if has_snapshot else ""
+        )
+        (build / "app_metadata_member.inc").write_text(
+            next((line for line in process_header.splitlines() if line.endswith(" _app_metadata;")), "") + "\n"
+        )
         (build / "app_metadata_getters.inc").write_text(
             function(process, "  std::string proc_t::get_last_run_app_name(") + "\n" +
             function(process, "  std::string proc_t::get_running_app_uuid(") + "\n"
@@ -57,7 +65,7 @@ class SessionAudioRestore(unittest.TestCase):
         (build / "clear_app_metadata.inc").write_text("\n".join(
             line for line in process.splitlines()
             if line.strip() in ("_app_id = -1;", "_app_name.clear();", "_app = {};") or
-            "_app_metadata.store(nullptr" in line
+            "_app_metadata.store(nullptr" in line or line.strip() == "_app_metadata.publish(nullptr, 0);"
         ))
         config_http = Path(os.environ.get("VIBEPOLLO_TEST_CONFIG_HTTP_SOURCE", source_root / "src/confighttp.cpp")).read_text()
         close_app_start = config_http.index("  void closeApp(")
@@ -86,6 +94,8 @@ class SessionAudioRestore(unittest.TestCase):
             flags += ["-DFIXTURE_APP_INSTANCE"]
         if has_app_metadata:
             flags += ["-DFIXTURE_APP_METADATA"]
+        if has_snapshot:
+            flags += ["-DFIXTURE_APP_SNAPSHOT"]
         if include := os.environ.get("AUDIO_SNAPSHOT_JSON_INCLUDE_DIR"):
             flags += ["-I", include]
         gio = subprocess.check_output(["pkg-config", "--cflags", "--libs", "gio-2.0"], text=True).split()
@@ -98,6 +108,11 @@ class SessionAudioRestore(unittest.TestCase):
         with self.subTest(scenario=name):
             result = subprocess.run([self.binary, name], capture_output=True, text=True, timeout=5)
             self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_metadata_snapshot_survives_transfer_and_clear(self):
+        if self.baseline_without_snapshot:
+            self.skipTest("Selected baseline predates snapshot transfer")
+        self.scenario("metadata-transfer")
 
     def test_hdmi_returns_after_terminal_cleanup(self):
         self.scenario("delayed-hdmi")

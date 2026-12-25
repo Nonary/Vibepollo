@@ -650,6 +650,7 @@ namespace close_app_fixture {
 
   namespace proc {
 #include "app_metadata_type.inc"
+#include "app_metadata_snapshot.inc"
     struct proc_t {
       std::function<void()> cleanup;
       std::function<void()> after_app_id_read;
@@ -660,7 +661,7 @@ namespace close_app_fixture {
       std::string _app_name;
       struct { std::string uuid; } _app;
 #ifdef FIXTURE_APP_METADATA
-      std::atomic<std::shared_ptr<const app_metadata_t>> _app_metadata;
+#include "app_metadata_member.inc"
       std::shared_ptr<const app_metadata_t> current_app_metadata() const;
 #endif
       int current_app_id() {
@@ -686,7 +687,11 @@ namespace close_app_fixture {
         std::unique_lock lock {nvhttp::stream_lifecycle_mutex(), std::defer_lock};
         if (!lock_held) lock.lock();
         terminated = std::exchange(app_id, 0);
+#ifdef FIXTURE_APP_SNAPSHOT
+        _app_metadata.begin_teardown();
+#else
         _app_instance.store(0);
+#endif
         if (cleanup) cleanup();
 #include "clear_app_metadata.inc"
       }
@@ -830,6 +835,23 @@ int main(int argc, char **argv) {
   if (scenario == "disconnect-during-index-resolution") {
     capture_fixture::early_disconnect(true, true);
     return 0;
+  }
+  if (scenario == "metadata-transfer") {
+#ifdef FIXTURE_APP_SNAPSHOT
+    using namespace close_app_fixture::proc;
+    app_metadata_snapshot_t source, destination;
+    source.publish(std::make_shared<const app_metadata_t>(42, "Game", "game-uuid"), 123);
+    const auto held = source.load();
+    destination.take_from(source);
+    if (source.load() || source.current_instance() || !held || destination.load() != held) return 1;
+    if (destination.current_instance() != 123) return 1;
+    destination.begin_teardown();
+    if (destination.current_instance() || destination.load() != held) return 1;
+    destination.publish(nullptr, 0);
+    return destination.load() || held->id != 42 || held->name != "Game" || held->uuid != "game-uuid";
+#else
+    return 1;
+#endif
   }
   if (scenario == "close-polling") {
     close_app_fixture::close_while_polling();

@@ -1048,8 +1048,6 @@ namespace proc {
   proc_t::proc_t(proc_t &&other) noexcept:
       rtsp_pause(std::exchange(other.rtsp_pause, rtsp_pause_e::unstreamed)),
       _app_id(other._app_id.load(std::memory_order_acquire)),
-      _app_instance(other._app_instance.exchange(0, std::memory_order_acq_rel)),
-      _app_metadata(other._app_metadata.exchange(nullptr)),
       _env(std::move(other._env)),
       _pending_catalog_environment(std::move(other._pending_catalog_environment)),
       _stream_owned_environment_keys(std::move(other._stream_owned_environment_keys)),
@@ -1090,6 +1088,7 @@ namespace proc {
       _lossless_last_exe_path(std::move(other._lossless_last_exe_path))
 #endif
   {
+    _app_metadata.take_from(other._app_metadata);
 #ifdef _WIN32
     _lossless_stop_requested.store(other._lossless_stop_requested.load(std::memory_order_acquire), std::memory_order_release);
     _deferred_launch = other._deferred_launch.load(std::memory_order_acquire);
@@ -1105,7 +1104,7 @@ namespace proc {
       stop_lossless_scaling_support();
 #endif
       catalog::move_state(catalog_state(), other.catalog_state());
-      _app_instance.store(other._app_instance.exchange(0, std::memory_order_acq_rel), std::memory_order_release);
+      _app_metadata.take_from(other._app_metadata);
       rtsp_pause = std::exchange(other.rtsp_pause, rtsp_pause_e::unstreamed);
       _app_launch_time = other._app_launch_time;
       _active_client_uuid = std::move(other._active_client_uuid);
@@ -3368,16 +3367,16 @@ namespace proc {
 
   void proc_t::publish_app_instance() {
     static std::atomic_uint64_t next_instance {1};
-    _app_metadata.store(std::make_shared<const app_metadata_t>(_app_id.load(), _app_name, _app.uuid), std::memory_order_release);
-    _app_instance.store(next_instance.fetch_add(1, std::memory_order_relaxed), std::memory_order_release);
+    _app_metadata.publish(std::make_shared<const app_metadata_t>(_app_id.load(), _app_name, _app.uuid),
+                          next_instance.fetch_add(1, std::memory_order_relaxed));
   }
 
   std::shared_ptr<const app_metadata_t> proc_t::current_app_metadata() const {
-    return _app_metadata.load(std::memory_order_acquire);
+    return _app_metadata.load();
   }
 
   std::uint64_t proc_t::current_app_instance() const {
-    return _app_instance.load(std::memory_order_acquire);
+    return _app_metadata.current_instance();
   }
 
   bool proc_t::terminate_if_current(std::uint64_t instance) {
@@ -3411,7 +3410,7 @@ namespace proc {
         std::unique_lock<std::mutex> {nvhttp::stream_lifecycle_mutex()};
     }
 
-    _app_instance.store(0, std::memory_order_release);
+    _app_metadata.begin_teardown();
     rtsp_pause = rtsp_pause_e::terminating;
 
     // Stop launch-time focus work before tearing down the application.
@@ -3685,7 +3684,7 @@ namespace proc {
     _active_client_vdd_identity_token = 0;
     _app_launch_time = {};
     _app_id = -1;
-    _app_metadata.store(nullptr, std::memory_order_release);
+    _app_metadata.publish(nullptr, 0);
 #ifdef _WIN32
     // A suspended application owns its limiter independently of RTSP/WebRTC.
     // Drop that lifetime under the stream lifecycle gate before restoring config;

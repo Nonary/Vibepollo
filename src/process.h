@@ -20,6 +20,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 // lib includes
@@ -95,6 +96,47 @@ namespace proc {
     int id;
     std::string name;
     std::string uuid;
+  };
+
+  // Keep status and the close token on the same publication boundary, including
+  // on Apple libc++ versions without atomic<shared_ptr<T>>. No lifecycle lock
+  // or application cleanup is needed to read the immutable snapshot.
+  class app_metadata_snapshot_t {
+  public:
+    void publish(std::shared_ptr<const app_metadata_t> next, std::uint64_t token) {
+      std::lock_guard lock {mutex};
+      value.swap(next);
+      instance = token;
+    }
+
+    std::shared_ptr<const app_metadata_t> load() const {
+      std::lock_guard lock {mutex};
+      return value;
+    }
+
+    std::uint64_t current_instance() const {
+      std::lock_guard lock {mutex};
+      return instance;
+    }
+
+    void begin_teardown() {
+      // Invalidate queued close requests before cleanup, retaining status until it ends.
+      std::lock_guard lock {mutex};
+      instance = 0;
+    }
+
+    void take_from(app_metadata_snapshot_t &other) {
+      if (this == &other) return;
+      std::scoped_lock lock {mutex, other.mutex};
+      value = std::move(other.value);
+      instance = other.instance;
+      other.instance = 0;
+    }
+
+  private:
+    mutable std::mutex mutex;
+    std::shared_ptr<const app_metadata_t> value;
+    std::uint64_t instance {0};
   };
 
   class proc_t {
@@ -211,8 +253,7 @@ namespace proc {
     void publish_app_instance();
 
     std::atomic<int> _app_id {0};
-    std::atomic_uint64_t _app_instance {0};
-    std::atomic<std::shared_ptr<const app_metadata_t>> _app_metadata;
+    app_metadata_snapshot_t _app_metadata;
     std::atomic_bool _tracked_app_exiting {false};
     std::string _app_name;
 
