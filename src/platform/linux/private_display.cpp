@@ -309,7 +309,10 @@ namespace platf::linux_private_display {
     }
 
     bool enabled(const json &output) {
-      return output.value("enabled", false);
+      // Plasma 6.8 removed the "enabled" key from `kscreen-doctor -j` output.
+      // Fall back to the connection state so headless desktops can still be
+      // snapshotted (see #916).
+      return output.value("enabled", output.value("connected", false));
     }
 
     json physical_topology_signature(const json &configuration) {
