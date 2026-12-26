@@ -34,7 +34,9 @@ transaction() {
     log=$(mktemp)
     pacman -Udd --noconfirm --noscriptlet "$@" 2>&1 | tee "$log"
     # Arch's DKMS hook can return zero even if a module failed to build.
-    if grep -E '==> (ERROR|WARNING):|[Ee]rror!|failed to run transaction hooks' "$log"; then
+    # mkinitcpio can warn about the disposable runner's overlay root.
+    # Fail on hook errors and failed commands, including DKMS and depmod.
+    if grep -Ei '==> ERROR:|==> WARNING:.*(dkms|depmod|exited [1-9])|error!|failed to run transaction hooks|command failed to execute correctly' "$log"; then
         return 1
     fi
     grep -F 'dkms install ' "$log" | grep -F 'vibeshine-drm/'
