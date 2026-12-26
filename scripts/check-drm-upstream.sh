@@ -19,14 +19,20 @@ if [[ -z $kernel ]]; then
     sha=$(git ls-remote --exit-code "$remote" HEAD | cut -f1)
     [[ $sha =~ ^[a-f0-9]{40}$ ]]
     echo "$tree $sha"
-    url="$remote/snapshot/linux-next-$sha.tar.gz"
-    if [[ $tree == mainline ]]; then
-        url="https://codeload.github.com/torvalds/linux/tar.gz/$sha"
-    fi
     kernel="$work/linux"
-    mkdir "$kernel"
-    curl -fLsS --retry 3 --connect-timeout 30 "$url" -o "$work/source.tar.gz"
-    tar -xzf "$work/source.tar.gz" --strip-components=1 -C "$kernel"
+    if [[ $tree == next ]]; then
+        # The kernel.org snapshot endpoint can return an empty HTTP 200.
+        # Fetch the exact advertised object and verify it before compilation.
+        git init -q "$kernel"
+        git -C "$kernel" fetch --no-tags --depth=1 "$remote" "$sha"
+        test "$(git -C "$kernel" rev-parse FETCH_HEAD)" = "$sha"
+        git -C "$kernel" checkout --quiet --detach "$sha"
+    else
+        mkdir "$kernel"
+        curl -fLsS --retry 3 --connect-timeout 30 \
+            "https://codeload.github.com/torvalds/linux/tar.gz/$sha" -o "$work/source.tar.gz"
+        tar -xzf "$work/source.tar.gz" --strip-components=1 -C "$kernel"
+    fi
     cp /usr/lib/modules/*/build/.config "$kernel/.config"
     make -C "$kernel" olddefconfig
     make -C "$kernel" -j3 modules_prepare
