@@ -1,0 +1,40 @@
+name: DRM upstream compatibility
+on:
+  schedule:
+    - cron: '23 5 * * *'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - third-party/libvirtualdisplay-linux
+      - scripts/check-drm-upstream.sh
+      - .github/workflows/drm-upstream.yml
+  push:
+    branches: [canary]
+    paths:
+      - third-party/libvirtualdisplay-linux
+      - scripts/check-drm-upstream.sh
+      - .github/workflows/drm-upstream.yml
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    container: archlinux/archlinux:base-devel
+    strategy:
+      fail-fast: false
+      matrix:
+        tree: [mainline, next]
+    steps:
+      - name: Prepare kernel build tools
+        run: |
+          pacman -Sy --needed --noconfirm archlinux-keyring
+          pacman -Syu --needed --noconfirm git linux-headers bc libelf openssl python
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'canary' || github.sha }}
+          persist-credentials: false
+      - name: Check out the exact packaged driver
+        run: git -c safe.directory="$GITHUB_WORKSPACE" submodule update --init --depth 1 third-party/libvirtualdisplay-linux
+      - name: Compile and link driver objects
+        run: bash scripts/check-drm-upstream.sh ${{ matrix.tree }} third-party/libvirtualdisplay-linux/linux/vibeshine-drm
