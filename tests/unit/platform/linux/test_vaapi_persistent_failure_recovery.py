@@ -629,6 +629,10 @@ struct Capture {
             capture.kms.presentation_sequence = capture.kms.sequence_at_reinit;
             capture.kms.export_presentation();
           } else {
+            capture.kms.presentation_sequence = capture.kms.sequence_at_reinit - 1;
+            if (capture.reexport_on_reinit == Reexport::new_crtc) {
+              capture.kms.capture_crtc_id = capture.producer_display->capture_crtc_id + 1;
+            }
             capture.kms.retained_timestamp = reinit_at - 1ms;
             capture.kms.present_next_frame();
           }
@@ -864,14 +868,14 @@ int main(int argc, char **argv) {
     const bool retained = mode.find("-retained") != Step::npos;
     capture.kms.presentation_sequence = 10;
     capture.kms.retained_timestamp = Clock::time_point {10ms};
-    capture.kms.sequence_at_reinit = retained || mode.ends_with("-equal") ? 11 :
-      mode.ends_with("-restarted") || mode.ends_with("-reassigned") ? 1 : 12;
+    capture.kms.sequence_at_reinit = retained || mode.find("-equal") != Step::npos ? 11 :
+      mode.find("-restarted") != Step::npos || mode.find("-reassigned") != Step::npos ? 1 : 12;
     capture.coalesced_presentations = mode.ends_with("-coalesced") ? 1 : 0;
     capture.shutdown.reinit_attempt = 3;
     capture.shutdown.reinit_after = 30ms;
     capture.shutdown.opening_delivery_at = Clock::time_point {150ms};
     capture.reexport_on_reinit = retained || mode.find("-same-time") != Step::npos ?
-      Capture::Reexport::retained : mode.ends_with("-reassigned") ?
+      Capture::Reexport::retained : mode.find("-reassigned") != Step::npos ?
       Capture::Reexport::new_crtc : Capture::Reexport::new_timestamp;
   }
   if (mode.starts_with("kms-switch-opening-") || mode.starts_with("fixed-switch-opening-")) {
@@ -1756,7 +1760,8 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
 
     def test_new_opening_timestamp_with_restarted_or_reassigned_counter(self):
         steps = ("moving-frame,rebuild", "init", "init", "slow-init")
-        for mode in ("restarted", "equal", "reassigned"):
+        for mode in ("restarted", "equal", "reassigned", "restarted-before-discard",
+                     "equal-before-discard", "reassigned-before-discard"):
             with self.subTest(mode=mode):
                 name = f"kms-established-opening-{mode}"
                 result = self.run_fixture(name, *steps, "idle-frame")
