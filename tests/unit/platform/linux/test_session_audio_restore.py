@@ -109,9 +109,18 @@ class SessionAudioRestore(unittest.TestCase):
             result = subprocess.run([self.binary, name], capture_output=True, text=True, timeout=5)
             self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_restore_with_incomplete_inventory_and_recoverable_broker_errors(self):
+        for case in ("routing-index-stale-details", "routing-fast-error", "fallback-ack-applied-reads",
+                     "transient-ownership-outage-removal", "transient-ownership-outage-removal-newer",
+                     "fallback-temporary-shutdown-asymmetric", "fallback-temporary-shutdown-lookup"):
+            with self.subTest(case=case):
+                self.scenario(case)
+
     def test_first_client_reserves_discovery_until_claim_or_cancellation(self):
         self.scenario("routing-clients")
         self.scenario("routing-clients-cancel")
+        self.scenario("routing-clients-retry")
+        self.scenario("routing-clients-retry-cancel")
 
     def test_index_can_recover_after_bulk_timeout_or_resumable_outage(self):
         self.scenario("routing-index")

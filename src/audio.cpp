@@ -394,14 +394,11 @@ namespace audio {
 #ifdef _WIN32
     capture_only = policy::capture_sink_without_routing(config::audio.sink_capture_only, config::audio.sink, config::audio.virtual_sink, sink);
 #endif
-    int assignment;
-    do {
-      assignment = context_manager().assign(*ref.get(), sink, capture_only, [&] {
-        return shutdown_event->peek();
-      }, config.flags[config_t::HOST_AUDIO] && config::audio.virtual_sink.empty());
-      // Wait outside the shared assignment lock. A disconnect interrupts the
-      // wait, and another client can claim the route while discovery recovers.
-    } while (assignment == platf::audio_control_t::retry_sink_discovery && !shutdown_event->view(5s));
+    const auto assignment = context_manager().assign(*ref.get(), sink, capture_only, [&] {
+      return shutdown_event->peek();
+    }, config.flags[config_t::HOST_AUDIO] && config::audio.virtual_sink.empty(), [&] {
+      return static_cast<bool>(shutdown_event->view(5s));
+    });
     if (shutdown_event->peek()) {
       init_failure_fg.disable();
       return;

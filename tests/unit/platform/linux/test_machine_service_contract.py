@@ -900,6 +900,10 @@ require(host, "/usr/bin/setpriv --inh-caps=-all --ambient-caps=-all", "private h
 
 # Native packages install and enable the controller, retain only the exact PAM
 # removal migration, and do not ship any obsolete login-path component.
+require(arch_pkgbuild, "'pipewire'", "Arch session audio metadata CLI")
+require(packaging, "pipewire-bin,", "Debian session audio metadata CLI")
+require(packaging, "/usr/bin/pw-metadata,", "CPack RPM session audio metadata CLI")
+require(rpm, "Requires: /usr/bin/pw-metadata", "COPR session audio metadata CLI")
 require(packaging, "vibepollo-session-controller", "native packaging")
 require(packaging, "vibepollo_kwin_session_environment", "native packaging")
 require(packaging, "vibepollo-kwin-session-environment.conf", "native packaging")

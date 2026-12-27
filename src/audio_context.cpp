@@ -43,7 +43,8 @@ namespace audio {
   }
 
   int context_manager_t::assign(audio_ctx_t &ctx, const std::string &sink, bool capture_only,
-                                const std::function<bool()> &cancelled, bool allow_host_monitor) {
+                                const std::function<bool()> &cancelled, bool allow_host_monitor,
+                                const std::function<bool()> &wait_for_retry) {
     if (!ctx.control) {
       return -1;
     }
@@ -68,26 +69,33 @@ namespace audio {
       claim();
       return 0;
     }
-    const auto result = ctx.control->set_sink_when(sink, [&] {
-      if (!claim()) {
-        return false;
-      }
-      ctx.restore_sink = true;
-      return true;
-    });
-    if (result == platf::audio_control_t::host_monitor_available) {
-      // Only clients that requested host playback may use the current
-      // monitor. No assignment was submitted, so nothing needs restoring.
-      if (allow_host_monitor) {
+    for (;;) {
+      const auto result = ctx.control->set_sink_when(sink, [&] {
+        if (!claim()) {
+          return false;
+        }
+        ctx.restore_sink = true;
+        return true;
+      });
+      const bool monitor = result == platf::audio_control_t::host_monitor_available;
+      if (monitor && allow_host_monitor) {
         claim();
         ctx.retry_discovery = false;
         return 0;
       }
-      ctx.retry_discovery = true;
-      return platf::audio_control_t::retry_sink_discovery;
+      ctx.retry_discovery = result != 0 && !ctx.restore_sink;
+      if (!ctx.retry_discovery || (!monitor && result != platf::audio_control_t::retry_sink_discovery)) {
+        return result;
+      }
+      if (!wait_for_retry) {
+        return platf::audio_control_t::retry_sink_discovery;
+      }
+      // Preserve the first live client's route across read-only retries.
+      // Other clients can still disconnect while waiting on the timed lock.
+      if (wait_for_retry() || (cancelled && cancelled())) {
+        return 0;
+      }
     }
-    ctx.retry_discovery = result != 0 && !ctx.restore_sink;
-    return result;
   }
 
   int context_manager_t::start(audio_ctx_t &ctx) {

@@ -446,6 +446,7 @@ set(CPACK_DEBIAN_PACKAGE_DEPENDS "\
             libnuma1, \
             libopus0, \
             libpulse0, \
+            pipewire-bin, \
             pulseaudio-utils, \
             python3 (>= 3.9), \
             libva2, \
@@ -483,6 +484,7 @@ set(CPACK_RPM_PACKAGE_REQUIRES "\
             miniupnpc >= 2.2.4, \
             numactl-libs >= 2.0.14, \
             openssl >= 3.0.2, \
+            /usr/bin/pw-metadata, \
             pulseaudio-libs >= 10.0, \
             socat, \
             util-linux")

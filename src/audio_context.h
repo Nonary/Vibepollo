@@ -45,7 +45,8 @@ namespace audio {
       return input_only ? std::shared_ptr<void> {} : before_display_change(audio_enabled);
     }
     int assign(audio_ctx_t &ctx, const std::string &sink, bool capture_only,
-               const std::function<bool()> &cancelled = {}, bool allow_host_monitor = false);
+               const std::function<bool()> &cancelled = {}, bool allow_host_monitor = false,
+               const std::function<bool()> &wait_for_retry = {});
     void app_started();
     void app_termination_requested();
     void owner_acquired();

@@ -1030,6 +1030,7 @@ dualsense_haptics_gain = 1.5
             With default history disabled, that can be a newly connected
             controller. The broker keeps your policy so the preferred device
             can take over when it returns.
+            PipeWire sessions need <code>pw-metadata</code> on the host.
             If the broker cannot read the configured preference, it retries
             setup before changing the output. With host playback enabled,
             a stream can use the current host monitor without rerouting

@@ -71,6 +71,7 @@ namespace platf {
       unsigned preference_delay_ms = 0;
       std::function<void()> on_discovery;
       bool older_broker = false;
+      bool fast_discovery_error = false;
       std::string_view startup_fault;
       bool startup_timeout = false;
       unsigned server_reads = 0;
@@ -245,6 +246,7 @@ namespace platf {
       if (verb == "audio-list-sinks" && command.size() == 2 && command[1] == "details") {
         if (desktop.default_writes.empty() && desktop.numeric_details_unavailable) return {1, {}, "No reply"};
         if (desktop.malformed_restore_inventory) return {0, "[", {}};
+        if (desktop.stale_inventory && desktop.default_writes.empty()) return {0, "[]", {}};
         std::string inventory = R"([{"index":142,"name":"other-speaker","active_port":null,"ports":[]},{"index":42,"name":"headset","active_port":null,"ports":[]})";
         if (desktop.hdmi_present) {
           inventory += ',' + (desktop.hdmi_enumerated_ports.empty() ?
@@ -441,6 +443,7 @@ namespace platf {
       struct query_result_t {
         bool success;
         std::string stdout_text;
+        std::string stderr_text {};
       };
 
       query_result_t query_until(const std::vector<std::string> &args, std::chrono::steady_clock::time_point deadline) {
@@ -467,7 +470,8 @@ namespace platf {
           clock::current += std::chrono::milliseconds {
             args[1] == "audio-server-info" ? desktop.server_delay_ms : desktop.preference_delay_ms
           };
-          if (desktop.older_broker) return {false, {}};
+          if (desktop.older_broker) return {false, {}, "vibepollo-session-broker: rejected request '" + args[1] + "' (argc=2, role=desktop)"};
+          if (desktop.fast_discovery_error) return {false, {}};
           if (args[1] == desktop.startup_fault && reads == 1) {
             if (!desktop.startup_timeout) return {false, {}};
             clock::current += std::chrono::milliseconds {450};
@@ -913,6 +917,10 @@ int main(int argc, char **argv) {
       desktop.recover_inventory = scenario == "routing-index-outage";
       desktop.targeted_delay_ms = desktop.recover_inventory ? 0 : 1600;
     }
+    if (scenario == "routing-index-stale-details") {
+      desktop.detailed_inventory_delay_ms = desktop.targeted_delay_ms = 0;
+      desktop.stale_inventory = true;
+    }
     if (scenario == "routing-index-stale") {
       desktop.short_inventory_delay_ms = desktop.targeted_delay_ms = 0;
       desktop.stale_inventory = true;
@@ -927,8 +935,14 @@ int main(int argc, char **argv) {
     }
     const auto target = numeric ? "42" : "headset";
     if (scenario == "routing-active-returns") desktop.effective = "auto_null";
-    if (scenario == "routing-metadata-returns") desktop.effective = "controller";
+    if (scenario == "routing-fast-error" || scenario == "routing-metadata-returns") desktop.effective = "controller";
     auto owner = manager.acquire();
+    if (scenario == "routing-fast-error") {
+      desktop.fast_discovery_error = true;
+      check(manager.assign(*owner.get(), target, false) == audio_control_t::retry_sink_discovery &&
+            desktop.default_writes.empty(), "fast discovery failures cannot establish a legacy server");
+      desktop.fast_discovery_error = false;
+    }
     if (scenario == "routing-snapshot-no-metadata") {
       check(manager.assign(*owner.get(), target, false) != 0 && desktop.default_writes.empty(),
             "do not overwrite a hidden preference without a restorable route");
@@ -969,11 +983,18 @@ int main(int argc, char **argv) {
     if (scenario.starts_with("routing-clients")) {
       std::promise<void> started, release;
       auto ready = release.get_future();
-      desktop.on_discovery = [&] { started.set_value(); ready.wait(); };
+      const bool retry = scenario.starts_with("routing-clients-retry");
+      desktop.preference_metadata_unavailable = retry;
+      if (!retry) desktop.on_discovery = [&] { started.set_value(); ready.wait(); };
       const bool cancel = scenario.ends_with("-cancel");
       std::atomic_bool disconnected = false;
       auto first = std::async(std::launch::async, [&] {
-        return manager.assign(*owner.get(), surround_sink, false, [&] { return disconnected.load(); });
+        return manager.assign(*owner.get(), surround_sink, false, [&] { return disconnected.load(); }, false, [&] {
+          started.set_value();
+          ready.wait();
+          desktop.preference_metadata_unavailable = false;
+          return disconnected.load();
+        });
       });
       started.get_future().wait();
       auto second = std::async(std::launch::async, [&] { return manager.assign(*owner.get(), hdmi, false); });
@@ -1193,7 +1214,7 @@ int main(int argc, char **argv) {
   const bool restore_write_failure = scenario.starts_with("persistent-restore-write-") ||
     scenario == "stale-auto-null-reject-virtual";
   const bool clear = scenario.starts_with("wire-clear") || scenario.starts_with("pulse-clear");
-  const bool untrackable_clear = scenario.starts_with("pulse-clear") || scenario.starts_with("wire-clear-no-metadata");
+  const bool untrackable_clear = scenario.starts_with("pulse-clear");
   const bool stale_virtual = scenario.starts_with("stale-virtual");
   const bool absent_host = scenario == "stale-virtual-no-host" || scenario == "stale-auto-null-no-host";
   const bool preexisting_virtual = scenario == "preexisting-virtual" || scenario == "retry-double-owned-virtual" ||
@@ -1265,7 +1286,8 @@ int main(int argc, char **argv) {
       desktop.host_write_sink = desktop.effective;
       desktop.host_write_status = scenario == "fallback-ack-rejected" ? 126 : VIBEPOLLO_SESSION_COMPLETION_UNKNOWN;
       desktop.apply_host_write = scenario != "fallback-ack-rejected" && scenario != "fallback-ack-unapplied";
-      desktop.lose_host_verification = scenario == "fallback-ack-unverified";
+      desktop.lose_host_verification = scenario == "fallback-ack-unverified" || scenario == "fallback-ack-applied-reads";
+      if (scenario == "fallback-ack-applied-reads") desktop.host_write_status = 0;
     } else {
       desktop.preference = stale_auto_null ? "auto_null" : preferred;
     }
@@ -1319,6 +1341,11 @@ int main(int argc, char **argv) {
       return ref;
     }();
     manager.owner_acquired();
+    if (desktop.preference_metadata_unavailable) {
+      check(manager.assign(*owner.get(), target, false) == audio_control_t::retry_sink_discovery &&
+            desktop.default_writes.empty(), "PipeWire must preserve HDMI until the preference can be read");
+      desktop.preference_metadata_unavailable = false;
+    }
     assignment_result = manager.assign(*owner.get(), target, false);
     if (slow_numeric_lookup && !numeric_missing) {
       check(assignment_result == 0, "a slow index lookup must allow assignment");
@@ -1528,6 +1555,16 @@ int main(int argc, char **argv) {
   }
   const auto cleanup_started = fixture_std::chrono::steady_clock::now();
   const bool late_shutdown = scenario == "fallback-temporary-shutdown-short";
+  if (scenario == "fallback-temporary-shutdown-asymmetric" || scenario == "fallback-temporary-shutdown-lookup") {
+    shutdown_phase::watchdog_deadline.store(cleanup_started + std::chrono::seconds {9});
+    if (scenario.ends_with("-lookup")) {
+      desktop.legacy_host_lookup = true;
+      desktop.terminal_delay_ms = 1900;
+    } else {
+      desktop.terminal_delay_ms = 1600;
+      desktop.restore_write_delay_ms = 2100;
+    }
+  }
   if (late_shutdown || scenario == "fallback-temporary-shutdown-nightly") {
     // The HTTP workers have already used six seconds of the host watchdog.
     shutdown_phase::watchdog_deadline.store(cleanup_started + std::chrono::seconds {9});
@@ -1537,6 +1574,10 @@ int main(int argc, char **argv) {
     desktop.ownership_available_at = cleanup_started + std::chrono::milliseconds {
       scenario.starts_with("transient-ownership-outage-extended") ? 5700 :
       scenario.starts_with("transient-ownership-outage-long") ? 3400 : 150};
+    if (scenario.starts_with("transient-ownership-outage-removal")) {
+      desktop.ownership_available_at = cleanup_started + std::chrono::milliseconds {6500};
+      desktop.unload_delay_ms = 700;
+    }
     if (scenario.ends_with("-newer")) desktop.configure("headset");
     desktop.rescan();
   }
@@ -1590,7 +1631,8 @@ int main(int argc, char **argv) {
     std::ranges::sort(desktop.removed_modules);
     check(desktop.removed_modules == std::vector<std::string> {"101", "102", "103"},
           "retained audio cleanup must remove all three owned modules");
-    if (late_shutdown) {
+    if (late_shutdown || scenario == "fallback-temporary-shutdown-asymmetric" ||
+        scenario == "fallback-temporary-shutdown-lookup" || scenario == "fallback-temporary-shutdown-nightly") {
       check(desktop.preference == preferred && desktop.default_writes.size() == 1,
             "when time is short, preserve the original preference before policy history");
       return 0;

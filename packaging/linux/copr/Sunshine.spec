@@ -149,6 +149,7 @@ Requires: jq
 Requires: /usr/bin/python3
 Requires: /usr/bin/pactl
 Requires: /usr/bin/parec
+Requires: /usr/bin/pw-metadata
 Requires: /usr/bin/python3
 Requires: /usr/bin/wayland-info
 Requires: /usr/bin/xdpyinfo

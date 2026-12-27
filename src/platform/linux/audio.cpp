@@ -385,12 +385,19 @@ namespace platf {
     bool session_host_route_available(const std::string &sink, std::chrono::steady_clock::time_point limit) {
       // Resolve just the host first. A slow bulk inventory must not crowd
       // out the ownership check and the write that returns audio to the host.
-      const auto info = query_session_sink_info("name", sink, std::min(limit, std::chrono::steady_clock::now() + session_operation_budget));
+      const auto now = std::chrono::steady_clock::now();
+      const auto until = limit - 2 * session_operation_budget;
+      // When both lookup methods fit, split their time so a stalled
+      // targeted query does not take the bulk inventory's entire window.
+      auto targeted = std::min(limit, now + session_operation_budget);
+      if (until - now >= std::chrono::seconds {4}) {
+        targeted = std::min(targeted, now + (until - now) / 2);
+      }
+      const auto info = query_session_sink_info("name", sink, targeted);
       if (info && info->name == sink) {
         return info->available;
       }
       // Older brokers only provide a list. Leave time for both remaining steps.
-      const auto until = limit - (session_operation_budget + session_inventory_final_attempt);
       return std::chrono::steady_clock::now() < until &&
              session_sink_route(session_sink_inventory(until), sink) == sink_route_e::available;
     }
@@ -431,9 +438,9 @@ namespace platf {
                   std::nullopt : std::optional<std::string> {std::move(name)};
               }
             }
-            return std::nullopt;
           }
         }
+        // A detailed list can also predate the requested device.
         // Query by index before assigning by name. After the write the
         // index could already refer to a different sink.
         if (auto info = query_session_sink_info(
@@ -441,6 +448,9 @@ namespace platf {
             );
             info && info->name.find_first_not_of("0123456789") != std::string::npos) {
           return std::move(info->name);
+        }
+        if (details.success) {
+          return std::nullopt;
         }
         // A broker restart can reject every command immediately. Retry only
         // discovery within the original budget, never a submitted assignment.
@@ -572,8 +582,11 @@ namespace platf {
           if (!preference) {
             preference = configured_session_sink(std::min(snapshot_limit, std::chrono::steady_clock::now() + session_operation_budget));
           }
-          const bool server_slow = !server.success && std::chrono::steady_clock::now() >= server_deadline;
-          if (!preference && (placeholder || ((server.success || server_slow) && *target != "@NONE@"))) {
+          // Only an explicit legacy rejection establishes that this broker
+          // predates audio-server-info. Timing does not identify the server.
+          const bool legacy = !server.success &&
+            server.stderr_text.starts_with("vibepollo-session-broker: rejected request 'audio-server-info' (argc=2, role=");
+          if (!preference && (placeholder || !legacy)) {
             // A real fallback can hide HDMI too. Retry before changing any
             // preference. If metadata stays unavailable while a real host
             // returns, capture its live monitor without claiming a write.
@@ -644,7 +657,7 @@ namespace platf {
         // before the supervised host's shutdown watchdog expires.
         const auto cleanup_started = std::chrono::steady_clock::now();
         cleanup_limit_ = std::min(session_shutdown_limit(), cleanup_started + session_cleanup_budget);
-        const auto limit = cleanup_limit_ - session_operation_budget;
+        auto limit = cleanup_limit_ - session_operation_budget;
         // PulseAudio and older brokers only expose the effective default.
         auto original = configured_before_.value_or(sink);
         const bool can_restore_host = !host_sink_.empty() && host_sink_ != "auto_null" && !owns_null_sink(sink);
@@ -667,6 +680,12 @@ namespace platf {
         if (!current && configured_before_ && assignment_confirmed_) {
           // Reserve the write and removal budgets. A working effective
           // route alone cannot prove ownership of a hidden preference.
+          // A persistent target survives unloading our virtual modules.
+          // Overlap their removal with late metadata recovery in that case.
+          if (!restore_if_current_->empty() && !owns_null_sink(*restore_if_current_)) {
+            begin_removal();
+            limit = cleanup_limit_;
+          }
           const auto retry_limit = limit - session_operation_budget;
           while (!current && std::chrono::steady_clock::now() < retry_limit) {
             current = current_session_sink(true, true, retry_limit);
@@ -684,11 +703,9 @@ namespace platf {
           return write_default_sink(sink, cleanup_command_deadline(limit)).success ? 0 : -1;
         }
 
-        // History promotion is optional. During late shutdown, prefer a
-        // direct restore if three more broker round trips at the observed
-        // rate would exhaust the remaining deadline.
-        const auto now = std::chrono::steady_clock::now();
-        if (restore_host_first && cleanup_limit_ - now < 3 * ((now - cleanup_started) / 2)) {
+        // History promotion is optional. Reserve both writes and the
+        // intervening ownership check even when the first reads were fast.
+        if (restore_host_first && cleanup_limit_ - std::chrono::steady_clock::now() < 3 * session_operation_budget) {
           restore_host_first = false;
         }
         const auto &target = restore_host_first ? sink : original;
@@ -727,8 +744,8 @@ namespace platf {
         if (restored.success) {
           begin_removal();
         }
-        const auto final_limit = restored.success ? limit + session_operation_budget : limit;
-        current = current_session_sink(true, false, final_limit);
+        const auto final_limit = restored.success ? cleanup_limit_ : limit;
+        current = current_session_sink(true, restored.success, final_limit);
         if (!current) {
           BOOST_LOG(warning) << "Couldn't verify session audio routing after restoring the host output";
           return -1;
