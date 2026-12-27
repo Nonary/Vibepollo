@@ -1030,6 +1030,10 @@ dualsense_haptics_gain = 1.5
             or a device disappears and the active output changes, the broker
             leaves that output in place. It cannot distinguish automatic fallback
             from a selection you made during the stream.
+            After an unacknowledged request, the broker checks for the change
+            for a limited time. If the old output stays selected throughout
+            those checks, a later switch to the requested device is treated
+            as a new selection.
             @tip{To find the name of the audio sink follow these instructions.
             <br>
             <br>

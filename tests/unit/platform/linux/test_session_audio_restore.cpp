@@ -98,6 +98,7 @@ namespace platf {
       unsigned short_inventory_delay_ms = 0;
       unsigned detailed_inventory_delay_ms = 0;
       unsigned inventory_failures = 0;
+      bool recover_inventory = false;
       unsigned inventory_reads = 0;
       unsigned ownership_failures = 0;
       unsigned ownership_reads = 0;
@@ -218,6 +219,10 @@ namespace platf {
       }
       if (verb == "audio-sink-info" && command[1] == "index") {
         ++desktop.targeted_index_reads;
+        if (desktop.recover_inventory) {
+          desktop.short_inventory_delay_ms = 0;
+          return {1, {}, {}};
+        }
         if (desktop.targeted_index_unavailable || command[2] != "42") return {1, {}, {}};
         // Once the assignment is sent, this index can refer to another sink.
         return {0, desktop.default_writes.empty() ? "headset\navailable\n" : "other-speaker\navailable\n", {}};
@@ -477,7 +482,7 @@ namespace platf {
               return {false, {}};
             }
             if (desktop.slow_restore_inventory && desktop.restore_inventory_reads == 1) {
-              clock::current += std::chrono::milliseconds {450};
+              clock::current += std::chrono::milliseconds {2400};
             }
             clock::current += std::chrono::milliseconds {desktop.restore_inventory_delay_ms};
           }
@@ -854,13 +859,14 @@ int main(int argc, char **argv) {
     if (placeholder) {
       desktop.effective = "auto_null";
       desktop.hdmi_present = false;
-      desktop.server_delay_ms = 400;
+      desktop.server_delay_ms = scenario == "routing-snapshot-slow" ? 700 : 400;
       desktop.preference_delay_ms = 700;
     }
     if (numeric) {
       desktop.short_inventory_delay_ms = 1400;
       desktop.detailed_inventory_delay_ms = 2400;
-      desktop.targeted_delay_ms = 1600;
+      desktop.recover_inventory = scenario == "routing-index-outage";
+      desktop.targeted_delay_ms = desktop.recover_inventory ? 0 : 1600;
     }
     const auto target = numeric ? "42" : "headset";
     auto owner = manager.acquire();
@@ -903,12 +909,24 @@ int main(int argc, char **argv) {
     }
     owner.release();
     desktop.hdmi_present = true;
+    if (scenario == "routing-pulse-fallback" || scenario == "routing-pulse-selected") {
+      // Device removal and an explicit user selection expose the same
+      // effective route to this adapter. Never claim the controller.
+      if (scenario == "routing-pulse-selected") desktop.configure("controller");
+      desktop.effective = "controller";
+      active = false;
+      manager.app_termination_requested();
+      check(desktop.effective == "controller" && desktop.default_writes == std::vector<std::string> {"headset"} &&
+            desktop.unloaded == 3, "do not replace a native output whose ownership is unknown");
+      return 0;
+    }
     if (scenario == "routing-snapshot-reject") desktop.final_write_status = 126;
     if (scenario.ends_with("-retry")) {
       desktop.first_ownership_delay_ms = 3000;
       desktop.ownership_delay_ms = 350;
     }
     if (scenario == "routing-pulse-slow") desktop.terminal_delay_ms = 2000;
+    if (scenario == "routing-wire-slow") desktop.ownership_delay_ms = 2150;
     active = false;
     manager.app_termination_requested();
     check(desktop.effective == hdmi && desktop.unloaded == 3, "HDMI and module cleanup must both complete");
@@ -987,7 +1005,7 @@ int main(int argc, char **argv) {
     return 0;
   }
 
-  if (scenario == "join-unload-stall") {
+  if (scenario == "join-unload-stall" || scenario == "join-unload-slow") {
     using namespace std::chrono_literals;
     using clock = fixture_std::chrono::steady_clock;
     audio::context_manager_t manager {{
@@ -1000,7 +1018,8 @@ int main(int argc, char **argv) {
     auto ref = manager.acquire(&hold);
     check(manager.assign(*ref.get(), hdmi, false) == 0 && desktop.default_writes.empty(),
           "host playback must keep the existing default");
-    desktop.stall_stereo_unload = true;
+    desktop.stall_stereo_unload = scenario == "join-unload-stall";
+    if (!desktop.stall_stereo_unload) desktop.terminal_delay_ms = 2000;
     const auto started = clock::now();
     auto capture = std::thread([ref = std::move(ref)]() mutable { ref.release(); });
     auto video = std::thread([] {});
@@ -1009,7 +1028,12 @@ int main(int argc, char **argv) {
         check(desktop.unload_attempts == 0, "unloading must run after the join watchdog is disarmed");
       });
     }, [](audio::join_stage_e) {});
-    check(!hold && clock::now() - started < 2s, "a stalled unload must release teardown within its deadline");
+    if (!desktop.stall_stereo_unload) {
+      check(!hold && desktop.unloaded == 3 && desktop.unload_attempts == 3 && !desktop.streaming_sink_present,
+            "an unchanged host route must still release its slow modules");
+      return 0;
+    }
+    check(!hold && clock::now() - started <= 2200ms, "a stalled unload must release teardown within its deadline");
     check(desktop.unload_attempts == 3 && desktop.unloaded == 2 && desktop.streaming_sink_present,
           "a timed-out unload must not be repeated or block the remaining unloads");
     return 0;
@@ -1359,9 +1383,16 @@ int main(int argc, char **argv) {
   const bool uniform_close_delay = scenario == "fallback-close-uniform";
   const bool retained_shutdown = scenario.starts_with("fallback-temporary-shutdown-");
   const bool shutdown_budget_exhausted = scenario == "fallback-temporary-shutdown-budget-exhausted";
-  if (terminal_join || uniform_close_delay) desktop.terminal_delay_ms = 800;
+  if (terminal_join) desktop.terminal_delay_ms = 800;
+  // Six operations now complete without inventory timeouts. Still exercise
+  // the tray's extended response window above five seconds.
+  if (uniform_close_delay) desktop.terminal_delay_ms = 900;
   if (scenario == "fallback-temporary-shutdown-slow" || shutdown_budget_exhausted) desktop.terminal_delay_ms = 1700;
   if (scenario == "fallback-temporary-shutdown-drain") desktop.terminal_delay_ms = 1650;
+  if (scenario == "fallback-temporary-shutdown-full") desktop.terminal_delay_ms = 1700;
+  if (scenario == "fallback-inspection-virtual") {
+    desktop.restore_inventory_delay_ms = desktop.targeted_delay_ms = 1900;
+  }
   if (shutdown_budget_exhausted) {
     desktop.ownership_delay_ms = 400;
     desktop.restore_write_delay_ms = 2100;
@@ -1399,7 +1430,7 @@ int main(int argc, char **argv) {
     }, [](audio::join_stage_e) {});
     check(fatal == capture_stalled, "the watchdog must cover a capture stall and exclude terminal routing");
     if (host_write_rejected) {
-      check(desktop.restore_inventory_reads == 3, "rejection must reuse the first verified route");
+      check(desktop.restore_inventory_reads == 1, "rejection must reuse the first verified route");
     }
   } else if (close_app) {
     close_app_fixture::close_while_serving_requests(restore_audio, fallback_new ? 0 : 2);
@@ -1415,7 +1446,7 @@ int main(int argc, char **argv) {
         "terminal cleanup must unload only its own virtual sinks");
   if (retained_shutdown) {
     using namespace std::chrono_literals;
-    const auto drain = scenario == "fallback-temporary-shutdown-drain" ? 4s : 0s;
+    const auto drain = scenario == "fallback-temporary-shutdown-drain" || scenario == "fallback-temporary-shutdown-full" ? 4s : 0s;
     check(fixture_std::chrono::steady_clock::now() - cleanup_started + drain < 15s,
           "retained audio cleanup must leave time before the host shutdown deadline");
     std::ranges::sort(desktop.removed_modules);
@@ -1502,7 +1533,7 @@ int main(int argc, char **argv) {
       check(desktop.restore_inventory_reads == 3, "two failures must allow one final inventory observation");
     }
     if (scenario == "fallback-persistent-slow") {
-      check(desktop.restore_inventory_reads == 2, "the longer retry must tolerate a slow inventory reply");
+      check(desktop.restore_inventory_reads == 1, "a slow inventory should complete without a retry");
     }
     desktop.preferred_present = true;
     desktop.rescan();
@@ -1586,9 +1617,9 @@ int main(int argc, char **argv) {
   check(assignment_result == (expects_assignment ? 0 : -1), "unexpected sink assignment result");
   if (scenario.starts_with("retry-")) {
     const unsigned expected_reads = scenario.starts_with("retry-double-") ? 3 : 2;
-    const auto budget = std::chrono::milliseconds {scenario == "retry-timeout" ? 2500 : 900};
+    const auto budget = std::chrono::milliseconds {scenario == "retry-timeout" ? 2800 : 900};
     check(scenario == "retry-unavailable" ?
-            desktop.ownership_reads >= 3 && fixture_std::chrono::steady_clock::now() - cleanup_started <= std::chrono::milliseconds {2500} :
+            desktop.ownership_reads >= 3 && fixture_std::chrono::steady_clock::now() - cleanup_started <= std::chrono::milliseconds {2800} :
             desktop.ownership_reads == expected_reads && fixture_std::chrono::steady_clock::now() - cleanup_started <= budget,
           "ownership recovery must remain bounded");
   }

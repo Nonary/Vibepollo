@@ -116,6 +116,7 @@ class SessionAudioRestore(unittest.TestCase):
     def test_index_can_recover_after_bulk_timeout_or_resumable_outage(self):
         self.scenario("routing-index")
         self.scenario("routing-index-reconnect")
+        self.scenario("routing-index-outage")
 
     def test_slow_snapshot_with_returning_device_and_metadata_rejection(self):
         self.scenario("routing-snapshot")
@@ -124,6 +125,15 @@ class SessionAudioRestore(unittest.TestCase):
     def test_lost_acknowledgement_does_not_overrun_join(self):
         self.scenario("routing-slow-ack")
         self.scenario("persistent-late-ack-two-stale")
+
+    def test_unprovable_native_ownership_preserves_the_current_output(self):
+        self.scenario("routing-pulse-fallback")
+        self.scenario("routing-pulse-selected")
+
+    def test_delayed_broker_and_full_shutdown_drain(self):
+        for scenario in ("routing-snapshot-slow", "routing-wire-slow", "join-unload-slow",
+                         "fallback-inspection-virtual", "fallback-temporary-shutdown-full"):
+            self.scenario(scenario)
 
     def test_slow_terminal_reads_writes_unloads_and_shutdown(self):
         self.scenario("routing-pulse-retry")
