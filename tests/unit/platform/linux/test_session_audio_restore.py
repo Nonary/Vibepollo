@@ -8,8 +8,70 @@ import unittest
 
 
 class SessionAudioRestore(unittest.TestCase):
+    def test_isolated_pipewire_restore(self):
+        import shutil
+        import time
+        if not all(shutil.which(tool) for tool in ("pipewire", "pw-metadata", "pkg-config", "cc")):
+            self.skipTest("PipeWire development and command line tools are optional")
+        packages = ["pkg-config", "--cflags", "--libs", "libpulse", "libpipewire-0.3"]
+        flags = subprocess.run(packages, capture_output=True, text=True)
+        if flags.returncode:
+            self.skipTest("PipeWire or PulseAudio development headers unavailable")
+        packaging = Path(__file__).resolve().parents[4] / "packaging" / "linux"
+        with tempfile.TemporaryDirectory(prefix="session-pw-") as tmp:
+            worker = Path(tmp) / "worker"
+            subprocess.run(["cc", "-DSESSION_AUDIO_PIPEWIRE", "vibepollo-session-audio-query.c",
+                            "vibepollo-session-audio-restore.c", *flags.stdout.split(), "-o", worker],
+                           cwd=packaging, check=True, timeout=30)
+            name = "session-audio-test"
+            config = Path(tmp) / "test.conf"
+            config.write_text("""
+context.properties = { core.daemon = true core.name = session-audio-test support.dbus = false }
+context.spa-libs = { support.* = support/libspa-support }
+context.modules = [
+ { name = libpipewire-module-protocol-native }
+ { name = libpipewire-module-metadata }
+ { name = libpipewire-module-access }
+]
+context.objects = [ { factory = metadata args = { metadata.name = default } } ]
+""")
+            env = dict(os.environ, XDG_RUNTIME_DIR=tmp, XDG_CONFIG_HOME=tmp,
+                       PIPEWIRE_RUNTIME_DIR=tmp, PIPEWIRE_REMOTE=name)
+            def run(*command):
+                return subprocess.check_output(command, env=env, text=True, timeout=4)
+
+            server = subprocess.Popen(["pipewire", "-c", config], env=env, stderr=subprocess.PIPE)
+            try:
+                for _ in range(100):
+                    if (Path(tmp) / name).is_socket() or server.poll() is not None:
+                        break
+                    time.sleep(0.02)
+                if server.poll() is not None:
+                    reason = server.stderr.read().decode(errors="replace")
+                    if "Operation not permitted" in reason or "Permission denied" in reason:
+                        self.skipTest("Temporary PipeWire socket is unavailable")
+                    self.fail(reason)
+                self.assertTrue((Path(tmp) / name).is_socket())
+                key = "default.configured.audio.sink"
+                for initial, expected in [("headset", "usb"), ("controller", "controller")]:
+                    run("pw-metadata", "0", key, '{"name": "' + initial + '"}', "Spa:String:JSON")
+                    run(worker, "restore", "headset", "hdmi", "usb")
+                    self.assertIn('"' + expected + '"', run("pw-metadata", "0", key))
+            finally:
+                server.terminate()
+                try:
+                    server.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait()
+                server.stderr.close()
+
     def test_recovered_and_asymmetric(self):
-        for case in ("routing-pulse-recovered", "routing-pulse-numeric", "routing-pulse-mixed",
+        for case in ("capture-slow-discovery-real-combined", "capture-slow-discovery-real-stalled",
+                     "shutdown-usb-paired-timeout", "shutdown-usb-paired-switch",
+                     "shutdown-usb-asymmetric-paired", "routing-pulse-reconnect", "shutdown-usb-delivery-newer", "shutdown-usb-verify-late",
+                     "shutdown-hdmi-verify-late", "shutdown-usb-2000", "shutdown-usb-jitter1810",
+                     "routing-pulse-recovered", "routing-pulse-numeric", "routing-pulse-mixed",
                      "shutdown-hdmi-guard", "shutdown-usb-asymmetric", "shutdown-usb-near",
                      "shutdown-usb-slowwrite", "shutdown-usb-fast-newer", "shutdown-usb-near-newer",
                      "shutdown-hdmi-gone", "shutdown-hdmi-gone-newer"):

@@ -43,6 +43,12 @@ static void inspect_sink(pa_context *context, const pa_sink_info *sink, int end,
 }
 
 int main(int argc, char **argv) {
+#ifdef SESSION_AUDIO_PIPEWIRE
+  if (argc == 5 && !strcmp(argv[1], "restore")) {
+    extern int restore_session_preference(const char *, const char *, const char *);
+    return restore_session_preference(argv[2], argv[3], argv[4]);
+  }
+#endif
   if (argc != 3) return 2;
   const bool by_index = !strcmp(argv[1], "index");
   unsigned long index = 0;

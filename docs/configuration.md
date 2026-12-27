@@ -1044,7 +1044,10 @@ dualsense_haptics_gain = 1.5
             for a limited time. If the old output stays selected throughout
             those checks, a later switch to the requested device is treated
             as a new selection. Routing and virtual device cleanup are best
-            effort when the audio service stops responding. If shutdown
+            effort when the audio service stops responding. During a short
+            shutdown the session helper can restore fallback history and your
+            configured output over one PipeWire connection. It checks for a
+            new selection before each change. If shutdown
             leaves too little time to restore both WirePlumber history and
             your preferred output, the broker prioritizes the preference.
             Until that device returns, a streaming headset can stay active.

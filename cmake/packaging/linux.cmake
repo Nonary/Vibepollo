@@ -119,6 +119,13 @@ else()
                 "${CMAKE_SOURCE_DIR}/packaging/linux/vibepollo-session-audio-query.c")
         set_target_properties(vibepollo_session_audio_query PROPERTIES OUTPUT_NAME "vibepollo-session-audio-query")
         target_link_libraries(vibepollo_session_audio_query PRIVATE PkgConfig::SESSION_AUDIO_PULSE)
+        pkg_check_modules(SESSION_AUDIO_PIPEWIRE QUIET IMPORTED_TARGET libpipewire-0.3)
+        if(SESSION_AUDIO_PIPEWIRE_FOUND)
+            target_sources(vibepollo_session_audio_query PRIVATE
+                    "${CMAKE_SOURCE_DIR}/packaging/linux/vibepollo-session-audio-restore.c")
+            target_compile_definitions(vibepollo_session_audio_query PRIVATE SESSION_AUDIO_PIPEWIRE)
+            target_link_libraries(vibepollo_session_audio_query PRIVATE PkgConfig::SESSION_AUDIO_PIPEWIRE)
+        endif()
         add_executable(vibepollo_touch_map
                 "${CMAKE_SOURCE_DIR}/packaging/linux/vibepollo-touch-map.c")
         set_target_properties(vibepollo_touch_map PROPERTIES OUTPUT_NAME "vibepollo-touch-map")

@@ -115,6 +115,11 @@ namespace platf {
       unsigned ownership_delay_ms = 0;
       fixture_std::chrono::steady_clock::time_point ownership_available_at {};
       unsigned first_ownership_delay_ms = 0;
+      bool sample_before_reply = false;
+      bool paired_unavailable = false;
+      bool paired_timeout = false;
+      unsigned paired_attempts = 0;
+      unsigned verification_delay_ms = 0;
       bool only_first_ownership_reply = false;
       bool numeric_details_unavailable = false;
       bool targeted_index_unavailable = false;
@@ -217,6 +222,18 @@ namespace platf {
           --desktop.ownership_failures;
           return {1, {}, "No reply"};
         }
+      }
+      if (verb == "audio-restore-preference") {
+        if (desktop.preference != command[1]) return {};
+        ++desktop.preference_writes;
+        desktop.configure(command[2]);
+        desktop.rescan();
+        if (desktop.change_after_host_restore) desktop.configure("controller");
+        if (desktop.preference != command[2]) return {VIBEPOLLO_SESSION_COMPLETION_UNKNOWN, {}, {}};
+        ++desktop.preference_writes;
+        desktop.configure(command[3]);
+        desktop.rescan();
+        return {};
       }
       if (verb == "audio-server-info") {
         if (desktop.separate_metadata && desktop.server_reads <= 2) return {1, {}, "unavailable"};
@@ -385,6 +402,12 @@ namespace platf {
       std::vector<std::string> command;
       for (auto arg = argv + 1; *arg; ++arg) command.emplace_back(*arg);
       unsigned delay = desktop.terminal_delay_ms;
+      if (command[0] == "audio-restore-preference") {
+        ++desktop.paired_attempts;
+        if (desktop.paired_unavailable) return reinterpret_cast<GSubprocess *>(new broker_reply_t {126, {}, {}});
+        delay = desktop.paired_timeout ? 5000 : std::max(delay, desktop.restore_write_delay_ms);
+        return reinterpret_cast<GSubprocess *>(new broker_reply_t {0, {}, {}, delay, std::move(command)});
+      }
       if (command[0] == "audio-list-sinks" && command.size() == 2) {
         ++desktop.restore_inventory_reads;
         delay += desktop.restore_inventory_delay_ms;
@@ -401,6 +424,11 @@ namespace platf {
         ++desktop.ownership_reads;
         delay += desktop.ownership_reads == 1 && desktop.first_ownership_delay_ms ?
           desktop.first_ownership_delay_ms : desktop.ownership_delay_ms;
+        if (desktop.sample_before_reply) {
+          auto snapshot = broker_reply(command);
+          snapshot.delay_ms = delay;
+          return reinterpret_cast<GSubprocess *>(new broker_reply_t {std::move(snapshot)});
+        }
         // Sample the preference on delivery, like query_until. An already
         // completed reply is rechecked by the real adapter.
         return reinterpret_cast<GSubprocess *>(new broker_reply_t {0, {}, {}, delay, std::move(command)});
@@ -488,7 +516,8 @@ namespace platf {
             (args[1] == "audio-get-default" || (args[1] == "audio-default-preference" && args.size() == 2))) {
           ++desktop.ownership_reads;
           if (desktop.only_first_ownership_reply && desktop.ownership_reads > 1) return {false, {}};
-          const auto delay = desktop.ownership_reads == 1 && desktop.first_ownership_delay_ms ?
+          const auto delay = desktop.preference_writes && desktop.verification_delay_ms ? desktop.verification_delay_ms :
+            desktop.ownership_reads == 1 && desktop.first_ownership_delay_ms ?
             desktop.first_ownership_delay_ms : desktop.ownership_delay_ms;
           clock::current = std::min(deadline, clock::now() + std::chrono::milliseconds {delay});
           if (clock::now() < desktop.ownership_available_at) {
@@ -680,7 +709,7 @@ namespace capture_fixture {
     const bool native = scenario.ends_with("-native");
     const bool stalled = scenario.ends_with("-stalled");
     desktop.pipewire = !native;
-    desktop.effective = "auto_null";
+    desktop.effective = scenario.starts_with("capture-slow-discovery-real-") ? "controller" : "auto_null";
     desktop.hdmi_present = false;
     desktop.server_delay_ms = native ? 4600 : stalled ? 12000 : fast ? 5000 : 6000;
     desktop.preference_delay_ms = fast ? 4000 : 3500;
@@ -989,7 +1018,7 @@ void restore_after_shutdown_drain(std::string_view scenario) {
   using clock = fixture_std::chrono::steady_clock;
   const bool usb = scenario.starts_with("shutdown-usb-");
   const bool newer = scenario.ends_with("-newer");
-  const bool slow_inventory = scenario.ends_with("-timeout");
+  const bool slow_inventory = scenario == "shutdown-hdmi-timeout";
   const bool uniform = scenario.ends_with("-uniform");
   desktop.hdmi_present = usb;
   desktop.effective = usb ? hdmi : "other-speaker";
@@ -1010,11 +1039,13 @@ void restore_after_shutdown_drain(std::string_view scenario) {
   desktop.restore_write_delay_ms = desktop.unload_delay_ms = usb ? desktop.ownership_delay_ms : 2150;
   desktop.restore_inventory_delay_ms = slow_inventory ? 2400 : uniform ? desktop.ownership_delay_ms : usb ? 1700 : 2190;
   const bool direct = scenario == "shutdown-usb-asymmetric";
-  if (direct || scenario == "shutdown-usb-near" || scenario == "shutdown-hdmi-guard") {
-    desktop.restore_inventory_delay_ms = direct ? 2100 : usb ? 1800 : 1700;
+  // Same asymmetric timing with and without the paired worker.
+  desktop.paired_unavailable = direct;
+  if (scenario == "shutdown-usb-asymmetric-paired" || direct || scenario == "shutdown-usb-near" || scenario == "shutdown-hdmi-guard") {
+    desktop.restore_inventory_delay_ms = scenario.starts_with("shutdown-usb-asymmetric") ? 2100 : usb ? 1800 : 1700;
     desktop.first_ownership_delay_ms = usb ? 0 : 150;
-    desktop.ownership_delay_ms = direct ? 1450 : usb ? 1650 : 1900;
-    desktop.restore_write_delay_ms = usb && !direct ? 1650 : 2150;
+    desktop.ownership_delay_ms = scenario.starts_with("shutdown-usb-asymmetric") ? 1450 : usb ? 1650 : 1900;
+    desktop.restore_write_delay_ms = usb && !scenario.starts_with("shutdown-usb-asymmetric") ? 1650 : 2150;
   }
   const bool vanished = scenario.starts_with("shutdown-hdmi-gone");
   if (vanished) {
@@ -1024,6 +1055,26 @@ void restore_after_shutdown_drain(std::string_view scenario) {
     desktop.apply_host_write = false;
     desktop.redirect_on_rejection = newer;
     desktop.ownership_delay_ms = desktop.restore_inventory_delay_ms = desktop.restore_write_delay_ms = 400;
+  }
+  if (scenario.ends_with("-verify-late")) {
+    desktop.restore_inventory_delay_ms = 1700;
+    desktop.first_ownership_delay_ms = 150;
+    desktop.ownership_delay_ms = 1100;
+    desktop.verification_delay_ms = 1900;
+    desktop.restore_write_delay_ms = 2150;
+  }
+  desktop.paired_timeout = scenario == "shutdown-usb-paired-timeout";
+  desktop.change_after_host_restore = scenario == "shutdown-usb-paired-switch";
+  if (scenario == "shutdown-usb-delivery-newer") {
+    desktop.restore_inventory_delay_ms = 1640;
+    desktop.sample_before_reply = true;
+  }
+  if (scenario == "shutdown-usb-2000") {
+    desktop.restore_inventory_delay_ms = desktop.ownership_delay_ms = desktop.restore_write_delay_ms = 2000;
+  }
+  if (scenario == "shutdown-usb-jitter1810") {
+    desktop.restore_inventory_delay_ms = 1810;
+    desktop.ownership_delay_ms = desktop.restore_write_delay_ms = 1650;
   }
   if (scenario == "shutdown-usb-fast-newer") {
     desktop.ownership_delay_ms = 100;
@@ -1046,6 +1097,14 @@ void restore_after_shutdown_drain(std::string_view scenario) {
   clock::current += 6s;
   active = false;
   manager.app_termination_requested();
+  if (desktop.paired_timeout || desktop.change_after_host_restore) {
+    check(desktop.paired_attempts == 1 && desktop.default_writes.size() == 1 &&
+          desktop.preference_writes == (desktop.paired_timeout ? 0u : 1u) &&
+          desktop.preference == (desktop.paired_timeout ? "headset" : "controller") &&
+          desktop.unloaded == 3 && clock::now() < started + 15s,
+          "do not replay an uncertain paired write or override an intervening selection");
+    return;
+  }
   check(desktop.preference == (newer ? "controller" : usb ? preferred : hdmi) &&
         (direct || desktop.effective == (newer ? "controller" : hdmi)) &&
         desktop.preference_writes == (vanished ? newer ? 1u : 2u : newer ? 0u : usb && !direct ? 2u : 1u),
@@ -1161,6 +1220,21 @@ int main(int argc, char **argv) {
       });
       check(rc == 0 && desktop.effective == "headset" && desktop.default_writes.size() == 1 &&
             desktop.inventory_reads == (replaced ? 1 : 3), "pin the resolved name across metadata retries");
+    }
+    if (scenario == "routing-pulse-reconnect") {
+      desktop.fast_discovery_error = true;
+      check(manager.assign(*owner.get(), target, false) == audio_control_t::retry_sink_discovery &&
+            desktop.default_writes.empty(), "failed discovery must not claim the old host");
+      owner.release();
+      desktop.effective = "controller";
+      desktop.fast_discovery_error = false;
+      owner = manager.acquire();
+      check(manager.assign(*owner.get(), target, false) == 0 && desktop.effective == target, "assign after reconnect");
+      owner.release();
+      active = false;
+      manager.app_termination_requested();
+      check(desktop.effective == "controller" && desktop.unloaded == 3, "restore the host selected while paused");
+      return 0;
     }
     if (scenario == "routing-pulse-recovered" || scenario == "routing-pulse-numeric") {
       const bool indexed = scenario == "routing-pulse-numeric";
@@ -1999,7 +2073,7 @@ int main(int argc, char **argv) {
     const auto expected = newer ? (desktop.delay_host_ack ? "controller" : "headset") : unknown ? "other-speaker" : hdmi;
     check(desktop.preference == expected && desktop.effective == expected, "Reconcile the intermediate write and respect newer selections");
     check(desktop.default_writes.size() == (newer || unknown || desktop.delay_host_ack ? 1u : 2u) &&
-          desktop.preference_writes == (newer && desktop.delay_host_ack ? 1u : 2u), "Never replay an uncertain write");
+          desktop.preference_writes == ((newer && desktop.delay_host_ack) || scenario == "fallback-ack-returned-tight" ? 1u : 2u), "Never replay an uncertain write");
   } else if (restore_ack) {
     if (scenario.starts_with("fallback-ack-applied") || scenario == "fallback-ack-rejected") {
       check(desktop.preference_writes == 2 && desktop.preference == hdmi && desktop.effective == "other-speaker" &&
@@ -2037,7 +2111,9 @@ int main(int argc, char **argv) {
     desktop.preferred_present = false;
     desktop.rescan();
     check(desktop.effective == hdmi, "the host must outrank the streaming target on the next unplug");
-    check(desktop.preference_writes == 2 && desktop.default_writes.size() == (host_write_rejected ? 2u : 1u),
+    const bool paired = scenario == "fallback-host-write-reject-tight-virtual";
+    if (paired) check(desktop.paired_attempts == 1, "the tight worker performs both metadata changes");
+    check(desktop.preference_writes == 2 && desktop.default_writes.size() == (host_write_rejected && !paired ? 2u : 1u),
           "cleanup must promote the verified host before restoring the preferred output");
   } else if (restore_delay || late_ack || worker_signal || clear || restore_write_failure) {
     const bool newer = scenario.ends_with("-new") || scenario.ends_with("-immediate") || scenario.ends_with("-changed");

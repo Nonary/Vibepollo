@@ -583,7 +583,10 @@ namespace platf {
         // server can still identify itself after a broker outage.
         const bool preference_only = std::exchange(preference_probe_next_, false);
         bool needs_preference = preference_only;
-        bool identified = false;
+        // Server identification and metadata can each fit within one
+        // discovery attempt without fitting together. Carry a successful
+        // PipeWire identification through one retry on the same control.
+        bool identified = std::exchange(identified_pipewire_, false);
         bool legacy = false;
         const auto pipewire = [](const auto &server) {
           return server.stdout_text.find("\nServer Name: PulseAudio (on PipeWire ") != std::string::npos;
@@ -611,17 +614,24 @@ namespace platf {
           // A native PulseAudio server and an unrelated PipeWire graph
           // can coexist. Identify the setter before trusting metadata for
           // a live output or accepting the current monitor on retry.
-          if (!identified && !legacy && (preference_only || preference) &&
+          // An owned virtual output has a separate ownership check on
+          // cleanup. With a stalled server query, allow its monitor to
+          // start after the independent metadata attempt. A native server
+          // cannot claim an unrelated PipeWire preference on removal.
+          const bool owned_monitor = preference_only && owns_null_sink(*target) &&
+                                     preference && *preference != *target;
+          if (!identified && !legacy && !owned_monitor && (preference_only || preference) &&
               !(placeholder && preference) && std::chrono::steady_clock::now() < snapshot_limit) {
             const auto server = query_session_audio({"audio-server-info"}, snapshot_limit);
             identified = server.success;
             needs_preference = !identified || pipewire(server);
           }
-          if (!needs_preference || legacy || (!identified && !placeholder)) {
+          if (!needs_preference || legacy || (!identified && !placeholder && !owned_monitor)) {
             preference.reset();
           }
           if (needs_preference && !preference && (placeholder || !legacy)) {
             preference_probe_next_ = !preference_only;
+            identified_pipewire_ = preference_probe_next_ && identified;
             // A real fallback can hide HDMI too. Retry before changing any
             // preference. If metadata stays unavailable while a real host
             // returns, capture its live monitor without claiming a write.
@@ -710,77 +720,34 @@ namespace platf {
           return 0;
         }
         bool restore_host_first = false;
-        GSubprocess *pending_inventory = nullptr;
         const bool persistent = !restore_if_current_->empty() && !owns_null_sink(*restore_if_current_);
-        // Promotion can require two lookups, ownership, a write, a
-        // recheck and the final restore. Never spend a short shutdown
-        // window on discovery when even the shorter path cannot fit.
+        bool original_available = false;
         if (configured_before_ && can_restore_host && !original.empty() && original != sink &&
             sink != *restore_if_current_ && session_shutdown_limit() - cleanup_started > 3 * session_operation_budget) {
           cleanup_limit_ = std::min(session_shutdown_limit(), cleanup_started + 6 * session_operation_budget);
           limit = cleanup_limit_ - session_operation_budget;
           if (persistent && cleanup_limit_ - cleanup_started < 5 * session_operation_budget) {
-            // The headset survives module removal. During a short shutdown
-            // start the read-only inventory alongside the ownership check.
-            pending_inventory = spawn_session_command({"audio-list-sinks", "details"}, nullptr);
+            const auto reply = run_session_command({"audio-list-sinks", "details"}, cleanup_started + session_operation_budget);
+            const auto inventory = reply.success ? nlohmann::json::parse(reply.stdout_text, nullptr, false) : nlohmann::json {};
+            const auto route = session_sink_route(inventory, sink);
+            original_available = session_sink_route(inventory, original) == sink_route_e::available;
+            restore_host_first = route == sink_route_e::available;
+            const auto lookup_limit = cleanup_limit_ - 2 * session_operation_budget;
+            if (route == sink_route_e::unknown && std::chrono::steady_clock::now() < lookup_limit) {
+              const auto info = query_session_sink_info("name", sink, lookup_limit);
+              restore_host_first = info && info->name == sink && info->available;
+            }
+            // The streaming target survives removal of our virtual sinks.
+            begin_removal();
+            limit = cleanup_limit_;
           } else {
             restore_host_first = session_host_route_available(sink, cleanup_limit_ - 3 * session_operation_budget);
           }
         }
 
-        auto ownership_start = std::chrono::steady_clock::now();
-        // During a short shutdown, stagger the read-only requests by one
-        // broker poll. A slow preference reply can then arrive after the
-        // list without serializing the entire cost of both requests.
-        const auto first_limit = pending_inventory ?
-          std::min(limit, ownership_start + std::chrono::milliseconds {200}) : limit;
-        auto current = current_session_sink(configured_before_.has_value(), true, first_limit);
-        auto observed = std::chrono::steady_clock::now();
-        if (pending_inventory) {
-          GSubprocess *guard = nullptr;
-          if (!current) {
-            ownership_start = observed;
-            guard = spawn_session_command({"audio-default-preference"}, nullptr);
-          }
-          const auto reply = linux_private_display::helper_process::communicate_until(
-            pending_inventory, cleanup_started + session_operation_budget, true);
-          g_object_unref(pending_inventory);
-          const auto inventory = reply.success ? nlohmann::json::parse(reply.stdout_text, nullptr, false) : nlohmann::json {};
-          const auto route = session_sink_route(inventory, sink);
-          restore_host_first = route == sink_route_e::available;
-          // A bulk read may be unavailable while the dedicated helper
-          // still works. Keep time for a fresh guard, write and removal.
-          const auto lookup_limit = cleanup_limit_ - 3 * session_operation_budget;
-          if (route == sink_route_e::unknown && (!current || current == restore_if_current_) &&
-              std::chrono::steady_clock::now() < lookup_limit) {
-            const auto info = query_session_sink_info("name", sink, lookup_limit);
-            restore_host_first = info && info->name == sink && info->available;
-          }
-          // An already completed read could predate a manual switch
-          // during inventory. Require a fresh reply in that case.
-          if (guard) {
-            const auto ready = std::chrono::steady_clock::now();
-            const auto result = linux_private_display::helper_process::communicate_until(
-              guard, std::min(limit, ownership_start + session_observation_budget), true);
-            g_object_unref(guard);
-            observed = std::chrono::steady_clock::now();
-            current = parse_session_preference(result);
-            if (current == restore_if_current_ && observed - ready < session_ownership_retry_interval) {
-              current.reset();
-            }
-          }
-          if (!current || (!guard && current == restore_if_current_)) {
-            ownership_start = std::chrono::steady_clock::now();
-            current = current_session_sink(true, true, limit);
-            observed = std::chrono::steady_clock::now();
-          }
-          if (current == restore_if_current_) {
-            // The verified target survives removal of our virtual sinks.
-            // Let cleanup and the required restore share the remaining time.
-            begin_removal();
-            limit = cleanup_limit_;
-          }
-        }
+        // A subprocess may sample the old selection well before it exits.
+        // Always start the ownership read after the inventory is complete.
+        auto current = current_session_sink(configured_before_.has_value(), true, limit);
         if (!current && configured_before_ && assignment_confirmed_) {
           // Reserve the write and removal budgets. A working effective
           // route alone cannot prove ownership of a hidden preference.
@@ -809,10 +776,27 @@ namespace platf {
 
         cleanup_limit_ = std::min(cleanup_limit_, session_shutdown_limit());
         const auto now = std::chrono::steady_clock::now();
-        const auto recheck = observed - std::min(ownership_start, observed - session_routing_first_attempt);
-        // Reads and writes have independent costs. Leave two complete
-        // setter slots plus the last observed cost of checking ownership.
-        if (restore_host_first && cleanup_limit_ - now <= 2 * session_operation_budget + recheck) {
+        // A slow recheck can crowd out the final preference write. On
+        // a tight shutdown, use one bounded desktop worker for both writes,
+        // observing ownership again on that same PipeWire connection.
+        if (restore_host_first && cleanup_limit_ - now <= 2 * session_operation_budget + session_observation_budget) {
+          if (persistent && !original_available && cleanup_limit_ - now > session_operation_budget) {
+            const auto paired = run_session_command({"audio-restore-preference", *restore_if_current_, sink, original},
+                                                    cleanup_command_deadline(cleanup_limit_));
+            if (paired.success) {
+              return 0;
+            }
+            if (paired.completion_unknown || paired.timed_out) {
+              BOOST_LOG(warning) << "Could not confirm the final session audio preference";
+              return -1;
+            }
+            // Older brokers and builds without the paired worker reject
+            // before writing. Only restore the original, after a fresh read.
+            current = current_session_sink(true, true, cleanup_limit_);
+            if (!current || current != restore_if_current_) {
+              return current ? 0 : -1;
+            }
+          }
           restore_host_first = false;
         }
         const auto &target = restore_host_first ? sink : original;
@@ -988,6 +972,7 @@ namespace platf {
         sink_t sink;
         sink.host = trim_session_output(default_sink.stdout_text);
         host_sink_ = sink.host;
+        discovery_pending_ = preference_probe_next_ = identified_pipewire_ = false;
         const bool stereo = ensure_null_sink(
           stereo_name, speaker::map_stereo, sizeof(speaker::map_stereo), index_.stereo
         );
@@ -1053,6 +1038,7 @@ namespace platf {
       bool assignment_confirmed_ {false};
       bool discovery_pending_ {false};
       bool preference_probe_next_ {false};
+      bool identified_pipewire_ {false};
       std::string host_sink_;
 
       static std::chrono::steady_clock::time_point cleanup_command_deadline(std::chrono::steady_clock::time_point limit) {
@@ -1099,7 +1085,7 @@ namespace platf {
         const int channels,
         std::optional<std::uint32_t> &loaded_index
       ) {
-        if (is_sink_available(name)) {
+        if (loaded_index || is_sink_available(name)) {
           return true;
         }
         const auto serialized_mapping = session_channel_mapping(mapping, channels);

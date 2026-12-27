@@ -178,6 +178,8 @@ static int check_audio_worker_completion(void) {
   char *assignment[] = {"broker", "audio-set-default", "sink-sunshine-stereo", NULL};
   char *restore[] = {"broker", "audio-default-preference", "", NULL};
   char *read[] = {"broker", "audio-default-preference", NULL};
+  char *paired[] = {"broker", "audio-restore-preference", "headset", "hdmi", "usb", NULL};
+  CHECK(worker_completion_status(SIGTERM, false, request_is_mutating(5, paired)) == VIBEPOLLO_SESSION_COMPLETION_UNKNOWN);
   const bool assigning = request_is_mutating(3, assignment);
   const bool restoring = request_is_mutating(3, restore);
   CHECK(worker_completion_status(SIGKILL, false, assigning) == VIBEPOLLO_SESSION_COMPLETION_UNKNOWN);

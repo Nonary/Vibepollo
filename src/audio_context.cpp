@@ -106,7 +106,16 @@ namespace audio {
       retained_t retained;
       if (lifecycle::can_reclaim_retained_audio(true, environment_.app_active(), state_.terminal_pending()) && state_.reclaim(retained, environment_.app_active())) {
         ctx.control = std::move(retained.control);
-        ctx.sink = std::move(retained.sink);
+        // A read-only attempt owns its modules but no route. Refresh the
+        // host selected during the pause before accepting a new assignment.
+        if (retained.restore_sink) {
+          ctx.sink = std::move(retained.sink);
+        } else if (auto current = ctx.control->sink_info()) {
+          ctx.sink = std::move(*current);
+        } else {
+          ctx.control.reset();
+          return 0;
+        }
         ctx.restore_sink = retained.restore_sink;
         ctx.sink_flag->store(retained.restore_sink, std::memory_order_release);
         log("Audio retained for resumable app; reclaimed on reconnect.");
