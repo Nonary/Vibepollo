@@ -194,6 +194,13 @@ class SessionAudioRestore(unittest.TestCase):
     def test_transient_ownership_outage(self):
         self.scenario("transient-ownership-outage")
         self.scenario("transient-ownership-outage-newer")
+        self.scenario("transient-ownership-outage-long")
+        self.scenario("transient-ownership-outage-long-newer")
+
+    def test_hdmi_returned_before_final_write(self):
+        for case in ("timeout", "timeout-newer", "rejected", "rejected-newer", "unknown"):
+            with self.subTest(case=case):
+                self.scenario("fallback-ack-returned-" + case)
 
     def test_slow_ownership_read_restores_only_the_owned_route(self):
         self.scenario("restore-delay")
@@ -510,6 +517,16 @@ class SessionAudioRestore(unittest.TestCase):
         self.scenario("fallback-host-unknown-newer")
         self.scenario("fallback-enumerated-host-newer")
 
+    def test_same_stream_recovers_from_read_only_discovery_outage(self):
+        for case in ("index", "preference", "index-cancel", "preference-cancel"):
+            with self.subTest(case=case):
+                self.scenario("capture-retry-" + case)
+
+    def test_hidden_preference_and_delayed_cleanup(self):
+        for case in ("routing-controller-hidden", "routing-late-unload", "fallback-persistent-slow-both"):
+            with self.subTest(case=case):
+                self.scenario(case)
+
     def test_late_ownership_or_unload_uses_the_available_retry_time(self):
         for case in ("routing-wire-late", "routing-pulse-late", "join-unload-late"):
             with self.subTest(case=case):
@@ -528,6 +545,7 @@ class SessionAudioRestore(unittest.TestCase):
 
     def test_retained_shutdown_overlaps_removal_after_a_nightly_drain(self):
         self.scenario("fallback-temporary-shutdown-nightly")
+        self.scenario("fallback-temporary-shutdown-short")
 
     def test_startup_retries_server_identification_and_preference(self):
         self.scenario("snapshot-server-failure")

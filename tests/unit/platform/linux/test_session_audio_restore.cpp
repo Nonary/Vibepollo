@@ -1,5 +1,6 @@
 #include "packaging/linux/vibepollo-session-protocol.h"
 #include "src/app_audio_termination.h"
+#include "src/shutdown_phase.h"
 #include "src/audio_context.h"
 #include "src/host_stream_control.h"
 #include "src/platform/linux/display_helper_process.h"
@@ -85,6 +86,7 @@ namespace platf {
       unsigned restore_inventory_delay_ms = 0;
       bool malformed_restore_inventory = false;
       std::string host_write_sink;
+      bool delay_host_ack = false;
       int host_write_status = 0;
       bool apply_host_write = true;
       bool lose_host_verification = false;
@@ -128,6 +130,7 @@ namespace platf {
       unsigned preference_writes = 0;
       bool stall_final_write = false;
       bool stall_stereo_unload = false;
+      unsigned unload_delay_ms = 0;
       unsigned unload_attempts = 0;
       unsigned unloaded = 0;
       std::vector<std::string> removed_modules;
@@ -366,6 +369,7 @@ namespace platf {
       }
       if (command[0] == "audio-remove-null") {
         ++desktop.unload_attempts;
+        if (desktop.unload_delay_ms) delay = desktop.unload_delay_ms;
         if (desktop.stall_stereo_unload && command[1] == "101") {
           delay = 12000;
         }
@@ -378,6 +382,7 @@ namespace platf {
         ++desktop.preference_writes;
         if (desktop.restore_write_delay_ms) delay = desktop.restore_write_delay_ms;
         if (desktop.stall_final_write && desktop.preference_writes == 2) delay = 12000;
+        if (desktop.delay_host_ack && desktop.preference_writes == 1) delay = 3000;
         if (delay && !desktop.delay_write_ack_only) {
           return reinterpret_cast<GSubprocess *>(new broker_reply_t {0, {}, {}, delay, std::move(command)});
         }
@@ -555,6 +560,15 @@ namespace capture_fixture {
       bool disconnected = false;
       template<class T> mail_state_t *event(int) { return this; }
       bool peek() const { return disconnected; }
+      unsigned waits = 0;
+      bool cancel_retry = false;
+      bool view(std::chrono::seconds) {
+        check(++waits == 1 && platf::desktop.default_writes.empty(), "retry must precede any write");
+        platf::desktop.short_inventory_delay_ms = 0;
+        platf::desktop.preference_metadata_unavailable = false;
+        disconnected = cancel_retry;
+        return disconnected;
+      }
       void view() const { check(disconnected, "unexpected wait for disconnect"); }
     };
     using mail_t = std::shared_ptr<mail_state_t>;
@@ -590,6 +604,27 @@ namespace capture_fixture {
   void audio_owner_acquired() { context_manager().owner_acquired(); }
   void audio_owner_released() { context_manager().owner_released(); }
 #include "capture_audio_startup.inc"
+
+  void recover_capture(bool numeric, bool cancel) {
+    auto &desktop = platf::desktop;
+    auto mail = std::make_shared<safe::mail_state_t>();
+    mail->cancel_retry = cancel;
+    config_t cfg;
+    cfg.flags[config_t::HOST_AUDIO] = true;
+    config::audio.sink = numeric ? "42" : "headset";
+    if (numeric) {
+      desktop.short_inventory_delay_ms = 1500;
+      desktop.numeric_details_unavailable = desktop.targeted_index_unavailable = true;
+    } else {
+      desktop.effective = "auto_null";
+      desktop.preference_metadata_unavailable = true;
+    }
+    std::shared_ptr<void> hold;
+    capture(mail, cfg, nullptr, true, &hold);
+    check(mail->waits == 1 && desktop.default_writes.size() == (cancel ? 0u : 1u) &&
+          desktop.captured_sink == (cancel ? "" : "headset"), "same client must recover or stop cleanly");
+    hold.reset();
+  }
 
   void early_disconnect(bool numeric, bool during_resolution = false) {
     using clock = fixture_std::chrono::steady_clock;
@@ -874,6 +909,10 @@ int main(int argc, char **argv) {
       desktop.recover_inventory = scenario == "routing-index-outage";
       desktop.targeted_delay_ms = desktop.recover_inventory ? 0 : 1600;
     }
+    if (scenario == "routing-controller-hidden") {
+      desktop.effective = "controller";
+      desktop.server_delay_ms = 1500;
+    }
     const auto target = numeric ? "42" : "headset";
     auto owner = manager.acquire();
     if (scenario == "routing-snapshot-no-metadata") {
@@ -944,12 +983,17 @@ int main(int argc, char **argv) {
       desktop.ownership_delay_ms = 350;
     }
     if (scenario == "routing-pulse-slow") desktop.terminal_delay_ms = 2000;
+    if (scenario == "routing-late-unload") desktop.unload_delay_ms = 2500;
     if (scenario == "routing-wire-slow") desktop.ownership_delay_ms = 2150;
     if (scenario == "routing-wire-late" || scenario == "routing-pulse-late") desktop.ownership_delay_ms = 2350;
     active = false;
     manager.app_termination_requested();
     check(desktop.effective == hdmi && desktop.unloaded == 3, "HDMI and module cleanup must both complete");
     check(desktop.default_writes.size() <= 2, "do not replay an uncertain write");
+    return 0;
+  }
+  if (scenario.starts_with("capture-retry-")) {
+    capture_fixture::recover_capture(scenario.starts_with("capture-retry-index"), scenario.ends_with("-cancel"));
     return 0;
   }
   if (scenario.starts_with("startup-disconnect-")) {
@@ -1380,7 +1424,16 @@ int main(int argc, char **argv) {
   }
   desktop.malformed_restore_inventory = scenario == "fallback-inventory-malformed";
   if (scenario == "fallback-host-absent") desktop.hdmi_present = false;
-  desktop.change_after_host_restore = fallback_newer || scenario == "fallback-ack-newer";
+  const bool returned_hdmi = scenario.starts_with("fallback-ack-returned");
+  if (returned_hdmi) {
+    desktop.hdmi_present = true;
+    desktop.host_write_status = 0;
+    desktop.delay_write_ack_only = desktop.delay_host_ack = scenario.starts_with("fallback-ack-returned-timeout");
+    desktop.final_write_status = desktop.delay_host_ack ? 0 : scenario.ends_with("-unknown") ? VIBEPOLLO_SESSION_COMPLETION_UNKNOWN : 126;
+    desktop.change_on_final_rejection = scenario.ends_with("-newer");
+  }
+  desktop.change_after_host_restore = fallback_newer || scenario == "fallback-ack-newer" ||
+    scenario == "fallback-ack-returned-timeout-newer";
   if (scenario == "fallback-temporary-replug") {
     desktop.history = {streaming_sink, "controller", hdmi};
   }
@@ -1414,6 +1467,10 @@ int main(int argc, char **argv) {
   if (scenario == "fallback-temporary-shutdown-drain" || scenario == "fallback-temporary-shutdown-nightly") {
     desktop.terminal_delay_ms = 1650;
   }
+  if (scenario == "fallback-persistent-slow-both") {
+    desktop.targeted_delay_ms = 2300;
+    desktop.restore_inventory_delay_ms = 2000;
+  }
   if (scenario == "fallback-persistent-delayed-details") {
     desktop.restore_inventory_delay_ms = 2800;
     desktop.targeted_delay_ms = 1900;
@@ -1430,8 +1487,15 @@ int main(int argc, char **argv) {
     desktop.restore_write_delay_ms = 2100;
   }
   const auto cleanup_started = fixture_std::chrono::steady_clock::now();
+  const bool late_shutdown = scenario == "fallback-temporary-shutdown-short";
+  if (late_shutdown || scenario == "fallback-temporary-shutdown-nightly") {
+    // The HTTP workers have already used six seconds of the host watchdog.
+    shutdown_phase::watchdog_deadline.store(cleanup_started + std::chrono::seconds {9});
+    if (late_shutdown) desktop.terminal_delay_ms = 1900;
+  }
   if (transient_outage) {
-    desktop.ownership_available_at = cleanup_started + std::chrono::milliseconds {150};
+    desktop.ownership_available_at = cleanup_started + std::chrono::milliseconds {
+      scenario.starts_with("transient-ownership-outage-long") ? 3400 : 150};
     if (scenario.ends_with("-newer")) desktop.configure("headset");
     desktop.rescan();
   }
@@ -1478,14 +1542,14 @@ int main(int argc, char **argv) {
         "terminal cleanup must unload only its own virtual sinks");
   if (retained_shutdown) {
     using namespace std::chrono_literals;
-    const auto drain = scenario == "fallback-temporary-shutdown-nightly" ? 6s :
+    const auto drain = late_shutdown || scenario == "fallback-temporary-shutdown-nightly" ? 6s :
       scenario == "fallback-temporary-shutdown-drain" || scenario == "fallback-temporary-shutdown-full" ? 4s : 0s;
     check(fixture_std::chrono::steady_clock::now() - cleanup_started + drain < 15s,
           "retained audio cleanup must leave time before the host shutdown deadline");
     std::ranges::sort(desktop.removed_modules);
     check(desktop.removed_modules == std::vector<std::string> {"101", "102", "103"},
           "retained audio cleanup must remove all three owned modules");
-    if (shutdown_budget_exhausted) {
+    if (shutdown_budget_exhausted || late_shutdown) {
       check(fixture_std::chrono::steady_clock::now() - cleanup_started <= 13s,
             "individual routing operations must share the terminal cleanup budget");
       check(desktop.preference == hdmi && desktop.effective == hdmi &&
@@ -1538,6 +1602,13 @@ int main(int argc, char **argv) {
         scenario == "fallback-inventory-unavailable-disconnected") {
       check(desktop.effective == target, "cleanup must leave the streaming target selected when the host is disconnected");
     }
+  } else if (returned_hdmi) {
+    const bool newer = scenario.ends_with("-newer");
+    const bool unknown = scenario.ends_with("-unknown");
+    const auto expected = newer ? (desktop.delay_host_ack ? "controller" : "headset") : unknown ? "other-speaker" : hdmi;
+    check(desktop.preference == expected && desktop.effective == expected, "Reconcile the intermediate write and respect newer selections");
+    check(desktop.default_writes.size() == (newer || unknown || desktop.delay_host_ack ? 1u : 2u) &&
+          desktop.preference_writes == (newer && desktop.delay_host_ack ? 1u : 2u), "Never replay an uncertain write");
   } else if (restore_ack) {
     if (scenario.starts_with("fallback-ack-applied") || scenario == "fallback-ack-rejected") {
       check(desktop.preference_writes == 2 && desktop.preference == hdmi && desktop.effective == "other-speaker" &&
@@ -1647,7 +1718,8 @@ int main(int argc, char **argv) {
     return 2;
   }
 
-  check(assignment_result == (expects_assignment ? 0 : -1), "unexpected sink assignment result");
+  check(assignment_result == (numeric_unverified ? audio_control_t::retry_sink_discovery : expects_assignment ? 0 : -1),
+        "unexpected sink assignment result");
   if (scenario.starts_with("retry-")) {
     const unsigned expected_reads = scenario.starts_with("retry-double-") ? 3 : 2;
     const auto budget = std::chrono::milliseconds {scenario == "retry-timeout" ? 2800 : 900};
@@ -1661,7 +1733,7 @@ int main(int argc, char **argv) {
     check(desktop.server_reads == (server_fault ? 2u : 1u) && desktop.preference_reads == (server_fault ? 1u : 2u),
           "each unavailable snapshot observation must be retried once");
   } else if (!numeric_unverified && (desktop.older_broker || !desktop.pipewire)) {
-    check(desktop.server_reads == (desktop.older_broker ? 2u : 1u) && desktop.preference_reads == 0,
+    check(desktop.server_reads == (desktop.older_broker ? 2u : 1u) && desktop.preference_reads == (desktop.older_broker ? 2u : 0u),
           "native or unsupported servers must use effective-default routing");
   } else if (scenario == "automatic") {
     check(desktop.preference_reads == 1, "an observed empty preference must not be retried");

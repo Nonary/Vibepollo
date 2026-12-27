@@ -1,9 +1,15 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <string_view>
 
 namespace shutdown_phase {
+  // Share the absolute cutoff with late teardown after earlier joins drain.
+  inline std::atomic<std::chrono::steady_clock::time_point> watchdog_deadline {
+    std::chrono::steady_clock::time_point::max()
+  };
+
   enum class phase_e : unsigned char {
     early_exit_cleanup,
     pyrowave_host_shutdown,

@@ -1031,9 +1031,9 @@ dualsense_haptics_gain = 1.5
             controller. The broker keeps your policy so the preferred device
             can take over when it returns.
             If the only output is a placeholder and
-            the broker cannot read the configured preference, the stream can
-            start without audio to avoid losing that preference. Reconnecting
-            after audio service recovery retries setup. Native PulseAudio exposes only the active
+            the broker cannot read the configured preference, the stream
+            retries audio setup without overwriting it.
+            Native PulseAudio exposes only the active
             output. If you explicitly request automatic routing with `@NONE@`,
             or a device disappears and the active output changes, the broker
             leaves that output in place. It cannot distinguish automatic fallback

@@ -197,7 +197,9 @@ namespace {
       // The machine host's unit allows 20 seconds for a stop; leave a margin so
       // the forced exit lands before systemd gives up on the unit.
       const auto deadline = supervised_machine_host_ ? std::chrono::seconds(15) : std::chrono::seconds(10);
-      if (cv_.wait_until(lock, std::chrono::steady_clock::now() + deadline, [this] {
+      const auto expires = std::chrono::steady_clock::now() + deadline;
+      shutdown_phase::watchdog_deadline.store(expires, std::memory_order_release);
+      if (cv_.wait_until(lock, expires, [this] {
             return state_ != state_e::armed;
           })) {
         return;

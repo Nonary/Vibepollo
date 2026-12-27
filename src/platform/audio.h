@@ -43,6 +43,8 @@ namespace platf {
 
   class audio_control_t {
   public:
+    // Returned only before claiming or submitting a routing change.
+    static constexpr int retry_sink_discovery = -2;
     virtual int set_sink(const std::string &sink) = 0;
 
     // Claim the assignment immediately before changing routing. Backends that
