@@ -72,6 +72,9 @@ namespace platf {
       std::function<void()> on_discovery;
       bool older_broker = false;
       bool fast_discovery_error = false;
+      bool separate_metadata = false;
+      bool vanished_speaker = false;
+      bool redirect_on_rejection = false;
       std::string_view startup_fault;
       bool startup_timeout = false;
       unsigned server_reads = 0;
@@ -216,6 +219,7 @@ namespace platf {
         }
       }
       if (verb == "audio-server-info") {
+        if (desktop.separate_metadata && desktop.server_reads <= 2) return {1, {}, "unavailable"};
         return {0, desktop.pipewire ? "Server String: fake\nServer Name: PulseAudio (on PipeWire 1.6.12)\n" :
                                         "Server String: fake\nServer Name: pulseaudio\n", {}};
       }
@@ -294,6 +298,13 @@ namespace platf {
           if (command[1] == "42") desktop.effective = "other-speaker";
           return {1, {}, "Original sink disappeared"};
         }
+        if (desktop.vanished_speaker && sink == "other-speaker") {
+          if (desktop.redirect_on_rejection) {
+            desktop.configure("controller");
+            desktop.rescan();
+          }
+          return {1, {}, "No such entity"};
+        }
         if (sink == "99" || sink == "auto_null" || (sink == hdmi && !desktop.hdmi_present)) {
           return {1, {}, "No such entity"};
         }
@@ -321,6 +332,10 @@ namespace platf {
         }
         const auto status = assignment ? desktop.assignment_status : 0;
         return {status, {}, status ? "Assignment acknowledgement failed" : ""};
+      }
+      if (verb == "audio-default-preference" && !desktop.pipewire && command.size() == 1) {
+        if (desktop.separate_metadata) return {0, "Found \"default\" metadata 32\n", {}};
+        return {1, {}, "No PipeWire metadata on a native PulseAudio server"};
       }
       if (verb == "audio-default-preference" && desktop.pipewire) {
         if (command.size() == 1) {
@@ -381,6 +396,14 @@ namespace platf {
       if (desktop.startup_delay_ms && command[0] != "audio-remove-null") {
         delay = desktop.startup_delay_ms;
         if (desktop.first_startup_query) std::exchange(desktop.first_startup_query, {})();
+      }
+      if (command[0] == "audio-default-preference" && command.size() == 1) {
+        ++desktop.ownership_reads;
+        delay += desktop.ownership_reads == 1 && desktop.first_ownership_delay_ms ?
+          desktop.first_ownership_delay_ms : desktop.ownership_delay_ms;
+        // Sample the preference on delivery, like query_until. An already
+        // completed reply is rechecked by the real adapter.
+        return reinterpret_cast<GSubprocess *>(new broker_reply_t {0, {}, {}, delay, std::move(command)});
       }
       if (command[0] == "audio-remove-null") {
         ++desktop.unload_attempts;
@@ -986,7 +1009,33 @@ void restore_after_shutdown_drain(std::string_view scenario) {
   desktop.ownership_delay_ms = usb ? uniform ? 1900 : 1600 : uniform ? 2150 : 2100;
   desktop.restore_write_delay_ms = desktop.unload_delay_ms = usb ? desktop.ownership_delay_ms : 2150;
   desktop.restore_inventory_delay_ms = slow_inventory ? 2400 : uniform ? desktop.ownership_delay_ms : usb ? 1700 : 2190;
-  if (newer) {
+  const bool direct = scenario == "shutdown-usb-asymmetric";
+  if (direct || scenario == "shutdown-usb-near" || scenario == "shutdown-hdmi-guard") {
+    desktop.restore_inventory_delay_ms = direct ? 2100 : usb ? 1800 : 1700;
+    desktop.first_ownership_delay_ms = usb ? 0 : 150;
+    desktop.ownership_delay_ms = direct ? 1450 : usb ? 1650 : 1900;
+    desktop.restore_write_delay_ms = usb && !direct ? 1650 : 2150;
+  }
+  const bool vanished = scenario.starts_with("shutdown-hdmi-gone");
+  if (vanished) {
+    desktop.vanished_speaker = true;
+    desktop.host_write_sink = "other-speaker";
+    desktop.host_write_status = 126;
+    desktop.apply_host_write = false;
+    desktop.redirect_on_rejection = newer;
+    desktop.ownership_delay_ms = desktop.restore_inventory_delay_ms = desktop.restore_write_delay_ms = 400;
+  }
+  if (scenario == "shutdown-usb-fast-newer") {
+    desktop.ownership_delay_ms = 100;
+    desktop.restore_inventory_delay_ms = 140;
+  }
+  if (scenario == "shutdown-usb-near-newer") desktop.restore_inventory_delay_ms = 1640;
+  if (scenario == "shutdown-usb-slowwrite") {
+    desktop.restore_inventory_delay_ms = 1700;
+    desktop.ownership_delay_ms = 1600;
+    desktop.restore_write_delay_ms = 2150;
+  }
+  if (newer && !vanished) {
     desktop.on_restore_inventory_reply = [] {
       desktop.configure("controller");
       desktop.rescan();
@@ -998,8 +1047,8 @@ void restore_after_shutdown_drain(std::string_view scenario) {
   active = false;
   manager.app_termination_requested();
   check(desktop.preference == (newer ? "controller" : usb ? preferred : hdmi) &&
-        desktop.effective == (newer ? "controller" : hdmi) &&
-        desktop.preference_writes == (newer ? 0u : usb ? 2u : 1u),
+        (direct || desktop.effective == (newer ? "controller" : hdmi)) &&
+        desktop.preference_writes == (vanished ? newer ? 1u : 2u : newer ? 0u : usb && !direct ? 2u : 1u),
         "restore the verified host and preference without replacing a newer selection");
   check(desktop.unload_attempts == 3 && desktop.unloaded == 3 && clock::now() < started + 15s,
         "complete owned module cleanup within the supervised deadline");
@@ -1070,6 +1119,7 @@ int main(int argc, char **argv) {
     const auto target = numeric ? "42" : "headset";
     if (scenario == "routing-active-returns") desktop.effective = "auto_null";
     if (scenario == "routing-fast-error" || scenario == "routing-metadata-returns") desktop.effective = "controller";
+    if (scenario == "routing-pulse-mixed") desktop.separate_metadata = true;
     if (scenario == "routing-pulse-delayed") desktop.server_delay_ms = 1300;
     if (scenario == "routing-pulse-relay") desktop.server_delay_ms = 2250;
     if (scenario == "routing-pulse-long") desktop.server_delay_ms = 4600;
@@ -1111,6 +1161,28 @@ int main(int argc, char **argv) {
       });
       check(rc == 0 && desktop.effective == "headset" && desktop.default_writes.size() == 1 &&
             desktop.inventory_reads == (replaced ? 1 : 3), "pin the resolved name across metadata retries");
+    }
+    if (scenario == "routing-pulse-recovered" || scenario == "routing-pulse-numeric") {
+      const bool indexed = scenario == "routing-pulse-numeric";
+      desktop.fast_discovery_error = !indexed;
+      if (indexed) {
+        desktop.short_inventory_delay_ms = 1400;
+        desktop.detailed_inventory_delay_ms = 2400;
+        desktop.targeted_delay_ms = 2100;
+        desktop.server_delay_ms = 4000;
+      }
+      int retries = 0;
+      auto result = manager.assign(*owner.get(), indexed ? "42" : "headset", false, {}, true, [&] {
+        desktop.fast_discovery_error = false;
+        return ++retries > 1;
+      });
+      check(result == 0 && desktop.effective == "headset" && desktop.default_writes.size() == 1,
+            "a recovered native server should route capture to the selected sink");
+      owner.release();
+      active = false;
+      manager.app_termination_requested();
+      check(desktop.effective == hdmi && desktop.unloaded == 3, "native recovery also restores HDMI");
+      return 0;
     }
     if (scenario == "routing-fast-error") {
       desktop.fast_discovery_error = true;

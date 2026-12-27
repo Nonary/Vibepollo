@@ -8,6 +8,14 @@ import unittest
 
 
 class SessionAudioRestore(unittest.TestCase):
+    def test_recovered_and_asymmetric(self):
+        for case in ("routing-pulse-recovered", "routing-pulse-numeric", "routing-pulse-mixed",
+                     "shutdown-hdmi-guard", "shutdown-usb-asymmetric", "shutdown-usb-near",
+                     "shutdown-usb-slowwrite", "shutdown-usb-fast-newer", "shutdown-usb-near-newer",
+                     "shutdown-hdmi-gone", "shutdown-hdmi-gone-newer"):
+            with self.subTest(case=case):
+                self.scenario(case)
+
     @classmethod
     def setUpClass(cls):
         fixture = Path(__file__).resolve().with_suffix(".cpp")
