@@ -382,12 +382,11 @@ namespace platf {
       return session_sink_info_t {std::move(name), route == "available"};
     }
 
-    bool session_host_route_available(const std::string &sink, std::chrono::steady_clock::time_point limit) {
+    bool session_host_route_available(const std::string &sink, std::chrono::steady_clock::time_point until) {
       // Resolve just the host first. A slow bulk inventory must not crowd
       // out the ownership check and the write that returns audio to the host.
       const auto now = std::chrono::steady_clock::now();
-      const auto until = limit - 2 * session_operation_budget;
-      const auto targeted = std::min(limit, now + session_operation_budget);
+      const auto targeted = std::min(until, now + session_operation_budget);
       const auto info = query_session_sink_info("name", sink, targeted);
       if (info && info->name == sink) {
         return info->available;
@@ -415,13 +414,15 @@ namespace platf {
       if (!inventory.success) {
         inventory = query_session_audio({"audio-list-sinks"}, std::chrono::steady_clock::now() + session_inventory_final_attempt);
       }
-      if (!inventory.success) {
+      bool saw_details = false;
+      const auto detailed_name = [&]() -> std::optional<std::string> {
         // Resolve to a name before writing if the broker can still return a
         // detailed list. A later index-to-name lookup could see a reused index.
         const auto details = query_session_audio(
           {"audio-list-sinks", "details"}, std::min(deadline, std::chrono::steady_clock::now() + session_operation_budget)
         );
-        if (details.success) {
+        saw_details = details.success;
+        if (saw_details) {
           const auto sinks = nlohmann::json::parse(details.stdout_text, nullptr, false);
           if (sinks.is_array()) {
             for (const auto &entry : sinks) {
@@ -435,6 +436,12 @@ namespace platf {
             }
           }
         }
+        return std::nullopt;
+      };
+      if (!inventory.success) {
+        if (auto name = detailed_name()) {
+          return name;
+        }
         // A detailed list can also predate the requested device.
         // Query by index before assigning by name. After the write the
         // index could already refer to a different sink.
@@ -444,7 +451,7 @@ namespace platf {
             info && info->name.find_first_not_of("0123456789") != std::string::npos) {
           return std::move(info->name);
         }
-        if (details.success) {
+        if (saw_details) {
           return std::nullopt;
         }
         // A broker restart can reject every command immediately. Retry only
@@ -481,7 +488,9 @@ namespace platf {
           info && info->name.find_first_not_of("0123456789") != std::string::npos) {
         return std::move(info->name);
       }
-      return std::nullopt;
+      // A stale short list and a missing targeted helper still leave
+      // the detailed inventory. No mutation has been submitted yet.
+      return detailed_name();
     }
 
     std::optional<std::string> session_channel_mapping(const std::uint8_t *mapping, const int channels) {
@@ -567,10 +576,14 @@ namespace platf {
         // Cap combined discovery even if a numeric lookup has already used
         // its full window. The claim below checks for a concurrent disconnect.
         const bool placeholder = host_sink_.empty() || host_sink_ == "auto_null";
-        const auto server_deadline = session_routing_deadline();
+        // Share the remaining startup window between server identification
+        // and preference discovery. Relay delays can exceed a setter timeout.
+        const auto server_deadline = std::min(snapshot_limit, session_routing_deadline());
         auto server = query_session_audio({"audio-server-info"}, server_deadline);
         if (!server.success) {
-          server = query_session_audio({"audio-server-info"}, std::min(snapshot_limit, std::chrono::steady_clock::now() + session_operation_budget));
+          const auto now = std::chrono::steady_clock::now();
+          const auto share = std::max(now + session_operation_budget, now + (snapshot_limit - now) / 2);
+          server = query_session_audio({"audio-server-info"}, std::min(snapshot_limit, share));
         }
         std::optional<std::string> preference;
         if (!server.success || server.stdout_text.find("\nServer Name: PulseAudio (on PipeWire ") != std::string::npos) {
@@ -579,7 +592,7 @@ namespace platf {
           const auto first_deadline = std::min(snapshot_limit, session_routing_deadline());
           preference = configured_session_sink(first_deadline);
           if (!preference) {
-            preference = configured_session_sink(std::min(snapshot_limit, std::chrono::steady_clock::now() + session_operation_budget));
+            preference = configured_session_sink(snapshot_limit);
           }
           // Only an explicit legacy rejection establishes that this broker
           // predates audio-server-info. Timing does not identify the server.
@@ -672,10 +685,13 @@ namespace platf {
         // recheck and the final restore. Never spend a short shutdown
         // window on discovery when even the shorter path cannot fit.
         if (configured_before_ && can_restore_host && !original.empty() && original != sink &&
-            sink != *restore_if_current_ && session_shutdown_limit() - cleanup_started >= 4 * session_operation_budget) {
+            sink != *restore_if_current_ && session_shutdown_limit() - cleanup_started > 3 * session_operation_budget) {
           cleanup_limit_ = std::min(session_shutdown_limit(), cleanup_started + 6 * session_operation_budget);
           limit = cleanup_limit_ - session_operation_budget;
-          restore_host_first = session_host_route_available(sink, limit);
+          // A short remaining window may still accommodate a quick
+          // promotion. Preserve time for ownership and the required write.
+          const auto discovery_limit = std::min(limit, cleanup_limit_ - 3 * session_operation_budget);
+          restore_host_first = session_host_route_available(sink, discovery_limit);
         }
 
         auto current = current_session_sink(configured_before_.has_value(), assignment_confirmed_, limit);
@@ -720,9 +736,16 @@ namespace platf {
           return -1;
         }
         if (!restored.success && !restored.completion_unknown) {
+          // Rejection is conclusive. Allow two lookups, revalidation
+          // and a distinct setter, or a guarded promotion, verification
+          // and final preference write. Reserve a separate slot to
+          // remove virtual outputs. Never exceed the host deadline.
+          cleanup_limit_ = std::min(session_shutdown_limit(),
+                                    std::max(cleanup_limit_, std::chrono::steady_clock::now() + 5 * session_operation_budget));
+          limit = cleanup_limit_ - session_operation_budget;
           // A configured device can become available after an auto_null
           // snapshot. Verify that exact route, then recheck ownership.
-          if (!target.empty() && !restore_host_first && !session_host_route_available(target, limit)) {
+          if (!target.empty() && !restore_host_first && !session_host_route_available(target, limit - 2 * session_operation_budget)) {
             return -1;
           }
           current = current_session_sink(true, true, limit);
@@ -749,7 +772,17 @@ namespace platf {
         }
         // A missing acknowledgement does not make two transient read
         // failures conclusive. Verify without repeating the promotion.
-        current = current_session_sink(true, true, restored.success ? cleanup_limit_ : limit);
+        const auto verify_until = std::min(cleanup_limit_ - session_operation_budget,
+                                           std::chrono::steady_clock::now() + session_observation_budget);
+        do {
+          current = current_session_sink(true, true, verify_until);
+          if (restored.success || !current || *current != *restore_if_current_) {
+            break;
+          }
+          // A reply can still show the previous streaming choice while
+          // an unacknowledged promotion is settling. Observe, never replay.
+          std::this_thread::sleep_until(std::min(verify_until, std::chrono::steady_clock::now() + session_ownership_retry_interval));
+        } while (std::chrono::steady_clock::now() < verify_until);
         if (!current) {
           BOOST_LOG(warning) << "Couldn't verify session audio routing after restoring the host output";
           return -1;
@@ -774,7 +807,7 @@ namespace platf {
         // Unload jobs are already in flight. Their responses can be
         // collected after the fallback without dispatching them again.
         removal_deadline_ = std::max(*removal_deadline_, fallback_limit);
-        if (!session_host_route_available(original, fallback_limit)) {
+        if (!session_host_route_available(original, fallback_limit - 2 * session_operation_budget)) {
           return -1;
         }
         current = current_session_sink(true, true, fallback_limit);

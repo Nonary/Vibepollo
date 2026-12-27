@@ -116,6 +116,14 @@ class SessionAudioRestore(unittest.TestCase):
             with self.subTest(case=case):
                 self.scenario(case)
 
+    def test_slow_and_stale_route_replies(self):
+        for case in ("routing-pulse-relay", "routing-snapshot-relay", "routing-index-stale-short",
+                     "fallback-persistent-drained-virtual", "persistent-restore-write-slow",
+                     "persistent-restore-write-details", "fallback-host-write-reject-slow-virtual",
+                     "fallback-ack-applied-stale"):
+            with self.subTest(case=case):
+                self.scenario(case)
+
     def test_staged_discovery_and_guarded_restore_under_combined_delays(self):
         for case in ("routing-index-combined", "routing-index-replaced", "routing-pulse-delayed",
                      "fallback-ack-applied-unknown-reads", "fallback-ack-returned-timeout-slow",

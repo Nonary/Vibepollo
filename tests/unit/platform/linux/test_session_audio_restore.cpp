@@ -87,7 +87,7 @@ namespace platf {
       unsigned restore_inventory_delay_ms = 0;
       bool malformed_restore_inventory = false;
       std::string host_write_sink;
-      bool stale_inventory = false;
+      bool stale_inventory = false, stale_short = false, delay_promotion = false;
       bool delay_host_pactl = false;
       bool delay_host_ack = false;
       int host_write_status = 0;
@@ -261,7 +261,7 @@ namespace platf {
         return {0, inventory + ']', {}};
       }
       if (verb == "audio-list-sinks") {
-        if (desktop.stale_inventory) return {0, "142\tother-speaker\tfake\n", {}};
+        if (desktop.stale_inventory || desktop.stale_short) return {0, "142\tother-speaker\tfake\n", {}};
         std::string inventory = "142\tother-speaker\tfake\n42\theadset\tfake\n";
         if (desktop.hdmi_present) inventory += std::string {"11\t"} + hdmi + "\tfake\n";
         if (!desktop.preferred_port_availability.empty()) inventory += std::string {"12\t"} + preferred + "\tfake\n";
@@ -340,7 +340,8 @@ namespace platf {
           return {0, std::move(output), {}};
         }
         if (command[1] == desktop.host_write_sink && !desktop.host_write_sink.empty()) {
-          if (desktop.apply_host_write) desktop.configure(command[1]);
+          if (desktop.delay_promotion) desktop.pending_assignment = command[1];
+          else if (desktop.apply_host_write) desktop.configure(command[1]);
           if (desktop.lose_host_verification) desktop.ownership_failures = desktop.permanent_read_loss ? 1000 : 2;
           if (desktop.change_after_host_restore) desktop.configure("controller");
           desktop.rescan();
@@ -937,6 +938,12 @@ int main(int argc, char **argv) {
     if (scenario == "routing-active-returns") desktop.effective = "auto_null";
     if (scenario == "routing-fast-error" || scenario == "routing-metadata-returns") desktop.effective = "controller";
     if (scenario == "routing-pulse-delayed") desktop.server_delay_ms = 1300;
+    if (scenario == "routing-pulse-relay") desktop.server_delay_ms = 2250;
+    if (scenario == "routing-snapshot-relay") desktop.preference_delay_ms = 2250;
+    if (scenario == "routing-index-stale-short") {
+      desktop.stale_short = desktop.targeted_index_unavailable = true;
+      desktop.short_inventory_delay_ms = desktop.detailed_inventory_delay_ms = desktop.targeted_delay_ms = 0;
+    }
     auto owner = manager.acquire();
     if (scenario == "routing-index-combined" || scenario == "routing-index-replaced") {
       const bool replaced = scenario == "routing-index-replaced";
@@ -1597,6 +1604,16 @@ int main(int argc, char **argv) {
     shutdown_phase::watchdog_deadline.store(cleanup_started + std::chrono::seconds {9});
     if (late_shutdown) desktop.terminal_delay_ms = scenario.ends_with("-slower") ? 2150 : 1900;
   }
+  if (scenario == "fallback-persistent-drained-virtual") {
+    shutdown_phase::watchdog_deadline.store(cleanup_started + std::chrono::seconds {9});
+    desktop.terminal_delay_ms = 200;
+  }
+  if (scenario == "persistent-restore-write-slow" || scenario == "persistent-restore-write-details") {
+    desktop.terminal_delay_ms = 2150;
+    desktop.legacy_host_lookup = scenario.ends_with("-details");
+  }
+  if (scenario == "fallback-host-write-reject-slow-virtual") desktop.terminal_delay_ms = 1900;
+  if (scenario == "fallback-ack-applied-stale") desktop.delay_promotion = true;
   if (transient_outage) {
     desktop.ownership_available_at = cleanup_started + std::chrono::milliseconds {
       scenario.starts_with("transient-ownership-outage-extended") ? 5700 :
@@ -1862,10 +1879,10 @@ int main(int argc, char **argv) {
   if (scenario.starts_with("numeric-inventory") || scenario == "numeric-delay") {
     check(desktop.inventory_reads == 2, "expected one fresh inventory query after failure");
   } else if (slow_short_inventory) {
-    check(desktop.inventory_reads == 2 && desktop.targeted_index_reads == (numeric_missing ? 1u : 0u),
+    check(desktop.inventory_reads == (numeric_missing ? 3u : 2u) && desktop.targeted_index_reads == (numeric_missing ? 1u : 0u),
           "only an omitted index needs a targeted lookup after short inventory");
   } else if (scenario == "numeric-missing") {
-    check(desktop.inventory_reads == 1, "a successful inventory without the index must not be retried");
+    check(desktop.inventory_reads == 2 && desktop.targeted_index_reads == 1, "check short, targeted and detailed inventory once each for an omitted index");
   }
   if (lost_ack) {
     check(std::count(desktop.default_writes.begin(), desktop.default_writes.end(), streaming_sink) == 1,
