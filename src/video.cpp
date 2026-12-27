@@ -1769,6 +1769,15 @@ namespace video {
       }
       auto wait_after_sequence = last_consumed_sequence.value_or(0);
       bool newer_at_reopen = false;
+      if (!wait_after_sequence && last_rejected_vaapi_presentation && vaapi_capture_output == capture_output) {
+        const auto &[rejected_crtc_id, rejected] = *last_rejected_vaapi_presentation;
+        // A publication on another output may have changed the publisher
+        // marker without changing the encoder's rejected presentation.
+        if (rejected_crtc_id == crtc_id && img->presentation_sequence == rejected.sequence &&
+            img->frame_timestamp == rejected.timestamp) {
+          return;
+        }
+      }
       if (!wait_after_sequence && (first_on_switched_output || unclaimed_output_timestamp) &&
           crtc_id && img->frame_timestamp) {
         // Output B can reopen before the first B image has been claimed.
@@ -1781,13 +1790,6 @@ namespace video {
         }
       } else if (!wait_after_sequence && last_rejected_vaapi_presentation) {
         const auto &[rejected_crtc_id, rejected] = *last_rejected_vaapi_presentation;
-        // A metadata-only handoff keeps the display, including the counter
-        // sampled when it first opened. Its exact rejected frame cannot be
-        // evidence of progress merely because the opening counter was lower.
-        if (rejected_crtc_id == crtc_id && img->presentation_sequence == rejected.sequence &&
-            img->frame_timestamp == rejected.timestamp) {
-          return;
-        }
         // A recreated DRM device can reuse the CRTC ID with a restarted counter.
         const bool counter_restarted = initial_presentation_sequence != 0 &&
                                        initial_presentation_sequence < rejected.sequence;
@@ -1885,8 +1887,16 @@ namespace video {
       if (vaapi_capture_output == output) {
         return;
       }
-      vaapi_capture_output = output;
-      last_claimed_vaapi_timestamp.reset();
+      if (previous_vaapi_capture_output == output) {
+        // An intervening output may have had no framebuffer. Keep the last
+        // completed claim for the returning output, never its image or budget.
+        std::swap(previous_vaapi_capture_output, vaapi_capture_output);
+        std::swap(previous_claimed_vaapi_timestamp, last_claimed_vaapi_timestamp);
+      } else {
+        previous_vaapi_capture_output = vaapi_capture_output;
+        previous_claimed_vaapi_timestamp = std::exchange(last_claimed_vaapi_timestamp, {});
+        vaapi_capture_output = output;
+      }
       reset_vaapi_failures_locked();
     }
 
@@ -1904,10 +1914,12 @@ namespace video {
     const bool track_vaapi_publications;
     std::mutex publication_mutex;
     std::string vaapi_capture_output;
+    std::string previous_vaapi_capture_output;
     std::string last_published_vaapi_output;
     std::optional<std::chrono::steady_clock::time_point> unclaimed_output_timestamp;
     std::optional<std::uint64_t> last_consumed_sequence;
     std::optional<std::chrono::steady_clock::time_point> last_claimed_vaapi_timestamp;
+    std::optional<std::chrono::steady_clock::time_point> previous_claimed_vaapi_timestamp;
     std::uint64_t unclaimed_sequence = 0;
     std::uint64_t first_replacement_sequence = 0;
     std::optional<std::chrono::steady_clock::time_point> first_newer_frame_at;

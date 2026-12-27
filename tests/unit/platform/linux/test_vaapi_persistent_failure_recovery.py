@@ -355,6 +355,43 @@ void request_retry_image(KmsSource &kms, bool vaapi_session) {
   @REQUEST_AFTER_REBUILD@
 }
 
+int returning_output_admission(Step mode) {
+  KmsSource::capture_images_t images {true, retry_now};
+  const auto publish = [&](Step output, std::uint64_t sequence, int timestamp_ms) {
+    auto img = std::make_shared<platf::img_t>();
+    img->presentation_sequence = sequence;
+    img->frame_timestamp = Clock::time_point {std::chrono::milliseconds {timestamp_ms}};
+    images.raise(img, 7, sequence, output);
+  };
+  images.set_vaapi_capture_output("A");
+  if (mode.starts_with("empty-return-")) {
+    publish("A", 2, 11);
+    images.pop_vaapi_frame(0ms, 7);
+    images.remember_vaapi_rejection({7, {2, Clock::time_point {11ms}}});
+    images.discard();
+    images.set_vaapi_capture_output("B");
+    images.discard();  // B's selected capture never published a framebuffer.
+    images.set_vaapi_capture_output("A");
+    if (mode == "empty-return-new") publish("A", 3, 120);
+    if (mode == "empty-return-exact") publish("A", 2, 11);
+    std::cout << images.vaapi_frame_published_by(Clock::time_point {200ms}) << '\n';
+    return 0;
+  }
+  publish("A", 11, 11);
+  images.pop_vaapi_frame(0ms, 7);
+  images.remember_vaapi_rejection({7, {11, Clock::time_point {11ms}}});
+  images.discard();
+  if (mode == "published-roundtrip") {
+    publish("B", 1, 50);  // The encoder never selects B.
+    images.discard();
+  }
+  publish("A", 11, 11);
+  const bool replay_eligible = images.vaapi_frame_published_by(Clock::time_point {200ms});
+  publish("A", 12, 160);
+  std::cout << replay_eligible << ' ' << images.vaapi_frame_published_by(Clock::time_point {200ms}) << '\n';
+  return 0;
+}
+
 namespace util {
   template<class F> struct fail_guard {
     F action;
@@ -1021,6 +1058,9 @@ int main(int argc, char **argv) {
   if (mode == "drain") return drain_captured_frame();
   if (mode == "deactivate") return retry_during_kms_deactivation();
   if (mode == "idle-rtp" || mode == "fresh-rtp") return idle_vaapi_retry_after_synthetic_repeat(mode == "fresh-rtp");
+  if (mode.starts_with("empty-return-") || mode == "published-roundtrip" || mode == "direct-replay") {
+    return returning_output_admission(mode);
+  }
   if (mode.starts_with("reinit-first")) capture.shutdown.reinit_attempt = 1;
   if (mode.starts_with("reinit-second")) capture.shutdown.reinit_attempt = 2;
   capture.inspect_replacement = mode.ends_with("-late") || mode.ends_with("-ready");
@@ -1725,6 +1765,15 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
                 # The third attempt's wait starts at 110 ms. Reopen 150 ms later.
                 expected = ("4", ["1"], ["1"]) if arrival == "duplicate" else ("5", ["1", "2"], ["1", "260"])
                 self.assertEqual((result[0], result[2].split(), result[5].split()), expected)
+
+    def test_empty_output_roundtrip_preserves_newer_opening(self):
+        self.assertEqual(self.run_fixture("empty-return-new"), ["1"])
+        self.assertEqual(self.run_fixture("empty-return-exact"), ["0"])
+        self.assertEqual(self.run_fixture("empty-return-empty"), ["0"])
+
+    def test_published_roundtrip_rejects_exact_replay(self):
+        self.assertEqual(self.run_fixture("published-roundtrip"), ["0 1"])
+        self.assertEqual(self.run_fixture("direct-replay"), ["0 1"])
 
     def test_output_switch_first_frame_during_terminal_init(self):
         steps = ("moving-frame,moving-import", "init", "init", "slow-init", "idle-frame")
