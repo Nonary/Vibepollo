@@ -623,6 +623,7 @@ struct Capture {
     bool stopping = false, stop_on_wait = false;
     Stamp fresh_at, replacement_at, cancel_at, gap_at;
     Stamp opening_delivery_at;
+    bool early_switch = false;
     bool reopen_switch = false, repeat_switch_frame = false, queue_reopen = false;
     bool publish_on_second_reopen = false;
     Stamp oversleep_at;
@@ -715,6 +716,14 @@ struct Capture {
           reinit_attempt = 3;
           reinit_after = 150ms;
           if (repeat_switch_frame) capture.reexport_on_reinit = Reexport::new_crtc_retained;
+          if (early_switch) {
+            // Advance B during backoff, before the encoder selects it.
+            retry_now = Clock::time_point {30ms};
+            capture.kms.retained_timestamp = retry_now - 1ms;
+            capture.kms.present_next_frame();
+            capture.kms.sequence_at_reinit = 2;
+            capture.reexport_on_reinit = Reexport::retained;
+          }
           if (publish_on_second_reopen) {
             capture.publish_before_reopen = true;
             capture.reexport_on_reinit = Reexport::new_timestamp;
@@ -929,6 +938,7 @@ int main(int argc, char **argv) {
     // or leave its mailbox empty through that failure for the no-input control.
     if (mode.starts_with("kms-switch-opening-reopen-")) {
       capture.shutdown.reopen_switch = true;
+      capture.shutdown.early_switch = mode.find("-early") != Step::npos;
       capture.shutdown.repeat_switch_frame = mode.ends_with("-duplicate");
       capture.shutdown.queue_reopen = mode.ends_with("-queued");
       capture.shutdown.publish_on_second_reopen = mode.ends_with("-before-discard");
@@ -1827,6 +1837,16 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
         result = self.run_fixture("kms-established-opening-coalesced",
                                   "moving-frame,rebuild", "init", "init", "slow-init", "idle-frame")
         self.assertEqual((result[0], result[2].split(), result[5].split()), ("5", ["1", "2"], ["11", "131"]))
+
+    def test_early_reopen(self):
+        for arrival in ("early-queued", "early-delayed"):
+            for fail in ("moving-import", "moving-submit"):
+                with self.subTest(arrival=arrival, fail=fail):
+                    steps = ("kms-switch-opening-reopen-" + arrival, "moving-frame," + fail, "init", "init", "slow-init")
+                    result = self.run_fixture(*steps, "idle-frame")
+                    self.assertEqual((result[0], result[2].split(), result[5].split()), ("5", ["1", "3" if fail == "moving-submit" else "2"], ["1", "30"]))
+                    exhausted = self.run_fixture(*steps, "init", "idle-frame")
+                    self.assertEqual((exhausted[0], exhausted[2].split()), ("5", ["1"]))
 
     def test_new_output_reopens_before_first_claim(self):
         for arrival in ("queued", "delayed", "duplicate"):

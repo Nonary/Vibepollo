@@ -1760,7 +1760,10 @@ namespace video {
       // An unclaimed presentation beyond this capture's opening count can be
       // re-exported after a pacing restart. Keep its original arrival time,
       // but only while the replacement slot still holds that presentation.
-      const bool unclaimed_advance = last_consumed_sequence.value_or(0) == 0 && !last_rejected_vaapi_presentation &&
+      // Capture can publish on B while the encoder still remembers a
+      // rejection on A. Only a rejection on this output disqualifies it.
+      const bool unclaimed_advance = last_consumed_sequence.value_or(0) == 0 &&
+                                     (!last_rejected_vaapi_presentation || vaapi_capture_output != capture_output) &&
                                      crtc_id && initial_presentation_sequence && img->frame_timestamp &&
                                      img->presentation_sequence > initial_presentation_sequence &&
                                      !vaapi_claimed_presentations.contains(capture_output);
