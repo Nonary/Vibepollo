@@ -79,6 +79,7 @@ namespace platf {
       bool preferred_present = false;
       bool change_after_host_restore = false;
       unsigned restore_inventory_failures = 0;
+      bool legacy_host_lookup = false;
       unsigned restore_inventory_reads = 0;
       bool slow_restore_inventory = false;
       unsigned restore_inventory_delay_ms = 0;
@@ -125,6 +126,7 @@ namespace platf {
       std::vector<std::string> history;
       std::vector<std::string> default_writes;
       unsigned preference_writes = 0;
+      bool stall_final_write = false;
       bool stall_stereo_unload = false;
       unsigned unload_attempts = 0;
       unsigned unloaded = 0;
@@ -228,7 +230,7 @@ namespace platf {
         return {0, desktop.default_writes.empty() ? "headset\navailable\n" : "other-speaker\navailable\n", {}};
       }
       if (verb == "audio-sink-info" && command[1] == "name") {
-        if (command[2] != hdmi || !desktop.hdmi_present) return {1, {}, {}};
+        if (desktop.legacy_host_lookup || command[2] != hdmi || !desktop.hdmi_present) return {1, {}, {}};
         if (desktop.malformed_hdmi_availability || desktop.hdmi_port_availability.empty() ||
             std::ranges::find(desktop.hdmi_enumerated_ports, "") != desktop.hdmi_enumerated_ports.end()) {
           return {0, command[2] + "\nunknown\n", {}};
@@ -375,6 +377,7 @@ namespace platf {
       if (command[0] == "audio-default-preference" && command.size() == 2) {
         ++desktop.preference_writes;
         if (desktop.restore_write_delay_ms) delay = desktop.restore_write_delay_ms;
+        if (desktop.stall_final_write && desktop.preference_writes == 2) delay = 12000;
         if (delay && !desktop.delay_write_ack_only) {
           return reinterpret_cast<GSubprocess *>(new broker_reply_t {0, {}, {}, delay, std::move(command)});
         }
@@ -413,7 +416,7 @@ namespace platf {
       auto &reply = *reinterpret_cast<broker_reply_t *>(process);
       const auto finish = reply.started_at + std::chrono::milliseconds {reply.delay_ms};
       if (finish >= deadline) {
-        clock::current = deadline;
+        clock::current = std::max(clock::now(), deadline);
         return {false, true, true, {}, "Worker reply timed out"};
       }
       clock::current = std::max(clock::now(), finish);
@@ -861,6 +864,9 @@ int main(int argc, char **argv) {
       desktop.hdmi_present = false;
       desktop.server_delay_ms = scenario == "routing-snapshot-slow" ? 700 : 400;
       desktop.preference_delay_ms = 700;
+      if (scenario == "routing-snapshot-server-late") desktop.server_delay_ms = 1300;
+      if (scenario == "routing-snapshot-preference-late") desktop.preference_delay_ms = 1400;
+      if (scenario == "routing-snapshot-no-metadata") desktop.preference_metadata_unavailable = true;
     }
     if (numeric) {
       desktop.short_inventory_delay_ms = 1400;
@@ -870,6 +876,18 @@ int main(int argc, char **argv) {
     }
     const auto target = numeric ? "42" : "headset";
     auto owner = manager.acquire();
+    if (scenario == "routing-snapshot-no-metadata") {
+      check(manager.assign(*owner.get(), target, false) != 0 && desktop.default_writes.empty(),
+            "do not overwrite a hidden preference without a restorable route");
+      desktop.preference_metadata_unavailable = false;
+    }
+    if (scenario == "routing-index-recover") {
+      desktop.short_inventory_delay_ms = 0;
+      desktop.inventory_failures = 4;
+      desktop.numeric_details_unavailable = true;
+      desktop.targeted_index_unavailable = true;
+      desktop.targeted_delay_ms = 0;
+    }
     if (scenario == "routing-index-reconnect") {
       desktop.targeted_index_unavailable = true;
       check(manager.assign(*owner.get(), target, false) != 0 && desktop.default_writes.empty(),
@@ -927,6 +945,7 @@ int main(int argc, char **argv) {
     }
     if (scenario == "routing-pulse-slow") desktop.terminal_delay_ms = 2000;
     if (scenario == "routing-wire-slow") desktop.ownership_delay_ms = 2150;
+    if (scenario == "routing-wire-late" || scenario == "routing-pulse-late") desktop.ownership_delay_ms = 2350;
     active = false;
     manager.app_termination_requested();
     check(desktop.effective == hdmi && desktop.unloaded == 3, "HDMI and module cleanup must both complete");
@@ -1005,7 +1024,7 @@ int main(int argc, char **argv) {
     return 0;
   }
 
-  if (scenario == "join-unload-stall" || scenario == "join-unload-slow") {
+  if (scenario.starts_with("join-unload-")) {
     using namespace std::chrono_literals;
     using clock = fixture_std::chrono::steady_clock;
     audio::context_manager_t manager {{
@@ -1019,7 +1038,7 @@ int main(int argc, char **argv) {
     check(manager.assign(*ref.get(), hdmi, false) == 0 && desktop.default_writes.empty(),
           "host playback must keep the existing default");
     desktop.stall_stereo_unload = scenario == "join-unload-stall";
-    if (!desktop.stall_stereo_unload) desktop.terminal_delay_ms = 2000;
+    if (!desktop.stall_stereo_unload) desktop.terminal_delay_ms = scenario == "join-unload-late" ? 2500 : 2000;
     const auto started = clock::now();
     auto capture = std::thread([ref = std::move(ref)]() mutable { ref.release(); });
     auto video = std::thread([] {});
@@ -1033,7 +1052,7 @@ int main(int argc, char **argv) {
             "an unchanged host route must still release its slow modules");
       return 0;
     }
-    check(!hold && clock::now() - started <= 2200ms, "a stalled unload must release teardown within its deadline");
+    check(!hold && clock::now() - started <= 2800ms, "a stalled unload must release teardown within its deadline");
     check(desktop.unload_attempts == 3 && desktop.unloaded == 2 && desktop.streaming_sink_present,
           "a timed-out unload must not be repeated or block the remaining unloads");
     return 0;
@@ -1335,6 +1354,10 @@ int main(int argc, char **argv) {
     desktop.restore_inventory_failures = 6;
   }
   if (scenario == "fallback-inventory-unavailable-disconnected") desktop.hdmi_port_availability = "not available";
+  // Exercise list-only brokers separately from targeted host inspection.
+  desktop.legacy_host_lookup = scenario.starts_with("fallback-inventory-retry") ||
+    scenario.starts_with("fallback-inventory-timeout") || scenario == "fallback-persistent-noinfo" ||
+    scenario == "fallback-persistent-slow" || slow_host_inventory;
   if (scenario == "fallback-persistent-noinfo") desktop.restore_inventory_failures = 2;
   if (scenario.starts_with("fallback-inventory-retry")) desktop.restore_inventory_failures = 1;
   desktop.slow_restore_inventory = scenario.starts_with("fallback-inventory-timeout");
@@ -1384,16 +1407,25 @@ int main(int argc, char **argv) {
   const bool retained_shutdown = scenario.starts_with("fallback-temporary-shutdown-");
   const bool shutdown_budget_exhausted = scenario == "fallback-temporary-shutdown-budget-exhausted";
   if (terminal_join) desktop.terminal_delay_ms = 800;
-  // Six operations now complete without inventory timeouts. Still exercise
+  // Five sequential routing operations overlap module removal. Still exercise
   // the tray's extended response window above five seconds.
-  if (uniform_close_delay) desktop.terminal_delay_ms = 900;
+  if (uniform_close_delay) desktop.terminal_delay_ms = 1100;
   if (scenario == "fallback-temporary-shutdown-slow" || shutdown_budget_exhausted) desktop.terminal_delay_ms = 1700;
-  if (scenario == "fallback-temporary-shutdown-drain") desktop.terminal_delay_ms = 1650;
+  if (scenario == "fallback-temporary-shutdown-drain" || scenario == "fallback-temporary-shutdown-nightly") {
+    desktop.terminal_delay_ms = 1650;
+  }
+  if (scenario == "fallback-persistent-delayed-details") {
+    desktop.restore_inventory_delay_ms = 2800;
+    desktop.targeted_delay_ms = 1900;
+    desktop.ownership_delay_ms = 1900;
+    desktop.restore_write_delay_ms = 1900;
+  }
   if (scenario == "fallback-temporary-shutdown-full") desktop.terminal_delay_ms = 1700;
   if (scenario == "fallback-inspection-virtual") {
     desktop.restore_inventory_delay_ms = desktop.targeted_delay_ms = 1900;
   }
   if (shutdown_budget_exhausted) {
+    desktop.stall_final_write = true;
     desktop.ownership_delay_ms = 400;
     desktop.restore_write_delay_ms = 2100;
   }
@@ -1430,7 +1462,7 @@ int main(int argc, char **argv) {
     }, [](audio::join_stage_e) {});
     check(fatal == capture_stalled, "the watchdog must cover a capture stall and exclude terminal routing");
     if (host_write_rejected) {
-      check(desktop.restore_inventory_reads == 1, "rejection must reuse the first verified route");
+      check(desktop.restore_inventory_reads == 0, "rejection must reuse the targeted host check");
     }
   } else if (close_app) {
     close_app_fixture::close_while_serving_requests(restore_audio, fallback_new ? 0 : 2);
@@ -1446,7 +1478,8 @@ int main(int argc, char **argv) {
         "terminal cleanup must unload only its own virtual sinks");
   if (retained_shutdown) {
     using namespace std::chrono_literals;
-    const auto drain = scenario == "fallback-temporary-shutdown-drain" || scenario == "fallback-temporary-shutdown-full" ? 4s : 0s;
+    const auto drain = scenario == "fallback-temporary-shutdown-nightly" ? 6s :
+      scenario == "fallback-temporary-shutdown-drain" || scenario == "fallback-temporary-shutdown-full" ? 4s : 0s;
     check(fixture_std::chrono::steady_clock::now() - cleanup_started + drain < 15s,
           "retained audio cleanup must leave time before the host shutdown deadline");
     std::ranges::sort(desktop.removed_modules);
@@ -1560,7 +1593,7 @@ int main(int argc, char **argv) {
             "only a definite rejection with verified ownership may fall back to pactl");
     } else if (restore_delay) {
       const unsigned expected_reads = first_ownership_timeout ? 2 : 1;
-      const auto budget = std::chrono::milliseconds {first_ownership_timeout ? 2500 :
+      const auto budget = std::chrono::milliseconds {first_ownership_timeout ? 2800 :
         desktop.ownership_delay_ms == 1900 ? 2200 : 1800};
       check(desktop.ownership_reads == expected_reads && fixture_std::chrono::steady_clock::now() - cleanup_started <= budget,
             "ownership recovery must use the first usable reply within the cleanup budget");

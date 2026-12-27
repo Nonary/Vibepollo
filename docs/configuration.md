@@ -1025,7 +1025,15 @@ dualsense_haptics_gain = 1.5
             <br>
             On Linux the session broker preserves the configured PipeWire output
             across a stream, even if HDMI is temporarily unavailable. A newer
-            selection takes priority. Native PulseAudio exposes only the active
+            selection takes priority. If you use automatic selection or the
+            preferred device is absent, WirePlumber chooses the active output.
+            With default history disabled, that can be a newly connected
+            controller. The broker keeps your policy so the preferred device
+            can take over when it returns.
+            If the only output is a placeholder and
+            the broker cannot read the configured preference, the stream can
+            start without audio to avoid losing that preference. Reconnecting
+            after audio service recovery retries setup. Native PulseAudio exposes only the active
             output. If you explicitly request automatic routing with `@NONE@`,
             or a device disappears and the active output changes, the broker
             leaves that output in place. It cannot distinguish automatic fallback
@@ -1033,7 +1041,10 @@ dualsense_haptics_gain = 1.5
             After an unacknowledged request, the broker checks for the change
             for a limited time. If the old output stays selected throughout
             those checks, a later switch to the requested device is treated
-            as a new selection.
+            as a new selection. Routing and virtual device cleanup are best
+            effort when the audio service stops responding. A command that
+            exceeds its deadline may still take effect. The broker does not
+            repeat an unconfirmed change.
             @tip{To find the name of the audio sink follow these instructions.
             <br>
             <br>

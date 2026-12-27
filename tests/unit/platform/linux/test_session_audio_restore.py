@@ -510,6 +510,25 @@ class SessionAudioRestore(unittest.TestCase):
         self.scenario("fallback-host-unknown-newer")
         self.scenario("fallback-enumerated-host-newer")
 
+    def test_late_ownership_or_unload_uses_the_available_retry_time(self):
+        for case in ("routing-wire-late", "routing-pulse-late", "join-unload-late"):
+            with self.subTest(case=case):
+                self.scenario(case)
+
+    def test_unavailable_effective_output_needs_a_restorable_preference(self):
+        for mode in ("server-late", "preference-late", "no-metadata"):
+            with self.subTest(mode=mode):
+                self.scenario("routing-snapshot-" + mode)
+
+    def test_numeric_discovery_recovers_during_the_same_assignment(self):
+        self.scenario("routing-index-recover")
+
+    def test_slow_discovery_does_not_consume_the_host_write_budget(self):
+        self.scenario("fallback-persistent-delayed-details")
+
+    def test_retained_shutdown_overlaps_removal_after_a_nightly_drain(self):
+        self.scenario("fallback-temporary-shutdown-nightly")
+
     def test_startup_retries_server_identification_and_preference(self):
         self.scenario("snapshot-server-failure")
         self.scenario("snapshot-server-timeout")
