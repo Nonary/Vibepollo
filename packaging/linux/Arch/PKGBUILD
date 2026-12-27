@@ -76,6 +76,7 @@ makedepends=(
   "gcc${_gcc_dep_suffix}"
   'git'
   'kwin'  # public allocator headers/library for the native KWin GPU bridge
+  'libatomic'  # GCC 14 links the display recovery component with -latomic
   'make'
   'ninja'
   'nodejs'
