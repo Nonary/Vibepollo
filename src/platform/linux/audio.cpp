@@ -246,11 +246,12 @@ namespace platf {
 
     std::optional<std::string> current_session_sink(
       bool configured, bool confirmed_assignment = false,
-      std::chrono::steady_clock::time_point limit = std::chrono::steady_clock::time_point::max()
+      std::chrono::steady_clock::time_point limit = std::chrono::steady_clock::time_point::max(),
+      std::chrono::steady_clock::time_point retry_until = std::chrono::steady_clock::time_point::max()
     ) {
       const auto now = std::chrono::steady_clock::now();
       auto deadline = std::min(limit, now + session_first_observation_budget);
-      const auto retry_deadline = std::min(limit, now + session_observation_budget);
+      const auto retry_deadline = std::min({limit, retry_until, now + session_observation_budget});
       for (int attempt = 0; std::chrono::steady_clock::now() < deadline; ++attempt) {
         if (auto sink = observe_session_sink(configured, deadline)) {
           return sink;
@@ -604,22 +605,23 @@ namespace platf {
           // audio-server-info.
           legacy = !server.success &&
             server.stderr_text.starts_with("vibepollo-session-broker: rejected request 'audio-server-info' (argc=2, role=");
-        } else if (identify_first) {
-          // An unrelated metadata service can take the rest of this turn.
-          // With a known host route, first give the recovered setter a
-          // bounded chance to identify which service owns that route.
-          const auto deadline = std::min(snapshot_limit, std::chrono::steady_clock::now() + session_operation_budget);
-          const auto server = query_session_audio({"audio-server-info"}, deadline);
-          identified = server.success;
-          needs_preference = !identified || pipewire(server);
         }
         std::optional<std::string> preference;
         if (needs_preference) {
-          // The configured output can survive a display transition even when
-          // the effective default has already changed to auto_null.
-          preference = configured_session_sink(snapshot_limit);
+          // A recovered native server and an unrelated metadata graph
+          // can both be slow. Start both reads on the same bounded turn,
+          // so neither consumes the other's identification window.
+          auto *pending_server = identify_first ? spawn_session_command({"audio-server-info"}, nullptr) : nullptr;
+          const auto metadata_limit = pending_server ? snapshot_limit - session_routing_first_attempt : snapshot_limit;
+          preference = configured_session_sink(metadata_limit);
           if (!preference) {
-            preference = configured_session_sink(snapshot_limit);
+            preference = configured_session_sink(metadata_limit);
+          }
+          if (pending_server) {
+            const auto server = linux_private_display::helper_process::communicate_until(pending_server, snapshot_limit, true);
+            g_object_unref(pending_server);
+            identified = server.success;
+            needs_preference = !identified || pipewire(server);
           }
           // A native PulseAudio server and an unrelated PipeWire graph
           // can coexist. Identify the setter before trusting metadata for
@@ -721,14 +723,11 @@ namespace platf {
         }
         const auto cleanup_started = std::chrono::steady_clock::now();
         cleanup_limit_ = std::min(session_shutdown_limit(), cleanup_started + session_cleanup_budget);
-        // The ownership read, restore write, and concurrent unloads share
-        // the remaining time. When it is short, a full unload slot could
-        // prevent even a prompt read and write from starting.
-        const auto removal_reserve = has_owned_modules()
-          ? std::clamp(std::chrono::duration_cast<std::chrono::milliseconds>((cleanup_limit_ - cleanup_started) / 3),
-                       std::chrono::milliseconds {}, session_operation_budget)
-          : std::chrono::milliseconds {};
-        auto limit = cleanup_limit_ - removal_reserve;
+        // The operations share one hard cutoff. A late, successful
+        // ownership read must not lose the write to a speculative reserve.
+        // Only reserve unload time when deciding whether to retry a read.
+        const auto removal_reserve = has_owned_modules() ? session_operation_budget : std::chrono::milliseconds {};
+        auto limit = cleanup_limit_;
         // PulseAudio and older brokers only expose the effective default.
         auto original = configured_before_.value_or(sink);
         const bool can_restore_host = !host_sink_.empty() && host_sink_ != "auto_null" && !owns_null_sink(sink);
@@ -740,13 +739,13 @@ namespace platf {
           return 0;
         }
         bool restore_host_first = false;
-        bool paired_rejected = false;
+        bool tight_inventory = false;
         const bool persistent = !restore_if_current_->empty() && !owns_null_sink(*restore_if_current_);
         bool original_available = false;
         if (configured_before_ && can_restore_host && !original.empty() && original != sink &&
             sink != *restore_if_current_ && session_shutdown_limit() - cleanup_started > 3 * session_operation_budget) {
           cleanup_limit_ = std::min(session_shutdown_limit(), cleanup_started + 6 * session_operation_budget);
-          limit = cleanup_limit_ - removal_reserve;
+          limit = cleanup_limit_;
           if (persistent && cleanup_limit_ - cleanup_started < 5 * session_operation_budget) {
             const auto reply = run_session_command({"audio-list-sinks", "details"}, cleanup_started + session_operation_budget);
             const auto inventory = reply.success ? nlohmann::json::parse(reply.stdout_text, nullptr, false) : nlohmann::json {};
@@ -760,9 +759,13 @@ namespace platf {
             }
             // The streaming target survives removal of our virtual sinks.
             begin_removal();
-            limit = cleanup_limit_;
+            tight_inventory = !original_available;
 
-            if (restore_host_first && !original_available) {
+            // With four full slots left, the ordinary guarded path
+            // already fits. Avoid spending a round trip discovering a
+            // query-only helper, especially on an older installation.
+            if (restore_host_first && !original_available &&
+                limit - std::chrono::steady_clock::now() < 4 * session_operation_budget) {
               // This worker observes ownership after inventory and checks
               // it again after HDMI promotion, on the same connection.
               // Share the remaining time across its stages.
@@ -779,7 +782,6 @@ namespace platf {
               // A query-only worker can reject before mutation. The
               // ordinary path will recheck ownership and use the time
               // left to decide whether it can still promote the host.
-              paired_rejected = true;
             }
           } else {
             restore_host_first = session_host_route_available(sink, cleanup_limit_ - 3 * session_operation_budget);
@@ -788,7 +790,9 @@ namespace platf {
 
         // A subprocess may sample the old selection well before it exits.
         // Always start the ownership read after the inventory is complete.
-        auto current = current_session_sink(configured_before_.has_value(), true, limit);
+        const auto retry_until = has_owned_modules() && !removal_deadline_ ?
+          limit - session_routing_first_attempt : limit;
+        auto current = current_session_sink(configured_before_.has_value(), true, limit, retry_until);
         if (!current && configured_before_ && assignment_confirmed_) {
           // Reserve the write and removal budgets. A working effective
           // route alone cannot prove ownership of a hidden preference.
@@ -798,7 +802,7 @@ namespace platf {
             begin_removal();
             limit = cleanup_limit_;
           }
-          const auto retry_limit = limit - session_operation_budget;
+          const auto retry_limit = limit - session_operation_budget - (removal_deadline_ ? std::chrono::milliseconds {} : removal_reserve);
           while (!current && std::chrono::steady_clock::now() < retry_limit) {
             current = current_session_sink(true, true, retry_limit);
           }
@@ -819,7 +823,7 @@ namespace platf {
         const auto now = std::chrono::steady_clock::now();
         // The optional promotion must leave room for verification and the
         // final preference write.
-        const auto verify_budget = paired_rejected ? session_first_observation_budget : session_observation_budget;
+        const auto verify_budget = tight_inventory ? session_first_observation_budget : session_observation_budget;
         if (restore_host_first && cleanup_limit_ - now < 2 * session_operation_budget + verify_budget) {
           restore_host_first = false;
         }
@@ -843,7 +847,7 @@ namespace platf {
           if (!restore_if_current_->empty() && !owns_null_sink(*restore_if_current_)) {
             begin_removal();
           }
-          limit = removal_deadline_ ? cleanup_limit_ : cleanup_limit_ - removal_reserve;
+          limit = cleanup_limit_;
           // A configured device can become available after an auto_null
           // snapshot. Verify that exact route, then recheck ownership.
           if (!target.empty() && !restore_host_first && !session_host_route_available(target, limit)) {
@@ -877,7 +881,7 @@ namespace platf {
         // failures conclusive. Verify without repeating the promotion.
         // All remaining operations are required. Share one hard deadline
         // instead of reserving worst-case slots ahead of each read.
-        const auto verify_until = paired_rejected
+        const auto verify_until = tight_inventory
           ? std::min(cleanup_limit_ - session_operation_budget, std::chrono::steady_clock::now() + verify_budget)
           : std::min(cleanup_limit_, std::chrono::steady_clock::now() + verify_budget);
         do {
@@ -988,7 +992,9 @@ namespace platf {
       }
 
       std::optional<sink_t> sink_info() override {
-        const auto refresh_limit = has_owned_modules()
+        // An existing desktop catalog is also retained across reconnect.
+        // Owning a module is independent of having sampled the route.
+        const auto refresh_limit = std::exchange(catalog_initialized_, true)
           ? std::optional {std::min(session_shutdown_limit(), std::chrono::steady_clock::now() + std::chrono::milliseconds {9250})}
           : std::nullopt;
         nlohmann::json inventory;
@@ -1113,6 +1119,7 @@ namespace platf {
       std::optional<std::string> configured_before_;
       std::optional<std::string> restore_if_current_;
       bool assignment_confirmed_ {false};
+      bool catalog_initialized_ {false};
       bool discovery_pending_ {false};
       enum class snapshot_probe_e { server_first, recovered_server, preference_first };
       snapshot_probe_e next_snapshot_probe_ {snapshot_probe_e::server_first};

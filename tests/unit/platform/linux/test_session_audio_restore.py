@@ -222,6 +222,13 @@ context.objects = [ { factory = metadata args = { metadata.name = default } } ]
                             "-I", root, "-I", path, fixture, "-o", binary], check=True, timeout=30)
             subprocess.run([binary], check=True, timeout=5)
 
+    def test_discovery_and_teardown_budgets(self):
+        for case in ("native-stereo-slow-metadata-delayed", "native-stereo-slow-metadata-delayed-newer",
+                     "late-owned-delayed-read", "late-owned-delayed-read-newer", "late-owned-delayed-both",
+                     "shutdown-usb-query-only-delayed", "shutdown-usb-query-only-delayed-newer",
+                     "retained-refresh-preexisting-default", "retained-refresh-preexisting-stall"):
+            self.scenario(case)
+
     def test_late_shutdown_without_modules_restores_hdmi(self):
         self.scenario("late-no-modules")
 
