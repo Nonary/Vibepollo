@@ -92,7 +92,7 @@ namespace platf {
       bool delay_host_ack = false;
       int host_write_status = 0;
       bool apply_host_write = true;
-      bool lose_host_verification = false;
+      bool lose_host_verification = false, permanent_read_loss = false;
       int final_write_status = 0;
       bool change_on_final_rejection = false;
       std::string_view preferred_port_availability;
@@ -341,7 +341,7 @@ namespace platf {
         }
         if (command[1] == desktop.host_write_sink && !desktop.host_write_sink.empty()) {
           if (desktop.apply_host_write) desktop.configure(command[1]);
-          if (desktop.lose_host_verification) desktop.ownership_failures = 2;
+          if (desktop.lose_host_verification) desktop.ownership_failures = desktop.permanent_read_loss ? 1000 : 2;
           if (desktop.change_after_host_restore) desktop.configure("controller");
           desktop.rescan();
           return {desktop.host_write_status, {}, "Host write acknowledgement failed"};
@@ -936,7 +936,28 @@ int main(int argc, char **argv) {
     const auto target = numeric ? "42" : "headset";
     if (scenario == "routing-active-returns") desktop.effective = "auto_null";
     if (scenario == "routing-fast-error" || scenario == "routing-metadata-returns") desktop.effective = "controller";
+    if (scenario == "routing-pulse-delayed") desktop.server_delay_ms = 1300;
     auto owner = manager.acquire();
+    if (scenario == "routing-index-combined" || scenario == "routing-index-replaced") {
+      const bool replaced = scenario == "routing-index-replaced";
+      desktop.short_inventory_delay_ms = replaced ? 0 : 1400;
+      desktop.detailed_inventory_delay_ms = 2400;
+      desktop.targeted_delay_ms = 2100;
+      desktop.server_delay_ms = 1300;
+      desktop.preference_delay_ms = 1900;
+      desktop.preference_metadata_unavailable = replaced;
+      int waits = 0;
+      const auto rc = manager.assign(*owner.get(), target, false, {}, false, [&] {
+        check(++waits == 1, "discovery retry must progress beyond a resolved index");
+        desktop.preference_metadata_unavailable = false;
+        desktop.stale_inventory = true;
+        desktop.targeted_index_unavailable = true;
+        desktop.short_inventory_delay_ms = 0;
+        return false;
+      });
+      check(rc == 0 && desktop.effective == "headset" && desktop.default_writes.size() == 1 &&
+            desktop.inventory_reads == (replaced ? 1 : 3), "pin the resolved name across metadata retries");
+    }
     if (scenario == "routing-fast-error") {
       desktop.fast_discovery_error = true;
       check(manager.assign(*owner.get(), target, false) == audio_control_t::retry_sink_discovery &&
@@ -1287,6 +1308,8 @@ int main(int argc, char **argv) {
       desktop.host_write_status = scenario == "fallback-ack-rejected" ? 126 : VIBEPOLLO_SESSION_COMPLETION_UNKNOWN;
       desktop.apply_host_write = scenario != "fallback-ack-rejected" && scenario != "fallback-ack-unapplied";
       desktop.lose_host_verification = scenario == "fallback-ack-unverified" || scenario == "fallback-ack-applied-reads";
+      desktop.permanent_read_loss = scenario == "fallback-ack-unverified";
+      if (scenario == "fallback-ack-applied-unknown-reads") desktop.lose_host_verification = true;
       if (scenario == "fallback-ack-applied-reads") desktop.host_write_status = 0;
     } else {
       desktop.preference = stale_auto_null ? "auto_null" : preferred;
@@ -1537,6 +1560,7 @@ int main(int argc, char **argv) {
   if (scenario == "fallback-persistent-slow-both") {
     desktop.targeted_delay_ms = 2300;
     desktop.restore_inventory_delay_ms = 2000;
+    desktop.ownership_delay_ms = 200;
   }
   if (scenario == "fallback-persistent-delayed-details") {
     desktop.restore_inventory_delay_ms = 2800;
@@ -1554,7 +1578,10 @@ int main(int argc, char **argv) {
     desktop.restore_write_delay_ms = 2100;
   }
   const auto cleanup_started = fixture_std::chrono::steady_clock::now();
-  const bool late_shutdown = scenario == "fallback-temporary-shutdown-short";
+  if (scenario.starts_with("fallback-ack-returned-slow") ||
+      scenario.starts_with("fallback-ack-returned-timeout-slow")) desktop.terminal_delay_ms = 1800;
+  const bool late_shutdown = scenario == "fallback-temporary-shutdown-short" ||
+                             scenario == "fallback-temporary-shutdown-slower";
   if (scenario == "fallback-temporary-shutdown-asymmetric" || scenario == "fallback-temporary-shutdown-lookup") {
     shutdown_phase::watchdog_deadline.store(cleanup_started + std::chrono::seconds {9});
     if (scenario.ends_with("-lookup")) {
@@ -1568,7 +1595,7 @@ int main(int argc, char **argv) {
   if (late_shutdown || scenario == "fallback-temporary-shutdown-nightly") {
     // The HTTP workers have already used six seconds of the host watchdog.
     shutdown_phase::watchdog_deadline.store(cleanup_started + std::chrono::seconds {9});
-    if (late_shutdown) desktop.terminal_delay_ms = 1900;
+    if (late_shutdown) desktop.terminal_delay_ms = scenario.ends_with("-slower") ? 2150 : 1900;
   }
   if (transient_outage) {
     desktop.ownership_available_at = cleanup_started + std::chrono::milliseconds {
@@ -1712,7 +1739,8 @@ int main(int argc, char **argv) {
       check(desktop.preference_writes == 1 && desktop.preference == expected,
             "the final preference write requires confirmed intermediate ownership");
       if (desktop.lose_host_verification) {
-        check(desktop.ownership_failures == 0, "the unavailable verification must be retried once");
+        check(desktop.ownership_failures > 0 && desktop.ownership_failures < 998,
+              "inconclusive ownership must retry within a finite window");
       }
     }
   } else if (fallback) {

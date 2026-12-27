@@ -69,8 +69,9 @@ namespace audio {
       claim();
       return 0;
     }
+    auto request = sink;
     for (;;) {
-      const auto result = ctx.control->set_sink_when(sink, [&] {
+      const auto result = ctx.control->set_sink_when(request, [&] {
         if (!claim()) {
           return false;
         }

@@ -50,7 +50,8 @@ namespace platf {
 
     // Claim the assignment immediately before changing routing. Backends that
     // need to resolve the target can do read-only work before calling this.
-    virtual int set_sink_when(const std::string &sink, const std::function<bool()> &claim) {
+    // A resolved device name stays with this request across discovery retries.
+    virtual int set_sink_when(std::string &sink, const std::function<bool()> &claim) {
       return claim() ? set_sink(sink) : 0;
     }
 

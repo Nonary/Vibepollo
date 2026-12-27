@@ -116,6 +116,13 @@ class SessionAudioRestore(unittest.TestCase):
             with self.subTest(case=case):
                 self.scenario(case)
 
+    def test_staged_discovery_and_guarded_restore_under_combined_delays(self):
+        for case in ("routing-index-combined", "routing-index-replaced", "routing-pulse-delayed",
+                     "fallback-ack-applied-unknown-reads", "fallback-ack-returned-timeout-slow",
+                     "fallback-ack-returned-slow", "fallback-ack-returned-slow-newer",
+                     "fallback-temporary-shutdown-slower"):
+            self.scenario(case)
+
     def test_first_client_reserves_discovery_until_claim_or_cancellation(self):
         self.scenario("routing-clients")
         self.scenario("routing-clients-cancel")

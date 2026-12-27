@@ -387,12 +387,7 @@ namespace platf {
       // out the ownership check and the write that returns audio to the host.
       const auto now = std::chrono::steady_clock::now();
       const auto until = limit - 2 * session_operation_budget;
-      // When both lookup methods fit, split their time so a stalled
-      // targeted query does not take the bulk inventory's entire window.
-      auto targeted = std::min(limit, now + session_operation_budget);
-      if (until - now >= std::chrono::seconds {4}) {
-        targeted = std::min(targeted, now + (until - now) / 2);
-      }
+      const auto targeted = std::min(limit, now + session_operation_budget);
       const auto info = query_session_sink_info("name", sink, targeted);
       if (info && info->name == sink) {
         return info->available;
@@ -550,10 +545,11 @@ namespace platf {
       bool defer_capture_release_until_join() const override { return true; }
 
       int set_sink(const std::string &sink) override {
-        return set_sink_when(sink, [] { return true; });
+        auto request = sink;
+        return set_sink_when(request, [] { return true; });
       }
 
-      int set_sink_when(const std::string &sink, const std::function<bool()> &claim) override {
+      int set_sink_when(std::string &sink, const std::function<bool()> &claim) override {
         const auto snapshot_limit = std::chrono::steady_clock::now() + std::chrono::milliseconds {9250};
         bool unavailable = false;
         auto target = resolve_session_sink(sink, unavailable);
@@ -565,19 +561,22 @@ namespace platf {
           return -1;
         }
 
+        // A disconnect drops the request. A retry on this same connection
+        // must not resolve a reused numeric index to another device.
+        sink = *target;
         // Cap combined discovery even if a numeric lookup has already used
         // its full window. The claim below checks for a concurrent disconnect.
         const bool placeholder = host_sink_.empty() || host_sink_ == "auto_null";
         const auto server_deadline = session_routing_deadline();
         auto server = query_session_audio({"audio-server-info"}, server_deadline);
         if (!server.success) {
-          server = query_session_audio({"audio-server-info"}, std::chrono::steady_clock::now() + session_inventory_final_attempt);
+          server = query_session_audio({"audio-server-info"}, std::min(snapshot_limit, std::chrono::steady_clock::now() + session_operation_budget));
         }
         std::optional<std::string> preference;
         if (!server.success || server.stdout_text.find("\nServer Name: PulseAudio (on PipeWire ") != std::string::npos) {
           // The configured output can survive a display transition even when
           // the effective default has already changed to auto_null.
-          const auto first_deadline = session_routing_deadline();
+          const auto first_deadline = std::min(snapshot_limit, session_routing_deadline());
           preference = configured_session_sink(first_deadline);
           if (!preference) {
             preference = configured_session_sink(std::min(snapshot_limit, std::chrono::steady_clock::now() + session_operation_budget));
@@ -669,10 +668,13 @@ namespace platf {
           return 0;
         }
         bool restore_host_first = false;
+        // Promotion can require two lookups, ownership, a write, a
+        // recheck and the final restore. Never spend a short shutdown
+        // window on discovery when even the shorter path cannot fit.
         if (configured_before_ && can_restore_host && !original.empty() && original != sink &&
-            sink != *restore_if_current_) {
-          // Keep the captured fallback above the streaming output in
-          // WirePlumber history, even if the preferred device has returned.
+            sink != *restore_if_current_ && session_shutdown_limit() - cleanup_started >= 4 * session_operation_budget) {
+          cleanup_limit_ = std::min(session_shutdown_limit(), cleanup_started + 6 * session_operation_budget);
+          limit = cleanup_limit_ - session_operation_budget;
           restore_host_first = session_host_route_available(sink, limit);
         }
 
@@ -705,6 +707,7 @@ namespace platf {
 
         // History promotion is optional. Reserve both writes and the
         // intervening ownership check even when the first reads were fast.
+        cleanup_limit_ = std::min(cleanup_limit_, session_shutdown_limit());
         if (restore_host_first && cleanup_limit_ - std::chrono::steady_clock::now() < 3 * session_operation_budget) {
           restore_host_first = false;
         }
@@ -722,7 +725,7 @@ namespace platf {
           if (!target.empty() && !restore_host_first && !session_host_route_available(target, limit)) {
             return -1;
           }
-          current = current_session_sink(true, false, limit);
+          current = current_session_sink(true, true, limit);
           if (!current) {
             return -1;
           }
@@ -744,8 +747,9 @@ namespace platf {
         if (restored.success) {
           begin_removal();
         }
-        const auto final_limit = restored.success ? cleanup_limit_ : limit;
-        current = current_session_sink(true, restored.success, final_limit);
+        // A missing acknowledgement does not make two transient read
+        // failures conclusive. Verify without repeating the promotion.
+        current = current_session_sink(true, true, restored.success ? cleanup_limit_ : limit);
         if (!current) {
           BOOST_LOG(warning) << "Couldn't verify session audio routing after restoring the host output";
           return -1;
@@ -753,23 +757,34 @@ namespace platf {
         if (*current != sink) {
           return restored.success ? 0 : -1;
         }
+        begin_removal();
+        const auto final_limit = std::min(cleanup_limit_, session_shutdown_limit());
         const auto final = write_configured_sink(original, final_limit);
         if (final.success) {
           return 0;
         }
-        if (final.completion_unknown || final.timed_out || !session_host_route_available(original, final_limit)) {
+        if (final.completion_unknown || final.timed_out) {
           return -1;
         }
-        // The second metadata write was definitely rejected. Only use
-        // pactl while the intermediate preference is still ours.
-        current = current_session_sink(true, false, final_limit);
+        // A definite rejection permits one distinct conditional fallback.
+        // Budget its two possible lookups, ownership check and setter
+        // separately, still bounded by the actual shutdown watchdog.
+        const auto fallback_limit = std::min(session_shutdown_limit(),
+                                              std::chrono::steady_clock::now() + 4 * session_operation_budget);
+        // Unload jobs are already in flight. Their responses can be
+        // collected after the fallback without dispatching them again.
+        removal_deadline_ = std::max(*removal_deadline_, fallback_limit);
+        if (!session_host_route_available(original, fallback_limit)) {
+          return -1;
+        }
+        current = current_session_sink(true, true, fallback_limit);
         if (!current) {
           return -1;
         }
         if (*current != sink) {
           return 0;
         }
-        return write_default_sink(original, cleanup_command_deadline(final_limit)).success ? 0 : -1;
+        return write_default_sink(original, cleanup_command_deadline(fallback_limit)).success ? 0 : -1;
       }
 
       void reset_default_device(const std::string &sink) override {
@@ -867,7 +882,8 @@ namespace platf {
             continue;
           }
           auto *process = removals_[i];
-          const auto result = process ? helper::communicate_until(process, *removal_deadline_, true) : helper::result_t {};
+          const auto remaining = std::min(*removal_deadline_, session_shutdown_limit());
+          const auto result = process ? helper::communicate_until(process, remaining, true) : helper::result_t {};
           if (process) {
             g_object_unref(process);
           }
@@ -909,11 +925,11 @@ namespace platf {
       std::string host_sink_;
 
       static std::chrono::steady_clock::time_point cleanup_command_deadline(std::chrono::steady_clock::time_point limit) {
-        return std::min(limit, std::chrono::steady_clock::now() + session_operation_budget);
+        return std::min({limit, session_shutdown_limit(), std::chrono::steady_clock::now() + session_operation_budget});
       }
 
       session_command_result_t write_configured_sink(const std::string &sink, std::chrono::steady_clock::time_point limit) {
-        const auto deadline = std::min(limit, std::chrono::steady_clock::now() + session_operation_budget);
+        const auto deadline = cleanup_command_deadline(limit);
         auto result = run_session_command({"audio-default-preference", sink}, deadline);
         if (result.completion_unknown) {
           BOOST_LOG(warning) << "Couldn't confirm the session's configured audio output: " << result.stderr_text;
