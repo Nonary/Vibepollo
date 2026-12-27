@@ -5,6 +5,10 @@ set -Eeuo pipefail
 [[ ${DRM_DISPOSABLE_ROOT:-} == 1 && $EUID == 0 ]] || exit 2
 trap 'echo "::error::DRM integration failed at line $LINENO" >&2; dkms status >&2' ERR
 shopt -s nullglob
+# This disposable root has no system manager. Do not try to load modules
+# into the runner's kernel. Leave all DKMS and depmod hooks in place.
+hookdir=$(mktemp -d)
+ln -s /dev/null "$hookdir/36-systemd-modules-load.hook"
 rolling() {
     local path
     for path in /usr/lib/modules/*/pkgbase; do
@@ -32,7 +36,7 @@ verify() {
 transaction() {
     local log
     log=$(mktemp)
-    pacman -Udd --noconfirm --noscriptlet "$@" 2>&1 | tee "$log"
+    pacman -Udd --hookdir "$hookdir" --noconfirm --noscriptlet "$@" 2>&1 | tee "$log"
     # Arch's DKMS hook can return zero even if a module failed to build.
     # mkinitcpio can warn about the disposable runner's overlay root.
     # Fail on hook errors and failed commands, including DKMS and depmod.
