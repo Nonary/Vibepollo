@@ -1710,6 +1710,11 @@ namespace video {
       presentation_t presentation;
     };
 
+    struct unclaimed_progress_t {
+      published_presentation_t publication;
+      std::chrono::steady_clock::time_point arrived_at;
+    };
+
     capture_images_t(bool track_vaapi_publications, std::chrono::steady_clock::time_point subscription_started):
         vaapi_startup_recovery_deadline {subscription_started + 9s},
         track_vaapi_publications {track_vaapi_publications} {}
@@ -1748,6 +1753,28 @@ namespace video {
       slot_vaapi_presentation = published_presentation_t {
         std::string(capture_output), crtc_id, {img->presentation_sequence, img->frame_timestamp}
       };
+      const auto carried = std::exchange(discarded_unclaimed_progress, {});
+      const bool carried_matches = carried && carried->publication.output == capture_output &&
+                                   carried->publication.crtc_id == crtc_id &&
+                                   carried->publication.presentation == slot_vaapi_presentation->presentation;
+      // An unclaimed presentation beyond this capture's opening count can be
+      // re-exported after a pacing restart. Keep its original arrival time,
+      // but only while the replacement slot still holds that presentation.
+      const bool unclaimed_advance = last_consumed_sequence.value_or(0) == 0 && !last_rejected_vaapi_presentation &&
+                                     crtc_id && initial_presentation_sequence && img->frame_timestamp &&
+                                     img->presentation_sequence > initial_presentation_sequence &&
+                                     !vaapi_claimed_presentations.contains(capture_output);
+      if (unclaimed_advance || carried_matches) {
+        auto arrived_at = carried_matches ? carried->arrived_at : published_at;
+        if (unclaimed_progress && unclaimed_progress->publication.output == capture_output &&
+            unclaimed_progress->publication.crtc_id == crtc_id) {
+          arrived_at = std::min(arrived_at, unclaimed_progress->arrived_at);
+        }
+        unclaimed_progress = unclaimed_progress_t {*slot_vaapi_presentation, arrived_at};
+      } else {
+        unclaimed_progress.reset();
+        carry_unclaimed_progress_to_next_attempt = false;
+      }
       // A capture switch and the encoder's observation of it are independent.
       // Keep only a presentation watermark per DRM output across discards,
       // even for an intermediate output with no claim or no publication.
@@ -1769,11 +1796,17 @@ namespace video {
           new_opening = true;
           prior->second = *img->frame_timestamp;
         } else if (last_consumed_sequence == 0 && !first_replacement_sequence &&
-                   img->presentation_sequence == initial_presentation_sequence && !advanced_claim) {
+                   img->presentation_sequence == initial_presentation_sequence && !advanced_claim && !carried_matches) {
           first_replacement_sequence = initial_presentation_sequence;
           return;
         }
         new_opening |= advanced_claim;
+      }
+      if (carried_matches) {
+        if (!first_newer_frame_at || carried->arrived_at < *first_newer_frame_at) {
+          first_newer_frame_at = carried->arrived_at;
+        }
+        carry_unclaimed_progress_to_next_attempt = true;
       }
       // The image slot keeps only the latest publication. Keep the first
       // qualifying arrival time even if another frame replaces its image.
@@ -1845,6 +1878,9 @@ namespace video {
       if (img) {
         last_consumed_sequence = img->presentation_sequence;
         first_newer_frame_at.reset();
+        unclaimed_progress.reset();
+        discarded_unclaimed_progress.reset();
+        carry_unclaimed_progress_to_next_attempt = false;
         if (slot_vaapi_presentation &&
             slot_vaapi_presentation->presentation == presentation_t {img->presentation_sequence, img->frame_timestamp} &&
             slot_vaapi_presentation->crtc_id && img->presentation_sequence && img->frame_timestamp) {
@@ -1861,9 +1897,11 @@ namespace video {
 
     void begin_vaapi_attempt() {
       std::lock_guard lock {publication_mutex};
-      if (!last_consumed_sequence && !last_rejected_vaapi_presentation) {
+      if (!last_consumed_sequence && !last_rejected_vaapi_presentation &&
+          !carry_unclaimed_progress_to_next_attempt) {
         first_newer_frame_at.reset();
       }
+      carry_unclaimed_progress_to_next_attempt = false;
     }
 
     bool vaapi_frame_published_by(std::chrono::steady_clock::time_point deadline) {
@@ -1873,6 +1911,8 @@ namespace video {
 
     void discard() {
       std::lock_guard lock {publication_mutex};
+      discarded_unclaimed_progress = std::exchange(unclaimed_progress, {});
+      carry_unclaimed_progress_to_next_attempt = false;
       img_event_t::element_type::discard();
       slot_vaapi_presentation.reset();
       // Invalidate the old capture's publications before the new capture starts.
@@ -1923,6 +1963,9 @@ namespace video {
     std::map<std::string, std::chrono::steady_clock::time_point, std::less<>> vaapi_presentations;
     std::map<std::string, std::chrono::steady_clock::time_point, std::less<>> vaapi_claimed_presentations;
     std::optional<published_presentation_t> slot_vaapi_presentation;
+    std::optional<unclaimed_progress_t> unclaimed_progress;
+    std::optional<unclaimed_progress_t> discarded_unclaimed_progress;
+    bool carry_unclaimed_progress_to_next_attempt = false;
     std::optional<std::uint64_t> last_consumed_sequence;
     std::uint64_t unclaimed_sequence = 0;
     std::uint64_t first_replacement_sequence = 0;

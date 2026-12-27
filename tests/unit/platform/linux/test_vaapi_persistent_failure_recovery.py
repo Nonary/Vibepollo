@@ -400,6 +400,41 @@ int returning_output_admission(Step mode) {
   return 0;
 }
 
+int unclaimed_reopen_deadline(Step mode) {
+  KmsSource::capture_images_t images {true, retry_now};
+  const auto publish = [&](Step output, std::uint64_t sequence, int source_ms, std::uint64_t opening) {
+    auto img = std::make_shared<platf::img_t>();
+    img->presentation_sequence = sequence;
+    img->frame_timestamp = Clock::time_point {std::chrono::milliseconds {source_ms}};
+    images.raise(img, 7, opening, output);
+  };
+  images.set_vaapi_capture_output("A");
+  retry_now = Clock::time_point {1ms};
+  publish("A", 1, 1, 1);
+  images.pop_vaapi_frame(0ms);
+  images.discard();
+  images.set_vaapi_capture_output("B");
+  retry_now = Clock::time_point {10ms};
+  publish("B", 1, 10, 1);
+  if (mode != "unclaimed-deadline-retained") {
+    retry_now = Clock::time_point {mode == "unclaimed-deadline-late" ? 310ms : 260ms};
+    publish("B", 2, 260, 1);
+  }
+  images.discard();
+  retry_now = Clock::time_point {350ms};
+  if (mode == "unclaimed-deadline-stale") {
+    publish("C", 1, 350, 1);
+  } else if (mode == "unclaimed-deadline-retained") {
+    publish("B", 1, 10, 1);
+  } else {
+    publish("B", 2, 260, 2);
+  }
+  images.begin_vaapi_attempt();
+  std::cout << images.vaapi_frame_published_by(Clock::time_point {300ms}) << ' '
+            << images.vaapi_frame_published_by(Clock::time_point {400ms}) << '\n';
+  return 0;
+}
+
 namespace util {
   template<class F> struct fail_guard {
     F action;
@@ -589,6 +624,7 @@ struct Capture {
     Stamp fresh_at, replacement_at, cancel_at, gap_at;
     Stamp opening_delivery_at;
     bool reopen_switch = false, repeat_switch_frame = false, queue_reopen = false;
+    bool publish_on_second_reopen = false;
     Stamp oversleep_at;
     bool contend_replacement = false;
     std::latch overwrite_locked {1}, finish_overwrite {1};
@@ -679,6 +715,11 @@ struct Capture {
           reinit_attempt = 3;
           reinit_after = 150ms;
           if (repeat_switch_frame) capture.reexport_on_reinit = Reexport::new_crtc_retained;
+          if (publish_on_second_reopen) {
+            capture.publish_before_reopen = true;
+            capture.reexport_on_reinit = Reexport::new_timestamp;
+            capture.kms.sequence_at_reinit = 2;
+          }
           if (!queue_reopen) opening_delivery_at = Clock::time_point {350ms};
         }
       }
@@ -890,6 +931,7 @@ int main(int argc, char **argv) {
       capture.shutdown.reopen_switch = true;
       capture.shutdown.repeat_switch_frame = mode.ends_with("-duplicate");
       capture.shutdown.queue_reopen = mode.ends_with("-queued");
+      capture.shutdown.publish_on_second_reopen = mode.ends_with("-before-discard");
     } else if (!mode.ends_with("-already-queued")) {
       capture.shutdown.opening_delivery_at = Clock::time_point {mode.ends_with("-empty") ? 500ms : 350ms};
     }
@@ -1084,6 +1126,7 @@ int main(int argc, char **argv) {
   if (mode.starts_with("empty-return-") || mode == "published-roundtrip" || mode == "direct-replay") {
     return returning_output_admission(mode);
   }
+  if (mode.starts_with("unclaimed-deadline-")) return unclaimed_reopen_deadline(mode);
   if (mode.starts_with("reinit-first")) capture.shutdown.reinit_attempt = 1;
   if (mode.starts_with("reinit-second")) capture.shutdown.reinit_attempt = 2;
   capture.inspect_replacement = mode.ends_with("-late") || mode.ends_with("-ready");
@@ -1793,6 +1836,20 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
                 # The third attempt's wait starts at 110 ms. Reopen 150 ms later.
                 expected = ("4", ["1"], ["1"]) if arrival == "duplicate" else ("5", ["1", "2"], ["1", "260"])
                 self.assertEqual((result[0], result[2].split(), result[5].split()), expected)
+
+    def test_unclaimed_output_advance_before_discard_survives_reopen(self):
+        steps = ("moving-frame,moving-import", "init", "init", "slow-init")
+        recovered = self.run_fixture("kms-switch-opening-reopen-before-discard", *steps, "idle-frame")
+        self.assertEqual((recovered[0], recovered[2].split(), recovered[5].split()),
+                         ("5", ["1", "2"], ["1", "260"]))
+        exhausted = self.run_fixture("kms-switch-opening-reopen-before-discard", *steps, "init", "idle-frame")
+        self.assertEqual((exhausted[0], exhausted[2].split()), ("5", ["1"]))
+
+    def test_unclaimed_reopen_retains_arrival_time_without_stale_credit(self):
+        for mode, expected in (("fresh", "1 1"), ("late", "0 1"),
+                               ("retained", "0 0"), ("stale", "0 1")):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.run_fixture("unclaimed-deadline-" + mode), [expected])
 
     def test_empty_output_roundtrip_preserves_newer_opening(self):
         self.assertEqual(self.run_fixture("empty-return-new"), ["1"])
