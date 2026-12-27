@@ -1022,6 +1022,14 @@ dualsense_haptics_gain = 1.5
         <td>Description</td>
         <td colspan="2">
             The name of the audio sink used for audio loopback.
+            <br>
+            On Linux the session broker preserves the configured PipeWire output
+            across a stream, even if HDMI is temporarily unavailable. A newer
+            selection takes priority. Native PulseAudio exposes only the active
+            output. If you explicitly request automatic routing with `@NONE@`,
+            or a device disappears and the active output changes, the broker
+            leaves that output in place. It cannot distinguish automatic fallback
+            from a selection you made during the stream.
             @tip{To find the name of the audio sink follow these instructions.
             <br>
             <br>

@@ -109,6 +109,28 @@ class SessionAudioRestore(unittest.TestCase):
             result = subprocess.run([self.binary, name], capture_output=True, text=True, timeout=5)
             self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_first_client_reserves_discovery_until_claim_or_cancellation(self):
+        self.scenario("routing-clients")
+        self.scenario("routing-clients-cancel")
+
+    def test_index_can_recover_after_bulk_timeout_or_resumable_outage(self):
+        self.scenario("routing-index")
+        self.scenario("routing-index-reconnect")
+
+    def test_slow_snapshot_with_returning_device_and_metadata_rejection(self):
+        self.scenario("routing-snapshot")
+        self.scenario("routing-snapshot-reject")
+
+    def test_lost_acknowledgement_does_not_overrun_join(self):
+        self.scenario("routing-slow-ack")
+        self.scenario("persistent-late-ack-two-stale")
+
+    def test_slow_terminal_reads_writes_unloads_and_shutdown(self):
+        self.scenario("routing-pulse-retry")
+        self.scenario("routing-wire-retry")
+        self.scenario("routing-pulse-slow")
+        self.scenario("fallback-temporary-shutdown-drain")
+
     def test_metadata_snapshot_survives_transfer_and_clear(self):
         if self.baseline_without_snapshot:
             self.skipTest("Selected baseline predates snapshot transfer")

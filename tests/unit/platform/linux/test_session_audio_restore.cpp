@@ -63,8 +63,12 @@ namespace platf {
       bool lose_late_ack_recheck = false;
       std::string immediate_selection;
       bool apply_after_first_read = false;
+      unsigned stale_replies = 0;
       std::string pending_assignment;
       bool slow_snapshot = false;
+      unsigned server_delay_ms = 0;
+      unsigned preference_delay_ms = 0;
+      std::function<void()> on_discovery;
       bool older_broker = false;
       std::string_view startup_fault;
       bool startup_timeout = false;
@@ -310,7 +314,9 @@ namespace platf {
             output += "update: id:0 key:'default.configured.audio.sink' value:'{ \"name\": \"" +
                       desktop.preference + "\" }' type:'Spa:String:JSON'\n";
           }
-          if (!desktop.pending_assignment.empty()) {
+          if (!desktop.pending_assignment.empty() && desktop.stale_replies) {
+            --desktop.stale_replies;
+          } else if (!desktop.pending_assignment.empty()) {
             desktop.configure(desktop.pending_assignment);
             desktop.pending_assignment.clear();
             desktop.rescan();
@@ -440,6 +446,10 @@ namespace platf {
         if (desktop.default_writes.empty() && (args[1] == "audio-server-info" || args[1] == "audio-default-preference")) {
           auto &reads = args[1] == "audio-server-info" ? desktop.server_reads : desktop.preference_reads;
           ++reads;
+          if (desktop.on_discovery) std::exchange(desktop.on_discovery, {})();
+          clock::current += std::chrono::milliseconds {
+            args[1] == "audio-server-info" ? desktop.server_delay_ms : desktop.preference_delay_ms
+          };
           if (desktop.older_broker) return {false, {}};
           if (args[1] == desktop.startup_fault && reads == 1) {
             if (!desktop.startup_timeout) return {false, {}};
@@ -828,6 +838,83 @@ int main(int argc, char **argv) {
   const std::string_view scenario {argv[1]};
   using namespace platf;
 
+  if (scenario.starts_with("routing-")) {
+    using namespace std::chrono_literals;
+    using clock = fixture_std::chrono::steady_clock;
+    bool active = true;
+    audio::context_manager_t manager {{
+      [] { return std::make_unique<session_audio_control_t>(); },
+      [&] { return active; }, [] { return std::string {}; }, [](std::string_view) {}
+    }};
+    manager.app_started();
+    const bool placeholder = scenario.starts_with("routing-snapshot");
+    const bool pulse = scenario.starts_with("routing-pulse");
+    const bool numeric = scenario.starts_with("routing-index");
+    desktop.pipewire = !pulse;
+    if (placeholder) {
+      desktop.effective = "auto_null";
+      desktop.hdmi_present = false;
+      desktop.server_delay_ms = 400;
+      desktop.preference_delay_ms = 700;
+    }
+    if (numeric) {
+      desktop.short_inventory_delay_ms = 1400;
+      desktop.detailed_inventory_delay_ms = 2400;
+      desktop.targeted_delay_ms = 1600;
+    }
+    const auto target = numeric ? "42" : "headset";
+    auto owner = manager.acquire();
+    if (scenario == "routing-index-reconnect") {
+      desktop.targeted_index_unavailable = true;
+      check(manager.assign(*owner.get(), target, false) != 0 && desktop.default_writes.empty(),
+            "a failed index lookup may not write");
+      owner.release();
+      desktop.targeted_index_unavailable = false;
+      owner = manager.acquire();
+    }
+    if (scenario.starts_with("routing-clients")) {
+      std::promise<void> started, release;
+      auto ready = release.get_future();
+      desktop.on_discovery = [&] { started.set_value(); ready.wait(); };
+      const bool cancel = scenario.ends_with("-cancel");
+      std::atomic_bool disconnected = false;
+      auto first = std::async(std::launch::async, [&] {
+        return manager.assign(*owner.get(), surround_sink, false, [&] { return disconnected.load(); });
+      });
+      started.get_future().wait();
+      auto second = std::async(std::launch::async, [&] { return manager.assign(*owner.get(), hdmi, false); });
+      auto state = second.wait_for(75ms);
+      disconnected = cancel;
+      release.set_value();
+      check(first.get() == 0 && second.get() == 0 && state == std::future_status::timeout,
+            "the second client must wait for discovery");
+      check(desktop.effective == (cancel ? hdmi : surround_sink), "wrong client claimed the shared route");
+    } else if (scenario == "routing-slow-ack") {
+      desktop.assignment_delay_ms = 8650;
+      desktop.assignment_status = VIBEPOLLO_SESSION_COMPLETION_UNKNOWN;
+      desktop.ownership_delay_ms = 2100;
+      const auto start = clock::now();
+      check(manager.assign(*owner.get(), target, false) != 0 && clock::now() - start < 10s,
+            "a lost reply must defer slow reconciliation until after the join");
+      desktop.ownership_delay_ms = 0;
+    } else {
+      check(manager.assign(*owner.get(), target, false) == 0 && desktop.effective == "headset",
+            "the resolved headset must win before capture");
+    }
+    owner.release();
+    desktop.hdmi_present = true;
+    if (scenario == "routing-snapshot-reject") desktop.final_write_status = 126;
+    if (scenario.ends_with("-retry")) {
+      desktop.first_ownership_delay_ms = 3000;
+      desktop.ownership_delay_ms = 350;
+    }
+    if (scenario == "routing-pulse-slow") desktop.terminal_delay_ms = 2000;
+    active = false;
+    manager.app_termination_requested();
+    check(desktop.effective == hdmi && desktop.unloaded == 3, "HDMI and module cleanup must both complete");
+    check(desktop.default_writes.size() <= 2, "do not replay an uncertain write");
+    return 0;
+  }
   if (scenario.starts_with("startup-disconnect-")) {
     capture_fixture::early_disconnect(scenario.ends_with("-numeric"));
     return 0;
@@ -1084,6 +1171,7 @@ int main(int argc, char **argv) {
     desktop.apply_assignment = scenario != "assignment-failed" && !unapplied;
     desktop.change_before_ack = scenario == "lost-ack-new-preference";
     desktop.apply_after_first_read = late_ack;
+    if (scenario == "persistent-late-ack-two-stale") desktop.stale_replies = 1;
     desktop.lose_late_ack_recheck = late_ack_recheck;
     if (deferred_ack) {
       desktop.ownership_failures = scenario == "lost-ack-deferred-unavailable" ? 4 : 2;
@@ -1273,6 +1361,7 @@ int main(int argc, char **argv) {
   const bool shutdown_budget_exhausted = scenario == "fallback-temporary-shutdown-budget-exhausted";
   if (terminal_join || uniform_close_delay) desktop.terminal_delay_ms = 800;
   if (scenario == "fallback-temporary-shutdown-slow" || shutdown_budget_exhausted) desktop.terminal_delay_ms = 1700;
+  if (scenario == "fallback-temporary-shutdown-drain") desktop.terminal_delay_ms = 1650;
   if (shutdown_budget_exhausted) {
     desktop.ownership_delay_ms = 400;
     desktop.restore_write_delay_ms = 2100;
@@ -1326,7 +1415,8 @@ int main(int argc, char **argv) {
         "terminal cleanup must unload only its own virtual sinks");
   if (retained_shutdown) {
     using namespace std::chrono_literals;
-    check(fixture_std::chrono::steady_clock::now() - cleanup_started < 15s,
+    const auto drain = scenario == "fallback-temporary-shutdown-drain" ? 4s : 0s;
+    check(fixture_std::chrono::steady_clock::now() - cleanup_started + drain < 15s,
           "retained audio cleanup must leave time before the host shutdown deadline");
     std::ranges::sort(desktop.removed_modules);
     check(desktop.removed_modules == std::vector<std::string> {"101", "102", "103"},

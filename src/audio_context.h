@@ -8,6 +8,7 @@
 #include "thread_safe.h"
 
 #include <functional>
+#include <mutex>
 #include <string_view>
 #include <thread>
 
@@ -16,6 +17,7 @@ namespace audio {
     std::unique_ptr<std::atomic_bool> sink_flag;
     std::unique_ptr<platf::audio_control_t> control;
     bool restore_sink {false};
+    bool retry_discovery {false};
     platf::sink_t sink;
   };
 
@@ -60,6 +62,7 @@ namespace audio {
     void restore(audio_ctx_t &ctx);
     void log(std::string_view message);
 
+    std::timed_mutex assignment_mutex_;
     context_environment_t environment_;
     lifecycle::state_t<retained_t> state_;
     safe::shared_t<audio_ctx_t> shared_;

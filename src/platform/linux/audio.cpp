@@ -180,17 +180,18 @@ namespace platf {
     constexpr auto session_routing_first_attempt = std::chrono::milliseconds {300};
     constexpr auto session_routing_retry = std::chrono::milliseconds {600};
     constexpr auto session_inventory_final_attempt = std::chrono::milliseconds {1200};
-    constexpr auto session_ownership_read_budget = std::chrono::milliseconds {2100};
+    constexpr auto session_ownership_read_budget = std::chrono::milliseconds {2125};
     // Preference operations can take longer than pactl calls. Include time
     // for the broker to relay completion after the desktop worker replies.
     constexpr auto session_preference_budget = std::chrono::milliseconds {2200};
     constexpr auto session_sink_info_budget = std::chrono::milliseconds {1800};
     constexpr auto session_index_lookup_budget = std::chrono::milliseconds {2200};
     constexpr auto session_index_resolution_budget =
-      session_routing_first_attempt + session_inventory_final_attempt + 2 * session_sink_info_budget;
+      session_routing_first_attempt + session_inventory_final_attempt + 2 * session_index_lookup_budget;
     constexpr auto session_ownership_retry_interval = std::chrono::milliseconds {50};
     constexpr auto session_cleanup_command_budget = std::chrono::milliseconds {1800};
-    constexpr auto session_restore_budget = std::chrono::seconds {13} - session_cleanup_command_budget;
+    // Leave room for HTTP draining, concurrent module removal and display teardown.
+    constexpr auto session_restore_budget = std::chrono::milliseconds {9500};
 
     auto session_routing_deadline(bool retry = false) {
       // The broker can poll for another 200 ms after draining a worker's output.
@@ -240,10 +241,10 @@ namespace platf {
       std::chrono::steady_clock::time_point limit = std::chrono::steady_clock::time_point::max()
     ) {
       const auto now = std::chrono::steady_clock::now();
-      auto deadline = std::min(limit, now + (configured ? session_preference_budget : session_ownership_read_budget));
-      // Keep a separate retry window for metadata. Give the first PulseAudio
-      // read the whole window so a slow reply can complete.
-      const auto retry_deadline = configured ? std::min(limit, now + session_preference_budget + session_routing_first_attempt) : deadline;
+      // Reserve a second observation for both protocols, even when the first
+      // consumes its entire allowance. Keep the overall 2.5 s ceiling.
+      auto deadline = std::min(limit, now + session_ownership_read_budget);
+      const auto retry_deadline = std::min(limit, now + std::chrono::milliseconds {2500});
       for (int attempt = 0; std::chrono::steady_clock::now() < deadline; ++attempt) {
         if (auto sink = observe_session_sink(configured, deadline)) {
           return sink;
@@ -347,7 +348,7 @@ namespace platf {
 
     nlohmann::json session_sink_inventory(std::chrono::steady_clock::time_point limit) {
       for (int attempt = 0; attempt < 3; ++attempt) {
-        const auto deadline = attempt == 2 ? std::chrono::steady_clock::now() + session_inventory_final_attempt :
+        const auto deadline = attempt == 2 ? std::chrono::steady_clock::now() + session_sink_info_budget :
                                             session_routing_deadline(attempt != 0);
         const auto result = query_session_audio({"audio-list-sinks", "details"}, std::min(deadline, limit));
         if (result.success) {
@@ -518,16 +519,13 @@ namespace platf {
       int set_sink_when(const std::string &sink, const std::function<bool()> &claim) override {
         auto target = resolve_session_sink(sink);
         if (!target) {
-          if (!claim()) {
-            return 0;
-          }
           BOOST_LOG(error) << "Couldn't resolve session audio sink index [" << sink << "]";
           return -1;
         }
 
         auto server = query_session_audio({"audio-server-info"}, session_routing_deadline());
         if (!server.success) {
-          server = query_session_audio({"audio-server-info"}, session_routing_deadline());
+          server = query_session_audio({"audio-server-info"}, session_routing_deadline(true));
         }
         std::optional<std::string> preference;
         if (server.success && server.stdout_text.find("\nServer Name: PulseAudio (on PipeWire ") != std::string::npos) {
@@ -536,7 +534,7 @@ namespace platf {
           const auto first_deadline = session_routing_deadline();
           preference = configured_session_sink(first_deadline);
           if (!preference) {
-            preference = configured_session_sink(std::min(first_deadline + session_routing_retry, session_routing_deadline(true)));
+            preference = configured_session_sink(std::chrono::steady_clock::now() + session_inventory_final_attempt);
           }
         }
 
@@ -544,7 +542,11 @@ namespace platf {
         if (!claim()) {
           return 0;
         }
-        const auto result = write_default_sink(*target);
+        // Disconnect can start the ten-second join as the broker receives
+        // this command. Bound the write and both observations together.
+        const auto dispatched = std::chrono::steady_clock::now();
+        const auto reconciliation_limit = dispatched + std::chrono::milliseconds {9250};
+        const auto result = write_default_sink(*target, dispatched + std::chrono::milliseconds {8900});
         if (clearing && !preference) {
           // Honor automatic routing. Without preference metadata, the
           // effective default cannot distinguish policy from a newer choice.
@@ -557,11 +559,20 @@ namespace platf {
         bool confirmed = result.success;
         if (result.completion_unknown) {
           const bool configured = preference.has_value();
-          auto current = current_session_sink(configured);
-          if (current && *current != expected && *current == preference.value_or(host_sink_)) {
-            // The broker lost the acknowledgement. The old route can still
-            // be visible while the single assignment is taking effect.
-            current = observe_session_sink(configured, session_routing_deadline(true));
+          auto current = current_session_sink(configured, false, reconciliation_limit);
+          // A worker can lose its reply while the audio server is still
+          // processing its request. Sample through a short settling window
+          // rather than treating two immediate old replies as conclusive.
+          // A different selection ends the probe. Never replay the write or
+          // claim a matching sink chosen later after a stable old response.
+          const auto until = std::min(reconciliation_limit, session_routing_deadline(true));
+          while (current && *current != expected && *current == preference.value_or(host_sink_)) {
+            const auto next = std::chrono::steady_clock::now() + session_ownership_retry_interval;
+            if (next >= until) {
+              break;
+            }
+            std::this_thread::sleep_until(next);
+            current = observe_session_sink(configured, until);
           }
           if (current && *current != expected) {
             return -1;
@@ -620,10 +631,9 @@ namespace platf {
           return -1;
         }
         if (!restored.success && !restored.completion_unknown) {
-          // pactl can also clear the preference or assign the captured host.
-          // An intermediate host write already checked that host's route.
-          if (!target.empty() && (!can_restore_host || target != sink ||
-                                  (!restore_host_first && !session_host_route_available(sink, limit)))) {
+          // A configured device can become available after an auto_null
+          // snapshot. Verify that exact route, then recheck ownership.
+          if (!target.empty() && !restore_host_first && !session_host_route_available(target, limit)) {
             return -1;
           }
           current = current_session_sink(true, false, limit);
@@ -745,7 +755,8 @@ namespace platf {
         // Each owned module has its own broker worker. Start them together so
         // a stalled removal cannot use the other modules' time.
         namespace helper = linux_private_display::helper_process;
-        const auto deadline = std::chrono::steady_clock::now() + session_cleanup_command_budget;
+        const auto deadline = std::chrono::steady_clock::now() +
+          (restore_if_current_ ? session_preference_budget : session_cleanup_command_budget);
         const std::optional<std::uint32_t> indices[] {index_.stereo, index_.surround51, index_.surround71};
         GSubprocess *processes[std::size(indices)] {};
         for (std::size_t i = 0; i < std::size(indices); ++i) {
@@ -779,7 +790,7 @@ namespace platf {
       std::string host_sink_;
 
       static std::chrono::steady_clock::time_point cleanup_command_deadline(std::chrono::steady_clock::time_point limit) {
-        return std::min(limit, std::chrono::steady_clock::now() + session_cleanup_command_budget);
+        return std::min(limit, std::chrono::steady_clock::now() + session_preference_budget);
       }
 
       session_command_result_t write_configured_sink(const std::string &sink, std::chrono::steady_clock::time_point limit) {

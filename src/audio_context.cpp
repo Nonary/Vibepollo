@@ -46,6 +46,14 @@ namespace audio {
     if (!ctx.control) {
       return -1;
     }
+    // Reserve the first request through discovery. A cancelled or unresolved
+    // request releases its turn without claiming the shared route.
+    std::unique_lock lock {assignment_mutex_, std::defer_lock};
+    while (!lock.try_lock_for(std::chrono::milliseconds {25})) {
+      if (cancelled && cancelled()) {
+        return 0;
+      }
+    }
     if (ctx.sink_flag->load(std::memory_order_acquire) || (cancelled && cancelled())) {
       return 0;
     }
@@ -59,13 +67,15 @@ namespace audio {
       claim();
       return 0;
     }
-    return ctx.control->set_sink_when(sink, [&] {
+    const auto result = ctx.control->set_sink_when(sink, [&] {
       if (!claim()) {
         return false;
       }
       ctx.restore_sink = true;
       return true;
     });
+    ctx.retry_discovery = result != 0 && !ctx.restore_sink;
+    return result;
   }
 
   int context_manager_t::start(audio_ctx_t &ctx) {
@@ -77,7 +87,7 @@ namespace audio {
         ctx.control = std::move(retained.control);
         ctx.sink = std::move(retained.sink);
         ctx.restore_sink = retained.restore_sink;
-        ctx.sink_flag->store(true, std::memory_order_release);
+        ctx.sink_flag->store(retained.restore_sink, std::memory_order_release);
         log("Audio retained for resumable app; reclaimed on reconnect.");
         return 0;
       }
@@ -107,10 +117,13 @@ namespace audio {
   }
 
   void context_manager_t::stop(audio_ctx_t &ctx) {
-    if (!ctx.restore_sink) {
+    // Preserve the control and its modules across a failed read-only
+    // discovery. Unlike a submitted mutation this leaves routing unclaimed.
+    const bool keep_control = ctx.restore_sink || ctx.retry_discovery;
+    if (!keep_control) {
       return;
     }
-    if (environment_.retain_for_app && lifecycle::final_owner_release_action(ctx.restore_sink, environment_.app_active(), state_.terminal_pending()) == lifecycle::release_action_e::retain) {
+    if (environment_.retain_for_app && lifecycle::final_owner_release_action(keep_control, environment_.app_active(), state_.terminal_pending()) == lifecycle::release_action_e::retain) {
       retained_t value {std::move(ctx.control), std::move(ctx.sink), ctx.restore_sink};
       if (state_.retain(value, environment_.app_active())) {
         log("Audio retained for resumable app after final transport owner ended.");
