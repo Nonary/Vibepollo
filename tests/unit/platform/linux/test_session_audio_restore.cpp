@@ -1192,6 +1192,10 @@ void restore_after_shutdown_drain(std::string_view scenario) {
     const unsigned delay = no_worker ? 2150 : desktop.rejection_delay_ms ? 1640 : scenario.ends_with("-fast") ? 100 : 1650;
     desktop.restore_inventory_delay_ms = desktop.ownership_delay_ms = desktop.restore_write_delay_ms = delay;
   }
+  if (scenario.starts_with("shutdown-usb-query-only-slow-capability")) {
+    desktop.rejection_delay_ms = 2500;
+    desktop.restore_inventory_delay_ms = desktop.ownership_delay_ms = desktop.restore_write_delay_ms = 1650;
+  }
   if (scenario == "shutdown-usb-no-worker-latency") desktop.rejection_delay_ms = 2150;
   if (scenario == "shutdown-usb-query-only-delayed-jitter") {
     desktop.restore_inventory_delay_ms = 1710;
@@ -1350,6 +1354,11 @@ void restore_late(bool newer, bool owned, bool stalled, std::string_view scenari
   if (stalled) desktop.ownership_failures = 1000;
   const bool last_reply = scenario.starts_with("late-owned-last-reply");
   if (last_reply) desktop.first_ownership_delay_ms = 1710;
+  const bool late_removal = scenario.starts_with("late-owned-last-reply-removal");
+  if (late_removal) {
+    desktop.first_ownership_delay_ms = 1750;
+    desktop.unload_delay_ms = 200;
+  }
   if (scenario == "late-owned-first-stalled") desktop.first_ownership_delay_ms = 2100;
   if (newer) desktop.configure("controller");
   check(control->restore_sink(sink->host) == (stalled ? -1 : 0) && desktop.ownership_reads > 0 &&
@@ -1358,7 +1367,7 @@ void restore_late(bool newer, bool owned, bool stalled, std::string_view scenari
         "use the remaining shutdown time for a fresh ownership check and the guarded restore");
   control.reset();
   check(desktop.unload_attempts == (owned ? 3u : 0u) && desktop.unloaded == desktop.unload_attempts &&
-        clock::now() <= started + (stalled || last_reply ? 14500ms : delayed ? 14200ms : owned ? 12800ms : 12700ms),
+        clock::now() <= started + (late_removal ? 14700ms : stalled || last_reply ? 14500ms : delayed ? 14200ms : owned ? 12800ms : 12700ms),
         "complete any owned removal under the same shutdown deadline");
 }
 

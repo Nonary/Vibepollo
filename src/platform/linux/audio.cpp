@@ -808,6 +808,7 @@ namespace platf {
         // for a prompt write followed by removal under the same cutoff.
         const auto read_limit = has_owned_modules() && !removal_deadline_ ?
           limit - session_relay_interval : limit;
+        const auto reading_started = std::chrono::steady_clock::now();
         auto current = current_session_sink(configured_before_.has_value(), true, read_limit);
         if (!current && configured_before_ && assignment_confirmed_) {
           // Reserve the write and removal budgets. A working effective
@@ -840,7 +841,13 @@ namespace platf {
         // The optional promotion must leave room for verification and the
         // final preference write.
         const auto verify_budget = tight_inventory ? session_first_observation_budget : session_observation_budget;
-        if (restore_host_first && cleanup_limit_ - now < 2 * session_operation_budget + verify_budget) {
+        // With a query-only helper the first read measures the same
+        // operation as the verification. Allow that latency plus one
+        // broker poll when deciding whether promotion fits. Still reserve
+        // both full writes and give verification all unused time below.
+        const auto observed = std::chrono::ceil<std::chrono::milliseconds>(now - reading_started);
+        const auto verify_reserve = tight_inventory ? std::min(verify_budget, observed + session_relay_interval) : verify_budget;
+        if (restore_host_first && cleanup_limit_ - now < 2 * session_operation_budget + verify_reserve) {
           restore_host_first = false;
         }
         const auto &target = restore_host_first ? sink : original;
@@ -1098,7 +1105,7 @@ namespace platf {
             continue;
           }
           auto *process = removals_[i];
-          const auto remaining = std::min(*removal_deadline_, session_shutdown_limit());
+          const auto remaining = std::min(*removal_deadline_, session_shutdown_limit() + session_relay_interval);
           const auto result = process ? helper::communicate_until(process, remaining, true) : helper::result_t {};
           if (process) {
             g_object_unref(process);
@@ -1122,10 +1129,13 @@ namespace platf {
         if (removal_deadline_) {
           return;
         }
-        // Share unused time with removal, without extending the cleanup
-        // deadline or repeating an uncertain mutation.
-        removal_deadline_ = std::min({cleanup_limit_, session_shutdown_limit(),
-                                      std::chrono::steady_clock::now() + session_cleanup_budget});
+        // Routing stops 500 ms before the watchdog. A late route write
+        // must still leave one relay poll to reap concurrent unloads.
+        // Only removal can use that poll, leaving 300 ms for host exit.
+        const auto shutdown_limit = session_shutdown_limit();
+        const auto removal_limit = cleanup_limit_ >= shutdown_limit ?
+          shutdown_limit + session_relay_interval : cleanup_limit_;
+        removal_deadline_ = std::min(removal_limit, std::chrono::steady_clock::now() + session_cleanup_budget);
         const std::optional<std::uint32_t> indices[] {index_.stereo, index_.surround51, index_.surround71};
         for (std::size_t i = 0; i < std::size(indices); ++i) {
           if (indices[i]) {
