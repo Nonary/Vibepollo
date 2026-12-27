@@ -754,12 +754,19 @@ struct Capture {
 int main(int argc, char **argv) {
   Capture capture;
   const Step mode = argv[1];
-  if (mode == "non-kms") {
+  if (mode.starts_with("non-kms")) {
     capture.kms.capture_crtc_id = 0;
     capture.producer_display->capture_crtc_id = 0;
     capture.producer_display->gap.reset();
   }
   capture.shutdown.stop_on_wait = mode == "stop";
+  if (mode.ends_with("-reopen")) {
+    capture.shutdown.reinit_attempt = 2;
+    capture.shutdown.fresh_at = Clock::time_point {145ms};
+    capture.shutdown.replacement_at = Clock::time_point {175ms};
+  }
+  if (mode.ends_with("-arrival")) capture.shutdown.fresh_at = Clock::time_point {350ms};
+  if (mode.ends_with("-old-slot")) capture.shutdown.fresh_at = Clock::time_point {150ms};
   if (mode == "kms-fresh") capture.shutdown.fresh_at = Clock::time_point {800ms};
   if (mode == "kms-late") capture.shutdown.fresh_at = Clock::time_point {2000ms};
   if (mode == "kms-six-seconds") capture.shutdown.fresh_at = Clock::time_point {6000ms};
@@ -1586,6 +1593,29 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
                     self.run_script(f"moving-{failure}", f"moving-{failure}-with-fresh", "idle-frame", mode="kms"),
                     (3, [100, 200], [pts]),
                 )
+
+    def test_first_publication_during_failed_initialization(self):
+        for mode in ("fixed", "non-kms", "kms"):
+            with self.subTest(mode=mode):
+                self.assert_sequence_free_recovery(mode + "-arrival", ("init", "init", "slow-init", "idle-frame"), 4, [1])
+                self.assert_sequence_free_recovery(mode + "-old-slot", ("init", "init", "slow-init", "idle-frame"), 3, [])
+                self.assert_sequence_free_recovery(mode + "-arrival", ("init", "init", "slow-init", "init", "idle-frame"), 4, [])
+
+    def test_sequence_free_publications_after_same_output_reopen(self):
+        for mode in ("fixed", "non-kms"):
+            with self.subTest(mode=mode):
+                result = self.run_fixture(mode + "-reopen", "moving-import", "moving-import", "slow-init", "idle-frame")
+                self.assertEqual((int(result[0]), result[1].split(), result[5].split()), (4, ["100", "10"], ["4"]))
+
+    def test_fresh_frame_during_failed_placeholder_or_receive(self):
+        for mode in ("fixed", "non-kms", "kms"):
+            for failure in ("bootstrap-submit", "moving-receive"):
+                with self.subTest(mode=mode, failure=failure):
+                    steps = ("moving-import", "moving-import")
+                    captured = [3] if failure == "bootstrap-submit" else [4]
+                    self.assert_sequence_free_recovery(mode, (*steps, failure + "-with-fresh", "idle-frame"), 4, captured)
+                    self.assert_sequence_free_recovery(mode, (*steps, failure, "moving-frame"), 3, [])
+                    self.assert_sequence_free_recovery(mode, (*steps, failure + "-with-fresh", "init", "idle-frame"), 4, [])
 
     def test_failed_bootstrap_submission_retries_only_with_a_queued_fresh_frame(self):
         steps = ("moving-import", "idle-import")

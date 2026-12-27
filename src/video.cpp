@@ -1737,6 +1737,17 @@ namespace video {
       img_event_t::element_type::raise(img);
       // The image slot keeps only the latest publication. Keep the first
       // qualifying arrival time even if another frame replaces its image.
+      if (!last_consumed_sequence && !last_rejected_vaapi_presentation) {
+        // Before the first claim, only a publication during this attempt
+        // can justify a final retry. Re-exporting an existing DRM frame
+        // does not advance the baseline.
+        if (!first_newer_frame_at &&
+            (!img->presentation_sequence || img->presentation_sequence > unclaimed_sequence)) {
+          first_newer_frame_at = published_at;
+        }
+        unclaimed_sequence = img->presentation_sequence;
+        return;
+      }
       if (img->presentation_sequence == 0) {
         // Capture sources without DRM presentation identity prove progress
         // by publishing another snapshot after the encoder claims one.
@@ -1795,10 +1806,16 @@ namespace video {
       return img;
     }
 
-    bool vaapi_frame_published_by(std::chrono::steady_clock::time_point deadline, bool require_unsequenced_input = false) {
+    void begin_vaapi_attempt() {
       std::lock_guard lock {publication_mutex};
-      return (!require_unsequenced_input || last_consumed_sequence == 0) &&
-             first_newer_frame_at && *first_newer_frame_at <= deadline;
+      if (!last_consumed_sequence && !last_rejected_vaapi_presentation) {
+        first_newer_frame_at.reset();
+      }
+    }
+
+    bool vaapi_frame_published_by(std::chrono::steady_clock::time_point deadline) {
+      std::lock_guard lock {publication_mutex};
+      return first_newer_frame_at && *first_newer_frame_at <= deadline;
     }
 
     void discard() {
@@ -1806,6 +1823,7 @@ namespace video {
       img_event_t::element_type::discard();
       // Invalidate the old capture's publications before the new capture starts.
       last_consumed_sequence.reset();
+      unclaimed_sequence = 0;
       first_replacement_sequence = 0;
       first_newer_frame_at.reset();
     }
@@ -1838,6 +1856,7 @@ namespace video {
     const bool track_vaapi_publications;
     std::mutex publication_mutex;
     std::optional<std::uint64_t> last_consumed_sequence;
+    std::uint64_t unclaimed_sequence = 0;
     std::uint64_t first_replacement_sequence = 0;
     std::optional<std::chrono::steady_clock::time_point> first_newer_frame_at;
   };
@@ -5526,6 +5545,7 @@ namespace video {
     native_amf_failed,
     vaapi_runtime_failed,
     vaapi_bootstrap_submission_failed,
+    vaapi_receive_failed,
     temporarily_busy,
     initialization_failed,
   };
@@ -6213,8 +6233,9 @@ namespace video {
               return encode_run_result_e::vaapi_bootstrap_submission_failed;
             }
             images->rejected_vaapi_presentation = vaapi_input_presentation;
+            return encode_run_result_e::vaapi_runtime_failed;
           }
-          return encode_run_result_e::vaapi_runtime_failed;
+          return encode_run_result_e::vaapi_receive_failed;
         }
         native_amf_runtime_failed = native_amf_session;
         break;
@@ -7351,6 +7372,7 @@ namespace video {
       const auto reinit_generation = source_ctx.reinit_event.generation();
       if (session_encoder.platform_formats->dev_type == platf::mem_type_e::vaapi) {
         images->set_vaapi_capture_output(display->capture_output_id);
+        images->begin_vaapi_attempt();
       }
 
       // absolute mouse coordinates require that the dimensions of the screen are known
@@ -7386,6 +7408,7 @@ namespace video {
       if (session_encoder.platform_formats->dev_type == platf::mem_type_e::vaapi &&
           (encode_result == encode_run_result_e::vaapi_runtime_failed ||
            encode_result == encode_run_result_e::vaapi_bootstrap_submission_failed ||
+           encode_result == encode_run_result_e::vaapi_receive_failed ||
            encode_result == encode_run_result_e::initialization_failed)) {
         const auto rejected = std::exchange(images->rejected_vaapi_presentation, {});
         const auto rejected_sequence = rejected ? rejected->sequence : 0;
@@ -7418,11 +7441,12 @@ namespace video {
               images->vaapi_final_frame_retry_used) {
             const auto &last_rejected = images->last_rejected_vaapi_presentation;
             const bool failed_rebuild = encode_result == encode_run_result_e::initialization_failed;
-            const bool attributed_recovery = rejected ||
-                (last_rejected && (failed_rebuild || encode_result == encode_run_result_e::vaapi_bootstrap_submission_failed));
-            // A failed rebuild before the next pop can use publication evidence
-            // after a sequence-free snapshot, even without a remembered rejection.
-            const bool can_retry_queued_frame = !images->vaapi_final_frame_retry_used && (attributed_recovery || failed_rebuild);
+            // A placeholder or receive failure does not identify a rejected
+            // presentation. A real publication can still earn the same one
+            // final attempt, without extending the wait or resetting failures.
+            const bool can_retry_queued_frame = !images->vaapi_final_frame_retry_used &&
+                (rejected || failed_rebuild || encode_result == encode_run_result_e::vaapi_bootstrap_submission_failed ||
+                 encode_result == encode_run_result_e::vaapi_receive_failed);
             // The extra wait is reserved for a same-CRTC rebuild with budget left.
             const auto frame_wait = can_retry_queued_frame && failed_rebuild &&
                 images->distinct_vaapi_failures < capture_images_t::vaapi_failure_limit &&
@@ -7436,7 +7460,7 @@ namespace video {
               // timely publication or gap that arrived while this thread paused.
               const auto now = std::chrono::steady_clock::now();
               const bool frame_ready = can_retry_queued_frame &&
-                  images->vaapi_frame_published_by(publication_deadline, !attributed_recovery);
+                  images->vaapi_frame_published_by(publication_deadline);
               auto deadline = frame_deadline;
               const auto last_observation = framebuffer_gap ? framebuffer_gap->load(std::memory_order_relaxed) :
                                                               std::chrono::steady_clock::time_point::min();

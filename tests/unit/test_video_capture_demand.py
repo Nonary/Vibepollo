@@ -153,7 +153,7 @@ struct run_t {
   bool event_driven_capture;
   bool artificial_reinit = false;
   auto add(int fps, int x100 = 0) {
-    auto images = std::make_shared<capture_images_t>();
+    auto images = std::make_shared<capture_images_t>(false, std::chrono::steady_clock::now());
     config_t config {fps, x100, fps * 1000};
     if (capture_ctxs.empty() && !disp) capture_ctxs.push_back({images, config});
     else check(capture_ctx_queue->try_raise(capture_ctx_t {images, config}), "admit consumer");
