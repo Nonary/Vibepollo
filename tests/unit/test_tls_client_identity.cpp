@@ -6,18 +6,22 @@
  * registry consists of real input records; no authentication or revocation
  * algorithm is substituted. All sockets use ephemeral localhost listeners.
  */
+#include <array>
 #include <atomic>
 #include <boost/asio/read.hpp>
 #include <boost/asio/read_until.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <boost/asio/write.hpp>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <gtest/gtest.h>
+#include <optional>
 #include <src/tls_client_identity_native.h>
 #include <thread>
 
 namespace {
+  using namespace std::chrono_literals;
   using namespace nvhttp;
   using request_t = tls_identity::request_t;
 
@@ -400,6 +404,132 @@ namespace {
     return read_reply(client);
   }
 
+  struct stop_server_t {
+    SunshineHTTPSServer &server;
+    std::thread &worker;
+
+    ~stop_server_t() {
+      server.stop();
+      if (worker.joinable()) {
+        worker.join();
+      }
+    }
+  };
+
+  template<class Socket>
+  SimpleWeb::error_code finish_client_read(
+    boost::asio::io_context &io,
+    Socket &socket,
+    const std::optional<SimpleWeb::error_code> &completion,
+    std::chrono::steady_clock::duration timeout = 3s
+  ) {
+    io.restart();
+    io.run_for(timeout);
+    if (completion) {
+      return *completion;
+    }
+
+    // Closing cancels the receive. Run its handler before destroying the TLS
+    // stream or its buffers, and retain the timeout as the result.
+    SimpleWeb::error_code ignored;
+    socket.close(ignored);
+    io.restart();
+    io.run();
+    return boost::asio::error::timed_out;
+  }
+
+  TEST(SunshineHttpsShutdown, TimedOutClientReadIsDrainedBeforeReturning) {
+    boost::asio::io_context io;
+    struct pending_socket_t {
+      boost::asio::steady_timer receive;
+
+      void close(SimpleWeb::error_code &ec) {
+        ec.clear();
+        receive.cancel();
+      }
+    } socket {boost::asio::steady_timer(io, std::chrono::steady_clock::time_point::max())};
+
+    std::optional<SimpleWeb::error_code> completion;
+    socket.receive.async_wait([&](const auto &ec) {
+      completion = ec;
+    });
+
+    EXPECT_EQ(finish_client_read(io, socket, completion, 0s), boost::asio::error::timed_out);
+    ASSERT_TRUE(completion);
+    EXPECT_EQ(*completion, boost::asio::error::operation_aborted);
+  }
+
+  TEST(SunshineHttpsShutdown, SilentPeerDoesNotBlockRequestsOrServerStop) {
+    temporary_directory_t scratch;
+    const auto &host = unknown_credentials();
+    const auto cert_path = scratch.path / "host.crt";
+    const auto key_path = scratch.path / "host.key";
+    std::ofstream(cert_path) << host.x509;
+    std::ofstream(key_path) << host.pkey;
+
+    SunshineHTTPSServer server(cert_path.string(), key_path.string());
+    server.config.address = "127.0.0.1";
+    server.config.port = 0;
+    server.resource["^/identity$"]["GET"] = [](auto response, auto) {
+      response->write("ready");
+    };
+
+    std::promise<unsigned short> ready;
+    auto port = ready.get_future();
+    std::packaged_task<void()> run_server([&] {
+      server.start([&](auto selected_port) { ready.set_value(selected_port); });
+    });
+    auto server_done = run_server.get_future();
+    std::thread worker(std::move(run_server));
+    stop_server_t stop {server, worker};
+    ASSERT_EQ(port.wait_for(5s), std::future_status::ready);
+
+    boost::asio::io_context io;
+    boost::asio::ssl::context context(boost::asio::ssl::context::tls_client);
+    context.load_verify_file(cert_path.string());
+    context.set_verify_mode(boost::asio::ssl::verify_peer);
+    std::array<char, 1> close_probe {};
+    std::optional<SimpleWeb::error_code> close_result;
+    boost::asio::streambuf observer_reply;
+    std::optional<SimpleWeb::error_code> observer_result;
+    // On failure, the clients close before the stop guard joins the worker.
+    SimpleWeb::HTTPS silent(io, context), observer(io, context);
+    const boost::asio::ip::tcp::endpoint endpoint(boost::asio::ip::make_address("127.0.0.1"), port.get());
+    for (auto *client : {&silent, &observer}) {
+      client->lowest_layer().connect(endpoint);
+      client->handshake(boost::asio::ssl::stream_base::client);
+    }
+
+    const std::string close_request = "GET /identity HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    boost::asio::write(silent, boost::asio::buffer(close_request));
+    const auto first_reply = read_reply(silent);
+    ASSERT_EQ(first_reply.status, 200);
+    ASSERT_EQ(first_reply.body, "ready");
+    silent.async_read_some(boost::asio::buffer(close_probe), [&](const auto &ec, std::size_t) {
+      close_result = ec;
+    });
+    const auto close_error = finish_client_read(io, silent.lowest_layer(), close_result);
+    ASSERT_EQ(close_error, boost::asio::error::eof) << close_error.message();
+    ASSERT_EQ(SSL_get_shutdown(silent.native_handle()) & SSL_SENT_SHUTDOWN, 0);
+
+    // Leave the first peer open with no TLS shutdown reply.
+    const std::string request = "GET /identity HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    boost::asio::write(observer, boost::asio::buffer(request));
+    boost::asio::async_read_until(observer, observer_reply, "\r\n\r\nready", [&](const auto &ec, std::size_t) {
+      observer_result = ec;
+    });
+    const auto observer_error = finish_client_read(io, observer.lowest_layer(), observer_result);
+    EXPECT_FALSE(observer_error) << observer_error.message();
+
+    server.stop();
+    const auto stop_status = server_done.wait_for(3s);
+    EXPECT_EQ(stop_status, std::future_status::ready);
+    if (stop_status == std::future_status::ready) {
+      worker.join();
+      EXPECT_NO_THROW(server_done.get());
+    }
+  }
+
   TEST_F(TlsClientIdentity, RealTlsHandshakeAndHttpKeepaliveUseProductionServer) {
     temporary_directory_t scratch;
     const auto &host = unknown_credentials();
@@ -435,17 +565,7 @@ namespace {
       });
     });
 
-    struct stop_server_t {
-      SunshineHTTPSServer &server;
-      std::thread &worker;
-
-      ~stop_server_t() {
-        server.stop();
-        if (worker.joinable()) {
-          worker.join();
-        }
-      }
-    } stop {server, worker};
+    stop_server_t stop {server, worker};
 
     ASSERT_EQ(ready_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
     const auto port = ready_future.get();
