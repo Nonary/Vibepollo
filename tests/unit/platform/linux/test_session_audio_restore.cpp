@@ -939,12 +939,22 @@ int main(int argc, char **argv) {
     if (scenario == "routing-fast-error" || scenario == "routing-metadata-returns") desktop.effective = "controller";
     if (scenario == "routing-pulse-delayed") desktop.server_delay_ms = 1300;
     if (scenario == "routing-pulse-relay") desktop.server_delay_ms = 2250;
+    if (scenario == "routing-pulse-long") desktop.server_delay_ms = 4600;
+    if (scenario == "routing-index-stale-unavailable") {
+      desktop.stale_short = desktop.targeted_index_unavailable = desktop.numeric_details_unavailable = true;
+      desktop.short_inventory_delay_ms = desktop.detailed_inventory_delay_ms = desktop.targeted_delay_ms = 0;
+    }
     if (scenario == "routing-snapshot-relay") desktop.preference_delay_ms = 2250;
     if (scenario == "routing-index-stale-short") {
       desktop.stale_short = desktop.targeted_index_unavailable = true;
       desktop.short_inventory_delay_ms = desktop.detailed_inventory_delay_ms = desktop.targeted_delay_ms = 0;
     }
     auto owner = manager.acquire();
+    if (scenario == "routing-index-stale-unavailable") {
+      check(manager.assign(*owner.get(), target, false) == audio_control_t::retry_sink_discovery &&
+            desktop.default_writes.empty(), "transiently missing index requires another read-only attempt");
+      desktop.stale_short = false;
+    }
     if (scenario == "routing-index-combined" || scenario == "routing-index-replaced") {
       const bool replaced = scenario == "routing-index-replaced";
       desktop.short_inventory_delay_ms = replaced ? 0 : 1400;
@@ -1604,6 +1614,17 @@ int main(int argc, char **argv) {
     shutdown_phase::watchdog_deadline.store(cleanup_started + std::chrono::seconds {9});
     if (late_shutdown) desktop.terminal_delay_ms = scenario.ends_with("-slower") ? 2150 : 1900;
   }
+  if (scenario.find("-tight") != std::string_view::npos) {
+    shutdown_phase::watchdog_deadline.store(cleanup_started + std::chrono::seconds {9});
+    desktop.terminal_delay_ms = scenario.ends_with("-headset") ? 1600 : 1200;
+    if (scenario.ends_with("-insufficient")) desktop.terminal_delay_ms = 1900;
+    if (scenario.starts_with("fallback-ack-returned")) desktop.terminal_delay_ms = 1000;
+    if (scenario.starts_with("fallback-host-write-reject")) {
+      desktop.terminal_delay_ms = 200;
+      desktop.ownership_delay_ms = 1300;
+      desktop.restore_write_delay_ms = 1650;
+    }
+  }
   if (scenario == "fallback-persistent-drained-virtual") {
     shutdown_phase::watchdog_deadline.store(cleanup_started + std::chrono::seconds {9});
     desktop.terminal_delay_ms = 200;
@@ -1666,6 +1687,16 @@ int main(int argc, char **argv) {
   }
   check(desktop.unloaded == (preexisting_virtual ? 2u : 3u),
         "terminal cleanup must unload only its own virtual sinks");
+  if (scenario == "fallback-persistent-tight-insufficient") {
+    using namespace std::chrono_literals;
+    check(fixture_std::chrono::steady_clock::now() - cleanup_started < 9s &&
+          desktop.preference == preferred && desktop.preference_writes == 1,
+          "when five round trips exceed the watchdog, restore the configured preference first");
+    desktop.preferred_present = true;
+    desktop.rescan();
+    check(desktop.effective == preferred, "the preferred device must take over on return");
+    return 0;
+  }
   if (retained_shutdown) {
     using namespace std::chrono_literals;
     const auto drain = late_shutdown || scenario == "fallback-temporary-shutdown-nightly" ? 6s :
