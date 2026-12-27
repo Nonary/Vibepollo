@@ -624,6 +624,15 @@ struct Capture {
           capture.kms.present_next_frame();
           capture.kms.presentation_sequence = 1;
         }
+        if (capture.publish_before_reopen) {
+          if (capture.reexport_on_reinit == Reexport::retained) {
+            capture.kms.presentation_sequence = capture.kms.sequence_at_reinit;
+            capture.kms.export_presentation();
+          } else {
+            capture.kms.retained_timestamp = reinit_at - 1ms;
+            capture.kms.present_next_frame();
+          }
+        }
         if (capture.inspect_replacement) capture.kms.publish_frame(1000);
         std::weak_ptr old_display {capture.producer_display};
         capture.kms.discard_replaced_images(&old_display);
@@ -763,6 +772,7 @@ struct Capture {
   bool switch_output = false;
   int coalesced_presentations = 0;
   bool activate_on_reopen = false;
+  bool publish_before_reopen = false;
   Reexport reexport_on_reinit = Reexport::none;
   bool inspect_replacement = false, immediate_replacement = false, replacement_ready = false;
   std::chrono::milliseconds slow_init_time {110ms};
@@ -850,7 +860,8 @@ int main(int argc, char **argv) {
     capture.shutdown.replacement_at = Clock::time_point {capture.activate_on_reopen ? 350ms : 175ms};
   }
   if (mode.starts_with("kms-established-opening-")) {
-    const bool retained = mode.ends_with("-retained");
+    capture.publish_before_reopen = mode.ends_with("-before-discard");
+    const bool retained = mode.find("-retained") != Step::npos;
     capture.kms.presentation_sequence = 10;
     capture.kms.retained_timestamp = Clock::time_point {10ms};
     capture.kms.sequence_at_reinit = retained || mode.ends_with("-equal") ? 11 :
@@ -859,7 +870,7 @@ int main(int argc, char **argv) {
     capture.shutdown.reinit_attempt = 3;
     capture.shutdown.reinit_after = 30ms;
     capture.shutdown.opening_delivery_at = Clock::time_point {150ms};
-    capture.reexport_on_reinit = retained || mode.ends_with("-same-time") ?
+    capture.reexport_on_reinit = retained || mode.find("-same-time") != Step::npos ?
       Capture::Reexport::retained : mode.ends_with("-reassigned") ?
       Capture::Reexport::new_crtc : Capture::Reexport::new_timestamp;
   }
@@ -1737,9 +1748,11 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
 
     def test_established_reopen_admits_advanced_opening_presentation(self):
         steps = ("moving-frame,rebuild", "init", "init", "slow-init", "idle-frame")
-        attempts, waits, packets, _, _, captures = self.run_fixture("kms-established-opening-advanced", *steps)
-        self.assertEqual((attempts, waits.split(), packets.split(), captures.split()),
-                         ("5", ["100", "30"], ["1", "2"], ["11", "130"]))
+        for mode in ("advanced", "advanced-before-discard"):
+            with self.subTest(mode=mode):
+                attempts, waits, packets, _, _, captures = self.run_fixture("kms-established-opening-" + mode, *steps)
+                self.assertEqual((attempts, waits.split(), packets.split(), captures.split()),
+                                 ("5", ["100", "30"], ["1", "2"], ["11", "130"]))
 
     def test_new_opening_timestamp_with_restarted_or_reassigned_counter(self):
         steps = ("moving-frame,rebuild", "init", "init", "slow-init")
@@ -1753,12 +1766,14 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
 
     def test_established_reopen_keeps_retained_frame_and_retry_boundaries(self):
         steps = ("moving-frame,rebuild", "init", "init", "slow-init")
-        for mode in ("retained", "same-time"):
+        for mode in ("retained", "same-time", "retained-before-discard", "same-time-before-discard"):
             with self.subTest(mode=mode):
                 result = self.run_fixture(f"kms-established-opening-{mode}", *steps, "idle-frame")
                 self.assertEqual((result[0], result[2].split(), result[5].split()), ("4", ["1"], ["11"]))
-        result = self.run_fixture("kms-established-opening-advanced", *steps, "init", "idle-frame")
-        self.assertEqual((result[0], result[2].split(), result[5].split()), ("5", ["1"], ["11"]))
+        for mode in ("advanced", "advanced-before-discard"):
+            with self.subTest(mode=mode):
+                result = self.run_fixture(f"kms-established-opening-{mode}", *steps, "init", "idle-frame")
+                self.assertEqual((result[0], result[2].split(), result[5].split()), ("5", ["1"], ["11"]))
 
     def test_established_reopen_admits_coalesced_delivery(self):
         result = self.run_fixture("kms-established-opening-coalesced",

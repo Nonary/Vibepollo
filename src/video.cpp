@@ -1704,6 +1704,12 @@ namespace video {
       bool operator==(const presentation_t &) const = default;
     };
 
+    struct published_presentation_t {
+      std::string output;
+      std::uint32_t crtc_id;
+      presentation_t presentation;
+    };
+
     capture_images_t(bool track_vaapi_publications, std::chrono::steady_clock::time_point subscription_started):
         vaapi_startup_recovery_deadline {subscription_started + 9s},
         track_vaapi_publications {track_vaapi_publications} {}
@@ -1739,11 +1745,21 @@ namespace video {
       std::lock_guard lock {publication_mutex};
       const auto published_at = std::chrono::steady_clock::now();
       img_event_t::element_type::raise(img);
+      slot_vaapi_presentation = published_presentation_t {
+        std::string(capture_output), crtc_id, {img->presentation_sequence, img->frame_timestamp}
+      };
       // A capture switch and the encoder's observation of it are independent.
       // Keep only a presentation watermark per DRM output across discards,
       // even for an intermediate output with no claim or no publication.
       bool new_opening = false;
       if (crtc_id && img->presentation_sequence && img->frame_timestamp) {
+        // A publication discarded during reinit can advance the watermark
+        // without ever being claimed by the encoder.
+        const auto claimed = vaapi_claimed_presentations.find(capture_output);
+        const bool advanced_claim = claimed != vaapi_claimed_presentations.end() &&
+                                    claimed->second.first == crtc_id &&
+                                    img->presentation_sequence > claimed->second.second.sequence &&
+                                    img->frame_timestamp > claimed->second.second.timestamp;
         const auto prior = vaapi_presentations.find(capture_output);
         if (prior == vaapi_presentations.end()) {
           new_opening = last_consumed_sequence.has_value();
@@ -1752,10 +1768,11 @@ namespace video {
           new_opening = true;
           prior->second = *img->frame_timestamp;
         } else if (last_consumed_sequence == 0 && !first_replacement_sequence &&
-                   img->presentation_sequence == initial_presentation_sequence) {
+                   img->presentation_sequence == initial_presentation_sequence && !advanced_claim) {
           first_replacement_sequence = initial_presentation_sequence;
           return;
         }
+        new_opening |= advanced_claim;
       }
       // The image slot keeps only the latest publication. Keep the first
       // qualifying arrival time even if another frame replaces its image.
@@ -1827,7 +1844,16 @@ namespace video {
       if (img) {
         last_consumed_sequence = img->presentation_sequence;
         first_newer_frame_at.reset();
+        if (slot_vaapi_presentation &&
+            slot_vaapi_presentation->presentation == presentation_t {img->presentation_sequence, img->frame_timestamp} &&
+            slot_vaapi_presentation->crtc_id && img->presentation_sequence && img->frame_timestamp) {
+          vaapi_claimed_presentations.insert_or_assign(
+            slot_vaapi_presentation->output,
+            std::pair {slot_vaapi_presentation->crtc_id, slot_vaapi_presentation->presentation}
+          );
+        }
       }
+      slot_vaapi_presentation.reset();
       return img;
     }
 
@@ -1846,6 +1872,7 @@ namespace video {
     void discard() {
       std::lock_guard lock {publication_mutex};
       img_event_t::element_type::discard();
+      slot_vaapi_presentation.reset();
       // Invalidate the old capture's publications before the new capture starts.
       // Invalidate the current capture's counter. An engaged zero lets a
       // fixed-rate snapshot establish progress or an event-driven source use
@@ -1892,6 +1919,8 @@ namespace video {
     std::mutex publication_mutex;
     std::string vaapi_capture_output;
     std::map<std::string, std::chrono::steady_clock::time_point, std::less<>> vaapi_presentations;
+    std::map<std::string, std::pair<std::uint32_t, presentation_t>, std::less<>> vaapi_claimed_presentations;
+    std::optional<published_presentation_t> slot_vaapi_presentation;
     std::optional<std::uint64_t> last_consumed_sequence;
     std::uint64_t unclaimed_sequence = 0;
     std::uint64_t first_replacement_sequence = 0;
