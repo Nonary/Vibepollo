@@ -5,6 +5,7 @@
 #include <pipewire/extensions/metadata.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 static const char key[] = "default.configured.audio.sink";
 
@@ -18,6 +19,7 @@ struct restore {
   bool waiting;
   enum { FIND, OBSERVE, PROMOTE, RESTORE } stage;
   const char *expected, *host, *original;
+  uint64_t cutoff_ms;
   char current[128];
 };
 
@@ -83,8 +85,24 @@ static void done(void *data, uint32_t id, int seq) {
     finish(r, r->stage == OBSERVE ? 0 : VIBEPOLLO_SESSION_COMPLETION_UNKNOWN);
     return;
   }
-  const char *next = r->stage == OBSERVE ? r->host : r->original;
-  r->stage = r->stage == OBSERVE ? PROMOTE : RESTORE;
+  bool promote = r->stage == OBSERVE;
+  if (r->cutoff_ms) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now)) {
+      finish(r, r->stage == OBSERVE ? 1 : VIBEPOLLO_SESSION_COMPLETION_UNKNOWN);
+      return;
+    }
+    const uint64_t now_ms = (uint64_t) now.tv_sec * 1000 + now.tv_nsec / 1000000;
+    if (now_ms >= r->cutoff_ms) {
+      finish(r, r->stage == OBSERVE ? 1 : VIBEPOLLO_SESSION_COMPLETION_UNKNOWN);
+      return;
+    }
+    // After the fresh ownership observation, allow two 2.2-second
+    // operation slots before taking the optional HDMI history step.
+    promote = promote && r->cutoff_ms - now_ms >= 4400;
+  }
+  const char *next = promote ? r->host : r->original;
+  r->stage = promote ? PROMOTE : RESTORE;
   char json[160];
   snprintf(json, sizeof(json), "{\"name\":\"%s\"}", next);
   if (pw_metadata_set_property(r->metadata, 0, key, "Spa:String:JSON", json) < 0) {
@@ -100,7 +118,7 @@ static void on_error(void *data, uint32_t id, int seq, int result, const char *m
   finish(r, r->stage >= PROMOTE ? VIBEPOLLO_SESSION_COMPLETION_UNKNOWN : 1);
 }
 
-int restore_session_preference(const char *expected, const char *host, const char *original) {
+int restore_session_preference(const char *expected, const char *host, const char *original, unsigned long cutoff_ms) {
   const char *sinks[] = {expected, host, original};
   for (size_t i = 0; i < 3; ++i) {
     size_t len = strlen(sinks[i]);
@@ -108,7 +126,7 @@ int restore_session_preference(const char *expected, const char *host, const cha
       return 1;
   }
   pw_init(NULL, NULL);
-  struct restore r = {.expected = expected, .host = host, .original = original,
+  struct restore r = {.expected = expected, .host = host, .original = original, .cutoff_ms = cutoff_ms,
                       .status = VIBEPOLLO_SESSION_COMPLETION_UNKNOWN};
   struct spa_hook registry_listener, core_listener;
   static const struct pw_registry_events registry_events = {PW_VERSION_REGISTRY_EVENTS, .global = global};

@@ -35,12 +35,14 @@ context.modules = [
 ]
 context.objects = [ { factory = metadata args = { metadata.name = default } } ]
 """)
+            # Both ends run in the isolated directory. Use a relative socket
+            # path so a long TMPDIR does not exceed sockaddr_un.sun_path.
             env = dict(os.environ, XDG_RUNTIME_DIR=tmp, XDG_CONFIG_HOME=tmp,
-                       PIPEWIRE_RUNTIME_DIR=tmp, PIPEWIRE_REMOTE=name)
+                       PIPEWIRE_RUNTIME_DIR=".", PIPEWIRE_REMOTE=name)
             def run(*command):
-                return subprocess.check_output(command, env=env, text=True, timeout=4)
+                return subprocess.check_output(command, cwd=tmp, env=env, text=True, timeout=4)
 
-            server = subprocess.Popen(["pipewire", "-c", config], env=env, stderr=subprocess.PIPE)
+            server = subprocess.Popen(["pipewire", "-c", config], cwd=tmp, env=env, stderr=subprocess.PIPE)
             try:
                 for _ in range(100):
                     if (Path(tmp) / name).is_socket() or server.poll() is not None:
@@ -55,7 +57,8 @@ context.objects = [ { factory = metadata args = { metadata.name = default } } ]
                 key = "default.configured.audio.sink"
                 for initial, expected in [("headset", "usb"), ("controller", "controller")]:
                     run("pw-metadata", "0", key, '{"name": "' + initial + '"}', "Spa:String:JSON")
-                    run(worker, "restore", "headset", "hdmi", "usb")
+                    cutoff = int(time.monotonic() * 1000) + 6000
+                    run(worker, "restore", "headset", "hdmi", "usb", str(cutoff))
                     self.assertIn('"' + expected + '"', run("pw-metadata", "0", key))
             finally:
                 server.terminate()
@@ -178,6 +181,69 @@ context.objects = [ { factory = metadata args = { metadata.name = default } } ]
         with self.subTest(scenario=name):
             result = subprocess.run([self.binary, name], capture_output=True, text=True, timeout=5)
             self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_query_only_shutdown_restores_preference(self):
+        self.scenario("shutdown-usb-no-worker")
+
+    def test_query_only_shutdown_preserves_newer_choice(self):
+        self.scenario("shutdown-usb-no-worker-newer")
+
+    def test_paired_shutdown_with_slow_echo_retains_usb(self):
+        self.scenario("shutdown-usb-staged-slow")
+
+    def test_paired_shutdown_fits_three_separate_stages(self):
+        self.scenario("shutdown-usb-staged-uniform")
+
+    def test_paired_shutdown_preserves_intervening_choice(self):
+        self.scenario("shutdown-usb-staged-switch")
+
+    def test_paired_shutdown_prioritizes_usb_in_short_window(self):
+        self.scenario("shutdown-usb-staged-short")
+
+    def test_paired_worker_callbacks_with_independent_delays(self):
+        fixture = Path(__file__).resolve().with_name("test_session_audio_restore_callbacks.c")
+        root = fixture.parents[4]
+        worker = (root / "packaging/linux/vibepollo-session-audio-restore.c").read_text()
+        with tempfile.TemporaryDirectory(prefix="audio-callbacks-") as tmp:
+            path = Path(tmp)
+            (path / "worker_callbacks.inc").write_text(
+                worker[worker.index("static const char key"):worker.index("static const struct pw_metadata_events")] +
+                worker[worker.index("static void done("):worker.index("static void on_error(")]
+            )
+            binary = path / "callbacks"
+            subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+                            "-I", root, "-I", path, fixture, "-o", binary], check=True, timeout=30)
+            subprocess.run([binary], check=True, timeout=5)
+
+    def test_late_shutdown_without_modules_restores_hdmi(self):
+        self.scenario("late-no-modules")
+
+    def test_late_shutdown_without_modules_preserves_newer_choice(self):
+        self.scenario("late-no-modules-newer")
+
+    def test_failed_retained_refresh_defers_module_teardown(self):
+        self.scenario("retained-refresh-failed")
+
+    def test_failed_retained_refresh_preserves_reused_module(self):
+        self.scenario("retained-refresh-failed-reused")
+
+    def test_retained_refresh_recreates_disappeared_stereo(self):
+        self.scenario("retained-refresh-missing")
+
+    def test_retained_refresh_reuses_live_owned_stereo(self):
+        self.scenario("retained-refresh-healthy")
+
+    def test_retained_refresh_leaves_replacement_stereo_unowned(self):
+        self.scenario("retained-refresh-replaced")
+
+    def test_recovered_native_stereo_restores_hdmi(self):
+        self.scenario("native-stereo-mixed")
+
+    def test_prompt_native_stereo_restores_hdmi(self):
+        self.scenario("native-stereo-prompt")
+
+    def test_recovered_native_stereo_preserves_newer_choice(self):
+        self.scenario("native-stereo-mixed-newer")
 
     def test_restore_with_incomplete_inventory_and_recoverable_broker_errors(self):
         for case in ("routing-index-stale-details", "routing-fast-error", "fallback-ack-applied-reads",

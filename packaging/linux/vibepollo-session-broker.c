@@ -1505,8 +1505,9 @@ static int execute_request(int argc, char **argv,
            (argc == 2 || (argc == 3 && (!argv[2][0] || sink_name_is_safe(argv[2]))))) operation = AUDIO_DEFAULT_PREFERENCE;
   else if (!strcmp(argv[1], "audio-list-sinks") &&
            (argc == 2 || (argc == 3 && !strcmp(argv[2], "details")))) operation = AUDIO_LIST_SINKS;
-  else if (!strcmp(argv[1], "audio-restore-preference") && argc == 5 &&
-           sink_name_is_safe(argv[2]) && sink_name_is_safe(argv[3]) && sink_name_is_safe(argv[4])) operation = AUDIO_RESTORE_PREFERENCE;
+  else if (!strcmp(argv[1], "audio-restore-preference") && (argc == 5 || argc == 6) &&
+           sink_name_is_safe(argv[2]) && sink_name_is_safe(argv[3]) && sink_name_is_safe(argv[4]) &&
+           (argc == 5 || parse_number(argv[5], 1, ULONG_MAX, &first_number))) operation = AUDIO_RESTORE_PREFERENCE;
   else if (!strcmp(argv[1], "audio-sink-info") && argc == 4 &&
            ((!strcmp(argv[2], "name") && sink_name_is_safe(argv[3])) ||
             (!strcmp(argv[2], "index") && parse_number(argv[3], 0, UINT32_MAX - 1, &first_number)))) operation = AUDIO_SINK_INFO;
@@ -1665,7 +1666,8 @@ static int execute_request(int argc, char **argv,
       break;
     }
     case AUDIO_RESTORE_PREFERENCE: {
-      char *const arguments[] = {"vibepollo-session-audio-query", "restore", argv[2], argv[3], argv[4], NULL};
+      char *const arguments[] = {"vibepollo-session-audio-query", "restore", argv[2], argv[3], argv[4],
+                                 argc == 6 ? argv[5] : NULL, NULL};
       execv("/usr/libexec/vibeshine/vibepollo-session-audio-query", arguments);
       break;
     }
@@ -2070,7 +2072,7 @@ static bool forward_output(int socket_fd, int *pipe_fd, uint16_t type,
 
 static bool request_is_mutating(int argc, char **argv) {
   return argc >= 2 && (display_request_is_mutating(argv[1]) ||
-                      (argc == 5 && !strcmp(argv[1], "audio-restore-preference")) ||
+                      ((argc == 5 || argc == 6) && !strcmp(argv[1], "audio-restore-preference")) ||
                       (argc == 3 && (!strcmp(argv[1], "audio-set-default") ||
                                      !strcmp(argv[1], "audio-default-preference"))));
 }

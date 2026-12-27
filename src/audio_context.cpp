@@ -25,7 +25,8 @@ namespace audio {
 
   audio_ctx_ref_t context_manager_t::acquire(std::shared_ptr<void> *join_hold) {
     auto ref = shared_.ref();
-    if (join_hold && !*join_hold && ref && ref->control && ref->control->defer_capture_release_until_join()) {
+    if (join_hold && !*join_hold && ref &&
+        (ref->failed_refresh_control || (ref->control && ref->control->defer_capture_release_until_join()))) {
       *join_hold = std::make_shared<audio_ctx_ref_t>(ref);
     }
     return ref;
@@ -113,7 +114,13 @@ namespace audio {
         } else if (auto current = ctx.control->sink_info()) {
           ctx.sink = std::move(*current);
         } else {
-          ctx.control.reset();
+          if (ctx.control->defer_capture_release_until_join()) {
+            // Leave the unusable control with the shared context until the
+            // transport releases its join hold.
+            ctx.failed_refresh_control = std::move(ctx.control);
+          } else {
+            ctx.control.reset();
+          }
           return 0;
         }
         ctx.restore_sink = retained.restore_sink;

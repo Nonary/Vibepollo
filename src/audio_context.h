@@ -16,6 +16,7 @@ namespace audio {
   struct audio_ctx_t {
     std::unique_ptr<std::atomic_bool> sink_flag;
     std::unique_ptr<platf::audio_control_t> control;
+    std::unique_ptr<platf::audio_control_t> failed_refresh_control;
     bool restore_sink {false};
     bool retry_discovery {false};
     platf::sink_t sink;

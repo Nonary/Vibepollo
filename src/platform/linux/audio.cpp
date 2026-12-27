@@ -614,14 +614,13 @@ namespace platf {
           // A native PulseAudio server and an unrelated PipeWire graph
           // can coexist. Identify the setter before trusting metadata for
           // a live output or accepting the current monitor on retry.
-          // An owned virtual output has a separate ownership check on
-          // cleanup. With a stalled server query, allow its monitor to
-          // start after the independent metadata attempt. A native server
-          // cannot claim an unrelated PipeWire preference on removal.
+          // Give recovered native routing a chance to identify itself.
+          // With a sustained outage an owned monitor can still start
+          // after the independent metadata attempt.
           const bool owned_monitor = preference_only && owns_null_sink(*target) &&
                                      preference && *preference != *target;
-          if (!identified && !legacy && !owned_monitor && (preference_only || preference) &&
-              !(placeholder && preference) && std::chrono::steady_clock::now() < snapshot_limit) {
+          if (!identified && !legacy && (preference_only || preference) &&
+              (owned_monitor || !(placeholder && preference)) && std::chrono::steady_clock::now() < snapshot_limit) {
             const auto server = query_session_audio({"audio-server-info"}, snapshot_limit);
             identified = server.success;
             needs_preference = !identified || pipewire(server);
@@ -704,11 +703,11 @@ namespace platf {
         if (!restore_if_current_) {
           return 0;
         }
-        // Leave time for module removal and subsequent process/display teardown
-        // before the supervised host's shutdown watchdog expires.
+        // Reserve removal time only when there are owned modules to remove.
         const auto cleanup_started = std::chrono::steady_clock::now();
         cleanup_limit_ = std::min(session_shutdown_limit(), cleanup_started + session_cleanup_budget);
-        auto limit = cleanup_limit_ - session_operation_budget;
+        const auto removal_reserve = has_owned_modules() ? session_operation_budget : std::chrono::milliseconds {};
+        auto limit = cleanup_limit_ - removal_reserve;
         // PulseAudio and older brokers only expose the effective default.
         auto original = configured_before_.value_or(sink);
         const bool can_restore_host = !host_sink_.empty() && host_sink_ != "auto_null" && !owns_null_sink(sink);
@@ -725,7 +724,7 @@ namespace platf {
         if (configured_before_ && can_restore_host && !original.empty() && original != sink &&
             sink != *restore_if_current_ && session_shutdown_limit() - cleanup_started > 3 * session_operation_budget) {
           cleanup_limit_ = std::min(session_shutdown_limit(), cleanup_started + 6 * session_operation_budget);
-          limit = cleanup_limit_ - session_operation_budget;
+          limit = cleanup_limit_ - removal_reserve;
           if (persistent && cleanup_limit_ - cleanup_started < 5 * session_operation_budget) {
             const auto reply = run_session_command({"audio-list-sinks", "details"}, cleanup_started + session_operation_budget);
             const auto inventory = reply.success ? nlohmann::json::parse(reply.stdout_text, nullptr, false) : nlohmann::json {};
@@ -740,6 +739,25 @@ namespace platf {
             // The streaming target survives removal of our virtual sinks.
             begin_removal();
             limit = cleanup_limit_;
+
+            if (restore_host_first && !original_available) {
+              // This worker observes ownership after inventory and checks
+              // it again after HDMI promotion, on the same connection.
+              // Share the remaining time across its stages.
+              const auto cutoff = std::chrono::duration_cast<std::chrono::milliseconds>(limit.time_since_epoch()).count();
+              const auto paired = run_session_command(
+                {"audio-restore-preference", *restore_if_current_, sink, original, std::to_string(cutoff)}, limit);
+              if (paired.success) {
+                return 0;
+              }
+              if (paired.completion_unknown || paired.timed_out) {
+                BOOST_LOG(warning) << "Could not confirm the final session audio preference";
+                return -1;
+              }
+              // A definite pre-write rejection (including a query-only
+              // worker) leaves one guard and one required preference write.
+              restore_host_first = false;
+            }
           } else {
             restore_host_first = session_host_route_available(sink, cleanup_limit_ - 3 * session_operation_budget);
           }
@@ -776,27 +794,9 @@ namespace platf {
 
         cleanup_limit_ = std::min(cleanup_limit_, session_shutdown_limit());
         const auto now = std::chrono::steady_clock::now();
-        // A slow recheck can crowd out the final preference write. On
-        // a tight shutdown, use one bounded desktop worker for both writes,
-        // observing ownership again on that same PipeWire connection.
+        // The optional promotion must leave room for verification and the
+        // final preference write.
         if (restore_host_first && cleanup_limit_ - now <= 2 * session_operation_budget + session_observation_budget) {
-          if (persistent && !original_available && cleanup_limit_ - now > session_operation_budget) {
-            const auto paired = run_session_command({"audio-restore-preference", *restore_if_current_, sink, original},
-                                                    cleanup_command_deadline(cleanup_limit_));
-            if (paired.success) {
-              return 0;
-            }
-            if (paired.completion_unknown || paired.timed_out) {
-              BOOST_LOG(warning) << "Could not confirm the final session audio preference";
-              return -1;
-            }
-            // Older brokers and builds without the paired worker reject
-            // before writing. Only restore the original, after a fresh read.
-            current = current_session_sink(true, true, cleanup_limit_);
-            if (!current || current != restore_if_current_) {
-              return current ? 0 : -1;
-            }
-          }
           restore_host_first = false;
         }
         const auto &target = restore_host_first ? sink : original;
@@ -819,7 +819,7 @@ namespace platf {
           if (!restore_if_current_->empty() && !owns_null_sink(*restore_if_current_)) {
             begin_removal();
           }
-          limit = removal_deadline_ ? cleanup_limit_ : cleanup_limit_ - session_operation_budget;
+          limit = removal_deadline_ ? cleanup_limit_ : cleanup_limit_ - removal_reserve;
           // A configured device can become available after an auto_null
           // snapshot. Verify that exact route, then recheck ownership.
           if (!target.empty() && !restore_host_first && !session_host_route_available(target, limit)) {
@@ -963,7 +963,38 @@ namespace platf {
       }
 
       std::optional<sink_t> sink_info() override {
-        const auto default_sink = run_session_command({"audio-get-default"});
+        const auto refresh_limit = has_owned_modules()
+          ? std::optional {std::chrono::steady_clock::now() + std::chrono::milliseconds {9250}}
+          : std::nullopt;
+        const auto default_sink = run_session_command({"audio-get-default"}, refresh_limit);
+        nlohmann::json inventory;
+        if (refresh_limit) {
+          const auto reply = run_session_command({"audio-list-sinks", "details"}, cleanup_command_deadline(*refresh_limit));
+          inventory = reply.success ? nlohmann::json::parse(reply.stdout_text, nullptr, false) : nlohmann::json {};
+          if (!inventory.is_array()) {
+            // We cannot safely use the cached sink names or module IDs.
+            index_ = {};
+            return std::nullopt;
+          }
+        }
+        const auto revalidate = [&](const char *name, std::optional<std::uint32_t> &loaded_index) -> std::optional<bool> {
+          if (!refresh_limit) {
+            return std::nullopt;
+          }
+          const auto found = std::find_if(inventory.begin(), inventory.end(), [name](const auto &entry) {
+            return entry.is_object() && entry.contains("name") && entry["name"] == name;
+          });
+          const bool present = found != inventory.end();
+          if (loaded_index && (!present || !found->contains("owner_module") || (*found)["owner_module"] != *loaded_index)) {
+            loaded_index.reset();
+          }
+          return present;
+        };
+        // Validate all retained IDs even if the routing refresh failed,
+        // since terminal teardown may still unload verified modules.
+        const auto stereo_present = revalidate(stereo_name, index_.stereo);
+        const auto surround51_present = revalidate(surround51_name, index_.surround51);
+        const auto surround71_present = revalidate(surround71_name, index_.surround71);
         if (!default_sink.success) {
           BOOST_LOG(error) << "Couldn't read session default sink: " << default_sink.stderr_text;
           return std::nullopt;
@@ -974,13 +1005,13 @@ namespace platf {
         host_sink_ = sink.host;
         discovery_pending_ = preference_probe_next_ = identified_pipewire_ = false;
         const bool stereo = ensure_null_sink(
-          stereo_name, speaker::map_stereo, sizeof(speaker::map_stereo), index_.stereo
+          stereo_name, speaker::map_stereo, sizeof(speaker::map_stereo), index_.stereo, stereo_present, refresh_limit
         );
         const bool surround51 = ensure_null_sink(
-          surround51_name, speaker::map_surround51, sizeof(speaker::map_surround51), index_.surround51
+          surround51_name, speaker::map_surround51, sizeof(speaker::map_surround51), index_.surround51, surround51_present, refresh_limit
         );
         const bool surround71 = ensure_null_sink(
-          surround71_name, speaker::map_surround71, sizeof(speaker::map_surround71), index_.surround71
+          surround71_name, speaker::map_surround71, sizeof(speaker::map_surround71), index_.surround71, surround71_present, refresh_limit
         );
         if (stereo && surround51 && surround71) {
           sink.null = sink_t::null_t {stereo_name, surround51_name, surround71_name};
@@ -1073,6 +1104,10 @@ namespace platf {
         std::optional<std::uint32_t> surround71;
       } index_;
 
+      bool has_owned_modules() const {
+        return index_.stereo || index_.surround51 || index_.surround71;
+      }
+
       bool owns_null_sink(const std::string &sink) const {
         return (index_.stereo && sink == stereo_name) ||
                (index_.surround51 && sink == surround51_name) ||
@@ -1083,9 +1118,11 @@ namespace platf {
         const char *name,
         const std::uint8_t *mapping,
         const int channels,
-        std::optional<std::uint32_t> &loaded_index
+        std::optional<std::uint32_t> &loaded_index,
+        std::optional<bool> present,
+        std::optional<std::chrono::steady_clock::time_point> deadline
       ) {
-        if (loaded_index || is_sink_available(name)) {
+        if (present ? *present : is_sink_available(name)) {
           return true;
         }
         const auto serialized_mapping = session_channel_mapping(mapping, channels);
@@ -1094,7 +1131,7 @@ namespace platf {
           return false;
         }
         const std::string layout = channels == 2 ? "stereo" : channels == 6 ? "surround51" : "surround71";
-        const auto result = run_session_command({"audio-create-null", layout, *serialized_mapping});
+        const auto result = run_session_command({"audio-create-null", layout, *serialized_mapping}, deadline);
         if (!result.success) {
           BOOST_LOG(warning) << "Couldn't create session virtual sink [" << name << "]: " << result.stderr_text;
           return false;

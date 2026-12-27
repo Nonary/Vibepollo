@@ -44,9 +44,16 @@ static void inspect_sink(pa_context *context, const pa_sink_info *sink, int end,
 
 int main(int argc, char **argv) {
 #ifdef SESSION_AUDIO_PIPEWIRE
-  if (argc == 5 && !strcmp(argv[1], "restore")) {
-    extern int restore_session_preference(const char *, const char *, const char *);
-    return restore_session_preference(argv[2], argv[3], argv[4]);
+  if ((argc == 5 || argc == 6) && !strcmp(argv[1], "restore")) {
+    extern int restore_session_preference(const char *, const char *, const char *, unsigned long);
+    unsigned long cutoff = 0;
+    if (argc == 6) {
+      char *end;
+      errno = 0;
+      cutoff = strtoul(argv[5], &end, 10);
+      if (!cutoff || errno || *end || strspn(argv[5], "0123456789") != strlen(argv[5])) return 2;
+    }
+    return restore_session_preference(argv[2], argv[3], argv[4], cutoff);
   }
 #endif
   if (argc != 3) return 2;
