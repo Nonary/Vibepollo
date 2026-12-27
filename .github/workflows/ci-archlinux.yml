@@ -568,3 +568,34 @@ jobs:
           # must be able to clean its workspace and temporary files after a job.
           runner_owner="$(stat -c '%u:%g' "${RUNNER_TEMP}/..")"
           chown -R "${runner_owner}" "${GITHUB_WORKSPACE}" "${RUNNER_TEMP}"
+
+  verify_drm_upgrade:
+    name: Arch package and kernel-only DKMS upgrade
+    needs: build_archlinux
+    permissions:
+      contents: read
+    # Keep untrusted packages and the throwaway DKMS key off persistent runners.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    container: archlinux/archlinux:base-devel
+    env:
+      DRM_DISPOSABLE_ROOT: '1'
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ inputs.release_commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: build-Archlinux
+          path: packages
+      - name: Install matching LTS and earlier rolling headers
+        run: bash scripts/prepare-drm-kernels.sh
+      - name: Install the built package and upgrade just the rolling kernel and headers
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          packages=(packages/*.pkg.tar.zst)
+          test "${#packages[@]}" = 1
+          bash scripts/check-drm-upgrade.sh "${packages[0]}" kernels/new/*.pkg.tar.zst
