@@ -1760,6 +1760,13 @@ namespace video {
       bool newer_at_reopen = false;
       if (!wait_after_sequence && last_rejected_vaapi_presentation) {
         const auto &[rejected_crtc_id, rejected] = *last_rejected_vaapi_presentation;
+        // A metadata-only handoff keeps the display, including the counter
+        // sampled when it first opened. Its exact rejected frame cannot be
+        // evidence of progress merely because the opening counter was lower.
+        if (rejected_crtc_id == crtc_id && img->presentation_sequence == rejected.sequence &&
+            img->frame_timestamp == rejected.timestamp) {
+          return;
+        }
         // A recreated DRM device can reuse the CRTC ID with a restarted counter.
         const bool counter_restarted = initial_presentation_sequence != 0 &&
                                        initial_presentation_sequence < rejected.sequence;
@@ -1822,7 +1829,12 @@ namespace video {
       std::lock_guard lock {publication_mutex};
       img_event_t::element_type::discard();
       // Invalidate the old capture's publications before the new capture starts.
-      last_consumed_sequence.reset();
+      // A sequence-free claim still establishes that a later independent
+      // snapshot is new, even if the replacement publishes before the
+      // encoder wakes. Only a nonzero sequence belongs to the old CRTC.
+      if (last_consumed_sequence != 0) {
+        last_consumed_sequence.reset();
+      }
       unclaimed_sequence = 0;
       first_replacement_sequence = 0;
       first_newer_frame_at.reset();
@@ -7260,6 +7272,11 @@ namespace video {
 #endif
       auto &encoder = *enc_ptr;
       const auto initialization_deadline = std::chrono::steady_clock::now() + 5s;
+      if (encoder.platform_formats->dev_type == platf::mem_type_e::vaapi) {
+        // Device creation can block while the first real image arrives.
+        images->set_vaapi_capture_output(display->capture_output_id);
+        images->begin_vaapi_attempt();
+      }
       initialization_cancel_t initialization_cancelled = [&]() {
         return shutdown_event->peek() || source_ctx.reinit_event.peek() || !images->running();
       };
@@ -7370,10 +7387,6 @@ namespace video {
       }
       auto &session_encoder = *enc_ptr;
       const auto reinit_generation = source_ctx.reinit_event.generation();
-      if (session_encoder.platform_formats->dev_type == platf::mem_type_e::vaapi) {
-        images->set_vaapi_capture_output(display->capture_output_id);
-        images->begin_vaapi_attempt();
-      }
 
       // absolute mouse coordinates require that the dimensions of the screen are known
       publish_touch_port(touch_port_event, make_port(display.get(), config));

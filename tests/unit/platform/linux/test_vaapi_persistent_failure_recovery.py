@@ -460,7 +460,7 @@ encode_run_result_e attempt(
   const bool native_amf_session = false;
   bool native_amf_runtime_failed = false;
   struct { int encoded = 0; } loop_stats;
-  if (steps.front() == "init" || steps.front() == "init-gap" || steps.front() == "slow-init") {
+  if (steps.front() == "init" || steps.front() == "slow-device" || steps.front() == "init-gap" || steps.front() == "slow-init") {
     if (steps.front() == "init-gap") {
       kms.framebuffer_status(KmsSource::framebuffer_gap_t::frame_e::missing);
     }
@@ -733,6 +733,8 @@ struct Capture {
         shutdown.advance_capture(*std::exchange(observe_replacement_at, std::nullopt));
       }
       auto display = producer_display;
+      @BEFORE_DEVICE@
+      if (steps.front() == "slow-device") shutdown.advance_capture(retry_now + 60ms);
       @CAPTURE_OUTPUT@
       if (steps.front() == "slow-init") shutdown.advance_capture(retry_now + slow_init_time);
       const auto encode_result = attempt(steps, &queue, frame_nr, vaapi, kms);
@@ -760,7 +762,8 @@ int main(int argc, char **argv) {
     capture.producer_display->gap.reset();
   }
   capture.shutdown.stop_on_wait = mode == "stop";
-  if (mode.ends_with("-reopen")) {
+  if (mode.ends_with("-reopen") || mode.ends_with("-reopen-early")) {
+    if (mode.ends_with("-early")) capture.observe_replacement_at = Clock::time_point {176ms};
     capture.shutdown.reinit_attempt = 2;
     capture.shutdown.fresh_at = Clock::time_point {145ms};
     capture.shutdown.replacement_at = Clock::time_point {175ms};
@@ -859,6 +862,16 @@ int main(int argc, char **argv) {
   }
   if (mode == "kms-two-rejected" || mode == "kms-retained-reinit") {
     capture.shutdown.fresh_at = Clock::time_point {400ms};
+  }
+  if (mode == "kms-hdr-handoff") {
+    // Same KMS instance, opened at 1. Metadata changes after rejection
+    // of 11 without restarting that CRTC's counter or changing its image.
+    capture.kms.initial_presentation_sequence = 1;
+    capture.kms.presentation_sequence = 10;
+    capture.kms.retained_timestamp = Clock::time_point {10ms};
+    capture.shutdown.reinit_attempt = 2;
+    capture.reexport_on_reinit = Capture::Reexport::retained;
+    capture.shutdown.fresh_at = Clock::time_point {160ms};
   }
   if (mode == "kms-retained-reinit") {
     capture.shutdown.reinit_attempt = 2;
@@ -1017,6 +1030,7 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
             "POP_CAPTURE_IMAGE": between(run, "        auto img = ", "        raise_touch_port_if_geometry_changed(touch_port_event"),
             "CONVERT_FAILURE": between(run, "          if (session->convert(*img))", "          // Direct WGC input"),
             "SUBMIT": submit[:submit.index("      // A dropped submission")],
+            "BEFORE_DEVICE": between(outer, "      const auto initialization_deadline", "      initialization_cancel_t initialization_cancelled").split("\n", 1)[1].replace("encoder.platform_formats", "session_encoder.platform_formats"),
             "CAPTURE_OUTPUT": between(outer, "      auto &session_encoder = *enc_ptr;\n", "      // absolute mouse coordinates").split("\n", 1)[1],
             "RECOVERY": between(
                 outer, "      if (encode_result == encode_run_result_e::native_nvenc_identity_failed)", "#ifdef _WIN32",
@@ -1593,6 +1607,24 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
                     self.run_script(f"moving-{failure}", f"moving-{failure}-with-fresh", "idle-frame", mode="kms"),
                     (3, [100, 200], [pts]),
                 )
+
+    def test_first_publication_during_device_creation(self):
+        for mode in ("fixed", "non-kms", "kms"):
+            with self.subTest(mode=mode):
+                self.assert_sequence_free_recovery(mode + "-arrival", ("init", "init", "slow-device", "idle-frame"), 4, [1])
+
+    def test_replacement_precedes_encoder_wakeup(self):
+        for mode in ("fixed", "non-kms"):
+            for failure in ("moving-import", "moving-submit", "moving-receive"):
+                with self.subTest(mode=mode, failure=failure):
+                    result = self.run_fixture(mode + "-reopen-early", failure, failure, "init", "idle-frame")
+                    self.assertEqual((int(result[0]), result[1].split(), result[5].split()), (4, ["100", "10"], ["4"]))
+
+    def test_hdr_handoff_does_not_relabel_the_rejected_frame(self):
+        for failure in ("import", "submit"):
+            with self.subTest(failure=failure):
+                result = self.run_fixture("kms-hdr-handoff", "moving-" + failure, "idle-" + failure, "init", "idle-frame")
+                self.assertEqual((int(result[0]), result[5].split()), (4, ["12"]))
 
     def test_first_publication_during_failed_initialization(self):
         for mode in ("fixed", "non-kms", "kms"):
