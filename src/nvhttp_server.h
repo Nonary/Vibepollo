@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <optional>
 
 #include "nvhttp_pending_peer.h"
 
@@ -52,7 +53,8 @@ namespace SimpleWeb {
     }
 
     // The HTTPS I/O thread still owns the pending response, so no HTTP read or write is in flight.
-    static bool request_transport_available(const Request &request) {
+    // An empty result means the probe filled its slice. Yield before inspecting more.
+    static std::optional<bool> request_transport_available(const Request &request) {
       const auto connection = request.connection.lock();
       if (!connection) {
         return false;
@@ -92,6 +94,9 @@ namespace SimpleWeb {
       error_code restore_ec;
       if (!was_nonblocking) {
         socket.non_blocking(false, restore_ec);
+      }
+      if (!restore_ec && !ec && buffer.size() == 0) {
+        return std::nullopt;
       }
       return !restore_ec && (ec == asio::error::would_block || ec == asio::error::try_again);
     }

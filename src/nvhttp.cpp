@@ -7470,12 +7470,12 @@ namespace nvhttp {
     void access(SimpleWeb::io_context &io, resp_https_t response, req_https_t request, PERM permission, clipboard_sessions_t sessions) {
       const auto now = clock_t::now();
       pending_t pending {std::move(response), std::move(request), permission, std::move(sessions), now + request_timeout, {}};
-      if (!recovery_) {
-        execute(io, pending);
-        return;
+      // A paste may still be inspecting pipelined TLS input after recovery ends.
+      std::unique_lock<std::mutex> lock;
+      if (recovery_) {
+        lock = std::unique_lock {recovery_->clipboard_access, std::try_to_lock};
       }
-      std::unique_lock lock {recovery_->clipboard_access, std::try_to_lock};
-      if (lock && deferred_.empty()) {
+      if (deferred_.empty() && (!recovery_ || lock)) {
         execute(io, pending);
         return;
       }
@@ -7490,7 +7490,7 @@ namespace nvhttp {
       pending.deadline = now + clipboard_release_timeout;
       deferred_.push_back(std::move(pending));
       pending_bytes_ += bytes;
-      schedule_expiry(io, recovery_->deferred_retry_deadline);
+      schedule_expiry(io, recovery_ ? recovery_->deferred_retry_deadline : std::nullopt);
     }
 
     // The I/O thread has joined and the server still owns its context.
@@ -7586,6 +7586,13 @@ namespace nvhttp {
       return pending;
     }
 
+    static void expire_deferred(pending_t &pending) {
+      if (pending.first_warning) {
+        platf::finish_clipboard_retry({{}, std::move(*pending.first_warning)});
+      }
+      reject(pending.response, status_t::server_error_service_unavailable);
+    }
+
     void expire_requests() {
       const auto now = clock_t::now();
       if (retry_request_ && retry_request_->deadline <= now) {
@@ -7594,7 +7601,8 @@ namespace nvhttp {
         retry_request_.reset();
       }
       while (!deferred_.empty() && deferred_.front().deadline <= now) {
-        reject(pop_deferred().response, status_t::server_error_service_unavailable);
+        auto pending = pop_deferred();
+        expire_deferred(pending);
       }
     }
 
@@ -7662,10 +7670,22 @@ namespace nvhttp {
         if (status != status_t::success_ok) {
           reject(pending.response, status);
         } else if (now >= pending.deadline) {
-          reject(pending.response, status_t::server_error_service_unavailable);
-        } else if (pending.permission == PERM::clipboard_set && !SunshineHTTPSServer::request_transport_available(*pending.request)) {
-          reject(pending.response, status_t::client_error_request_timeout);
+          expire_deferred(pending);
         } else {
+          if (pending.permission == PERM::clipboard_set) {
+            const auto available = SunshineHTTPSServer::request_transport_available(*pending.request);
+            if (!available.has_value()) {
+              // Keep FIFO order and recheck permissions and deadlines on every slice.
+              pending_bytes_ += bytes;
+              schedule_expiry(io, now);
+              return;
+            }
+            if (!*available) {
+              reject(pending.response, status_t::client_error_request_timeout);
+              next = deferred_.erase(next);
+              continue;
+            }
+          }
           // Share one grace period across reads waiting for this recovery slot.
           // Leave time for later requests before their queue deadlines.
           const auto retry_deadline = recovery_ ?

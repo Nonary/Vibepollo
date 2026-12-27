@@ -749,11 +749,15 @@ DISPATCH_CHECKS = r"""
     using SimpleWeb::clipboard_peer_t;
     const bool expired = mode == "transport-expired";
     const bool pipelined = mode.starts_with("transport-tls-pipelined");
-    const bool probe_limit = mode == "transport-tls-pipelined-limit";
+    const bool probe_limit = mode.starts_with("transport-tls-pipelined-limit");
     const bool disconnected = mode == "transport-closed" || mode == "transport-tls-close" ||
-                              mode == "transport-tls-pipelined-close";
-    const auto next_request = "GET /other HTTP/1.1\r\nHost: localhost\r\nX-Test: " +
+                              (pipelined && mode.ends_with("-close"));
+    auto next_request = "GET /other HTTP/1.1\r\nHost: localhost\r\nX-Test: " +
                               std::string((probe_limit ? 65 : 20) * 1024, 'x') + "\r\n\r\n";
+    if (mode == "transport-tls-pipelined-limit-exact") {
+      next_request.resize(64 * 1024 - 4);
+      next_request += "\r\n\r\n";
+    }
     std::optional<SimpleWeb::ClipboardTls> tls;
     if (mode.starts_with("transport-tls-")) {
       tls.emplace(*https_server.io_service);
@@ -792,7 +796,7 @@ DISPATCH_CHECKS = r"""
     const auto reply = take(write);
     stop_server();
     assert((!disconnected || text == L"newer local copy") && "Deferred paste overwrote a newer local copy");
-    const bool rejected = expired || disconnected || probe_limit;
+    const bool rejected = expired || disconnected;
     assert(writes == (rejected ? 0u : 1u));
     assert(reply.status == (rejected ? StatusCode::client_error_request_timeout : StatusCode::success_ok));
     if (pipelined && !rejected) {
@@ -808,7 +812,7 @@ DISPATCH_CHECKS = r"""
   if (mode.starts_with("chained-")) {
     const bool resume_lookup = mode == "chained-lookup-repeat-return";
     const bool late_paste = mode == "chained-lookup-late-paste";
-    const bool reads_only = mode == "chained-lookup-reads-only";
+    const bool reads_only = mode.starts_with("chained-lookup-reads-only");
     const bool stalled_followup = mode == "chained-lookup-stalled" || late_paste || (hold_repeated_read && !resume_lookup);
     const bool retry_followup = mode == "chained-lookup-retry" || stalled_followup || reads_only || resume_lookup;
     clipboard_clock_t::elapsed += clipboard_clock_t::duration {300ms}.count();
@@ -886,6 +890,17 @@ DISPATCH_CHECKS = r"""
       assert(direct.status == StatusCode::success_ok && direct.content == utf8_text);
       assert(followup.wait_for(0s) == std::future_status::timeout);
       assert(needs_retry.wait_for(0s) == std::future_status::timeout);
+      if (mode == "chained-lookup-reads-only-expire") {
+        const auto before = warnings;
+        clipboard_clock_t::elapsed += clipboard_clock_t::duration {30s}.count();
+        assert(take(followup).status == StatusCode::server_error_service_unavailable);
+        assert(take(needs_retry).status == StatusCode::server_error_service_unavailable);
+        assert(warnings == before + 2);
+        release_second_recovery.set_value();
+        assert(recovery_cleaned_up.get_future().wait_for(1s) == std::future_status::ready);
+        stop_server();
+        return 0;
+      }
       deny_direct_read = true;
       release_second_recovery.set_value();
       for (auto *pending : {&followup, &needs_retry}) {
@@ -1266,7 +1281,7 @@ int check_dispatch(std::string_view mode) {
   delay_retry_read = !delay_token_query;
   shutting_down = mode.starts_with("shutdown-");
   observe_worker_exit = mode == "transport-closed" || mode == "transport-tls-close" ||
-                        mode == "transport-tls-pipelined-close" || mode == "lookup-free-clipboard" || mode.ends_with("-expire") ||
+                        (mode.starts_with("transport-tls-pipelined") && mode.ends_with("-close")) || mode == "lookup-free-clipboard" || mode.ends_with("-expire") ||
                         mode.starts_with("fresh-") || mode.starts_with("early-") ||
                         (delay_second_token_query && mode != "chained-lookup-retry");
   if (mode == "stream-survives") {
@@ -1422,7 +1437,9 @@ int check_dispatch(std::string_view mode) {
 
     def test_deferred_paste_tls_probe_limit(self):
         self.make_tls_certificate()
-        self.run_scenario("transport-tls-pipelined-limit")
+        for suffix in ("", "-exact", "-close"):
+            with self.subTest(suffix=suffix):
+                self.run_scenario("transport-tls-pipelined-limit" + suffix)
 
     def make_tls_certificate(self):
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-noenc", "-days", "1",
@@ -1442,6 +1459,9 @@ int check_dispatch(std::string_view mode) {
 
     def test_readable_get_can_pass_misses_during_stalled_lookup(self):
         self.run_scenario("chained-lookup-reads-only")
+
+    def test_expired_queued_misses_preserve_their_warning(self):
+        self.run_scenario("chained-lookup-reads-only-expire")
 
     def test_queued_paste_survives_a_stalled_lookup_and_failed_read(self):
         for mode in ("chained-lookup-stalled", "chained-lookup-late-paste"):
