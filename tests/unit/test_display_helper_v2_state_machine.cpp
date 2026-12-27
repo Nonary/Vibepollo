@@ -83,8 +83,10 @@ namespace {
     void dispatch_recovery(
       const display_helper::v2::CancellationToken &,
       std::chrono::milliseconds delay,
+      std::optional<std::uint64_t> restore_window_id,
       std::function<void(const display_helper::v2::RecoveryOutcome &)> completion) override {
       recovery_delay = delay;
+      recovery_window_id = restore_window_id;
       recovery_completion = std::move(completion);
       recovery_dispatch_count += 1;
     }
@@ -132,6 +134,7 @@ namespace {
 
     int recovery_dispatch_count = 0;
     std::chrono::milliseconds recovery_delay {0};
+    std::optional<std::uint64_t> recovery_window_id;
     std::function<void(const display_helper::v2::RecoveryOutcome &)> recovery_completion;
 
     display_helper::v2::Snapshot recovery_validation_snapshot;
@@ -1560,6 +1563,20 @@ TEST(DisplayHelperV2StateMachine, ExclusiveTransientDisconnectRechecksExactTopol
   harness.drain_messages();
   EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 1);
   EXPECT_EQ(harness.state_machine.state(), display_helper::v2::State::Recovery);
+  EXPECT_TRUE(harness.dispatcher.recovery_window_id.has_value());
+
+  // The one-shot ID grants a stack recovery opportunity without arming
+  // timer or generic display-event retries.
+  harness.dispatcher.recovery_completion(display_helper::v2::RecoveryOutcome {});
+  harness.drain_messages();
+  ASSERT_EQ(harness.state_machine.state(), display_helper::v2::State::EventLoop);
+  harness.clock.advance(std::chrono::seconds(2));
+  harness.state_machine.handle_tick();
+  harness.state_machine.handle_message(display_helper::v2::DisplayEventMessage {
+    display_helper::v2::DisplayEvent::DisplayChange,
+    harness.cancellation.current_generation(),
+  });
+  EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 1);
 }
 
 TEST(DisplayHelperV2StateMachine, ExclusiveVerifiedIdentityRepairRefreshesRollbackSnapshot) {
@@ -4025,6 +4042,35 @@ TEST(DisplayHelperV2StateMachine, DisarmBeforeApplyWhileRecovering) {
   EXPECT_TRUE(harness.state_machine.recovery_armed());
 }
 
+TEST(DisplayHelperV2StateMachine, ReplacementRevertGetsDistinctWindowAtSameClockTime) {
+  StateMachineHarness harness;
+  harness.seed_current_snapshot();
+
+  display_helper::v2::RevertCommand first {harness.cancellation.current_generation()};
+  first.immediate = true;
+  harness.state_machine.handle_message(first);
+  const auto first_window_id = harness.dispatcher.recovery_window_id;
+  ASSERT_TRUE(first_window_id);
+  harness.dispatcher.recovery_completion(display_helper::v2::RecoveryOutcome {});
+  harness.drain_messages();
+  ASSERT_EQ(harness.state_machine.state(), display_helper::v2::State::EventLoop);
+
+  display_helper::v2::RevertCommand replacement {harness.cancellation.current_generation()};
+  replacement.immediate = true;
+  harness.state_machine.handle_message(replacement);
+  ASSERT_EQ(harness.dispatcher.recovery_dispatch_count, 2);
+  const auto replacement_window_id = harness.dispatcher.recovery_window_id;
+  ASSERT_TRUE(replacement_window_id);
+  EXPECT_NE(replacement_window_id, first_window_id);
+
+  harness.dispatcher.recovery_completion(display_helper::v2::RecoveryOutcome {});
+  harness.drain_messages();
+  harness.clock.advance(std::chrono::seconds(1));
+  harness.state_machine.handle_tick();
+  EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 3);
+  EXPECT_EQ(harness.dispatcher.recovery_window_id, replacement_window_id);
+}
+
 TEST(DisplayHelperV2StateMachine, EventLoopUsesGenericTopologyEvidenceOnlyAfterRecoveryWindowExpires) {
   StateMachineHarness harness;
   harness.seed_current_snapshot();
@@ -4085,6 +4131,8 @@ TEST(DisplayHelperV2StateMachine, EventLoopUsesGenericTopologyEvidenceOnlyAfterR
   // existing recovery window is still active.
   EXPECT_EQ(harness.state_machine.state(), display_helper::v2::State::EventLoop);
   EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 1);
+  const auto primary_window_id = harness.dispatcher.recovery_window_id;
+  ASSERT_TRUE(primary_window_id);
 
   harness.clock.advance(std::chrono::minutes(2));
   harness.state_machine.handle_message(display_helper::v2::DisplayEventMessage {
@@ -4096,6 +4144,16 @@ TEST(DisplayHelperV2StateMachine, EventLoopUsesGenericTopologyEvidenceOnlyAfterR
   // DeviceArrival or PowerResume notification.
   EXPECT_EQ(harness.state_machine.state(), display_helper::v2::State::Recovery);
   EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 2);
+  const auto event_window_id = harness.dispatcher.recovery_window_id;
+  ASSERT_TRUE(event_window_id);
+  EXPECT_NE(event_window_id, primary_window_id);
+
+  harness.dispatcher.recovery_completion(recovery_fail);
+  harness.drain_messages();
+  harness.clock.advance(std::chrono::seconds(1));
+  harness.state_machine.handle_tick();
+  EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 3);
+  EXPECT_EQ(harness.dispatcher.recovery_window_id, event_window_id);
 }
 
 TEST(DisplayHelperV2StateMachine, HeartbeatTimeoutTriggersRecovery) {
@@ -5246,6 +5304,8 @@ TEST(DisplayHelperV2StateMachine, DeferredReturnSurvivesBackoffPastOwnedWindowDe
     harness.clock.advance(std::chrono::seconds(3));
     harness.state_machine.handle_tick();
     ASSERT_EQ(harness.dispatcher.recovery_dispatch_count, 3);
+    const auto primary_window_id = harness.dispatcher.recovery_window_id;
+    ASSERT_TRUE(primary_window_id);
 
     // This final worker fails at 118s. Its next 5s backoff is outside the 120s
     // owned window, even though feedback quiet settles inside that window.
@@ -5266,6 +5326,8 @@ TEST(DisplayHelperV2StateMachine, DeferredReturnSurvivesBackoffPastOwnedWindowDe
     harness.clock.advance(std::chrono::milliseconds(return_after_quiet ? 501 : 1001));
     harness.state_machine.handle_tick();
     EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 4);
+    ASSERT_TRUE(harness.dispatcher.recovery_window_id);
+    EXPECT_NE(harness.dispatcher.recovery_window_id, primary_window_id);
   }
 }
 

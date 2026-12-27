@@ -151,12 +151,44 @@ namespace display_helper::v2 {
     return std::nullopt;
   }
 
-  bool TopologyTransition::recover_and_settle(const CancellationToken &token) {
+  bool TopologyTransition::stack_recovery_allowed() {
+    if (!last_stack_recovery_) {
+      return true;
+    }
+    const int doublings = std::min(unproductive_stack_recoveries_ - 1, 4);
+    const auto cooldown = std::min<std::chrono::seconds>(
+      kStackRecoveryBaseCooldown * (1 << std::max(doublings, 0)),
+      kStackRecoveryMaxCooldown
+    );
+    const auto elapsed = clock_.now() - *last_stack_recovery_;
+    if (elapsed >= cooldown) {
+      return true;
+    }
+    BOOST_LOG(warning) << "Display helper v2: skipping display-stack recovery; the previous "
+                       << unproductive_stack_recoveries_ << " recovery attempt(s) did not restore the topology"
+                       << " (cooldown " << cooldown.count() << " s, "
+                       << std::chrono::duration_cast<std::chrono::seconds>(elapsed).count() << " s elapsed).";
+    return false;
+  }
+
+  bool TopologyTransition::recover_and_settle(
+    const CancellationToken &token,
+    std::optional<std::uint64_t> restore_window_id) {
     if (token.is_cancelled()) {
       return false;
     }
-    if (!display_.recover_display_stack()) {
-      BOOST_LOG(warning) << "Display helper v2: display-stack recovery failed during topology transition.";
+    // Each restore window gets one recovery opportunity, even if the worker
+    // reaches this stage after the window expires. Retries use the cooldown.
+    const bool first_recovery_in_window = restore_window_id && restore_window_id != last_stack_recovery_window_id_;
+    if (first_recovery_in_window || stack_recovery_allowed()) {
+      if (restore_window_id) {
+        last_stack_recovery_window_id_ = restore_window_id;
+      }
+      last_stack_recovery_ = clock_.now();
+      ++unproductive_stack_recoveries_;
+      if (!display_.recover_display_stack()) {
+        BOOST_LOG(warning) << "Display helper v2: display-stack recovery failed during topology transition.";
+      }
     }
     return wait_with_cancel(kRecoverySettleDelay, token);
   }
@@ -164,7 +196,8 @@ namespace display_helper::v2 {
   TopologyTransitionOutcome TopologyTransition::run(
     const ActiveTopology &topology,
     const CancellationToken &token,
-    const MutationBoundary &mutation_boundary) {
+    const MutationBoundary &mutation_boundary,
+    std::optional<std::uint64_t> restore_window_id) {
     TopologyTransitionOutcome outcome;
     if (token.is_cancelled()) {
       outcome.status = ApplyStatus::Fatal;
@@ -224,6 +257,8 @@ namespace display_helper::v2 {
       // restored path to become enumerable before settings are replayed.
       if (auto applied_topology = wait_until_ready(topology, token)) {
         BOOST_LOG(info) << "Display helper v2: restored topology is active and all devices are enumerable.";
+        unproductive_stack_recoveries_ = 0;
+        last_stack_recovery_.reset();
         outcome.status = ApplyStatus::Ok;
         outcome.applied_topology = std::move(applied_topology);
         return outcome;
@@ -234,7 +269,7 @@ namespace display_helper::v2 {
       }
 
       BOOST_LOG(warning) << "Display helper v2: topology did not become ready on attempt #" << attempt << ".";
-      if (attempt < kMaxTopologyAttempts && !recover_and_settle(token)) {
+      if (attempt < kMaxTopologyAttempts && !recover_and_settle(token, restore_window_id)) {
         outcome.status = token.is_cancelled() ? ApplyStatus::Fatal : ApplyStatus::Retryable;
         return outcome;
       }
@@ -860,7 +895,11 @@ namespace display_helper::v2 {
     return ok;
   }
 
-  bool RecoveryOperation::apply_and_confirm(const codec::ParsedSnapshot &loaded, const char *label, const CancellationToken &token) {
+  bool RecoveryOperation::apply_and_confirm(
+    const codec::ParsedSnapshot &loaded,
+    const char *label,
+    const CancellationToken &token,
+    std::optional<std::uint64_t> restore_window_id) {
     const auto &base = loaded.snapshot;
     const auto &layouts = loaded.layout_rotations;
     const bool require_layout_match = loaded.has_layout_data;
@@ -881,7 +920,9 @@ namespace display_helper::v2 {
     auto apply_once = [&]() -> bool {
       const auto topology_outcome = topology_transition_.run(
         base.m_topology,
-        token);
+        token,
+        {},
+        restore_window_id);
       if (topology_outcome.status != ApplyStatus::Ok) {
         BOOST_LOG(warning) << "Restore (" << label << "): topology activation stage failed with status="
                            << static_cast<int>(topology_outcome.status);
@@ -1166,7 +1207,9 @@ namespace display_helper::v2 {
     return live;
   }
 
-  RecoveryOutcome RecoveryOperation::run(const CancellationToken &token) {
+  RecoveryOutcome RecoveryOperation::run(
+    const CancellationToken &token,
+    std::optional<std::uint64_t> restore_window_id) {
     RecoveryOutcome outcome;
     if (token.is_cancelled()) {
       return outcome;
@@ -1201,7 +1244,7 @@ namespace display_helper::v2 {
         golden_health_.note_issue("invalid_topology");
         return false;
       }
-      if (apply_and_confirm(*golden, "golden", token)) {
+      if (apply_and_confirm(*golden, "golden", token, restore_window_id)) {
         if (token.is_cancelled()) {
           return false;
         }
@@ -1248,7 +1291,7 @@ namespace display_helper::v2 {
       }
       // Confirm the live desktop through the normal stable-read/quiet-period
       // gate. If it drifts, retry without applying a captured live topology.
-      if (preserve_live ? confirm_matches(*loaded, label, token) : apply_and_confirm(*loaded, label, token)) {
+      if (preserve_live ? confirm_matches(*loaded, label, token) : apply_and_confirm(*loaded, label, token, restore_window_id)) {
         if (token.is_cancelled()) {
           return false;
         }

@@ -63,6 +63,7 @@ namespace display_helper::v2 {
     virtual void dispatch_recovery(
       const CancellationToken &token,
       std::chrono::milliseconds delay,
+      std::optional<std::uint64_t> restore_window_id,
       std::function<void(const RecoveryOutcome &)> completion) = 0;
 
     virtual void dispatch_recovery_validation(
@@ -118,6 +119,7 @@ namespace display_helper::v2 {
     void dispatch_recovery(
       const CancellationToken &token,
       std::chrono::milliseconds delay,
+      std::optional<std::uint64_t> restore_window_id,
       std::function<void(const RecoveryOutcome &)> completion) override;
 
     void dispatch_recovery_validation(

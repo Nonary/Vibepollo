@@ -141,6 +141,7 @@ program = r'''
 #include <thread>
 #include <vector>
 #include "src/platform/windows/display_helper_borrow_gate.h"
+#include "src/platform/windows/display_helper_v2/timing.h"
 
 using namespace std::chrono_literals;
 namespace display_helper::borrow {
@@ -301,6 +302,8 @@ namespace {
   long long now_steady_us() { return 42; }
   auto &g_restore_expected = integration_fake::restore_expected;
   auto &g_last_revert_us = integration_fake::last_revert;
+  [[maybe_unused]] std::atomic<std::uint64_t> g_last_revert_ticket_id {0};
+  [[maybe_unused]] std::atomic<std::uint64_t> g_last_revert_connection_generation {0};
   auto &g_restore_generation = integration_fake::restore_generation;
   [[maybe_unused]] auto &g_final_restore_cleanup_generation = integration_fake::cleanup_generation;
   [[maybe_unused]] auto &g_last_apply_generation = integration_fake::control_generation;

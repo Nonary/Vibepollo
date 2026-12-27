@@ -12,6 +12,9 @@ namespace display_helper::v2::timing {
   // leaving time for capture initialization and the first encoded frame.
   inline constexpr auto kStreamStartApplyBudget = std::chrono::seconds(8);
 
+  // Both helper engines defer an explicit REVERT to allow a quick DISARM.
+  inline constexpr std::chrono::milliseconds kRevertGrace {5000};
+
   // The RTSP verification producer resolves its future at the stream-start
   // deadline. Give the capture consumer only a small scheduling margin beyond it.
   inline constexpr auto kApplyGateConsumerSlack = std::chrono::seconds(1);
