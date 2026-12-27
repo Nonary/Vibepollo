@@ -229,6 +229,7 @@ context.objects = [ { factory = metadata args = { metadata.name = default } } ]
 
     def test_query_only_capability_timing_does_not_change_the_route(self):
         self.scenario("shutdown-usb-query-only-buffered-newer")
+        self.scenario("shutdown-usb-query-only-inflight-newer")
         for timing in ("near", "boundary", "expired"):
             for selection in ("", "-newer"):
                 self.scenario("shutdown-usb-query-only-slow-capability-" + timing + selection)

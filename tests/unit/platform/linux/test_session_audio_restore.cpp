@@ -692,17 +692,6 @@ namespace platf {
       capture_e sample(std::vector<float> &) override { return capture_e::error; }
     };
 
-    bool fixture_readable(GSubprocess *process) {
-      const auto &reply = *reinterpret_cast<broker_reply_t *>(process);
-      return reply.started_at + std::chrono::milliseconds {reply.delay_ms} <= fixture_std::chrono::steady_clock::now();
-    }
-
-#undef G_IS_POLLABLE_INPUT_STREAM
-#undef G_POLLABLE_INPUT_STREAM
-#define G_IS_POLLABLE_INPUT_STREAM(pipe) true
-#define G_POLLABLE_INPUT_STREAM(pipe) (pipe)
-#define g_pollable_input_stream_is_readable fixture_readable
-#define g_subprocess_get_stdout_pipe(process) (process)
 #define std fixture_std
 #define g_subprocess_newv fixture_spawn
 #define g_subprocess_communicate_utf8 fixture_communicate
@@ -719,10 +708,6 @@ namespace platf {
 #undef g_subprocess_get_if_exited
 #undef g_subprocess_communicate_utf8
 #undef g_subprocess_newv
-#undef g_subprocess_get_stdout_pipe
-#undef g_pollable_input_stream_is_readable
-#undef G_IS_POLLABLE_INPUT_STREAM
-#undef G_POLLABLE_INPUT_STREAM
 #undef std
   }  // namespace
 }  // namespace platf
@@ -1233,10 +1218,10 @@ void restore_after_shutdown_drain(std::string_view scenario) {
     desktop.paired_echo_ms = desktop.paired_restore_ms = 1650;
     desktop.paired_sync_ms = 100;
   }
-  if (scenario == "shutdown-usb-query-only-buffered-newer") {
+  if (scenario == "shutdown-usb-query-only-buffered-newer" || scenario == "shutdown-usb-query-only-inflight-newer") {
     desktop.sample_before_reply = desktop.switch_during_probe = true;
     desktop.rejection_delay_ms = 2700;
-    desktop.ownership_delay_ms = 100;
+    desktop.ownership_delay_ms = scenario.ends_with("-inflight-newer") ? 1650 : 100;
   }
   if (newer && !vanished && !desktop.switch_during_probe) {
     desktop.on_restore_inventory_reply = [] {
