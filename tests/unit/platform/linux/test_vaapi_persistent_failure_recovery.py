@@ -543,6 +543,7 @@ struct Capture {
     bool stopping = false, stop_on_wait = false;
     Stamp fresh_at, replacement_at, cancel_at, gap_at;
     Stamp opening_delivery_at;
+    bool reopen_switch = false, repeat_switch_frame = false, queue_reopen = false;
     Stamp oversleep_at;
     bool contend_replacement = false;
     std::latch overwrite_locked {1}, finish_overwrite {1};
@@ -614,6 +615,13 @@ struct Capture {
           capture.kms.presentation_sequence = 1;
           capture.kms.export_presentation();
           capture.kms.queue_after_rejected_import = true;
+        }
+        if (reopen_switch) {
+          reopen_switch = false;
+          reinit_attempt = 3;
+          reinit_after = 150ms;
+          if (repeat_switch_frame) capture.reexport_on_reinit = Reexport::new_crtc_retained;
+          if (!queue_reopen) opening_delivery_at = Clock::time_point {350ms};
         }
       }
       if (oversleep_at == wait_end) {
@@ -818,7 +826,11 @@ int main(int argc, char **argv) {
     capture.coalesced_presentations = mode.ends_with("-coalesced") ? 1 : 0;
     // B opens at 10 ms. Delay delivery until its third initialization,
     // or leave its mailbox empty through that failure for the no-input control.
-    if (!mode.ends_with("-already-queued")) {
+    if (mode.starts_with("kms-switch-opening-reopen-")) {
+      capture.shutdown.reopen_switch = true;
+      capture.shutdown.repeat_switch_frame = mode.ends_with("-duplicate");
+      capture.shutdown.queue_reopen = mode.ends_with("-queued");
+    } else if (!mode.ends_with("-already-queued")) {
       capture.shutdown.opening_delivery_at = Clock::time_point {mode.ends_with("-empty") ? 500ms : 350ms};
     }
   }
@@ -1704,6 +1716,15 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
         result = self.run_fixture("kms-established-opening-coalesced",
                                   "moving-frame,rebuild", "init", "init", "slow-init", "idle-frame")
         self.assertEqual((result[0], result[2].split(), result[5].split()), ("5", ["1", "2"], ["11", "131"]))
+
+    def test_new_output_reopens_before_first_claim(self):
+        for arrival in ("queued", "delayed", "duplicate"):
+            with self.subTest(arrival=arrival):
+                result = self.run_fixture("kms-switch-opening-reopen-" + arrival,
+                                          "moving-frame,moving-import", "init", "init", "slow-init", "idle-frame")
+                # The third attempt's wait starts at 110 ms. Reopen 150 ms later.
+                expected = ("4", ["1"], ["1"]) if arrival == "duplicate" else ("5", ["1", "2"], ["1", "260"])
+                self.assertEqual((result[0], result[2].split(), result[5].split()), expected)
 
     def test_output_switch_first_frame_during_terminal_init(self):
         steps = ("moving-frame,moving-import", "init", "init", "slow-init", "idle-frame")
