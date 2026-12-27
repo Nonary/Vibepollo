@@ -42,7 +42,8 @@ namespace audio {
     return std::make_shared<audio_ctx_ref_t>(std::move(ref));
   }
 
-  int context_manager_t::assign(audio_ctx_t &ctx, const std::string &sink, bool capture_only, const std::function<bool()> &cancelled) {
+  int context_manager_t::assign(audio_ctx_t &ctx, const std::string &sink, bool capture_only,
+                                const std::function<bool()> &cancelled, bool allow_host_monitor) {
     if (!ctx.control) {
       return -1;
     }
@@ -74,6 +75,17 @@ namespace audio {
       ctx.restore_sink = true;
       return true;
     });
+    if (result == platf::audio_control_t::host_monitor_available) {
+      // Only clients that requested host playback may use the current
+      // monitor. No assignment was submitted, so nothing needs restoring.
+      if (allow_host_monitor) {
+        claim();
+        ctx.retry_discovery = false;
+        return 0;
+      }
+      ctx.retry_discovery = true;
+      return platf::audio_control_t::retry_sink_discovery;
+    }
     ctx.retry_discovery = result != 0 && !ctx.restore_sink;
     return result;
   }

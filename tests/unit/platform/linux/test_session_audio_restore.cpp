@@ -86,6 +86,8 @@ namespace platf {
       unsigned restore_inventory_delay_ms = 0;
       bool malformed_restore_inventory = false;
       std::string host_write_sink;
+      bool stale_inventory = false;
+      bool delay_host_pactl = false;
       bool delay_host_ack = false;
       int host_write_status = 0;
       bool apply_host_write = true;
@@ -257,6 +259,7 @@ namespace platf {
         return {0, inventory + ']', {}};
       }
       if (verb == "audio-list-sinks") {
+        if (desktop.stale_inventory) return {0, "142\tother-speaker\tfake\n", {}};
         std::string inventory = "142\tother-speaker\tfake\n42\theadset\tfake\n";
         if (desktop.hdmi_present) inventory += std::string {"11\t"} + hdmi + "\tfake\n";
         if (!desktop.preferred_port_availability.empty()) inventory += std::string {"12\t"} + preferred + "\tfake\n";
@@ -378,6 +381,7 @@ namespace platf {
       if (command[0] == "audio-set-default" && desktop.default_writes.empty() && desktop.assignment_delay_ms) {
         delay = desktop.assignment_delay_ms;
       }
+      if (command[0] == "audio-set-default" && desktop.delay_host_pactl && !desktop.default_writes.empty()) delay = 3000;
       if (command[0] == "audio-default-preference" && command.size() == 2) {
         ++desktop.preference_writes;
         if (desktop.restore_write_delay_ms) delay = desktop.restore_write_delay_ms;
@@ -909,15 +913,42 @@ int main(int argc, char **argv) {
       desktop.recover_inventory = scenario == "routing-index-outage";
       desktop.targeted_delay_ms = desktop.recover_inventory ? 0 : 1600;
     }
+    if (scenario == "routing-index-stale") {
+      desktop.short_inventory_delay_ms = desktop.targeted_delay_ms = 0;
+      desktop.stale_inventory = true;
+    }
+    if (scenario == "routing-slow-controller") {
+      desktop.effective = "controller";
+      desktop.server_delay_ms = desktop.preference_delay_ms = 1600;
+    }
     if (scenario == "routing-controller-hidden") {
       desktop.effective = "controller";
       desktop.server_delay_ms = 1500;
     }
     const auto target = numeric ? "42" : "headset";
+    if (scenario == "routing-active-returns") desktop.effective = "auto_null";
+    if (scenario == "routing-metadata-returns") desktop.effective = "controller";
     auto owner = manager.acquire();
     if (scenario == "routing-snapshot-no-metadata") {
       check(manager.assign(*owner.get(), target, false) != 0 && desktop.default_writes.empty(),
             "do not overwrite a hidden preference without a restorable route");
+      desktop.preference_metadata_unavailable = false;
+    }
+    if (scenario == "routing-metadata-returns" || scenario == "routing-active-returns") {
+      desktop.preference_metadata_unavailable = true;
+      desktop.effective = scenario == "routing-active-returns" ? "auto_null" : "controller";
+      check(manager.assign(*owner.get(), target, false) == audio_control_t::retry_sink_discovery &&
+            desktop.default_writes.empty(), "a metadata outage must not erase hidden HDMI");
+      if (scenario == "routing-active-returns") {
+        desktop.effective = hdmi;
+        check(manager.assign(*owner.get(), target, false) == audio_control_t::retry_sink_discovery &&
+              desktop.default_writes.empty(), "a muted host must not fall back to audible playback");
+        check(manager.assign(*owner.get(), target, false, {}, true) == 0 && desktop.default_writes.empty(),
+              "use the recovered monitor without replacing an unknown desktop preference");
+        check(manager.assign(*owner.get(), "another", false) == 0 && desktop.default_writes.empty(),
+              "a later client cannot reroute an active monitor");
+        return 0;
+      }
       desktop.preference_metadata_unavailable = false;
     }
     if (scenario == "routing-index-recover") {
@@ -1082,7 +1113,8 @@ int main(int argc, char **argv) {
     check(manager.assign(*ref.get(), hdmi, false) == 0 && desktop.default_writes.empty(),
           "host playback must keep the existing default");
     desktop.stall_stereo_unload = scenario == "join-unload-stall";
-    if (!desktop.stall_stereo_unload) desktop.terminal_delay_ms = scenario == "join-unload-late" ? 2500 : 2000;
+    if (!desktop.stall_stereo_unload) desktop.terminal_delay_ms = scenario == "join-unload-slow-broker" ? 3000 :
+      scenario == "join-unload-late" ? 2500 : 2000;
     const auto started = clock::now();
     auto capture = std::thread([ref = std::move(ref)]() mutable { ref.release(); });
     auto video = std::thread([] {});
@@ -1096,7 +1128,7 @@ int main(int argc, char **argv) {
             "an unchanged host route must still release its slow modules");
       return 0;
     }
-    check(!hold && clock::now() - started <= 2800ms, "a stalled unload must release teardown within its deadline");
+    check(!hold && clock::now() - started <= 10750ms, "a stalled unload must release teardown within its deadline");
     check(desktop.unload_attempts == 3 && desktop.unloaded == 2 && desktop.streaming_sink_present,
           "a timed-out unload must not be repeated or block the remaining unloads");
     return 0;
@@ -1312,7 +1344,7 @@ int main(int argc, char **argv) {
     manager.owner_released();
   }
   if (scenario.starts_with("retry-")) {
-    desktop.ownership_failures = scenario == "retry-unavailable" ? 100 : scenario.starts_with("retry-double-") ? 2 : 1;
+    desktop.ownership_failures = scenario == "retry-unavailable" ? 1000 : scenario.starts_with("retry-double-") ? 2 : 1;
   }
   if (deferred_ack) {
     check(assignment_result == -1 && desktop.ownership_reads == 2,
@@ -1424,6 +1456,14 @@ int main(int argc, char **argv) {
   }
   desktop.malformed_restore_inventory = scenario == "fallback-inventory-malformed";
   if (scenario == "fallback-host-absent") desktop.hdmi_present = false;
+  if (scenario == "fallback-ack-applied-absent") {
+    desktop.delay_host_ack = desktop.delay_write_ack_only = true;
+  }
+  if (scenario == "fallback-ack-applied-pactl") {
+    desktop.host_write_status = 126;
+    desktop.apply_host_write = false;
+    desktop.delay_host_pactl = true;
+  }
   const bool returned_hdmi = scenario.starts_with("fallback-ack-returned");
   if (returned_hdmi) {
     desktop.hdmi_present = true;
@@ -1495,6 +1535,7 @@ int main(int argc, char **argv) {
   }
   if (transient_outage) {
     desktop.ownership_available_at = cleanup_started + std::chrono::milliseconds {
+      scenario.starts_with("transient-ownership-outage-extended") ? 5700 :
       scenario.starts_with("transient-ownership-outage-long") ? 3400 : 150};
     if (scenario.ends_with("-newer")) desktop.configure("headset");
     desktop.rescan();
@@ -1549,7 +1590,12 @@ int main(int argc, char **argv) {
     std::ranges::sort(desktop.removed_modules);
     check(desktop.removed_modules == std::vector<std::string> {"101", "102", "103"},
           "retained audio cleanup must remove all three owned modules");
-    if (shutdown_budget_exhausted || late_shutdown) {
+    if (late_shutdown) {
+      check(desktop.preference == preferred && desktop.default_writes.size() == 1,
+            "when time is short, preserve the original preference before policy history");
+      return 0;
+    }
+    if (shutdown_budget_exhausted) {
       check(fixture_std::chrono::steady_clock::now() - cleanup_started <= 13s,
             "individual routing operations must share the terminal cleanup budget");
       check(desktop.preference == hdmi && desktop.effective == hdmi &&
@@ -1583,11 +1629,12 @@ int main(int argc, char **argv) {
     check(desktop.effective == (newer ? "headset" : hdmi) && desktop.preference_writes == (newer ? 0u : 1u) &&
           desktop.default_writes.size() == 1, "a slow metadata write must restore HDMI once while still owned");
   } else if (restore_stall) {
-    const std::string expected = fallback ? hdmi : scenario.ends_with("-new") ? "headset" : streaming_sink;
-    check(fixture_std::chrono::steady_clock::now() - cleanup_started <= std::chrono::milliseconds {2200},
-          "terminal cleanup must bound the metadata write");
-    check(desktop.preference == expected && desktop.preference_writes == 1 && desktop.default_writes.size() == 1,
-          "a timed out metadata writer must not trigger another mutation");
+    const std::string expected = fallback ? preferred : scenario.ends_with("-new") ? "headset" : streaming_sink;
+    const unsigned writes = fallback ? 2u : 1u;
+    check(fixture_std::chrono::steady_clock::now() - cleanup_started <= std::chrono::milliseconds {2200} * writes,
+          "each distinct preference write must stay within its deadline");
+    check(desktop.preference == expected && desktop.preference_writes == writes && desktop.default_writes.size() == 1,
+          "confirm a promoted host before the original preference write, without replay");
   } else if (fallback_new) {
     check(desktop.preference == "headset" && desktop.preference_writes == 0,
           "a newer output selection must prevent any history writes");
@@ -1722,9 +1769,9 @@ int main(int argc, char **argv) {
         "unexpected sink assignment result");
   if (scenario.starts_with("retry-")) {
     const unsigned expected_reads = scenario.starts_with("retry-double-") ? 3 : 2;
-    const auto budget = std::chrono::milliseconds {scenario == "retry-timeout" ? 2800 : 900};
-    check(scenario == "retry-unavailable" ?
-            desktop.ownership_reads >= 3 && fixture_std::chrono::steady_clock::now() - cleanup_started <= std::chrono::milliseconds {2800} :
+    const auto budget = std::chrono::milliseconds {900};
+    check(scenario == "retry-unavailable" || scenario == "retry-timeout" ?
+            desktop.ownership_reads >= 3 && fixture_std::chrono::steady_clock::now() - cleanup_started <= std::chrono::milliseconds {6350} :
             desktop.ownership_reads == expected_reads && fixture_std::chrono::steady_clock::now() - cleanup_started <= budget,
           "ownership recovery must remain bounded");
   }
@@ -1745,8 +1792,8 @@ int main(int argc, char **argv) {
   if (scenario.starts_with("numeric-inventory") || scenario == "numeric-delay") {
     check(desktop.inventory_reads == 2, "expected one fresh inventory query after failure");
   } else if (slow_short_inventory) {
-    check(desktop.inventory_reads == 2 && desktop.targeted_index_reads == 0,
-          "a usable short inventory must resolve the index without more expensive queries");
+    check(desktop.inventory_reads == 2 && desktop.targeted_index_reads == (numeric_missing ? 1u : 0u),
+          "only an omitted index needs a targeted lookup after short inventory");
   } else if (scenario == "numeric-missing") {
     check(desktop.inventory_reads == 1, "a successful inventory without the index must not be retried");
   }

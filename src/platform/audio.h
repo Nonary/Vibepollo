@@ -45,6 +45,7 @@ namespace platf {
   public:
     // Returned only before claiming or submitting a routing change.
     static constexpr int retry_sink_discovery = -2;
+    static constexpr int host_monitor_available = -3;
     virtual int set_sink(const std::string &sink) = 0;
 
     // Claim the assignment immediately before changing routing. Backends that

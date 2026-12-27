@@ -398,7 +398,7 @@ namespace audio {
     do {
       assignment = context_manager().assign(*ref.get(), sink, capture_only, [&] {
         return shutdown_event->peek();
-      });
+      }, config.flags[config_t::HOST_AUDIO] && config::audio.virtual_sink.empty());
       // Wait outside the shared assignment lock. A disconnect interrupts the
       // wait, and another client can claim the route while discovery recovers.
     } while (assignment == platf::audio_control_t::retry_sink_discovery && !shutdown_event->view(5s));

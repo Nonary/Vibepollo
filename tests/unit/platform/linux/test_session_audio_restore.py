@@ -118,6 +118,14 @@ class SessionAudioRestore(unittest.TestCase):
         self.scenario("routing-index-reconnect")
         self.scenario("routing-index-outage")
 
+    def test_audio_recovery_with_delayed_service_and_current_inventory(self):
+        for case in ("routing-index-stale", "routing-slow-controller", "routing-metadata-returns",
+                     "routing-active-returns", "transient-ownership-outage-extended",
+                     "transient-ownership-outage-extended-newer", "fallback-ack-applied-absent",
+                     "fallback-ack-applied-pactl", "join-unload-slow-broker"):
+            with self.subTest(case=case):
+                self.scenario(case)
+
     def test_slow_snapshot_with_returning_device_and_metadata_rejection(self):
         self.scenario("routing-snapshot")
         self.scenario("routing-snapshot-reject")

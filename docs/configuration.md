@@ -1030,9 +1030,10 @@ dualsense_haptics_gain = 1.5
             With default history disabled, that can be a newly connected
             controller. The broker keeps your policy so the preferred device
             can take over when it returns.
-            If the only output is a placeholder and
-            the broker cannot read the configured preference, the stream
-            retries audio setup without overwriting it.
+            If the broker cannot read the configured preference, it retries
+            setup before changing the output. With host playback enabled,
+            a stream can use the current host monitor without rerouting
+            while the preference service is unavailable.
             Native PulseAudio exposes only the active
             output. If you explicitly request automatic routing with `@NONE@`,
             or a device disappears and the active output changes, the broker
