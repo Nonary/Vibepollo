@@ -1772,13 +1772,6 @@ namespace video {
                                        initial_presentation_sequence < rejected.sequence;
         if (rejected_crtc_id == crtc_id && !counter_restarted) {
           wait_after_sequence = rejected.sequence;
-        } else {
-          // The first delivery can already be newer than the completed
-          // presentation observed when the replacement capture opened.
-          if (!first_replacement_sequence) {
-            first_replacement_sequence = initial_presentation_sequence ? initial_presentation_sequence : img->presentation_sequence;
-          }
-          wait_after_sequence = first_replacement_sequence;
         }
         // The counter may have restarted or belong to another CRTC. At the
         // replacement's initial sequence, compare completed presentation timestamps.
@@ -1786,6 +1779,14 @@ namespace video {
                           (rejected_crtc_id != crtc_id || initial_presentation_sequence <= rejected.sequence) &&
                           img->presentation_sequence == initial_presentation_sequence &&
                           img->frame_timestamp && rejected.timestamp && *img->frame_timestamp > *rejected.timestamp;
+      }
+      if (!wait_after_sequence) {
+        // An established encoder may fail to initialize before it can claim
+        // the replacement. A retained first image alone is not a new frame.
+        if (!first_replacement_sequence) {
+          first_replacement_sequence = initial_presentation_sequence ? initial_presentation_sequence : img->presentation_sequence;
+        }
+        wait_after_sequence = first_replacement_sequence;
       }
       if (!first_newer_frame_at && (newer_at_reopen || (wait_after_sequence && img->presentation_sequence > wait_after_sequence))) {
         first_newer_frame_at = published_at;
@@ -1829,11 +1830,11 @@ namespace video {
       std::lock_guard lock {publication_mutex};
       img_event_t::element_type::discard();
       // Invalidate the old capture's publications before the new capture starts.
-      // A sequence-free claim still establishes that a later independent
-      // snapshot is new, even if the replacement publishes before the
-      // encoder wakes. Only a nonzero sequence belongs to the old CRTC.
-      if (last_consumed_sequence != 0) {
-        last_consumed_sequence.reset();
+      // Keep the subscription's claim, never the old CRTC's counter. An
+      // engaged zero lets a replacement fixed-rate snapshot establish progress
+      // or a new event-driven source supply its own presentation baseline.
+      if (last_consumed_sequence) {
+        last_consumed_sequence = 0;
       }
       unclaimed_sequence = 0;
       first_replacement_sequence = 0;

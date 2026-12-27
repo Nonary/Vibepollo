@@ -700,6 +700,7 @@ struct Capture {
   int attempts = 0, frame_nr = 1;
   bool switch_output = false;
   int coalesced_presentations = 0;
+  bool activate_on_reopen = false;
   Reexport reexport_on_reinit = Reexport::none;
   bool inspect_replacement = false, immediate_replacement = false, replacement_ready = false;
   std::chrono::milliseconds slow_init_time {110ms};
@@ -728,6 +729,14 @@ struct Capture {
     auto *images = &kms.images;
     for (const auto &steps : script) {
       if (shutdown.stopping) return;
+      if (activate_on_reopen && attempts == 1) {
+        std::weak_ptr old_display {producer_display};
+        kms.discard_replaced_images(&old_display);
+        ++source_ctx.reinit_event.changes;
+        kms.presentation_mode.activate();
+        producer_display = std::make_shared<Display>(*producer_display);
+        producer_display->capture_output_id = "card0:DP-2";
+      }
       if (replacement_ready) display_replaced();
       if (source_ctx.reinit_event.changes && observe_replacement_at) {
         shutdown.advance_capture(*std::exchange(observe_replacement_at, std::nullopt));
@@ -767,6 +776,15 @@ int main(int argc, char **argv) {
     capture.shutdown.reinit_attempt = 2;
     capture.shutdown.fresh_at = Clock::time_point {145ms};
     capture.shutdown.replacement_at = Clock::time_point {175ms};
+  }
+  if (mode == "kms-established-reopen" || mode == "fixed-to-event") {
+    capture.activate_on_reopen = mode == "fixed-to-event";
+    if (!capture.activate_on_reopen) {
+      capture.shutdown.reinit_attempt = 3;
+      capture.observe_replacement_at = Clock::time_point {176ms};
+    }
+    capture.shutdown.fresh_at = Clock::time_point {145ms};
+    capture.shutdown.replacement_at = Clock::time_point {capture.activate_on_reopen ? 350ms : 175ms};
   }
   if (mode.ends_with("-arrival")) capture.shutdown.fresh_at = Clock::time_point {350ms};
   if (mode.ends_with("-old-slot")) capture.shutdown.fresh_at = Clock::time_point {150ms};
@@ -1612,6 +1630,14 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
         for mode in ("fixed", "non-kms", "kms"):
             with self.subTest(mode=mode):
                 self.assert_sequence_free_recovery(mode + "-arrival", ("init", "init", "slow-device", "idle-frame"), 4, [1])
+
+    def test_established_event_capture_keeps_replacement_progress(self):
+        for mode, failure in (("kms-established-reopen", "init"), ("fixed-to-event", "slow-init")):
+            with self.subTest(mode=mode):
+                result = self.run_fixture(mode, "moving-frame,rebuild", "init", "init", failure, "idle-frame")
+                self.assertEqual((int(result[0]), result[5].split()), (5, ["1", "3"]))
+                exhausted = self.run_fixture(mode, "moving-frame,rebuild", "init", "init", failure, "init", "idle-frame")
+                self.assertEqual((int(exhausted[0]), exhausted[5].split()), (5, ["1"]))
 
     def test_replacement_precedes_encoder_wakeup(self):
         for mode in ("fixed", "non-kms"):
