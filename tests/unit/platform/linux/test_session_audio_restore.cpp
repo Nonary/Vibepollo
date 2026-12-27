@@ -124,6 +124,7 @@ namespace platf {
       unsigned first_ownership_delay_ms = 0;
       bool sample_before_reply = false;
       bool paired_unavailable = false;
+      unsigned support_delay_ms = 50;
       unsigned rejection_delay_ms = 0;
       bool paired_timeout = false;
       unsigned paired_attempts = 0;
@@ -443,7 +444,7 @@ namespace platf {
       unsigned delay = desktop.terminal_delay_ms;
       if (command[0] == "audio-restore-supported") {
         return reinterpret_cast<GSubprocess *>(new broker_reply_t {desktop.paired_unavailable ? 2 : 0, {}, {},
-          desktop.paired_unavailable ? desktop.rejection_delay_ms : 50u});
+          desktop.paired_unavailable ? desktop.rejection_delay_ms : desktop.support_delay_ms});
       }
       if (command[0] == "audio-restore-preference") {
         ++desktop.paired_attempts;
@@ -1197,7 +1198,8 @@ void restore_after_shutdown_drain(std::string_view scenario) {
     desktop.ownership_delay_ms = 1570;
     desktop.restore_write_delay_ms = 1650;
   }
-  const bool paired_available = scenario == "shutdown-usb-paired-available";
+  const bool paired_available = scenario.starts_with("shutdown-usb-paired-available");
+  if (scenario.ends_with("-slow-support")) desktop.support_delay_ms = 2000;
   if (paired_available) {
     desktop.restore_inventory_delay_ms = 1640;
     desktop.ownership_delay_ms = desktop.paired_observe_ms = 2100;
@@ -1346,6 +1348,8 @@ void restore_late(bool newer, bool owned, bool stalled, std::string_view scenari
     desktop.restore_write_delay_ms = 1600 - desktop.ownership_delay_ms;
   }
   if (stalled) desktop.ownership_failures = 1000;
+  const bool last_reply = scenario.starts_with("late-owned-last-reply");
+  if (last_reply) desktop.first_ownership_delay_ms = 1710;
   if (scenario == "late-owned-first-stalled") desktop.first_ownership_delay_ms = 2100;
   if (newer) desktop.configure("controller");
   check(control->restore_sink(sink->host) == (stalled ? -1 : 0) && desktop.ownership_reads > 0 &&
@@ -1354,7 +1358,7 @@ void restore_late(bool newer, bool owned, bool stalled, std::string_view scenari
         "use the remaining shutdown time for a fresh ownership check and the guarded restore");
   control.reset();
   check(desktop.unload_attempts == (owned ? 3u : 0u) && desktop.unloaded == desktop.unload_attempts &&
-        clock::now() <= started + (stalled ? 14500ms : delayed ? 14200ms : owned ? 12800ms : 12700ms),
+        clock::now() <= started + (stalled || last_reply ? 14500ms : delayed ? 14200ms : owned ? 12800ms : 12700ms),
         "complete any owned removal under the same shutdown deadline");
 }
 

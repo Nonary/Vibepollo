@@ -183,12 +183,13 @@ namespace platf {
     constexpr auto session_routing_retry = std::chrono::milliseconds {600};
     constexpr auto session_inventory_final_attempt = std::chrono::milliseconds {1200};
     // Include the broker's relay delay for both pactl and metadata workers.
-    constexpr auto session_operation_budget = std::chrono::milliseconds {2200};
+    constexpr auto session_relay_interval = std::chrono::milliseconds {200};
+    constexpr auto session_operation_budget = std::chrono::seconds {2} + session_relay_interval;
     constexpr auto session_index_resolution_budget =
       session_routing_first_attempt + session_inventory_final_attempt + 2 * session_operation_budget;
     constexpr auto session_observation_budget = session_operation_budget + session_routing_retry;
     // Keep two broker poll intervals in the observation window for a retry.
-    constexpr auto session_first_observation_budget = session_observation_budget - std::chrono::milliseconds {400};
+    constexpr auto session_first_observation_budget = session_observation_budget - 2 * session_relay_interval;
     constexpr auto session_ownership_retry_interval = std::chrono::milliseconds {50};
     // Normal teardown has its own bound. During host shutdown earlier
     // services may have used most of the process watchdog already.
@@ -759,7 +760,9 @@ namespace platf {
             const auto reply = run_session_command({"audio-list-sinks", "details"}, cleanup_started + session_operation_budget);
             bool paired_available = false;
             if (support) {
-              const auto until = std::min(cleanup_started + session_observation_budget, session_routing_deadline());
+              // A capability reply gets the same observation window as
+              // other broker reads, independent of inventory latency.
+              const auto until = cleanup_started + session_observation_budget;
               paired_available = linux_private_display::helper_process::communicate_until(support, until, true).success;
               g_object_unref(support);
             }
@@ -800,8 +803,11 @@ namespace platf {
 
         // A subprocess may sample the old selection well before it exits.
         // Always start the ownership read after the inventory is complete.
+        // A stalled read must still leave one broker poll for the three
+        // concurrent removals. A successful read can use that last poll
+        // for a prompt write followed by removal under the same cutoff.
         const auto read_limit = has_owned_modules() && !removal_deadline_ ?
-          limit - session_routing_first_attempt : limit;
+          limit - session_relay_interval : limit;
         auto current = current_session_sink(configured_before_.has_value(), true, read_limit);
         if (!current && configured_before_ && assignment_confirmed_) {
           // Reserve the write and removal budgets. A working effective

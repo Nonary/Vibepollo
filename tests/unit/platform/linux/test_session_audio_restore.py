@@ -228,7 +228,8 @@ context.objects = [ { factory = metadata args = { metadata.name = default } } ]
             subprocess.run([binary], check=True, timeout=5)
 
     def test_reconnect_and_shutdown_schedules(self):
-        for case in ("retained-refresh-long", "retained-refresh-transients", "retained-refresh-preexisting-long",
+        for case in ("late-owned-last-reply", "late-owned-last-reply-newer", "shutdown-usb-paired-available-slow-support",
+                     "retained-refresh-long", "retained-refresh-transients", "retained-refresh-preexisting-long",
                      "late-owned-first-stalled", "shutdown-usb-no-worker-latency", "shutdown-usb-paired-available",
                      "shutdown-usb-query-only-delayed-jitter"):
             with self.subTest(case=case):
