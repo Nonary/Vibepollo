@@ -123,6 +123,7 @@ namespace platf {
       fixture_std::chrono::steady_clock::time_point ownership_available_at {};
       unsigned first_ownership_delay_ms = 0;
       bool sample_before_reply = false;
+      bool switch_during_probe = false;
       bool paired_unavailable = false;
       unsigned support_delay_ms = 50;
       unsigned rejection_delay_ms = 0;
@@ -572,6 +573,11 @@ namespace platf {
         desktop.rescan();
         return {true, false, false, {}, {}};
       }
+      if (reply.status == 2 && desktop.switch_during_probe) {
+        desktop.switch_during_probe = false;
+        desktop.configure("controller");
+        desktop.rescan();
+      }
       const auto finish = reply.started_at + std::chrono::milliseconds {reply.delay_ms};
       if (finish >= deadline) {
         clock::current = std::max(clock::now(), deadline);
@@ -686,6 +692,17 @@ namespace platf {
       capture_e sample(std::vector<float> &) override { return capture_e::error; }
     };
 
+    bool fixture_readable(GSubprocess *process) {
+      const auto &reply = *reinterpret_cast<broker_reply_t *>(process);
+      return reply.started_at + std::chrono::milliseconds {reply.delay_ms} <= fixture_std::chrono::steady_clock::now();
+    }
+
+#undef G_IS_POLLABLE_INPUT_STREAM
+#undef G_POLLABLE_INPUT_STREAM
+#define G_IS_POLLABLE_INPUT_STREAM(pipe) true
+#define G_POLLABLE_INPUT_STREAM(pipe) (pipe)
+#define g_pollable_input_stream_is_readable fixture_readable
+#define g_subprocess_get_stdout_pipe(process) (process)
 #define std fixture_std
 #define g_subprocess_newv fixture_spawn
 #define g_subprocess_communicate_utf8 fixture_communicate
@@ -702,6 +719,10 @@ namespace platf {
 #undef g_subprocess_get_if_exited
 #undef g_subprocess_communicate_utf8
 #undef g_subprocess_newv
+#undef g_subprocess_get_stdout_pipe
+#undef g_pollable_input_stream_is_readable
+#undef G_IS_POLLABLE_INPUT_STREAM
+#undef G_POLLABLE_INPUT_STREAM
 #undef std
   }  // namespace
 }  // namespace platf
@@ -1193,7 +1214,9 @@ void restore_after_shutdown_drain(std::string_view scenario) {
     desktop.restore_inventory_delay_ms = desktop.ownership_delay_ms = desktop.restore_write_delay_ms = delay;
   }
   if (scenario.starts_with("shutdown-usb-query-only-slow-capability")) {
-    desktop.rejection_delay_ms = 2500;
+    desktop.rejection_delay_ms = scenario.find("boundary") != std::string_view::npos ? 2799 :
+                                 scenario.find("expired") != std::string_view::npos ? 3200 :
+                                 scenario.find("near") != std::string_view::npos ? 2700 : 2500;
     desktop.restore_inventory_delay_ms = desktop.ownership_delay_ms = desktop.restore_write_delay_ms = 1650;
   }
   if (scenario == "shutdown-usb-no-worker-latency") desktop.rejection_delay_ms = 2150;
@@ -1210,7 +1233,12 @@ void restore_after_shutdown_drain(std::string_view scenario) {
     desktop.paired_echo_ms = desktop.paired_restore_ms = 1650;
     desktop.paired_sync_ms = 100;
   }
-  if (newer && !vanished) {
+  if (scenario == "shutdown-usb-query-only-buffered-newer") {
+    desktop.sample_before_reply = desktop.switch_during_probe = true;
+    desktop.rejection_delay_ms = 2700;
+    desktop.ownership_delay_ms = 100;
+  }
+  if (newer && !vanished && !desktop.switch_during_probe) {
     desktop.on_restore_inventory_reply = [] {
       desktop.configure("controller");
       desktop.rescan();

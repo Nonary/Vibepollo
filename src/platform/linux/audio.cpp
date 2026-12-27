@@ -745,6 +745,8 @@ namespace platf {
         if (original == *restore_if_current_ || (!configured_before_ && (sink.empty() || sink == "auto_null"))) {
           return 0;
         }
+        std::optional<std::string> current;
+        auto reading_started = std::chrono::steady_clock::now();
         bool restore_host_first = false;
         bool tight_inventory = false;
         const bool persistent = !restore_if_current_->empty() && !owns_null_sink(*restore_if_current_);
@@ -758,14 +760,6 @@ namespace platf {
             // build must never spend a write slot rejecting the paired request.
             auto *support = spawn_session_command({"audio-restore-supported"}, nullptr);
             const auto reply = run_session_command({"audio-list-sinks", "details"}, cleanup_started + session_operation_budget);
-            bool paired_available = false;
-            if (support) {
-              // A capability reply gets the same observation window as
-              // other broker reads, independent of inventory latency.
-              const auto until = cleanup_started + session_observation_budget;
-              paired_available = linux_private_display::helper_process::communicate_until(support, until, true).success;
-              g_object_unref(support);
-            }
             const auto inventory = reply.success ? nlohmann::json::parse(reply.stdout_text, nullptr, false) : nlohmann::json {};
             const auto route = session_sink_route(inventory, sink);
             original_available = session_sink_route(inventory, original) == sink_route_e::available;
@@ -779,6 +773,33 @@ namespace platf {
             begin_removal();
             tight_inventory = !original_available;
 
+            // The query-only path must not serialize capability discovery
+            // and ownership. Start the ownership read *after* inventory so
+            // that a newer selection during enumeration always wins.
+            bool paired_available = false;
+            if (support) {
+              const bool candidate = restore_host_first && !original_available;
+              reading_started = std::chrono::steady_clock::now();
+              auto *selection = candidate ? spawn_session_command({"audio-default-preference"}, nullptr) : nullptr;
+              const auto until = candidate ? cleanup_started + session_observation_budget : reading_started;
+              namespace helper = linux_private_display::helper_process;
+              paired_available = helper::communicate_until(support, until, true).success;
+              g_object_unref(support);
+              if (selection) {
+                // The paired worker must do its own check. Discard this
+                // speculative read even when that worker later rejects.
+                // A queued reply can predate a user switch during the
+                // capability wait. Only reuse a still-pending observation.
+                auto *pipe = g_subprocess_get_stdout_pipe(selection);
+                const bool pending = !paired_available && G_IS_POLLABLE_INPUT_STREAM(pipe) &&
+                  !g_pollable_input_stream_is_readable(G_POLLABLE_INPUT_STREAM(pipe));
+                const auto deadline = pending ? std::min(limit, reading_started + session_first_observation_budget) :
+                  std::chrono::steady_clock::now();
+                const auto observed = helper::communicate_until(selection, deadline, true);
+                g_object_unref(selection);
+                if (pending) current = parse_session_preference(observed);
+              }
+            }
             if (restore_host_first && !original_available && paired_available) {
               // This worker observes ownership after inventory and checks
               // it again after HDMI promotion, on the same connection.
@@ -808,8 +829,10 @@ namespace platf {
         // for a prompt write followed by removal under the same cutoff.
         const auto read_limit = has_owned_modules() && !removal_deadline_ ?
           limit - session_relay_interval : limit;
-        const auto reading_started = std::chrono::steady_clock::now();
-        auto current = current_session_sink(configured_before_.has_value(), true, read_limit);
+        if (!current) {
+          reading_started = std::chrono::steady_clock::now();
+          current = current_session_sink(configured_before_.has_value(), true, read_limit);
+        }
         if (!current && configured_before_ && assignment_confirmed_) {
           // Reserve the write and removal budgets. A working effective
           // route alone cannot prove ownership of a hidden preference.

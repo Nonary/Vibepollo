@@ -227,6 +227,12 @@ context.objects = [ { factory = metadata args = { metadata.name = default } } ]
                             "-I", root, "-I", path, fixture, "-o", binary], check=True, timeout=30)
             subprocess.run([binary], check=True, timeout=5)
 
+    def test_query_only_capability_timing_does_not_change_the_route(self):
+        self.scenario("shutdown-usb-query-only-buffered-newer")
+        for timing in ("near", "boundary", "expired"):
+            for selection in ("", "-newer"):
+                self.scenario("shutdown-usb-query-only-slow-capability-" + timing + selection)
+
     def test_reconnect_and_shutdown_schedules(self):
         for case in ("late-owned-last-reply-removal", "late-owned-last-reply-removal-newer",
                      "shutdown-usb-query-only-slow-capability", "shutdown-usb-query-only-slow-capability-newer",
