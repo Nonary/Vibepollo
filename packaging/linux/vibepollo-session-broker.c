@@ -1469,7 +1469,7 @@ static int execute_request(int argc, char **argv,
   if (argc < 2) return 2;
   enum operation {
     DISPLAY_QUERY, DISPLAY_APPLY, DISPLAY_OBSERVE, DISPLAY_POWER, DISPLAY_WAKE, DISPLAY_INHIBIT, DISPLAY_RETAIN, TOUCH_MAP, AUDIO_GET_DEFAULT, AUDIO_LIST_SINKS, AUDIO_SET_DEFAULT,
-    AUDIO_SERVER_INFO, AUDIO_RESTORE_PREFERENCE, AUDIO_DEFAULT_PREFERENCE, AUDIO_SINK_INFO, AUDIO_CREATE_NULL, AUDIO_REMOVE_NULL, AUDIO_CAPTURE, STEAM, STEAM_BIG_PICTURE, STEAM_DIRECT, GLOBAL_LIMITER, LUTRIS, LUTRIS_WAYLAND_HDR, MANAGED_FOCUS,
+    AUDIO_SERVER_INFO, AUDIO_RESTORE_SUPPORTED, AUDIO_RESTORE_PREFERENCE, AUDIO_DEFAULT_PREFERENCE, AUDIO_SINK_INFO, AUDIO_CREATE_NULL, AUDIO_REMOVE_NULL, AUDIO_CAPTURE, STEAM, STEAM_BIG_PICTURE, STEAM_DIRECT, GLOBAL_LIMITER, LUTRIS, LUTRIS_WAYLAND_HDR, MANAGED_FOCUS,
     PROVIDER_STEAM_SCAN, PROVIDER_LUTRIS_SCAN, PROVIDER_STEAM_ARTWORK, PROVIDER_LUTRIS_ARTWORK, RTX_HDR_FOREGROUND, APP, APP_WAYLAND_HDR,
     APP_ELEVATED, KWIN_CAPTURE
   } operation;
@@ -1500,6 +1500,7 @@ static int execute_request(int argc, char **argv,
            touch_map_arguments_are_safe(argv[2], argv[3])) operation = TOUCH_MAP;
   else if (!strcmp(argv[1], "display-apply") && display_apply_arguments_are_safe(argc, argv)) operation = DISPLAY_APPLY;
   else if (!strcmp(argv[1], "audio-get-default") && argc == 2) operation = AUDIO_GET_DEFAULT;
+  else if (!strcmp(argv[1], "audio-restore-supported") && argc == 2) operation = AUDIO_RESTORE_SUPPORTED;
   else if (!strcmp(argv[1], "audio-server-info") && argc == 2) operation = AUDIO_SERVER_INFO;
   else if (!strcmp(argv[1], "audio-default-preference") &&
            (argc == 2 || (argc == 3 && (!argv[2][0] || sink_name_is_safe(argv[2]))))) operation = AUDIO_DEFAULT_PREFERENCE;
@@ -1663,6 +1664,11 @@ static int execute_request(int argc, char **argv,
       char *const arguments[] = {"pactl", argc == 3 ? "--format=json" : "list",
                                  argc == 3 ? "list" : "short", "sinks", NULL};
       execv("/usr/bin/pactl", arguments);
+      break;
+    }
+    case AUDIO_RESTORE_SUPPORTED: {
+      char *const arguments[] = {"vibepollo-session-audio-query", "supports-restore", NULL};
+      execv("/usr/libexec/vibeshine/vibepollo-session-audio-query", arguments);
       break;
     }
     case AUDIO_RESTORE_PREFERENCE: {

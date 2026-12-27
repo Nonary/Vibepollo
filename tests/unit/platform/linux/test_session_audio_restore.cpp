@@ -441,6 +441,10 @@ namespace platf {
       std::vector<std::string> command;
       for (auto arg = argv + 1; *arg; ++arg) command.emplace_back(*arg);
       unsigned delay = desktop.terminal_delay_ms;
+      if (command[0] == "audio-restore-supported") {
+        return reinterpret_cast<GSubprocess *>(new broker_reply_t {desktop.paired_unavailable ? 2 : 0, {}, {},
+          desktop.paired_unavailable ? desktop.rejection_delay_ms : 50u});
+      }
       if (command[0] == "audio-restore-preference") {
         ++desktop.paired_attempts;
         if (desktop.paired_unavailable) return reinterpret_cast<GSubprocess *>(new broker_reply_t {126, {}, {}, desktop.rejection_delay_ms});
@@ -468,6 +472,12 @@ namespace platf {
         if (desktop.first_startup_query) std::exchange(desktop.first_startup_query, {})();
       }
       if (command[0] == "audio-default-preference" && command.size() == 1) {
+        if (desktop.default_writes.empty()) {
+          ++desktop.preference_reads;
+          auto snapshot = broker_reply(command);
+          snapshot.delay_ms = desktop.preference_delay_ms;
+          return reinterpret_cast<GSubprocess *>(new broker_reply_t {std::move(snapshot)});
+        }
         ++desktop.ownership_reads;
         delay += desktop.ownership_reads == 1 && desktop.first_ownership_delay_ms ?
           desktop.first_ownership_delay_ms : desktop.ownership_delay_ms;
@@ -587,6 +597,7 @@ namespace platf {
 
       query_result_t query_until(const std::vector<std::string> &args, std::chrono::steady_clock::time_point deadline) {
         using clock = fixture_std::chrono::steady_clock;
+        if (clock::now() >= deadline) return {false, {}};
         if (!desktop.default_writes.empty() &&
             (args[1] == "audio-get-default" || (args[1] == "audio-default-preference" && args.size() == 2))) {
           ++desktop.ownership_reads;
@@ -1180,6 +1191,19 @@ void restore_after_shutdown_drain(std::string_view scenario) {
     const unsigned delay = no_worker ? 2150 : desktop.rejection_delay_ms ? 1640 : scenario.ends_with("-fast") ? 100 : 1650;
     desktop.restore_inventory_delay_ms = desktop.ownership_delay_ms = desktop.restore_write_delay_ms = delay;
   }
+  if (scenario == "shutdown-usb-no-worker-latency") desktop.rejection_delay_ms = 2150;
+  if (scenario == "shutdown-usb-query-only-delayed-jitter") {
+    desktop.restore_inventory_delay_ms = 1710;
+    desktop.ownership_delay_ms = 1570;
+    desktop.restore_write_delay_ms = 1650;
+  }
+  const bool paired_available = scenario == "shutdown-usb-paired-available";
+  if (paired_available) {
+    desktop.restore_inventory_delay_ms = 1640;
+    desktop.ownership_delay_ms = desktop.paired_observe_ms = 2100;
+    desktop.paired_echo_ms = desktop.paired_restore_ms = 1650;
+    desktop.paired_sync_ms = 100;
+  }
   if (newer && !vanished) {
     desktop.on_restore_inventory_reply = [] {
       desktop.configure("controller");
@@ -1188,9 +1212,11 @@ void restore_after_shutdown_drain(std::string_view scenario) {
   }
   const auto started = clock::now();
   shutdown_phase::watchdog_deadline.store(started + 15s);
-  clock::current += four_second_drain ? 4s : 6s;
+  clock::current += (four_second_drain || paired_available) ? 4s : 6s;
   active = false;
   manager.app_termination_requested();
+  if (desktop.paired_unavailable) check(!desktop.paired_attempts, "query-only builds skip the unsupported operation");
+  if (paired_available) check(desktop.paired_attempts == 1, "use the supported paired worker across timing boundaries");
   if (no_worker || scenario.ends_with("-short")) {
     check(desktop.preference == (newer ? "controller" : preferred) &&
           desktop.preference_writes == (newer ? 0u : 1u) &&
@@ -1270,6 +1296,8 @@ void reconnect_retained_audio(std::string_view scenario) {
   const bool disappeared = scenario == "retained-refresh-missing";
   const bool replaced = scenario == "retained-refresh-replaced" || scenario.ends_with("-malformed-reused");
   if (scenario.ends_with("-inventory")) desktop.restore_inventory_failures = 1;
+  if (scenario.ends_with("-transients")) desktop.restore_inventory_failures = 2;
+  if (scenario.ends_with("-long")) desktop.restore_inventory_delay_ms = 3000;
   if (scenario.ends_with("-malformed-reused")) desktop.malformed_inventory_replies = 1;
   if (scenario.ends_with("-slow")) desktop.restore_inventory_delay_ms = 2300;
   if (scenario.ends_with("-default")) desktop.default_refresh_failures = 1;
@@ -1318,6 +1346,7 @@ void restore_late(bool newer, bool owned, bool stalled, std::string_view scenari
     desktop.restore_write_delay_ms = 1600 - desktop.ownership_delay_ms;
   }
   if (stalled) desktop.ownership_failures = 1000;
+  if (scenario == "late-owned-first-stalled") desktop.first_ownership_delay_ms = 2100;
   if (newer) desktop.configure("controller");
   check(control->restore_sink(sink->host) == (stalled ? -1 : 0) && desktop.ownership_reads > 0 &&
         desktop.preference == (stalled ? streaming_sink : newer ? "controller" : hdmi) &&

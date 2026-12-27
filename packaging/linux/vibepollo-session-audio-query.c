@@ -44,6 +44,7 @@ static void inspect_sink(pa_context *context, const pa_sink_info *sink, int end,
 
 int main(int argc, char **argv) {
 #ifdef SESSION_AUDIO_PIPEWIRE
+  if (argc == 2 && !strcmp(argv[1], "supports-restore")) return 0;
   if ((argc == 5 || argc == 6) && !strcmp(argv[1], "restore")) {
     extern int restore_session_preference(const char *, const char *, const char *, unsigned long);
     unsigned long cutoff = 0;

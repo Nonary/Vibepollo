@@ -23,6 +23,11 @@ class SessionAudioRestore(unittest.TestCase):
             subprocess.run(["cc", "-DSESSION_AUDIO_PIPEWIRE", "vibepollo-session-audio-query.c",
                             "vibepollo-session-audio-restore.c", *flags.stdout.split(), "-o", worker],
                            cwd=packaging, check=True, timeout=30)
+            subprocess.run([worker, "supports-restore"], check=True, timeout=5)
+            query = Path(tmp) / "query"
+            subprocess.run(["cc", "vibepollo-session-audio-query.c", *flags.stdout.split(), "-o", query],
+                           cwd=packaging, check=True, timeout=30)
+            self.assertEqual(subprocess.run([query, "supports-restore"], timeout=5).returncode, 2)
             name = "session-audio-test"
             config = Path(tmp) / "test.conf"
             config.write_text("""
@@ -221,6 +226,13 @@ context.objects = [ { factory = metadata args = { metadata.name = default } } ]
             subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
                             "-I", root, "-I", path, fixture, "-o", binary], check=True, timeout=30)
             subprocess.run([binary], check=True, timeout=5)
+
+    def test_reconnect_and_shutdown_schedules(self):
+        for case in ("retained-refresh-long", "retained-refresh-transients", "retained-refresh-preexisting-long",
+                     "late-owned-first-stalled", "shutdown-usb-no-worker-latency", "shutdown-usb-paired-available",
+                     "shutdown-usb-query-only-delayed-jitter"):
+            with self.subTest(case=case):
+                self.scenario(case)
 
     def test_discovery_and_teardown_budgets(self):
         for case in ("native-stereo-slow-metadata-delayed", "native-stereo-slow-metadata-delayed-newer",

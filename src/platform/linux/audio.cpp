@@ -246,12 +246,11 @@ namespace platf {
 
     std::optional<std::string> current_session_sink(
       bool configured, bool confirmed_assignment = false,
-      std::chrono::steady_clock::time_point limit = std::chrono::steady_clock::time_point::max(),
-      std::chrono::steady_clock::time_point retry_until = std::chrono::steady_clock::time_point::max()
+      std::chrono::steady_clock::time_point limit = std::chrono::steady_clock::time_point::max()
     ) {
       const auto now = std::chrono::steady_clock::now();
       auto deadline = std::min(limit, now + session_first_observation_budget);
-      const auto retry_deadline = std::min({limit, retry_until, now + session_observation_budget});
+      const auto retry_deadline = std::min(limit, now + session_observation_budget);
       for (int attempt = 0; std::chrono::steady_clock::now() < deadline; ++attempt) {
         if (auto sink = observe_session_sink(configured, deadline)) {
           return sink;
@@ -611,17 +610,25 @@ namespace platf {
           // A recovered native server and an unrelated metadata graph
           // can both be slow. Start both reads on the same bounded turn,
           // so neither consumes the other's identification window.
-          auto *pending_server = identify_first ? spawn_session_command({"audio-server-info"}, nullptr) : nullptr;
-          const auto metadata_limit = pending_server ? snapshot_limit - session_routing_first_attempt : snapshot_limit;
-          preference = configured_session_sink(metadata_limit);
-          if (!preference) {
-            preference = configured_session_sink(metadata_limit);
+          auto *metadata = identify_first ? spawn_session_command({"audio-default-preference"}, nullptr) : nullptr;
+          if (metadata) {
+            // A timeout on the first turn may have prevented even the
+            // second probe from starting. Retry a failed probe while
+            // the metadata read is in flight.
+            const auto probe_until = snapshot_limit - session_routing_first_attempt;
+            for (int attempt = 0; !identified && attempt < 2; ++attempt) {
+              const auto server = query_session_audio({"audio-server-info"}, probe_until);
+              identified = server.success;
+              needs_preference = !identified || pipewire(server);
+            }
+            preference = parse_session_preference(
+              linux_private_display::helper_process::communicate_until(metadata, snapshot_limit, true));
+            g_object_unref(metadata);
+          } else {
+            preference = configured_session_sink(snapshot_limit);
           }
-          if (pending_server) {
-            const auto server = linux_private_display::helper_process::communicate_until(pending_server, snapshot_limit, true);
-            g_object_unref(pending_server);
-            identified = server.success;
-            needs_preference = !identified || pipewire(server);
+          if (needs_preference && !preference) {
+            preference = configured_session_sink(snapshot_limit);
           }
           // A native PulseAudio server and an unrelated PipeWire graph
           // can coexist. Identify the setter before trusting metadata for
@@ -723,9 +730,8 @@ namespace platf {
         }
         const auto cleanup_started = std::chrono::steady_clock::now();
         cleanup_limit_ = std::min(session_shutdown_limit(), cleanup_started + session_cleanup_budget);
-        // The operations share one hard cutoff. A late, successful
-        // ownership read must not lose the write to a speculative reserve.
-        // Only reserve unload time when deciding whether to retry a read.
+        // Leave a short unload window on a stalled ownership read.
+        // Reserve a full operation only for optional additional retries.
         const auto removal_reserve = has_owned_modules() ? session_operation_budget : std::chrono::milliseconds {};
         auto limit = cleanup_limit_;
         // PulseAudio and older brokers only expose the effective default.
@@ -747,7 +753,16 @@ namespace platf {
           cleanup_limit_ = std::min(session_shutdown_limit(), cleanup_started + 6 * session_operation_budget);
           limit = cleanup_limit_;
           if (persistent && cleanup_limit_ - cleanup_started < 5 * session_operation_budget) {
+            // Check the installed helper alongside the inventory. A query-only
+            // build must never spend a write slot rejecting the paired request.
+            auto *support = spawn_session_command({"audio-restore-supported"}, nullptr);
             const auto reply = run_session_command({"audio-list-sinks", "details"}, cleanup_started + session_operation_budget);
+            bool paired_available = false;
+            if (support) {
+              const auto until = std::min(cleanup_started + session_observation_budget, session_routing_deadline());
+              paired_available = linux_private_display::helper_process::communicate_until(support, until, true).success;
+              g_object_unref(support);
+            }
             const auto inventory = reply.success ? nlohmann::json::parse(reply.stdout_text, nullptr, false) : nlohmann::json {};
             const auto route = session_sink_route(inventory, sink);
             original_available = session_sink_route(inventory, original) == sink_route_e::available;
@@ -761,11 +776,7 @@ namespace platf {
             begin_removal();
             tight_inventory = !original_available;
 
-            // With four full slots left, the ordinary guarded path
-            // already fits. Avoid spending a round trip discovering a
-            // query-only helper, especially on an older installation.
-            if (restore_host_first && !original_available &&
-                limit - std::chrono::steady_clock::now() < 4 * session_operation_budget) {
+            if (restore_host_first && !original_available && paired_available) {
               // This worker observes ownership after inventory and checks
               // it again after HDMI promotion, on the same connection.
               // Share the remaining time across its stages.
@@ -779,9 +790,8 @@ namespace platf {
                 BOOST_LOG(warning) << "Could not confirm the final session audio preference";
                 return -1;
               }
-              // A query-only worker can reject before mutation. The
-              // ordinary path will recheck ownership and use the time
-              // left to decide whether it can still promote the host.
+              // Only a confirmed rejection can fall back to a fresh
+              // ownership check on the ordinary path.
             }
           } else {
             restore_host_first = session_host_route_available(sink, cleanup_limit_ - 3 * session_operation_budget);
@@ -790,9 +800,9 @@ namespace platf {
 
         // A subprocess may sample the old selection well before it exits.
         // Always start the ownership read after the inventory is complete.
-        const auto retry_until = has_owned_modules() && !removal_deadline_ ?
+        const auto read_limit = has_owned_modules() && !removal_deadline_ ?
           limit - session_routing_first_attempt : limit;
-        auto current = current_session_sink(configured_before_.has_value(), true, limit, retry_until);
+        auto current = current_session_sink(configured_before_.has_value(), true, read_limit);
         if (!current && configured_before_ && assignment_confirmed_) {
           // Reserve the write and removal budgets. A working effective
           // route alone cannot prove ownership of a hidden preference.
@@ -999,8 +1009,10 @@ namespace platf {
           : std::nullopt;
         nlohmann::json inventory;
         if (refresh_limit) {
-          for (int attempt = 0; attempt < 2; ++attempt) {
-            const auto deadline = std::min(*refresh_limit, std::chrono::steady_clock::now() + session_observation_budget);
+          // Share the reconnect window with the default read. Do not
+          // discard a live slow catalog by splitting it across attempts.
+          const auto deadline = *refresh_limit - session_routing_first_attempt;
+          for (int attempt = 0; attempt < 3 && std::chrono::steady_clock::now() < deadline; ++attempt) {
             const auto reply = run_session_command({"audio-list-sinks", "details"}, deadline);
             if (reply.success) {
               auto entries = nlohmann::json::parse(reply.stdout_text, nullptr, false);
