@@ -589,6 +589,10 @@ struct Capture {
           capture.replacement_ready = true;
         }
         capture.producer_display = std::make_shared<Display>(*capture.producer_display);
+        if (capture.switch_output) {
+          capture.producer_display->capture_output_id = "card0:DP-2";
+          capture.kms.capture_output_id = capture.producer_display->capture_output_id;
+        }
         if (capture.reexport_on_reinit != Reexport::none && capture.reexport_on_reinit != Reexport::discard_old_frame) {
           if (capture.reexport_on_reinit == Reexport::new_crtc ||
               capture.reexport_on_reinit == Reexport::new_crtc_retained) {
@@ -606,9 +610,7 @@ struct Capture {
           }
           if (!opening_delivery_at) capture.kms.export_presentation();
         }
-        if (capture.switch_output) {
-          capture.producer_display->capture_output_id = "card0:DP-2";
-          capture.kms.capture_output_id = capture.producer_display->capture_output_id;
+        if (capture.switch_output && capture.reexport_on_reinit == Reexport::none) {
           capture.kms.presentation_sequence = 1;
           capture.kms.export_presentation();
           capture.kms.queue_after_rejected_import = true;
@@ -807,6 +809,18 @@ int main(int argc, char **argv) {
     capture.reexport_on_reinit = retained || mode.ends_with("-same-time") ?
       Capture::Reexport::retained : mode.ends_with("-reassigned") ?
       Capture::Reexport::new_crtc : Capture::Reexport::new_timestamp;
+  }
+  if (mode.starts_with("kms-switch-opening-") || mode.starts_with("fixed-switch-opening-")) {
+    capture.switch_output = true;
+    capture.shutdown.reinit_attempt = 1;
+    capture.reexport_on_reinit = Capture::Reexport::new_crtc;
+    capture.kms.sequence_at_reinit = 1;
+    capture.coalesced_presentations = mode.ends_with("-coalesced") ? 1 : 0;
+    // B opens at 10 ms. Delay delivery until its third initialization,
+    // or leave its mailbox empty through that failure for the no-input control.
+    if (!mode.ends_with("-already-queued")) {
+      capture.shutdown.opening_delivery_at = Clock::time_point {mode.ends_with("-empty") ? 500ms : 350ms};
+    }
   }
   if (mode.ends_with("-arrival")) capture.shutdown.fresh_at = Clock::time_point {350ms};
   if (mode.ends_with("-old-slot")) capture.shutdown.fresh_at = Clock::time_point {150ms};
@@ -1690,6 +1704,33 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
         result = self.run_fixture("kms-established-opening-coalesced",
                                   "moving-frame,rebuild", "init", "init", "slow-init", "idle-frame")
         self.assertEqual((result[0], result[2].split(), result[5].split()), ("5", ["1", "2"], ["11", "131"]))
+
+    def test_output_switch_first_frame_during_terminal_init(self):
+        steps = ("moving-frame,moving-import", "init", "init", "slow-init", "idle-frame")
+        for old_capture in ("kms", "fixed"):
+            with self.subTest(old_capture=old_capture):
+                result = self.run_fixture(f"{old_capture}-switch-opening-first", *steps)
+                self.assertEqual((result[0], result[2].split(), result[5].split()), ("5", ["1", "2"], ["1", "10"]))
+
+    def test_output_switch_coalesced_frame_during_terminal_init(self):
+        result = self.run_fixture("kms-switch-opening-coalesced",
+                                  "moving-frame,moving-import", "init", "init", "slow-init", "idle-frame")
+        self.assertEqual((result[0], result[2].split(), result[5].split()), ("5", ["1", "2"], ["1", "11"]))
+
+    def test_output_switch_frame_queued_before_encoder_wakeup(self):
+        result = self.run_fixture("kms-switch-opening-already-queued",
+                                  "moving-frame,moving-import", "init", "init", "init", "idle-frame")
+        self.assertEqual((result[0], result[2].split(), result[5].split()), ("5", ["1", "2"], ["1", "10"]))
+
+    def test_output_switch_terminal_init_without_publication(self):
+        result = self.run_fixture("kms-switch-opening-empty",
+                                  "moving-frame,moving-import", "init", "init", "slow-init", "idle-frame")
+        self.assertEqual((result[0], result[2].split(), result[5].split()), ("4", ["1"], ["1"]))
+
+    def test_output_switch_failed_final_retry_is_terminal(self):
+        result = self.run_fixture("kms-switch-opening-first",
+                                  "moving-frame,moving-import", "init", "init", "slow-init", "init", "idle-frame")
+        self.assertEqual((result[0], result[2].split(), result[5].split()), ("5", ["1"], ["1"]))
 
     def test_replacement_precedes_encoder_wakeup(self):
         for mode in ("fixed", "non-kms"):

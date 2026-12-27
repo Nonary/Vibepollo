@@ -1739,6 +1739,12 @@ namespace video {
       std::lock_guard lock {publication_mutex};
       const auto published_at = std::chrono::steady_clock::now();
       img_event_t::element_type::raise(img);
+      // The producer can publish before the encoder observes the output switch.
+      const bool output_changed = last_published_vaapi_output != capture_output;
+      const bool first_on_switched_output = output_changed && !last_published_vaapi_output.empty();
+      if (output_changed) {
+        last_published_vaapi_output = capture_output;
+      }
       // The image slot keeps only the latest publication. Keep the first
       // qualifying arrival time even if another frame replaces its image.
       if (!last_consumed_sequence && !last_rejected_vaapi_presentation) {
@@ -1762,7 +1768,12 @@ namespace video {
       }
       auto wait_after_sequence = last_consumed_sequence.value_or(0);
       bool newer_at_reopen = false;
-      if (!wait_after_sequence && last_rejected_vaapi_presentation) {
+      if (!wait_after_sequence && !first_replacement_sequence && first_on_switched_output &&
+          crtc_id && img->presentation_sequence == initial_presentation_sequence && img->frame_timestamp) {
+        // Its opening sequence belongs to a different output and can be fresh
+        // even when it has not advanced since the display opened.
+        newer_at_reopen = true;
+      } else if (!wait_after_sequence && last_rejected_vaapi_presentation) {
         const auto &[rejected_crtc_id, rejected] = *last_rejected_vaapi_presentation;
         // A metadata-only handoff keeps the display, including the counter
         // sampled when it first opened. Its exact rejected frame cannot be
@@ -1886,6 +1897,7 @@ namespace video {
     const bool track_vaapi_publications;
     std::mutex publication_mutex;
     std::string vaapi_capture_output;
+    std::string last_published_vaapi_output;
     std::optional<std::uint64_t> last_consumed_sequence;
     std::optional<std::chrono::steady_clock::time_point> last_claimed_vaapi_timestamp;
     std::uint64_t unclaimed_sequence = 0;
