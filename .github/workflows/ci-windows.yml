@@ -515,6 +515,7 @@ jobs:
             mingw-w64-${{ matrix.toolchain }}-cppwinrt
             mingw-w64-${{ matrix.toolchain }}-curl-winssl
             mingw-w64-${{ matrix.toolchain }}-gcc
+            mingw-w64-${{ matrix.toolchain }}-libatomic
             mingw-w64-${{ matrix.toolchain }}-libjpeg-turbo
             mingw-w64-${{ matrix.toolchain }}-libpng
             mingw-w64-${{ matrix.toolchain }}-libwebp

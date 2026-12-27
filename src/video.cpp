@@ -1783,14 +1783,12 @@ namespace video {
                           (rejected_crtc_id != crtc_id || initial_presentation_sequence <= rejected.sequence) &&
                           img->presentation_sequence == initial_presentation_sequence &&
                           img->frame_timestamp && rejected.timestamp && *img->frame_timestamp > *rejected.timestamp;
-      } else if (!wait_after_sequence && last_claimed_vaapi_presentation && vaapi_capture_output == capture_output) {
-        const auto &[claimed_crtc_id, claimed] = *last_claimed_vaapi_presentation;
-        // The opening presentation can already be newer than the last claim
-        // on this output, even when it is the replacement's first delivery.
-        newer_at_reopen = claimed_crtc_id == crtc_id &&
-                          img->presentation_sequence == initial_presentation_sequence &&
-                          initial_presentation_sequence > claimed.sequence &&
-                          img->frame_timestamp && claimed.timestamp && *img->frame_timestamp > *claimed.timestamp;
+      } else if (!wait_after_sequence && last_claimed_vaapi_timestamp && vaapi_capture_output == capture_output) {
+        // A reopened CRTC can be reassigned or restart its sequence. For
+        // the same output, compare the completed presentation timestamps
+        // across the reopen. An exact re-export is never progress.
+        newer_at_reopen = crtc_id && img->presentation_sequence == initial_presentation_sequence &&
+                          img->frame_timestamp && *img->frame_timestamp > *last_claimed_vaapi_timestamp;
       }
       if (!wait_after_sequence) {
         // An established encoder may fail to initialize before it can claim
@@ -1821,10 +1819,7 @@ namespace video {
       auto img = img_event_t::element_type::pop(0ms);
       if (img) {
         last_consumed_sequence = img->presentation_sequence;
-        last_claimed_vaapi_presentation.reset();
-        if (crtc_id && img->presentation_sequence) {
-          last_claimed_vaapi_presentation.emplace(crtc_id, presentation_t {img->presentation_sequence, img->frame_timestamp});
-        }
+        last_claimed_vaapi_timestamp = crtc_id && img->presentation_sequence ? img->frame_timestamp : std::nullopt;
         first_newer_frame_at.reset();
       }
       return img;
@@ -1873,7 +1868,7 @@ namespace video {
         return;
       }
       vaapi_capture_output = output;
-      last_claimed_vaapi_presentation.reset();
+      last_claimed_vaapi_timestamp.reset();
       reset_vaapi_failures_locked();
     }
 
@@ -1892,7 +1887,7 @@ namespace video {
     std::mutex publication_mutex;
     std::string vaapi_capture_output;
     std::optional<std::uint64_t> last_consumed_sequence;
-    std::optional<std::pair<std::uint32_t, presentation_t>> last_claimed_vaapi_presentation;
+    std::optional<std::chrono::steady_clock::time_point> last_claimed_vaapi_timestamp;
     std::uint64_t unclaimed_sequence = 0;
     std::uint64_t first_replacement_sequence = 0;
     std::optional<std::chrono::steady_clock::time_point> first_newer_frame_at;

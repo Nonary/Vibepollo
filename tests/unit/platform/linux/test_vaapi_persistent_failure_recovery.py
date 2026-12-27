@@ -798,13 +798,15 @@ int main(int argc, char **argv) {
     const bool retained = mode.ends_with("-retained");
     capture.kms.presentation_sequence = 10;
     capture.kms.retained_timestamp = Clock::time_point {10ms};
-    capture.kms.sequence_at_reinit = retained ? 11 : 12;
+    capture.kms.sequence_at_reinit = retained || mode.ends_with("-equal") ? 11 :
+      mode.ends_with("-restarted") || mode.ends_with("-reassigned") ? 1 : 12;
     capture.coalesced_presentations = mode.ends_with("-coalesced") ? 1 : 0;
     capture.shutdown.reinit_attempt = 3;
     capture.shutdown.reinit_after = 30ms;
     capture.shutdown.opening_delivery_at = Clock::time_point {150ms};
     capture.reexport_on_reinit = retained || mode.ends_with("-same-time") ?
-      Capture::Reexport::retained : Capture::Reexport::new_timestamp;
+      Capture::Reexport::retained : mode.ends_with("-reassigned") ?
+      Capture::Reexport::new_crtc : Capture::Reexport::new_timestamp;
   }
   if (mode.ends_with("-arrival")) capture.shutdown.fresh_at = Clock::time_point {350ms};
   if (mode.ends_with("-old-slot")) capture.shutdown.fresh_at = Clock::time_point {150ms};
@@ -1664,6 +1666,16 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
         attempts, waits, packets, _, _, captures = self.run_fixture("kms-established-opening-advanced", *steps)
         self.assertEqual((attempts, waits.split(), packets.split(), captures.split()),
                          ("5", ["100", "30"], ["1", "2"], ["11", "130"]))
+
+    def test_new_opening_timestamp_with_restarted_or_reassigned_counter(self):
+        steps = ("moving-frame,rebuild", "init", "init", "slow-init")
+        for mode in ("restarted", "equal", "reassigned"):
+            with self.subTest(mode=mode):
+                name = f"kms-established-opening-{mode}"
+                result = self.run_fixture(name, *steps, "idle-frame")
+                self.assertEqual((result[0], result[2].split(), result[5].split()), ("5", ["1", "2"], ["11", "130"]))
+                exhausted = self.run_fixture(name, *steps, "init", "idle-frame")
+                self.assertEqual((exhausted[0], exhausted[2].split()), ("5", ["1"]))
 
     def test_established_reopen_keeps_retained_frame_and_retry_boundaries(self):
         steps = ("moving-frame,rebuild", "init", "init", "slow-init")
