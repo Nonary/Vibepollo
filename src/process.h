@@ -48,6 +48,10 @@ namespace VDISPLAY {
 #endif
 
 #include "legacy_generated_app_identities.h"
+// Eclipse: the built-in co-op pane (proc::parse). Eclipse resolves it by this exact NAME on both
+// hosts, so the name is the contract; the UUID only keeps it stable across restarts.
+#define COOP_PANE_UUID "4E4F11CD-A1C7-4A7B-A04F-C7581FEB2A56"
+#define COOP_PANE_NAME "Co-op Pane"
 
 namespace bp = boost_process_shim;
 #define DEFAULT_APP_IMAGE_PATH SUNSHINE_ASSETS_DIR "/box.png"
@@ -204,6 +208,7 @@ namespace proc {
     std::string get_last_run_app_name();
     std::string get_running_app_uuid();
     bp::environment get_env();
+    bool prepare_gpu_hevc_resume(const rtsp_stream::launch_session_t& session);
     void resume();
     void pause(bool stream_lifecycle_lock_held = false);
     void terminate(
@@ -373,4 +378,11 @@ namespace proc {
   extern std::string input_only_app_id_str;
   extern int terminate_app_id;
   extern std::string terminate_app_id_str;
+
+  /** the host: is the GPU HEVC co-op encoder installed beside this executable (gpu-hevc\ with the
+   *  8-bit library and its kernels)? What serverinfo's UmbraCaps bit 3 reports. */
+  bool gpu_hevc_encoder_installed();
+
+  /** the host: is this app the co-op pane, built in or a same-named apps.json entry? */
+  bool is_coop_pane(const ctx_t &app);
 }  // namespace proc
