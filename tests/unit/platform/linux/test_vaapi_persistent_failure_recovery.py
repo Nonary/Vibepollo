@@ -412,15 +412,38 @@ int unclaimed_reopen_deadline(Step mode) {
   retry_now = Clock::time_point {1ms};
   publish("A", 1, 1, 1);
   images.pop_vaapi_frame(0ms);
+  if (mode.starts_with("unclaimed-deadline-rejected")) {
+    images.remember_vaapi_rejection({7, {1, Clock::time_point {1ms}}});
+    const bool advance = mode != "unclaimed-deadline-rejected-same";
+    const int sequence = advance ? 2 : 1;
+    const int stamp = advance ? 260 : 1;
+    retry_now = Clock::time_point {mode == "unclaimed-deadline-rejected-late" ? 310ms : 260ms};
+    publish("A", sequence, stamp, 1);
+    images.discard();
+    retry_now = Clock::time_point {350ms};
+    publish("A", sequence, stamp, sequence);
+    images.begin_vaapi_attempt();
+    std::cout << images.vaapi_frame_published_by(Clock::time_point {300ms}) << ' '
+              << images.vaapi_frame_published_by(Clock::time_point {400ms}) << '\n';
+    return 0;
+  }
   images.discard();
   images.set_vaapi_capture_output("B");
   retry_now = Clock::time_point {10ms};
   publish("B", 1, 10, 1);
   if (mode != "unclaimed-deadline-retained") {
+    if (mode == "unclaimed-deadline-opening") images.discard();
     retry_now = Clock::time_point {mode == "unclaimed-deadline-late" ? 310ms : 260ms};
-    publish("B", 2, 260, 1);
+    publish("B", 2, 260, mode == "unclaimed-deadline-opening" ? 2 : 1);
   }
   images.discard();
+  if (mode == "unclaimed-deadline-empty") images.discard();
+  if (mode == "unclaimed-deadline-peer") {
+    retry_now = Clock::time_point {315ms};
+    publish("B", 2, 260, 2);
+    publish("B", 2, 260, 2);
+    images.discard();
+  }
   retry_now = Clock::time_point {350ms};
   if (mode == "unclaimed-deadline-stale") {
     publish("C", 1, 350, 1);
@@ -1867,7 +1890,9 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
 
     def test_unclaimed_reopen_retains_arrival_time_without_stale_credit(self):
         for mode, expected in (("fresh", "1 1"), ("late", "0 1"),
-                               ("retained", "0 0"), ("stale", "0 1")):
+                               ("retained", "0 0"), ("stale", "0 1"),
+                               ("opening", "1 1"), ("empty", "1 1"), ("peer", "1 1"),
+                               ("rejected", "1 1"), ("rejected-late", "0 1"), ("rejected-same", "0 0")):
             with self.subTest(mode=mode):
                 self.assertEqual(self.run_fixture("unclaimed-deadline-" + mode), [expected])
 
