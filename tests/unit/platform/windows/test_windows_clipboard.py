@@ -59,6 +59,7 @@ const std::wstring unicode_text = L"caf\u00e9 \u6c34\r\n";
 const std::string utf8_text = "caf\xc3\xa9 \xe6\xb0\xb4\r\n";
 std::wstring text = unicode_text;
 bool system_user = true, deny_direct_read = false, has_text = true;
+bool deny_format_query = false, publish_text_after_read = false;
 unsigned deny_next_direct_reads = 0;
 bool deny_direct_open = false, delay_token_query = false, delay_retry_read = false;
 bool delay_second_token_query = false;
@@ -167,6 +168,14 @@ HANDLE GetClipboardData(unsigned format) {
   }
   return has_text ? &data : nullptr;
 }
+bool IsClipboardFormatAvailable(unsigned format) {
+  assert(opened && format == CF_UNICODETEXT);
+  if (deny_format_query && !impersonating) {
+    last_error = ERROR_ACCESS_DENIED;
+    return false;
+  }
+  return has_text;
+}
 void *GlobalLock(HANDLE handle) {
   assert(opened && (handle == &data || handle == &write_buffer) && !locked);
   if (lock_error != ERROR_SUCCESS) {
@@ -184,6 +193,9 @@ void CloseClipboard() {
   assert(opened && !locked);
   opened = false;
   ++closes;
+  if (publish_text_after_read && closes == 1) {
+    has_text = true;
+  }
   last_error = 98;
 }
 
@@ -364,15 +376,14 @@ namespace SimpleWeb {
     auto &next_layer() { return *this; }
     bool non_blocking() const { return nonblocking; }
     void non_blocking(bool mode, error_code &) { nonblocking = mode; }
-    std::size_t receive(const asio::mutable_buffer &buffer, asio::socket_base::message_flags flags, error_code &ec) {
-      assert(nonblocking && flags == asio::socket_base::message_peek);
-      if (tls && !tls->to_server.empty()) {
-        ec.clear();
-        return asio::buffer_copy(buffer, asio::buffer(tls->to_server));
+    std::size_t read_some(const asio::mutable_buffer &buffer, error_code &ec) {
+      assert(nonblocking);
+      if (tls) {
+        return tls->server.read_some(buffer, ec);
       }
       if (peer && *peer == clipboard_peer_t::readable) {
-        assert(buffer.size() == 1);
         *static_cast<char *>(buffer.data()) = 'x';
+        *peer = clipboard_peer_t::silent;
         ec.clear();
         return 1;
       }
@@ -381,13 +392,6 @@ namespace SimpleWeb {
         ec = asio::error::eof;
       }
       return 0;
-    }
-    std::size_t read_some(const asio::mutable_buffer &buffer, error_code &ec) {
-      assert(nonblocking);
-      if (tls) {
-        return tls->server.read_some(buffer, ec);
-      }
-      return receive(buffer, asio::socket_base::message_peek, ec);
     }
     void shutdown(asio::ip::tcp::socket::shutdown_type, error_code &) {
       if (closed) closed->set_value();
@@ -589,7 +593,49 @@ DISPATCH_CHECKS = r"""
     return 0;
   }
   auto clipboard = send("GET");
+  if (mode == "fresh-write-absent") {
+    // Observe dispatch before advancing the clock or sending the paste.
+    auto barrier = send("GET", "^/other$");
+    take(barrier);
+    const bool retry_started = clipboard.wait_for(0s) != std::future_status::ready;
+    if (retry_started) {
+      assert(recovery_entered.get_future().wait_for(1s) == std::future_status::ready);
+    }
+    auto write = send("POST");
+    if (retry_started) {
+      // The fake owner published text after the first read and holds rendering
+      // during the retry. Let the queued paste reach its deadline.
+      barrier = send("GET", "^/other$");
+      take(barrier);
+      clipboard_clock_t::elapsed += clipboard_clock_t::duration {30s}.count();
+    }
+    const auto read = take(clipboard);
+    const auto written = take(write);
+    if (retry_started) {
+      release_recovery.set_value();
+      assert(recovery_cleaned_up.get_future().wait_for(1s) == std::future_status::ready);
+      std::cerr << "Absent Unicode started recovery. POST returned " << static_cast<int>(written.status)
+                << " with " << writes << " clipboard writes.\n";
+    }
+    stop_server();
+    assert(read.status == StatusCode::success_ok && read.content.empty());
+    assert(!retry_started && written.status == StatusCode::success_ok && writes == 1);
+    assert(token_queries == 0 && reads == 1 && closes == 2);
+    return 0;
+  }
   assert(recovery_entered.get_future().wait_for(2s) == std::future_status::ready);
+  if (mode == "lookup-free-clipboard") {
+    auto write = send("POST");
+    assert(take(write).status == StatusCode::success_ok && writes == 1);
+    assert(clipboard.wait_for(0s) == std::future_status::timeout);
+    // Allow the recovery to exit without reading the clipboard the paste changed.
+    clipboard_clock_t::elapsed += clipboard_clock_t::duration {250ms}.count();
+    assert(take(clipboard).content.empty());
+    release_recovery.set_value();
+    assert(recovery_cleaned_up.get_future().wait_for(1s) == std::future_status::ready);
+    stop_server();
+    return 0;
+  }
   if (shutting_down) {
     auto pending = send("POST");
     auto unrelated = send("GET", "^/other$");
@@ -702,9 +748,12 @@ DISPATCH_CHECKS = r"""
   if (mode.starts_with("transport-")) {
     using SimpleWeb::clipboard_peer_t;
     const bool expired = mode == "transport-expired";
-    const bool disconnected = mode == "transport-closed" || mode == "transport-tls-close";
-    const bool pipelined = mode == "transport-tls-pipelined";
-    const std::string next_request = "GET /other HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    const bool pipelined = mode.starts_with("transport-tls-pipelined");
+    const bool probe_limit = mode == "transport-tls-pipelined-limit";
+    const bool disconnected = mode == "transport-closed" || mode == "transport-tls-close" ||
+                              mode == "transport-tls-pipelined-close";
+    const auto next_request = "GET /other HTTP/1.1\r\nHost: localhost\r\nX-Test: " +
+                              std::string((probe_limit ? 65 : 20) * 1024, 'x') + "\r\n\r\n";
     std::optional<SimpleWeb::ClipboardTls> tls;
     if (mode.starts_with("transport-tls-")) {
       tls.emplace(*https_server.io_service);
@@ -720,6 +769,9 @@ DISPATCH_CHECKS = r"""
       assert(shutdown.wait_for(2s) == std::future_status::ready);
     }
     std::promise<void> resume_https;
+    if (pipelined) {
+      boost::asio::write(tls->client, boost::asio::buffer(next_request));
+    }
     if (disconnected) {
       if (tls) {
         tls->close_notify();
@@ -728,9 +780,6 @@ DISPATCH_CHECKS = r"""
       }
       // Hold completion on HTTPS until the reader releases the clipboard and a local copy wins it.
       boost::asio::post(*https_server.io_service, [resume = resume_https.get_future()] { resume.wait(); });
-    }
-    if (pipelined) {
-      boost::asio::write(tls->client, boost::asio::buffer(next_request));
     }
     release_recovery.set_value();
     if (disconnected) {
@@ -743,9 +792,10 @@ DISPATCH_CHECKS = r"""
     const auto reply = take(write);
     stop_server();
     assert((!disconnected || text == L"newer local copy") && "Deferred paste overwrote a newer local copy");
-    assert(writes == (expired || disconnected ? 0u : 1u));
-    assert(reply.status == (expired || disconnected ? StatusCode::client_error_request_timeout : StatusCode::success_ok));
-    if (pipelined) {
+    const bool rejected = expired || disconnected || probe_limit;
+    assert(writes == (rejected ? 0u : 1u));
+    assert(reply.status == (rejected ? StatusCode::client_error_request_timeout : StatusCode::success_ok));
+    if (pipelined && !rejected) {
       assert(reply.prefetched.size() <= next_request.size());
       auto request = reply.prefetched;
       request.resize(next_request.size());
@@ -1093,15 +1143,17 @@ int main(int argc, char **argv) {
   const bool slow_owner = mode == "slow-owner";
   const bool reported_timeout = mode == "reported-timeout" || mode == "reported-wait-timeout";
   const bool late_setup = mode == "late-setup";
-  const bool recovered = mode == "retry" || mode == "retry-no-error";
+  const bool missing_format = mode == "missing-format";
+  deny_format_query = mode == "availability-denied";
+  const bool recovered = mode == "retry" || mode == "retry-no-error" || deny_format_query;
   const bool direct_success = mode == "direct" || mode == "empty-text";
   system_user = !interactive;
-  deny_direct_read = !direct_success && mode != "interactive-lock";
-  has_text = mode != "missing-format" && !slow_owner && !reported_timeout;
+  deny_direct_read = !direct_success && mode != "interactive-lock" && !missing_format;
+  has_text = !missing_format && !slow_owner && !reported_timeout;
   session_id = mode == "session-zero" ? 0 : 7;
   read_duration_ms = slow_owner ? 100 : 0;
   impersonation_duration_ms = late_setup ? 100 : 0;
-  if (slow_owner || mode == "retry-no-error") {
+  if (slow_owner || mode == "retry-no-error" || missing_format || deny_format_query) {
     direct_error = ERROR_SUCCESS;
   } else if (mode == "reported-timeout") {
     direct_error = ERROR_TIMEOUT;
@@ -1129,7 +1181,7 @@ int main(int argc, char **argv) {
   const auto result = platf::get_clipboard();
   assert(!opened && !locked && !token_open && !impersonating);
   assert(closes == reads);
-  const bool skip_user = direct_success || interactive || session_id == 0 || slow_owner || reported_timeout;
+  const bool skip_user = direct_success || interactive || session_id == 0 || slow_owner || reported_timeout || missing_format;
   const bool read_as_user = !skip_user && has_token && allow_impersonation && !late_setup;
   if (slow_owner) {
     std::cerr << "Slow owner: " << reads << " read(s), " << ticks << " ms of simulated time\n";
@@ -1152,9 +1204,7 @@ int main(int argc, char **argv) {
   assert(message.starts_with(first_failure));
   if (reject_retry_open) {
     assert(message.find("OpenClipboard failed: " + std::to_string(ERROR_BUSY)) != std::string::npos);
-  } else if (mode == "missing-format") {
-    assert(message.find("GetClipboardData(CF_UNICODETEXT) failed: 0") != std::string::npos);
-  } else if (repeat_read_error) {
+  } else if (repeat_read_error || missing_format) {
     assert(message == first_failure);
   }
 }
@@ -1200,9 +1250,12 @@ class WindowsClipboardTest(unittest.TestCase):
         shutdown = nvhttp[nvhttp.index("\n", start):nvhttp.index("    webrtc_stream::shutdown_all_sessions();", start)]
         dispatch = r"""
 int check_dispatch(std::string_view mode) {
+  const bool absent_format = mode == "fresh-write-absent";
   deny_direct_open = mode.ends_with("-busy") || mode == "delayed-token";
-  deny_direct_read = true;
-  if (mode.ends_with("-null")) {
+  deny_direct_read = !absent_format;
+  has_text = !absent_format;
+  publish_text_after_read = absent_format;
+  if (mode.ends_with("-null") || absent_format) {
     direct_error = ERROR_SUCCESS;
   }
   slow_token_query = mode == "delayed-token";
@@ -1212,7 +1265,8 @@ int check_dispatch(std::string_view mode) {
   busy_followup = mode == "chained-lookup-repeat-open";
   delay_retry_read = !delay_token_query;
   shutting_down = mode.starts_with("shutdown-");
-  observe_worker_exit = mode == "transport-closed" || mode == "transport-tls-close" || mode.ends_with("-expire") ||
+  observe_worker_exit = mode == "transport-closed" || mode == "transport-tls-close" ||
+                        mode == "transport-tls-pipelined-close" || mode == "lookup-free-clipboard" || mode.ends_with("-expire") ||
                         mode.starts_with("fresh-") || mode.starts_with("early-") ||
                         (delay_second_token_query && mode != "chained-lookup-retry");
   if (mode == "stream-survives") {
@@ -1250,6 +1304,18 @@ int check_dispatch(std::string_view mode) {
             with self.subTest(mode=mode):
                 self.run_scenario(mode)
 
+    def test_ambiguous_format_query_preserves_recovery(self):
+        self.run_scenario("availability-denied")
+
+    def test_absent_unicode_skips_recovery(self):
+        self.run_scenario("missing-format")
+
+    def test_absent_unicode_allows_paste_after_publication(self):
+        self.run_scenario("fresh-write-absent")
+
+    def test_paste_proceeds_during_token_lookup_with_free_clipboard(self):
+        self.run_scenario("lookup-free-clipboard")
+
     def test_timeout_or_exhausted_budget_skips_second_read(self):
         for mode in ("slow-owner", "reported-timeout", "reported-wait-timeout", "late-setup"):
             with self.subTest(mode=mode):
@@ -1271,7 +1337,7 @@ int check_dispatch(std::string_view mode) {
                 self.run_scenario(mode)
 
     def test_failed_retry_preserves_clipboard_errors(self):
-        for mode in ("retry-open-failure", "missing-format", "retry-same-failure"):
+        for mode in ("retry-open-failure", "retry-same-failure"):
             with self.subTest(mode=mode):
                 self.run_scenario(mode)
 
@@ -1333,17 +1399,35 @@ int check_dispatch(std::string_view mode) {
         self.run_scenario("chained-retry")
 
     def test_queued_paste_requires_live_transport(self):
-        for mode in ("transport-expired", "transport-closed", "transport-live", "transport-readable"):
+        for mode in ("transport-closed", "transport-live", "transport-readable"):
             with self.subTest(mode=mode):
                 self.run_scenario(mode)
 
+    def test_queued_paste_rejects_expired_content_transport(self):
+        self.run_scenario("transport-expired")
+
     def test_deferred_paste_tls_close_notify(self):
+        self.make_tls_certificate()
+        self.run_scenario("transport-tls-close")
+
+    def test_deferred_paste_tls_live_peer(self):
+        self.make_tls_certificate()
+        for mode in ("transport-tls-live", "transport-tls-pipelined"):
+            with self.subTest(mode=mode):
+                self.run_scenario(mode)
+
+    def test_deferred_paste_tls_pipelined_close(self):
+        self.make_tls_certificate()
+        self.run_scenario("transport-tls-pipelined-close")
+
+    def test_deferred_paste_tls_probe_limit(self):
+        self.make_tls_certificate()
+        self.run_scenario("transport-tls-pipelined-limit")
+
+    def make_tls_certificate(self):
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-noenc", "-days", "1",
                         "-subj", "/CN=clipboard-test", "-out", "clipboard-test-cert", "-keyout", "clipboard-test-private"],
                        cwd=self.binary.parent, capture_output=True, check=True, timeout=10)
-        for mode in ("transport-tls-close", "transport-tls-live", "transport-tls-pipelined"):
-            with self.subTest(mode=mode):
-                self.run_scenario(mode)
 
     def test_deferred_read_does_not_block_https_again(self):
         for mode in ("chained-lookup-repeat-data", "chained-lookup-repeat-open", "chained-lookup-repeat-return"):

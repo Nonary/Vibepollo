@@ -4,6 +4,9 @@
  */
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
+
 #include "nvhttp_pending_peer.h"
 
 #include <Simple-Web-Server/server_https.hpp>
@@ -59,7 +62,9 @@ namespace SimpleWeb {
       if (next_request.size() == next_request.max_size()) {
         return false;
       }
-      const auto buffer = next_request.prepare(1);
+      // Bound the amount of pipelined input inspected on the HTTPS thread.
+      constexpr std::size_t probe_limit = 64 * 1024;
+      asio::mutable_buffer buffer = next_request.prepare(std::min(probe_limit, next_request.max_size() - next_request.size()));
 
       auto &tls = *connection->socket;
       auto &socket = tls.next_layer();
@@ -72,14 +77,23 @@ namespace SimpleWeb {
         }
       }
 
-      // Let TLS process close_notify. Preserve any byte read for the next HTTP request.
-      const auto received = tls.read_some(buffer, ec);
-      next_request.commit(received);
+      // Application data may precede close_notify. Read until TLS needs more
+      // input or reports closure, retaining plaintext for the next HTTP request.
+      std::size_t prefetched = 0;
+      while (buffer.size() != 0) {
+        const auto received = tls.read_some(buffer, ec);
+        prefetched += received;
+        if (ec || received == 0) {
+          break;
+        }
+        buffer += received;
+      }
+      next_request.commit(prefetched);
       error_code restore_ec;
       if (!was_nonblocking) {
         socket.non_blocking(false, restore_ec);
       }
-      return !restore_ec && ((!ec && received != 0) || ec == asio::error::would_block || ec == asio::error::try_again);
+      return !restore_ec && (ec == asio::error::would_block || ec == asio::error::try_again);
     }
   };
 }  // namespace SimpleWeb

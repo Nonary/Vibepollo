@@ -3732,6 +3732,7 @@ platf::clipboard_read_t platf::begin_clipboard_read(bool known_system_user) {
   struct read_failure_t {
     std::string_view operation;
     DWORD code;
+    bool format_absent = false;
   };
 
   const auto read_text = [](read_failure_t &failure) -> std::optional<std::wstring> {
@@ -3748,6 +3749,11 @@ platf::clipboard_read_t platf::begin_clipboard_read(bool known_system_user) {
     HANDLE data = GetClipboardData(CF_UNICODETEXT);
     if (!data) {
       failure = {"GetClipboardData(CF_UNICODETEXT)", GetLastError()};
+      // A null handle with no error can still refer to published text.
+      if (failure.code == ERROR_SUCCESS) {
+        SetLastError(ERROR_SUCCESS);
+        failure.format_absent = !IsClipboardFormatAvailable(CF_UNICODETEXT) && GetLastError() == ERROR_SUCCESS;
+      }
       return std::nullopt;
     }
 
@@ -3775,7 +3781,7 @@ platf::clipboard_read_t platf::begin_clipboard_read(bool known_system_user) {
     return clipboard_retry_result_t {std::move(*text), {}};
   }
   const auto first_warning = std::string {failure.operation} + " failed: " + std::to_string(failure.code);
-  if (failure.code == ERROR_TIMEOUT || failure.code == WAIT_TIMEOUT ||
+  if (failure.format_absent || failure.code == ERROR_TIMEOUT || failure.code == WAIT_TIMEOUT ||
       retry_budget_exhausted() || (!known_system_user && !platf::is_running_as_system())) {
     return clipboard_retry_result_t {{}, first_warning};
   }
