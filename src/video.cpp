@@ -1714,7 +1714,6 @@ namespace video {
     int distinct_vaapi_failures = 0;
     bool vaapi_has_captured_output = false;
     bool vaapi_final_frame_retry_used = false;
-    std::string vaapi_capture_output;
     // An attributed rejection can come from a capture without a DRM sequence.
     std::optional<presentation_t> rejected_vaapi_presentation;
     // CRTC and original presentation metadata within the selected output.
@@ -1725,7 +1724,12 @@ namespace video {
     // Zero means no request. Other values carry the observed image generation plus one.
     std::atomic_uint64_t refresh_requested {0};
 
-    void raise(const std::shared_ptr<platf::img_t> &img, std::uint32_t crtc_id, std::uint64_t initial_presentation_sequence) {
+    void raise(
+      const std::shared_ptr<platf::img_t> &img,
+      std::uint32_t crtc_id,
+      std::uint64_t initial_presentation_sequence,
+      std::string_view capture_output
+    ) {
       if (!track_vaapi_publications || !img) {
         img_event_t::element_type::raise(img);
         return;
@@ -1779,6 +1783,14 @@ namespace video {
                           (rejected_crtc_id != crtc_id || initial_presentation_sequence <= rejected.sequence) &&
                           img->presentation_sequence == initial_presentation_sequence &&
                           img->frame_timestamp && rejected.timestamp && *img->frame_timestamp > *rejected.timestamp;
+      } else if (!wait_after_sequence && last_claimed_vaapi_presentation && vaapi_capture_output == capture_output) {
+        const auto &[claimed_crtc_id, claimed] = *last_claimed_vaapi_presentation;
+        // The opening presentation can already be newer than the last claim
+        // on this output, even when it is the replacement's first delivery.
+        newer_at_reopen = claimed_crtc_id == crtc_id &&
+                          img->presentation_sequence == initial_presentation_sequence &&
+                          initial_presentation_sequence > claimed.sequence &&
+                          img->frame_timestamp && claimed.timestamp && *img->frame_timestamp > *claimed.timestamp;
       }
       if (!wait_after_sequence) {
         // An established encoder may fail to initialize before it can claim
@@ -1793,7 +1805,7 @@ namespace video {
       }
     }
 
-    std::shared_ptr<platf::img_t> pop_vaapi_frame(auto delay) {
+    std::shared_ptr<platf::img_t> pop_vaapi_frame(auto delay, std::uint32_t crtc_id) {
       // Wait without the publication lock so capture can fill the slot. The
       // encoder is its only consumer. Claim the image and advance the arrival
       // baseline together, before conversion, submission or teardown.
@@ -1809,6 +1821,10 @@ namespace video {
       auto img = img_event_t::element_type::pop(0ms);
       if (img) {
         last_consumed_sequence = img->presentation_sequence;
+        last_claimed_vaapi_presentation.reset();
+        if (crtc_id && img->presentation_sequence) {
+          last_claimed_vaapi_presentation.emplace(crtc_id, presentation_t {img->presentation_sequence, img->frame_timestamp});
+        }
         first_newer_frame_at.reset();
       }
       return img;
@@ -1830,9 +1846,9 @@ namespace video {
       std::lock_guard lock {publication_mutex};
       img_event_t::element_type::discard();
       // Invalidate the old capture's publications before the new capture starts.
-      // Keep the subscription's claim, never the old CRTC's counter. An
-      // engaged zero lets a replacement fixed-rate snapshot establish progress
-      // or a new event-driven source supply its own presentation baseline.
+      // Invalidate the current capture's counter. An engaged zero lets a
+      // fixed-rate snapshot establish progress or an event-driven source use
+      // its opening baseline. Keep the last claim for the same-output check.
       if (last_consumed_sequence) {
         last_consumed_sequence = 0;
       }
@@ -1847,28 +1863,36 @@ namespace video {
     }
 
     void reset_vaapi_failures() {
+      std::lock_guard lock {publication_mutex};
+      reset_vaapi_failures_locked();
+    }
+
+    void set_vaapi_capture_output(const std::string &output) {
+      std::lock_guard lock {publication_mutex};
+      if (vaapi_capture_output == output) {
+        return;
+      }
+      vaapi_capture_output = output;
+      last_claimed_vaapi_presentation.reset();
+      reset_vaapi_failures_locked();
+    }
+
+  private:
+    void reset_vaapi_failures_locked() {
       consecutive_vaapi_failures = 0;
       distinct_vaapi_failures = 0;
       vaapi_final_frame_retry_used = false;
-      std::lock_guard lock {publication_mutex};
       last_rejected_vaapi_presentation.reset();
       if (!last_consumed_sequence) {
         first_newer_frame_at.reset();
       }
     }
 
-    void set_vaapi_capture_output(const std::string &output) {
-      if (vaapi_capture_output == output) {
-        return;
-      }
-      vaapi_capture_output = output;
-      reset_vaapi_failures();
-    }
-
-  private:
     const bool track_vaapi_publications;
     std::mutex publication_mutex;
+    std::string vaapi_capture_output;
     std::optional<std::uint64_t> last_consumed_sequence;
+    std::optional<std::pair<std::uint32_t, presentation_t>> last_claimed_vaapi_presentation;
     std::uint64_t unclaimed_sequence = 0;
     std::uint64_t first_replacement_sequence = 0;
     std::optional<std::chrono::steady_clock::time_point> first_newer_frame_at;
@@ -3839,7 +3863,7 @@ namespace video {
           }
 
           if (frame_captured) {
-            capture_ctx->images->raise(img, disp->capture_crtc_id, disp->initial_presentation_sequence);
+            capture_ctx->images->raise(img, disp->capture_crtc_id, disp->initial_presentation_sequence, disp->capture_output_id);
           } else {
             // A newer frame satisfies the request even if the encoder already
             // consumed it before this idle callback.
@@ -6115,7 +6139,7 @@ namespace video {
         }
 
         auto img = vaapi_session ?
-          images->pop_vaapi_frame(image_wait_budget) : images->pop(image_wait_budget);
+          images->pop_vaapi_frame(image_wait_budget, disp->capture_crtc_id) : images->pop(image_wait_budget);
         raise_touch_port_if_geometry_changed(touch_port_event, disp.get(), config);
         // Completion can race the pre-wait drain, including when capture and
         // output become ready together. Send the older packet before acquiring

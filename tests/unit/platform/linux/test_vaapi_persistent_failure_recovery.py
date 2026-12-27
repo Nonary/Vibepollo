@@ -235,6 +235,7 @@ struct KmsSource {
   std::chrono::milliseconds queued_conversion_time {};
   Clock::time_point next_gap_topology_check {};
   int crtc_id = 1;
+  std::string capture_output_id = "card0:DP-1";
   std::uint32_t capture_crtc_id = 7;
   std::uint64_t initial_presentation_sequence = 0;
   std::uint64_t sequence_at_reinit = 0;
@@ -499,7 +500,7 @@ encode_run_result_e attempt(
     } else {
       img = std::make_shared<platf::img_t>();
       if (bootstrap_submit) {
-        if (!bootstrap_state.should_encode_placeholder() || images->pop_vaapi_frame(0ms)) {
+        if (!bootstrap_state.should_encode_placeholder() || images->pop_vaapi_frame(0ms, kms.capture_crtc_id)) {
           throw std::logic_error("bootstrap submission requires an empty mailbox before first video");
         }
         step.remove_prefix(std::string_view("bootstrap-").size());
@@ -541,6 +542,7 @@ struct Capture {
     Capture &capture;
     bool stopping = false, stop_on_wait = false;
     Stamp fresh_at, replacement_at, cancel_at, gap_at;
+    Stamp opening_delivery_at;
     Stamp oversleep_at;
     bool contend_replacement = false;
     std::latch overwrite_locked {1}, finish_overwrite {1};
@@ -602,10 +604,11 @@ struct Capture {
             capture.kms.presentation_sequence += capture.coalesced_presentations;
             capture.kms.retained_timestamp += capture.coalesced_presentations * 1ms;
           }
-          capture.kms.export_presentation();
+          if (!opening_delivery_at) capture.kms.export_presentation();
         }
         if (capture.switch_output) {
           capture.producer_display->capture_output_id = "card0:DP-2";
+          capture.kms.capture_output_id = capture.producer_display->capture_output_id;
           capture.kms.presentation_sequence = 1;
           capture.kms.export_presentation();
           capture.kms.queue_after_rejected_import = true;
@@ -620,6 +623,10 @@ struct Capture {
 
     void advance_capture(Clock::time_point wait_end) {
       const auto wait_begin = retry_now;
+      if (opening_delivery_at && wait_begin < *opening_delivery_at && wait_end >= *opening_delivery_at) {
+        retry_now = *std::exchange(opening_delivery_at, std::nullopt);
+        capture.kms.deliver_pending_presentation();
+      }
       // A peer can refresh the retained frame while this consumer waits.
       if (fresh_at == Clock::time_point {800ms} &&
           retry_now < Clock::time_point {400ms} && wait_end >= Clock::time_point {400ms}) {
@@ -736,6 +743,7 @@ struct Capture {
         kms.presentation_mode.activate();
         producer_display = std::make_shared<Display>(*producer_display);
         producer_display->capture_output_id = "card0:DP-2";
+        kms.capture_output_id = producer_display->capture_output_id;
       }
       if (replacement_ready) display_replaced();
       if (source_ctx.reinit_event.changes && observe_replacement_at) {
@@ -785,6 +793,18 @@ int main(int argc, char **argv) {
     }
     capture.shutdown.fresh_at = Clock::time_point {145ms};
     capture.shutdown.replacement_at = Clock::time_point {capture.activate_on_reopen ? 350ms : 175ms};
+  }
+  if (mode.starts_with("kms-established-opening-")) {
+    const bool retained = mode.ends_with("-retained");
+    capture.kms.presentation_sequence = 10;
+    capture.kms.retained_timestamp = Clock::time_point {10ms};
+    capture.kms.sequence_at_reinit = retained ? 11 : 12;
+    capture.coalesced_presentations = mode.ends_with("-coalesced") ? 1 : 0;
+    capture.shutdown.reinit_attempt = 3;
+    capture.shutdown.reinit_after = 30ms;
+    capture.shutdown.opening_delivery_at = Clock::time_point {150ms};
+    capture.reexport_on_reinit = retained || mode.ends_with("-same-time") ?
+      Capture::Reexport::retained : Capture::Reexport::new_timestamp;
   }
   if (mode.ends_with("-arrival")) capture.shutdown.fresh_at = Clock::time_point {350ms};
   if (mode.ends_with("-old-slot")) capture.shutdown.fresh_at = Clock::time_point {150ms};
@@ -1638,6 +1658,26 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
                 self.assertEqual((int(result[0]), result[5].split()), (5, ["1", "3"]))
                 exhausted = self.run_fixture(mode, "moving-frame,rebuild", "init", "init", failure, "init", "idle-frame")
                 self.assertEqual((int(exhausted[0]), exhausted[5].split()), (5, ["1"]))
+
+    def test_established_reopen_admits_advanced_opening_presentation(self):
+        steps = ("moving-frame,rebuild", "init", "init", "slow-init", "idle-frame")
+        attempts, waits, packets, _, _, captures = self.run_fixture("kms-established-opening-advanced", *steps)
+        self.assertEqual((attempts, waits.split(), packets.split(), captures.split()),
+                         ("5", ["100", "30"], ["1", "2"], ["11", "130"]))
+
+    def test_established_reopen_keeps_retained_frame_and_retry_boundaries(self):
+        steps = ("moving-frame,rebuild", "init", "init", "slow-init")
+        for mode in ("retained", "same-time"):
+            with self.subTest(mode=mode):
+                result = self.run_fixture(f"kms-established-opening-{mode}", *steps, "idle-frame")
+                self.assertEqual((result[0], result[2].split(), result[5].split()), ("4", ["1"], ["11"]))
+        result = self.run_fixture("kms-established-opening-advanced", *steps, "init", "idle-frame")
+        self.assertEqual((result[0], result[2].split(), result[5].split()), ("5", ["1"], ["11"]))
+
+    def test_established_reopen_admits_coalesced_delivery(self):
+        result = self.run_fixture("kms-established-opening-coalesced",
+                                  "moving-frame,rebuild", "init", "init", "slow-init", "idle-frame")
+        self.assertEqual((result[0], result[2].split(), result[5].split()), ("5", ["1", "2"], ["11", "131"]))
 
     def test_replacement_precedes_encoder_wakeup(self):
         for mode in ("fixed", "non-kms"):

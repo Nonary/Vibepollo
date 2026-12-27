@@ -286,7 +286,7 @@ namespace video {
 @@MAKE_ENCODE_DEVICE@@
   struct capture_images_t: safe::queue_t<std::shared_ptr<platf::img_t>> {
     std::atomic_uint64_t refresh_requested {0};
-    void raise(const std::shared_ptr<platf::img_t> &img, std::uint32_t, std::uint64_t) {
+    void raise(const std::shared_ptr<platf::img_t> &img, std::uint32_t, std::uint64_t, std::string_view) {
       safe::queue_t<std::shared_ptr<platf::img_t>>::raise(img);
     }
     std::uint64_t generation() const { return probe::deliveries; }
