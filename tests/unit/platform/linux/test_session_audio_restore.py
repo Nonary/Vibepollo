@@ -118,7 +118,11 @@ class SessionAudioRestore(unittest.TestCase):
 
     def test_restore_with_short_shutdown_and_discovery_recovery(self):
         for case in ("routing-pulse-long", "routing-index-stale-unavailable",
-                     "fallback-persistent-tight-headset", "fallback-persistent-tight-insufficient",
+                     "fallback-persistent-tight-headset", "fallback-persistent-tight-overlap",
+                     "fallback-persistent-tight-feasible", "fallback-persistent-tight-no-list",
+                     "lost-ack-deferred-applied-outage",
+                     "routing-snapshot-combined", "fallback-ack-returned-tight-inventory",
+                     "fallback-ack-returned-tight-write",
                      "fallback-persistent-tight-virtual", "persistent-restore-write-tight",
                      "fallback-host-write-reject-tight-virtual", "fallback-ack-returned-tight"):
             self.scenario(case)

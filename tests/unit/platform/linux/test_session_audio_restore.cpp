@@ -369,6 +369,14 @@ namespace platf {
       std::vector<std::string> command;
       for (auto arg = argv + 1; *arg; ++arg) command.emplace_back(*arg);
       unsigned delay = desktop.terminal_delay_ms;
+      if (command[0] == "audio-list-sinks" && command.size() == 2) {
+        ++desktop.restore_inventory_reads;
+        delay += desktop.restore_inventory_delay_ms;
+        if (desktop.restore_inventory_failures) {
+          --desktop.restore_inventory_failures;
+          return reinterpret_cast<GSubprocess *>(new broker_reply_t {1, {}, {}, delay});
+        }
+      }
       if (desktop.startup_delay_ms && command[0] != "audio-remove-null") {
         delay = desktop.startup_delay_ms;
         if (desktop.first_startup_query) std::exchange(desktop.first_startup_query, {})();
@@ -474,8 +482,10 @@ namespace platf {
           if (desktop.older_broker) return {false, {}, "vibepollo-session-broker: rejected request '" + args[1] + "' (argc=2, role=desktop)"};
           if (desktop.fast_discovery_error) return {false, {}};
           if (args[1] == desktop.startup_fault && reads == 1) {
-            if (!desktop.startup_timeout) return {false, {}};
-            clock::current += std::chrono::milliseconds {450};
+            // Simulate a worker error or timeout even if the client
+            // can still afford to retry before its own deadline.
+            if (desktop.startup_timeout) clock::current += std::chrono::milliseconds {450};
+            return {false, {}};
           }
         }
         if (args[1] == "audio-list-sinks") {
@@ -940,6 +950,10 @@ int main(int argc, char **argv) {
     if (scenario == "routing-pulse-delayed") desktop.server_delay_ms = 1300;
     if (scenario == "routing-pulse-relay") desktop.server_delay_ms = 2250;
     if (scenario == "routing-pulse-long") desktop.server_delay_ms = 4600;
+    if (scenario == "routing-snapshot-combined") {
+      desktop.server_delay_ms = 5000;
+      desktop.preference_delay_ms = 4000;
+    }
     if (scenario == "routing-index-stale-unavailable") {
       desktop.stale_short = desktop.targeted_index_unavailable = desktop.numeric_details_unavailable = true;
       desktop.short_inventory_delay_ms = desktop.detailed_inventory_delay_ms = desktop.targeted_delay_ms = 0;
@@ -1355,7 +1369,7 @@ int main(int argc, char **argv) {
     if (scenario == "persistent-late-ack-two-stale") desktop.stale_replies = 1;
     desktop.lose_late_ack_recheck = late_ack_recheck;
     if (deferred_ack) {
-      desktop.ownership_failures = scenario == "lost-ack-deferred-unavailable" ? 4 : 2;
+      desktop.ownership_failures = scenario == "lost-ack-deferred-unavailable" ? 1000 : 2;
     }
   }
   desktop.change_after_clear = clear && scenario.ends_with("-immediate");
@@ -1617,13 +1631,31 @@ int main(int argc, char **argv) {
   if (scenario.find("-tight") != std::string_view::npos) {
     shutdown_phase::watchdog_deadline.store(cleanup_started + std::chrono::seconds {9});
     desktop.terminal_delay_ms = scenario.ends_with("-headset") ? 1600 : 1200;
-    if (scenario.ends_with("-insufficient")) desktop.terminal_delay_ms = 1900;
+    if (scenario.ends_with("-overlap")) desktop.terminal_delay_ms = 1900;
     if (scenario.starts_with("fallback-ack-returned")) desktop.terminal_delay_ms = 1000;
     if (scenario.starts_with("fallback-host-write-reject")) {
       desktop.terminal_delay_ms = 200;
       desktop.ownership_delay_ms = 1300;
       desktop.restore_write_delay_ms = 1650;
     }
+  }
+  if (scenario == "lost-ack-deferred-applied-outage") {
+    desktop.ownership_available_at = cleanup_started + std::chrono::milliseconds {150};
+    desktop.unload_delay_ms = 700;
+  }
+  if (scenario == "fallback-persistent-tight-feasible") desktop.terminal_delay_ms = 1650;
+  if (scenario == "fallback-persistent-tight-no-list") {
+    desktop.terminal_delay_ms = 200;
+    desktop.restore_inventory_failures = 1;
+  }
+  if (scenario.starts_with("fallback-ack-returned-tight-")) {
+    desktop.final_write_status = 0;
+    desktop.terminal_delay_ms = 0;
+    const bool inventory = scenario.ends_with("-inventory");
+    desktop.targeted_delay_ms = inventory ? 200 : 1200;
+    desktop.restore_inventory_delay_ms = inventory ? 2100 : 0;
+    desktop.ownership_delay_ms = inventory ? 2150 : 1600;
+    desktop.restore_write_delay_ms = desktop.unload_delay_ms = 2150;
   }
   if (scenario == "fallback-persistent-drained-virtual") {
     shutdown_phase::watchdog_deadline.store(cleanup_started + std::chrono::seconds {9});
@@ -1687,14 +1719,10 @@ int main(int argc, char **argv) {
   }
   check(desktop.unloaded == (preexisting_virtual ? 2u : 3u),
         "terminal cleanup must unload only its own virtual sinks");
-  if (scenario == "fallback-persistent-tight-insufficient") {
-    using namespace std::chrono_literals;
-    check(fixture_std::chrono::steady_clock::now() - cleanup_started < 9s &&
-          desktop.preference == preferred && desktop.preference_writes == 1,
-          "when five round trips exceed the watchdog, restore the configured preference first");
-    desktop.preferred_present = true;
-    desktop.rescan();
-    check(desktop.effective == preferred, "the preferred device must take over on return");
+  if (scenario.starts_with("fallback-ack-returned-tight-")) {
+    check(desktop.effective == hdmi && desktop.preference == hdmi &&
+            fixture_std::chrono::steady_clock::now() - cleanup_started < std::chrono::seconds {9},
+          "an optional history write must not displace a returned HDMI preference");
     return 0;
   }
   if (retained_shutdown) {
@@ -1904,8 +1932,12 @@ int main(int argc, char **argv) {
     check(desktop.preference_reads == 1, "an observed empty preference must not be retried");
   }
   if (deferred_ack) {
-    const unsigned expected_reads = scenario == "lost-ack-deferred-unavailable" ? 4 : 3;
-    check(desktop.ownership_reads == expected_reads, "terminal cleanup must re-observe an unconfirmed route");
+    if (scenario == "lost-ack-deferred-unavailable" || scenario.ends_with("-outage")) {
+      check(desktop.ownership_reads > 4 && fixture_std::chrono::steady_clock::now() - cleanup_started <
+              std::chrono::seconds {10}, "terminal reads must retry transient outages within the deadline");
+    } else {
+      check(desktop.ownership_reads == 3, "terminal cleanup must re-observe an unconfirmed route");
+    }
   }
   if (scenario.starts_with("numeric-inventory") || scenario == "numeric-delay") {
     check(desktop.inventory_reads == 2, "expected one fresh inventory query after failure");

@@ -382,8 +382,7 @@ namespace platf {
       return session_sink_info_t {std::move(name), route == "available"};
     }
 
-    bool session_host_route_available(const std::string &sink, std::chrono::steady_clock::time_point until,
-                                      bool optional = false) {
+    bool session_host_route_available(const std::string &sink, std::chrono::steady_clock::time_point until) {
       // Resolve just the host first. A slow bulk inventory must not crowd
       // out the ownership check and the write that returns audio to the host.
       const auto now = std::chrono::steady_clock::now();
@@ -391,14 +390,6 @@ namespace platf {
       const auto info = query_session_sink_info("name", sink, targeted);
       if (info && info->name == sink) {
         return info->available;
-      }
-      // Only a prompt reply from a list-only broker can lend unused
-      // discovery time to its detailed query. Keep the full reserve when
-      // the targeted request timed out.
-      const auto finished = std::chrono::steady_clock::now();
-      if (optional && finished < targeted) {
-        const auto expected_read = finished - std::min(now, finished - session_routing_first_attempt);
-        until += session_operation_budget - expected_read;
       }
       return std::chrono::steady_clock::now() < until &&
              session_sink_route(session_sink_inventory(until), sink) == sink_route_e::available;
@@ -588,8 +579,7 @@ namespace platf {
         const bool placeholder = host_sink_.empty() || host_sink_ == "auto_null";
         // Give a slow native server the whole remaining read window.
         // No preference query is needed if it identifies itself as native.
-        const auto server_deadline = std::min(snapshot_limit, session_routing_deadline());
-        auto server = query_session_audio({"audio-server-info"}, server_deadline);
+        auto server = query_session_audio({"audio-server-info"}, snapshot_limit);
         if (!server.success) {
           server = query_session_audio({"audio-server-info"}, snapshot_limit);
         }
@@ -597,8 +587,7 @@ namespace platf {
         if (!server.success || server.stdout_text.find("\nServer Name: PulseAudio (on PipeWire ") != std::string::npos) {
           // The configured output can survive a display transition even when
           // the effective default has already changed to auto_null.
-          const auto first_deadline = std::min(snapshot_limit, session_routing_deadline());
-          preference = configured_session_sink(first_deadline);
+          preference = configured_session_sink(snapshot_limit);
           if (!preference) {
             preference = configured_session_sink(snapshot_limit);
           }
@@ -689,6 +678,8 @@ namespace platf {
           return 0;
         }
         bool restore_host_first = false;
+        GSubprocess *pending_inventory = nullptr;
+        const bool persistent = !restore_if_current_->empty() && !owns_null_sink(*restore_if_current_);
         // Promotion can require two lookups, ownership, a write, a
         // recheck and the final restore. Never spend a short shutdown
         // window on discovery when even the shorter path cannot fit.
@@ -696,14 +687,43 @@ namespace platf {
             sink != *restore_if_current_ && session_shutdown_limit() - cleanup_started > 3 * session_operation_budget) {
           cleanup_limit_ = std::min(session_shutdown_limit(), cleanup_started + 6 * session_operation_budget);
           limit = cleanup_limit_ - session_operation_budget;
-          // A short remaining window may still accommodate a quick
-          // promotion. Preserve time for ownership and the required write.
-          const auto discovery_limit = cleanup_limit_ - 3 * session_operation_budget;
-          restore_host_first = session_host_route_available(sink, discovery_limit, true);
+          if (persistent && cleanup_limit_ - cleanup_started < 5 * session_operation_budget) {
+            // The headset survives module removal. During a short shutdown
+            // start the read-only inventory before checking ownership, so
+            // four round trips can restore both history and preference.
+            pending_inventory = spawn_session_command({"audio-list-sinks", "details"}, nullptr);
+          } else {
+            restore_host_first = session_host_route_available(sink, cleanup_limit_ - 3 * session_operation_budget);
+          }
         }
 
         const auto ownership_start = std::chrono::steady_clock::now();
-        auto current = current_session_sink(configured_before_.has_value(), assignment_confirmed_, limit);
+        // At teardown even an unacknowledged assignment deserves a bounded
+        // read-only observation window. A different preference always wins.
+        auto current = current_session_sink(configured_before_.has_value(), true, limit);
+        const auto observed = std::chrono::steady_clock::now();
+        if (pending_inventory) {
+          const auto reply = linux_private_display::helper_process::communicate_until(
+            pending_inventory, cleanup_started + session_operation_budget, true);
+          g_object_unref(pending_inventory);
+          const auto route = reply.success ?
+            session_sink_route(nlohmann::json::parse(reply.stdout_text, nullptr, false), sink) : sink_route_e::unknown;
+          restore_host_first = route == sink_route_e::available;
+          // A bulk read may be unavailable while the dedicated helper
+          // still works. Keep time for a fresh guard, write and removal.
+          const auto lookup_limit = cleanup_limit_ - 3 * session_operation_budget;
+          if (route == sink_route_e::unknown && current == restore_if_current_ &&
+              std::chrono::steady_clock::now() < lookup_limit) {
+            const auto info = query_session_sink_info("name", sink, lookup_limit);
+            restore_host_first = info && info->name == sink && info->available;
+          }
+          // A slow list must not turn an older preference into permission
+          // to write. Recheck it before either mutation if we had to wait.
+          if (current == restore_if_current_ &&
+              std::chrono::steady_clock::now() - observed >= session_ownership_retry_interval) {
+            current = current_session_sink(true, true, limit);
+          }
+        }
         if (!current && configured_before_ && assignment_confirmed_) {
           // Reserve the write and removal budgets. A working effective
           // route alone cannot prove ownership of a hidden preference.
@@ -730,19 +750,12 @@ namespace platf {
           return write_default_sink(sink, cleanup_command_deadline(limit)).success ? 0 : -1;
         }
 
-        // Estimate the recheck using the measured ownership latency. A
-        // fixed full slot for every operation can exclude a feasible
-        // promotion even on a responsive server during supervised exit.
+        // Read and write latency are independent. Keep full allowances
+        // for both setters even if the ownership query was fast.
         cleanup_limit_ = std::min(cleanup_limit_, session_shutdown_limit());
         const auto now = std::chrono::steady_clock::now();
-        const auto recheck = now - std::min(ownership_start, now - session_routing_first_attempt);
-        // A persistent stream target stays ahead of the host in policy
-        // history after module removal. Estimate both writes from the
-        // measured round trip in that case. With our own temporary sink
-        // removal itself releases the route, so reserve full setter slots.
-        const bool persistent = !restore_if_current_->empty() && !owns_null_sink(*restore_if_current_);
-        const auto writes = persistent ? 2 * recheck + session_routing_first_attempt : 2 * session_operation_budget;
-        if (restore_host_first && cleanup_limit_ - now <= writes + recheck) {
+        const auto recheck = observed - std::min(ownership_start, observed - session_routing_first_attempt);
+        if (restore_host_first && cleanup_limit_ - now <= 2 * session_operation_budget + recheck) {
           restore_host_first = false;
         }
         const auto &target = restore_host_first ? sink : original;
