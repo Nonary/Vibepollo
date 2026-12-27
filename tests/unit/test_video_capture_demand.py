@@ -72,6 +72,7 @@ def fixture(root):
 #include "src/video_policy.h"
 #include <cmath>
 #include <iostream>
+#include <map>
 #include <future>
 #include <set>
 #include <vector>

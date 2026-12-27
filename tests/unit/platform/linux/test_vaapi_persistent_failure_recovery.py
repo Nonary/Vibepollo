@@ -26,6 +26,7 @@ HARNESS = r"""
 #include <functional>
 #include <iostream>
 #include <latch>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -366,19 +367,26 @@ int returning_output_admission(Step mode) {
   images.set_vaapi_capture_output("A");
   if (mode.starts_with("empty-return-")) {
     publish("A", 2, 11);
-    images.pop_vaapi_frame(0ms, 7);
+    images.pop_vaapi_frame(0ms);
     images.remember_vaapi_rejection({7, {2, Clock::time_point {11ms}}});
     images.discard();
     images.set_vaapi_capture_output("B");
     images.discard();  // B's selected capture never published a framebuffer.
-    images.set_vaapi_capture_output("A");
-    if (mode == "empty-return-new") publish("A", 3, 120);
+    if (mode.find("third") != Step::npos) {
+      images.set_vaapi_capture_output("C");
+      images.discard();
+    }
+    const bool early = mode.find("early") != Step::npos;
+    if (!early) images.set_vaapi_capture_output("A");
+    if (mode.ends_with("-new")) publish("A", 3, 120);
+    if (mode.ends_with("-retained")) publish("A", 2, 11);
+    if (early) images.set_vaapi_capture_output("A");
     if (mode == "empty-return-exact") publish("A", 2, 11);
     std::cout << images.vaapi_frame_published_by(Clock::time_point {200ms}) << '\n';
     return 0;
   }
   publish("A", 11, 11);
-  images.pop_vaapi_frame(0ms, 7);
+  images.pop_vaapi_frame(0ms);
   images.remember_vaapi_rejection({7, {11, Clock::time_point {11ms}}});
   images.discard();
   if (mode == "published-roundtrip") {
@@ -537,7 +545,7 @@ encode_run_result_e attempt(
     } else {
       img = std::make_shared<platf::img_t>();
       if (bootstrap_submit) {
-        if (!bootstrap_state.should_encode_placeholder() || images->pop_vaapi_frame(0ms, kms.capture_crtc_id)) {
+        if (!bootstrap_state.should_encode_placeholder() || images->pop_vaapi_frame(0ms)) {
           throw std::logic_error("bootstrap submission requires an empty mailbox before first video");
         }
         step.remove_prefix(std::string_view("bootstrap-").size());
@@ -1770,6 +1778,12 @@ class VaapiPersistentFailureRecovery(unittest.TestCase):
         self.assertEqual(self.run_fixture("empty-return-new"), ["1"])
         self.assertEqual(self.run_fixture("empty-return-exact"), ["0"])
         self.assertEqual(self.run_fixture("empty-return-empty"), ["0"])
+
+    def test_returning_publication_is_independent_of_encoder_selection_order(self):
+        for mode in ("early", "third", "third-early"):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.run_fixture(f"empty-return-{mode}-retained"), ["0"])
+                self.assertEqual(self.run_fixture(f"empty-return-{mode}-new"), ["1"])
 
     def test_published_roundtrip_rejects_exact_replay(self):
         self.assertEqual(self.run_fixture("published-roundtrip"), ["0 1"])
