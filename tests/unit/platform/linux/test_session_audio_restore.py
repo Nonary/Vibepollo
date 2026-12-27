@@ -116,6 +116,43 @@ class SessionAudioRestore(unittest.TestCase):
             with self.subTest(case=case):
                 self.scenario(case)
 
+    def test_discovery_progresses_with_combined_slow_replies(self):
+        self.scenario("capture-slow-discovery-combined")
+
+    def test_discovery_progresses_with_stalled_server_identification(self):
+        self.scenario("capture-slow-discovery-stalled")
+
+    def test_discovery_preserves_responsive_pipewire_and_native_capture(self):
+        self.scenario("capture-slow-discovery-fast")
+        self.scenario("capture-slow-discovery-native")
+
+    def test_discovery_retry_does_not_write_after_disconnect(self):
+        self.scenario("capture-slow-discovery-cancel")
+
+    def test_clipped_settlement_preserves_later_manual_choice(self):
+        self.scenario("settle-assignment-manual-130")
+
+    def test_settlement_preserves_manual_choice_with_slower_reads(self):
+        self.scenario("settle-assignment-manual-140")
+
+    def test_settlement_recovers_applied_and_unreadable_routes(self):
+        for case in ("settle-assignment-applied", "settle-assignment-unreadable", "settle-assignment-different"):
+            self.scenario(case)
+
+    def test_shutdown_inventory_jitter_preserves_required_hdmi_write(self):
+        self.scenario("shutdown-hdmi-jitter")
+
+    def test_shutdown_inventory_jitter_preserves_usb_and_hdmi_fallback(self):
+        self.scenario("shutdown-usb-jitter")
+
+    def test_shutdown_preserves_hdmi_and_usb_under_uniform_delays(self):
+        self.scenario("shutdown-hdmi-uniform")
+        self.scenario("shutdown-usb-uniform")
+
+    def test_shutdown_bounds_inventory_wait_and_preserves_newer_choices(self):
+        for case in ("shutdown-hdmi-timeout", "shutdown-hdmi-newer", "shutdown-usb-newer"):
+            self.scenario(case)
+
     def test_restore_with_short_shutdown_and_discovery_recovery(self):
         for case in ("routing-pulse-long", "routing-index-stale-unavailable",
                      "fallback-persistent-tight-headset", "fallback-persistent-tight-overlap",

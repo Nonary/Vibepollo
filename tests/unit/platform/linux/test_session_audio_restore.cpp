@@ -86,6 +86,7 @@ namespace platf {
       bool slow_restore_inventory = false;
       unsigned restore_inventory_delay_ms = 0;
       bool malformed_restore_inventory = false;
+      std::function<void()> on_restore_inventory_reply;
       std::string host_write_sink;
       bool stale_inventory = false, stale_short = false, delay_promotion = false;
       bool delay_host_pactl = false;
@@ -440,6 +441,9 @@ namespace platf {
         return {false, true, true, {}, "Worker reply timed out"};
       }
       clock::current = std::max(clock::now(), finish);
+      if (reply.stdout_text.starts_with("[") && desktop.on_restore_inventory_reply) {
+        std::exchange(desktop.on_restore_inventory_reply, {})();
+      }
       if (!reply.pending_write.empty()) reply = broker_reply(reply.pending_write);
       return {reply.status == 0, false, reply.status == VIBEPOLLO_SESSION_COMPLETION_UNKNOWN,
               reply.stdout_text, reply.stderr_text};
@@ -643,6 +647,30 @@ namespace capture_fixture {
     check(mail->waits == 1 && desktop.default_writes.size() == (cancel ? 0u : 1u) &&
           desktop.captured_sink == (cancel ? "" : "headset"), "same client must recover or stop cleanly");
     hold.reset();
+  }
+
+  void capture_after_slow_discovery(std::string_view scenario) {
+    auto &desktop = platf::desktop;
+    auto mail = std::make_shared<safe::mail_state_t>();
+    const bool cancel = scenario.ends_with("-cancel");
+    const bool fast = scenario.ends_with("-fast");
+    const bool native = scenario.ends_with("-native");
+    const bool stalled = scenario.ends_with("-stalled");
+    desktop.pipewire = !native;
+    desktop.effective = "auto_null";
+    desktop.hdmi_present = false;
+    desktop.server_delay_ms = native ? 4600 : stalled ? 12000 : fast ? 5000 : 6000;
+    desktop.preference_delay_ms = fast ? 4000 : 3500;
+    if (cancel) mail->cancel_retry = true;
+    std::shared_ptr<void> hold;
+    capture(mail, {}, nullptr, true, &hold);
+    check(mail->waits == (!fast && !native), "discovery must progress within the same connection");
+    check(desktop.default_writes.size() == (cancel ? 0u : 1u) &&
+          desktop.captured_sink == (cancel ? "" : platf::streaming_sink),
+          "discovery must reach the stereo monitor unless disconnected");
+    hold.reset();
+    check(desktop.preference == platf::hdmi && desktop.unloaded == 3,
+          "retain configured HDMI through fallback and remove owned modules");
   }
 
   void early_disconnect(bool numeric, bool during_resolution = false) {
@@ -895,11 +923,106 @@ namespace close_app_fixture {
   }
 }  // namespace close_app_fixture
 
+void settle_assignment(std::string_view scenario) {
+  using namespace std::chrono_literals;
+  using namespace platf;
+  const bool applied = scenario.ends_with("-applied");
+  const bool unreadable = scenario.ends_with("-unreadable");
+  const bool different = scenario.ends_with("-different");
+  desktop.assignment_status = VIBEPOLLO_SESSION_COMPLETION_UNKNOWN;
+  desktop.apply_assignment = applied || unreadable;
+  desktop.apply_after_first_read = applied;
+  desktop.stale_replies = 1;
+  desktop.ownership_failures = unreadable ? 2 : 0;
+  desktop.ownership_delay_ms = scenario.ends_with("-140") ? 140 : 130;
+  if (different) desktop.immediate_selection = "controller";
+  bool active = true;
+  audio::context_manager_t manager {{
+    [] { return std::make_unique<session_audio_control_t>(); },
+    [&] { return active; }, [] { return std::string {}; }, [](std::string_view) {}
+  }};
+  manager.app_started();
+  auto owner = manager.acquire();
+  check(manager.assign(*owner.get(), "headset", false) == (applied ? 0 : -1),
+        "confirm a late assignment only when observed within settlement");
+  if (!applied && !unreadable && !different) {
+    fixture_std::chrono::steady_clock::current += 15s;
+    desktop.configure("headset");
+    desktop.rescan();
+  }
+  owner.release();
+  active = false;
+  manager.app_termination_requested();
+  const auto expected = applied || unreadable ? hdmi : different ? "controller" : "headset";
+  check(desktop.preference == expected && desktop.effective == expected &&
+        desktop.default_writes == std::vector<std::string> {"headset"} &&
+        desktop.preference_writes == (applied || unreadable ? 1u : 0u) && desktop.unloaded == 3,
+        "reconcile an observed assignment without claiming a later manual selection");
+}
+
+void restore_after_shutdown_drain(std::string_view scenario) {
+  using namespace std::chrono_literals;
+  using namespace platf;
+  using clock = fixture_std::chrono::steady_clock;
+  const bool usb = scenario.starts_with("shutdown-usb-");
+  const bool newer = scenario.ends_with("-newer");
+  const bool slow_inventory = scenario.ends_with("-timeout");
+  const bool uniform = scenario.ends_with("-uniform");
+  desktop.hdmi_present = usb;
+  desktop.effective = usb ? hdmi : "other-speaker";
+  desktop.preference = usb ? preferred : hdmi;
+  desktop.history = {desktop.preference, desktop.effective};
+  bool active = true;
+  audio::context_manager_t manager {{
+    [] { return std::make_unique<session_audio_control_t>(); },
+    [&] { return active; }, [] { return std::string {}; }, [](std::string_view) {}
+  }};
+  manager.app_started();
+  auto owner = manager.acquire();
+  check(manager.assign(*owner.get(), "headset", false) == 0, "assign the persistent stream sink");
+  owner.release();
+  check(desktop.effective == "headset" && desktop.unload_attempts == 0, "retain the route while paused");
+  desktop.hdmi_present = true;
+  desktop.ownership_delay_ms = usb ? uniform ? 1900 : 1600 : uniform ? 2150 : 2100;
+  desktop.restore_write_delay_ms = desktop.unload_delay_ms = usb ? desktop.ownership_delay_ms : 2150;
+  desktop.restore_inventory_delay_ms = slow_inventory ? 2400 : uniform ? desktop.ownership_delay_ms : usb ? 1700 : 2190;
+  if (newer) {
+    desktop.on_restore_inventory_reply = [] {
+      desktop.configure("controller");
+      desktop.rescan();
+    };
+  }
+  const auto started = clock::now();
+  shutdown_phase::watchdog_deadline.store(started + 15s);
+  clock::current += 6s;
+  active = false;
+  manager.app_termination_requested();
+  check(desktop.preference == (newer ? "controller" : usb ? preferred : hdmi) &&
+        desktop.effective == (newer ? "controller" : hdmi) &&
+        desktop.preference_writes == (newer ? 0u : usb ? 2u : 1u),
+        "restore the verified host and preference without replacing a newer selection");
+  check(desktop.unload_attempts == 3 && desktop.unloaded == 3 && clock::now() < started + 15s,
+        "complete owned module cleanup within the supervised deadline");
+  if (usb && !newer) {
+    desktop.preferred_present = true;
+    desktop.rescan();
+    check(desktop.effective == preferred, "the absent preference must take over on return");
+  }
+}
+
 int main(int argc, char **argv) {
   if (argc != 2) return 2;
   const std::string_view scenario {argv[1]};
   using namespace platf;
 
+  if (scenario.starts_with("settle-assignment-")) {
+    settle_assignment(scenario);
+    return 0;
+  }
+  if (scenario.starts_with("shutdown-hdmi-") || scenario.starts_with("shutdown-usb-")) {
+    restore_after_shutdown_drain(scenario);
+    return 0;
+  }
   if (scenario.starts_with("routing-")) {
     using namespace std::chrono_literals;
     using clock = fixture_std::chrono::steady_clock;
@@ -1098,6 +1221,10 @@ int main(int argc, char **argv) {
   }
   if (scenario.starts_with("capture-retry-")) {
     capture_fixture::recover_capture(scenario.starts_with("capture-retry-index"), scenario.ends_with("-cancel"));
+    return 0;
+  }
+  if (scenario.starts_with("capture-slow-discovery-")) {
+    capture_fixture::capture_after_slow_discovery(scenario);
     return 0;
   }
   if (scenario.starts_with("startup-disconnect-")) {

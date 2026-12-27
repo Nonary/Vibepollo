@@ -574,28 +574,35 @@ namespace platf {
         // A disconnect drops the request. A retry on this same connection
         // must not resolve a reused numeric index to another device.
         sink = *target;
-        // Cap combined discovery even if a numeric lookup has already used
-        // its full window. The claim below checks for a concurrent disconnect.
         const bool placeholder = host_sink_.empty() || host_sink_ == "auto_null";
-        // Give a slow native server the whole remaining read window.
-        // No preference query is needed if it identifies itself as native.
-        auto server = query_session_audio({"audio-server-info"}, snapshot_limit);
-        if (!server.success) {
-          server = query_session_audio({"audio-server-info"}, snapshot_limit);
+        // When identification left no usable preference, give metadata
+        // its own turn on the next read-only attempt. Alternate so a native
+        // server can still identify itself after a broker outage.
+        const bool preference_only = std::exchange(preference_probe_next_, false);
+        bool needs_preference = preference_only;
+        bool legacy = false;
+        if (!preference_only) {
+          auto server = query_session_audio({"audio-server-info"}, snapshot_limit);
+          if (!server.success) {
+            server = query_session_audio({"audio-server-info"}, snapshot_limit);
+          }
+          needs_preference = !server.success ||
+            server.stdout_text.find("\nServer Name: PulseAudio (on PipeWire ") != std::string::npos;
+          // Only an explicit rejection identifies a broker that predates
+          // audio-server-info.
+          legacy = !server.success &&
+            server.stderr_text.starts_with("vibepollo-session-broker: rejected request 'audio-server-info' (argc=2, role=");
         }
         std::optional<std::string> preference;
-        if (!server.success || server.stdout_text.find("\nServer Name: PulseAudio (on PipeWire ") != std::string::npos) {
+        if (needs_preference) {
           // The configured output can survive a display transition even when
           // the effective default has already changed to auto_null.
           preference = configured_session_sink(snapshot_limit);
           if (!preference) {
             preference = configured_session_sink(snapshot_limit);
           }
-          // Only an explicit legacy rejection establishes that this broker
-          // predates audio-server-info. Timing does not identify the server.
-          const bool legacy = !server.success &&
-            server.stderr_text.starts_with("vibepollo-session-broker: rejected request 'audio-server-info' (argc=2, role=");
           if (!preference && (placeholder || !legacy)) {
+            preference_probe_next_ = !preference_only;
             // A real fallback can hide HDMI too. Retry before changing any
             // preference. If metadata stays unavailable while a real host
             // returns, capture its live monitor without claiming a write.
@@ -643,7 +650,13 @@ namespace platf {
               break;
             }
             std::this_thread::sleep_until(next);
-            current = observe_session_sink(configured, until);
+            auto sample = observe_session_sink(configured, until);
+            // A probe clipped by the local cutoff adds no evidence. A
+            // failure before the cutoff leaves completion genuinely unknown.
+            if (!sample && std::chrono::steady_clock::now() >= until) {
+              break;
+            }
+            current = std::move(sample);
           }
           if (current && *current != expected) {
             return -1;
@@ -678,6 +691,7 @@ namespace platf {
           return 0;
         }
         bool restore_host_first = false;
+        bool original_unavailable = false;
         GSubprocess *pending_inventory = nullptr;
         const bool persistent = !restore_if_current_->empty() && !owns_null_sink(*restore_if_current_);
         // Promotion can require two lookups, ownership, a write, a
@@ -689,8 +703,7 @@ namespace platf {
           limit = cleanup_limit_ - session_operation_budget;
           if (persistent && cleanup_limit_ - cleanup_started < 5 * session_operation_budget) {
             // The headset survives module removal. During a short shutdown
-            // start the read-only inventory before checking ownership, so
-            // four round trips can restore both history and preference.
+            // start the read-only inventory alongside the ownership check.
             pending_inventory = spawn_session_command({"audio-list-sinks", "details"}, nullptr);
           } else {
             restore_host_first = session_host_route_available(sink, cleanup_limit_ - 3 * session_operation_budget);
@@ -706,8 +719,10 @@ namespace platf {
           const auto reply = linux_private_display::helper_process::communicate_until(
             pending_inventory, cleanup_started + session_operation_budget, true);
           g_object_unref(pending_inventory);
-          const auto route = reply.success ?
-            session_sink_route(nlohmann::json::parse(reply.stdout_text, nullptr, false), sink) : sink_route_e::unknown;
+          const auto inventory = reply.success ? nlohmann::json::parse(reply.stdout_text, nullptr, false) : nlohmann::json {};
+          const auto route = session_sink_route(inventory, sink);
+          const auto original_route = session_sink_route(inventory, original);
+          original_unavailable = original_route == sink_route_e::absent || original_route == sink_route_e::unavailable;
           restore_host_first = route == sink_route_e::available;
           // A bulk read may be unavailable while the dedicated helper
           // still works. Keep time for a fresh guard, write and removal.
@@ -722,6 +737,12 @@ namespace platf {
           if (current == restore_if_current_ &&
               std::chrono::steady_clock::now() - observed >= session_ownership_retry_interval) {
             current = current_session_sink(true, true, limit);
+          }
+          if (current == restore_if_current_) {
+            // The verified target survives removal of our virtual sinks.
+            // Let cleanup and the required restore share the remaining time.
+            begin_removal();
+            limit = cleanup_limit_;
           }
         }
         if (!current && configured_before_ && assignment_confirmed_) {
@@ -750,12 +771,19 @@ namespace platf {
           return write_default_sink(sink, cleanup_command_deadline(limit)).success ? 0 : -1;
         }
 
-        // Read and write latency are independent. Keep full allowances
-        // for both setters even if the ownership query was fast.
         cleanup_limit_ = std::min(cleanup_limit_, session_shutdown_limit());
         const auto now = std::chrono::steady_clock::now();
         const auto recheck = observed - std::min(ownership_start, observed - session_routing_first_attempt);
-        if (restore_host_first && cleanup_limit_ - now <= 2 * session_operation_budget + recheck) {
+        // Preserve the direct restore when the original route may work now.
+        // When inventory confirms it is unavailable and the stream's device
+        // will survive teardown, allow a feasible promotion in the remaining
+        // time. This estimate admits promotion but never sets a write timeout.
+        const auto writes = original_unavailable ?
+          std::min<std::chrono::steady_clock::time_point::duration>(
+            2 * session_operation_budget, 2 * recheck + session_routing_first_attempt
+          ) :
+          2 * session_operation_budget;
+        if (restore_host_first && cleanup_limit_ - now <= writes + recheck) {
           restore_host_first = false;
         }
         const auto &target = restore_host_first ? sink : original;
@@ -993,6 +1021,7 @@ namespace platf {
       std::optional<std::string> restore_if_current_;
       bool assignment_confirmed_ {false};
       bool discovery_pending_ {false};
+      bool preference_probe_next_ {false};
       std::string host_sink_;
 
       static std::chrono::steady_clock::time_point cleanup_command_deadline(std::chrono::steady_clock::time_point limit) {
