@@ -187,6 +187,8 @@ namespace platf {
     constexpr auto session_index_resolution_budget =
       session_routing_first_attempt + session_inventory_final_attempt + 2 * session_operation_budget;
     constexpr auto session_observation_budget = session_operation_budget + session_routing_retry;
+    // Keep two broker poll intervals in the observation window for a retry.
+    constexpr auto session_first_observation_budget = session_observation_budget - std::chrono::milliseconds {400};
     constexpr auto session_ownership_retry_interval = std::chrono::milliseconds {50};
     // Normal teardown has its own bound. During host shutdown earlier
     // services may have used most of the process watchdog already.
@@ -247,10 +249,7 @@ namespace platf {
       std::chrono::steady_clock::time_point limit = std::chrono::steady_clock::time_point::max()
     ) {
       const auto now = std::chrono::steady_clock::now();
-      // Keep two broker poll intervals for a retry. Let the original read
-      // spend the rest of the observation window without extending cleanup.
-      constexpr auto retry_reserve = std::chrono::milliseconds {400};
-      auto deadline = std::min(limit, now + session_observation_budget - retry_reserve);
+      auto deadline = std::min(limit, now + session_first_observation_budget);
       const auto retry_deadline = std::min(limit, now + session_observation_budget);
       for (int attempt = 0; std::chrono::steady_clock::now() < deadline; ++attempt) {
         if (auto sink = observe_session_sink(configured, deadline)) {
@@ -581,17 +580,20 @@ namespace platf {
         // When identification left no usable preference, give metadata
         // its own turn on the next read-only attempt. Alternate so a native
         // server can still identify itself after a broker outage.
-        const bool preference_only = std::exchange(preference_probe_next_, false);
-        bool needs_preference = preference_only;
+        const auto probe = std::exchange(next_snapshot_probe_, snapshot_probe_e::server_first);
+        const bool preference_turn = probe != snapshot_probe_e::server_first;
+        bool needs_preference = preference_turn;
         // Server identification and metadata can each fit within one
         // discovery attempt without fitting together. Carry a successful
         // PipeWire identification through one retry on the same control.
         bool identified = std::exchange(identified_pipewire_, false);
         bool legacy = false;
+        const bool identify_first = probe == snapshot_probe_e::recovered_server && !identified &&
+                                    !placeholder && owns_null_sink(*target);
         const auto pipewire = [](const auto &server) {
           return server.stdout_text.find("\nServer Name: PulseAudio (on PipeWire ") != std::string::npos;
         };
-        if (!preference_only) {
+        if (!preference_turn) {
           auto server = query_session_audio({"audio-server-info"}, snapshot_limit);
           if (!server.success) {
             server = query_session_audio({"audio-server-info"}, snapshot_limit);
@@ -602,6 +604,14 @@ namespace platf {
           // audio-server-info.
           legacy = !server.success &&
             server.stderr_text.starts_with("vibepollo-session-broker: rejected request 'audio-server-info' (argc=2, role=");
+        } else if (identify_first) {
+          // An unrelated metadata service can take the rest of this turn.
+          // With a known host route, first give the recovered setter a
+          // bounded chance to identify which service owns that route.
+          const auto deadline = std::min(snapshot_limit, std::chrono::steady_clock::now() + session_operation_budget);
+          const auto server = query_session_audio({"audio-server-info"}, deadline);
+          identified = server.success;
+          needs_preference = !identified || pipewire(server);
         }
         std::optional<std::string> preference;
         if (needs_preference) {
@@ -617,9 +627,9 @@ namespace platf {
           // Give recovered native routing a chance to identify itself.
           // With a sustained outage an owned monitor can still start
           // after the independent metadata attempt.
-          const bool owned_monitor = preference_only && owns_null_sink(*target) &&
+          const bool owned_monitor = preference_turn && owns_null_sink(*target) &&
                                      preference && *preference != *target;
-          if (!identified && !legacy && (preference_only || preference) &&
+          if (!identified && !legacy && (preference_turn || preference) &&
               (owned_monitor || !(placeholder && preference)) && std::chrono::steady_clock::now() < snapshot_limit) {
             const auto server = query_session_audio({"audio-server-info"}, snapshot_limit);
             identified = server.success;
@@ -629,8 +639,14 @@ namespace platf {
             preference.reset();
           }
           if (needs_preference && !preference && (placeholder || !legacy)) {
-            preference_probe_next_ = !preference_only;
-            identified_pipewire_ = preference_probe_next_ && identified;
+            if (!preference_turn) {
+              next_snapshot_probe_ = snapshot_probe_e::recovered_server;
+            } else if (identify_first && std::chrono::steady_clock::now() >= snapshot_limit) {
+              // Give slow metadata a full turn if the early server probe
+              // and preference read did not fit together.
+              next_snapshot_probe_ = snapshot_probe_e::preference_first;
+            }
+            identified_pipewire_ = next_snapshot_probe_ != snapshot_probe_e::server_first && identified;
             // A real fallback can hide HDMI too. Retry before changing any
             // preference. If metadata stays unavailable while a real host
             // returns, capture its live monitor without claiming a write.
@@ -703,10 +719,15 @@ namespace platf {
         if (!restore_if_current_) {
           return 0;
         }
-        // Reserve removal time only when there are owned modules to remove.
         const auto cleanup_started = std::chrono::steady_clock::now();
         cleanup_limit_ = std::min(session_shutdown_limit(), cleanup_started + session_cleanup_budget);
-        const auto removal_reserve = has_owned_modules() ? session_operation_budget : std::chrono::milliseconds {};
+        // The ownership read, restore write, and concurrent unloads share
+        // the remaining time. When it is short, a full unload slot could
+        // prevent even a prompt read and write from starting.
+        const auto removal_reserve = has_owned_modules()
+          ? std::clamp(std::chrono::duration_cast<std::chrono::milliseconds>((cleanup_limit_ - cleanup_started) / 3),
+                       std::chrono::milliseconds {}, session_operation_budget)
+          : std::chrono::milliseconds {};
         auto limit = cleanup_limit_ - removal_reserve;
         // PulseAudio and older brokers only expose the effective default.
         auto original = configured_before_.value_or(sink);
@@ -719,6 +740,7 @@ namespace platf {
           return 0;
         }
         bool restore_host_first = false;
+        bool paired_rejected = false;
         const bool persistent = !restore_if_current_->empty() && !owns_null_sink(*restore_if_current_);
         bool original_available = false;
         if (configured_before_ && can_restore_host && !original.empty() && original != sink &&
@@ -754,9 +776,10 @@ namespace platf {
                 BOOST_LOG(warning) << "Could not confirm the final session audio preference";
                 return -1;
               }
-              // A definite pre-write rejection (including a query-only
-              // worker) leaves one guard and one required preference write.
-              restore_host_first = false;
+              // A query-only worker can reject before mutation. The
+              // ordinary path will recheck ownership and use the time
+              // left to decide whether it can still promote the host.
+              paired_rejected = true;
             }
           } else {
             restore_host_first = session_host_route_available(sink, cleanup_limit_ - 3 * session_operation_budget);
@@ -796,7 +819,8 @@ namespace platf {
         const auto now = std::chrono::steady_clock::now();
         // The optional promotion must leave room for verification and the
         // final preference write.
-        if (restore_host_first && cleanup_limit_ - now <= 2 * session_operation_budget + session_observation_budget) {
+        const auto verify_budget = paired_rejected ? session_first_observation_budget : session_observation_budget;
+        if (restore_host_first && cleanup_limit_ - now < 2 * session_operation_budget + verify_budget) {
           restore_host_first = false;
         }
         const auto &target = restore_host_first ? sink : original;
@@ -853,8 +877,9 @@ namespace platf {
         // failures conclusive. Verify without repeating the promotion.
         // All remaining operations are required. Share one hard deadline
         // instead of reserving worst-case slots ahead of each read.
-        const auto verify_until = std::min(cleanup_limit_,
-                                           std::chrono::steady_clock::now() + session_observation_budget);
+        const auto verify_until = paired_rejected
+          ? std::min(cleanup_limit_ - session_operation_budget, std::chrono::steady_clock::now() + verify_budget)
+          : std::min(cleanup_limit_, std::chrono::steady_clock::now() + verify_budget);
         do {
           current = current_session_sink(true, true, verify_until);
           if (rejected || restored.success || !current || *current != *restore_if_current_) {
@@ -964,15 +989,25 @@ namespace platf {
 
       std::optional<sink_t> sink_info() override {
         const auto refresh_limit = has_owned_modules()
-          ? std::optional {std::chrono::steady_clock::now() + std::chrono::milliseconds {9250}}
+          ? std::optional {std::min(session_shutdown_limit(), std::chrono::steady_clock::now() + std::chrono::milliseconds {9250})}
           : std::nullopt;
-        const auto default_sink = run_session_command({"audio-get-default"}, refresh_limit);
         nlohmann::json inventory;
         if (refresh_limit) {
-          const auto reply = run_session_command({"audio-list-sinks", "details"}, cleanup_command_deadline(*refresh_limit));
-          inventory = reply.success ? nlohmann::json::parse(reply.stdout_text, nullptr, false) : nlohmann::json {};
-          if (!inventory.is_array()) {
-            // We cannot safely use the cached sink names or module IDs.
+          for (int attempt = 0; attempt < 2; ++attempt) {
+            const auto deadline = std::min(*refresh_limit, std::chrono::steady_clock::now() + session_observation_budget);
+            const auto reply = run_session_command({"audio-list-sinks", "details"}, deadline);
+            if (reply.success) {
+              auto entries = nlohmann::json::parse(reply.stdout_text, nullptr, false);
+              if (entries.is_array() && std::all_of(entries.begin(), entries.end(), [](const auto &entry) {
+                    return entry.is_object() && entry.contains("name") && entry["name"].is_string() && entry["name"] != "";
+                  })) {
+                inventory = std::move(entries);
+                break;
+              }
+            }
+          }
+          if (inventory.is_null()) {
+            // The read window ended without proof that cached IDs still belong to us.
             index_ = {};
             return std::nullopt;
           }
@@ -995,6 +1030,16 @@ namespace platf {
         const auto stereo_present = revalidate(stereo_name, index_.stereo);
         const auto surround51_present = revalidate(surround51_name, index_.surround51);
         const auto surround71_present = revalidate(surround71_name, index_.surround71);
+        // Sample the route after inventory to keep the host snapshot fresh.
+        // Give a slow default read the rest of the shared window, with
+        // time left for a prompt retry.
+        const auto first_default_deadline = refresh_limit
+          ? std::optional {std::max(std::chrono::steady_clock::now(), *refresh_limit - session_routing_retry)}
+          : std::nullopt;
+        auto default_sink = run_session_command({"audio-get-default"}, first_default_deadline);
+        if (!default_sink.success && refresh_limit) {
+          default_sink = run_session_command({"audio-get-default"}, refresh_limit);
+        }
         if (!default_sink.success) {
           BOOST_LOG(error) << "Couldn't read session default sink: " << default_sink.stderr_text;
           return std::nullopt;
@@ -1003,7 +1048,8 @@ namespace platf {
         sink_t sink;
         sink.host = trim_session_output(default_sink.stdout_text);
         host_sink_ = sink.host;
-        discovery_pending_ = preference_probe_next_ = identified_pipewire_ = false;
+        discovery_pending_ = identified_pipewire_ = false;
+        next_snapshot_probe_ = snapshot_probe_e::server_first;
         const bool stereo = ensure_null_sink(
           stereo_name, speaker::map_stereo, sizeof(speaker::map_stereo), index_.stereo, stereo_present, refresh_limit
         );
@@ -1068,7 +1114,8 @@ namespace platf {
       std::optional<std::string> restore_if_current_;
       bool assignment_confirmed_ {false};
       bool discovery_pending_ {false};
-      bool preference_probe_next_ {false};
+      enum class snapshot_probe_e { server_first, recovered_server, preference_first };
+      snapshot_probe_e next_snapshot_probe_ {snapshot_probe_e::server_first};
       bool identified_pipewire_ {false};
       std::string host_sink_;
 

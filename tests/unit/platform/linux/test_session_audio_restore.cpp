@@ -81,6 +81,9 @@ namespace platf {
       unsigned preference_reads = 0;
       bool streaming_sink_present = false;
       bool fail_default_refresh = false;
+      unsigned default_refresh_failures = 0;
+      unsigned default_refresh_delay_ms = 0;
+      unsigned malformed_inventory_replies = 0;
       bool preexisting_null_sinks = false;
       unsigned stereo_module = 0;
       unsigned stereo_creates = 0;
@@ -250,6 +253,10 @@ namespace platf {
       }
       if (verb == "audio-get-default") {
         if (desktop.fail_default_refresh) return {1, {}, "Default unavailable"};
+        if (desktop.default_refresh_failures) {
+          --desktop.default_refresh_failures;
+          return {1, {}, "Default temporarily unavailable"};
+        }
         return {0, desktop.effective + '\n', {}};
       }
       if (verb == "audio-capture") {
@@ -275,6 +282,10 @@ namespace platf {
         return {0, command[2] + (desktop.available(hdmi) ? "\navailable\n" : "\nunavailable\n"), {}};
       }
       if (verb == "audio-list-sinks" && command.size() == 2 && command[1] == "details") {
+        if (desktop.malformed_inventory_replies) {
+          --desktop.malformed_inventory_replies;
+          return {0, R"([{"invalid":true}])", {}};
+        }
         if (desktop.default_writes.empty() && desktop.numeric_details_unavailable) return {1, {}, "No reply"};
         if (desktop.malformed_restore_inventory) return {0, "[", {}};
         if (desktop.stale_inventory && desktop.default_writes.empty()) return {0, "[]", {}};
@@ -439,6 +450,9 @@ namespace platf {
           --desktop.restore_inventory_failures;
           return reinterpret_cast<GSubprocess *>(new broker_reply_t {1, {}, {}, delay});
         }
+      }
+      if (command[0] == "audio-get-default") {
+        delay += desktop.default_refresh_delay_ms;
       }
       if (desktop.startup_delay_ms && command[0] != "audio-remove-null") {
         delay = desktop.startup_delay_ms;
@@ -688,9 +702,10 @@ namespace capture_fixture {
       template<class T> mail_state_t *event(int) { return this; }
       bool peek() const { return disconnected; }
       unsigned waits = 0;
+      unsigned max_retries = 1;
       bool cancel_retry = false;
       bool view(std::chrono::seconds) {
-        check(++waits == 1 && platf::desktop.default_writes.empty(), "retry must precede any write");
+        check(++waits <= max_retries && platf::desktop.default_writes.empty(), "retry must precede any write");
         platf::desktop.short_inventory_delay_ms = 0;
         platf::desktop.preference_metadata_unavailable = false;
         disconnected = cancel_retry;
@@ -760,15 +775,17 @@ namespace capture_fixture {
     const bool fast = scenario.ends_with("-fast");
     const bool native = scenario.ends_with("-native");
     const bool stalled = scenario.ends_with("-stalled");
+    const bool slow_metadata = scenario.ends_with("-metadata-slow");
     desktop.pipewire = !native;
     desktop.effective = scenario.starts_with("capture-slow-discovery-real-") ? "controller" : "auto_null";
     desktop.hdmi_present = false;
-    desktop.server_delay_ms = native ? 4600 : stalled ? 12000 : fast ? 5000 : 6000;
-    desktop.preference_delay_ms = fast ? 4000 : 3500;
+    desktop.server_delay_ms = native ? 4600 : stalled || slow_metadata ? 12000 : fast ? 5000 : 6000;
+    desktop.preference_delay_ms = slow_metadata ? 8000 : fast ? 4000 : 3500;
+    if (slow_metadata) mail->max_retries = 2;
     if (cancel) mail->cancel_retry = true;
     std::shared_ptr<void> hold;
     capture(mail, {}, nullptr, true, &hold);
-    check(mail->waits == (!fast && !native), "discovery must progress within the same connection");
+    check(mail->waits == (slow_metadata ? 2 : !fast && !native), "discovery must progress within the same connection");
     check(desktop.default_writes.size() == (cancel ? 0u : 1u) &&
           desktop.captured_sink == (cancel ? "" : platf::streaming_sink),
           "discovery must reach the stereo monitor unless disconnected");
@@ -1148,9 +1165,11 @@ void restore_after_shutdown_drain(std::string_view scenario) {
     desktop.change_after_host_restore = scenario.ends_with("-switch");
   }
   const bool no_worker = scenario.starts_with("shutdown-usb-no-worker");
-  if (no_worker) {
+  const bool four_second_drain = scenario.starts_with("shutdown-usb-query-only");
+  if (no_worker || four_second_drain) {
     desktop.paired_unavailable = true;
-    desktop.restore_inventory_delay_ms = desktop.ownership_delay_ms = desktop.restore_write_delay_ms = 2150;
+    const unsigned delay = no_worker ? 2150 : scenario.ends_with("-fast") ? 100 : 1650;
+    desktop.restore_inventory_delay_ms = desktop.ownership_delay_ms = desktop.restore_write_delay_ms = delay;
   }
   if (newer && !vanished) {
     desktop.on_restore_inventory_reply = [] {
@@ -1160,7 +1179,7 @@ void restore_after_shutdown_drain(std::string_view scenario) {
   }
   const auto started = clock::now();
   shutdown_phase::watchdog_deadline.store(started + 15s);
-  clock::current += 6s;
+  clock::current += four_second_drain ? 4s : 6s;
   active = false;
   manager.app_termination_requested();
   if (no_worker || scenario.ends_with("-short")) {
@@ -1232,7 +1251,12 @@ void reconnect_retained_audio(std::string_view scenario) {
     return;
   }
   const bool disappeared = scenario == "retained-refresh-missing";
-  const bool replaced = scenario == "retained-refresh-replaced";
+  const bool replaced = scenario == "retained-refresh-replaced" || scenario.ends_with("-malformed-reused");
+  if (scenario.ends_with("-inventory")) desktop.restore_inventory_failures = 1;
+  if (scenario.ends_with("-malformed-reused")) desktop.malformed_inventory_replies = 1;
+  if (scenario.ends_with("-slow")) desktop.restore_inventory_delay_ms = 2300;
+  if (scenario.ends_with("-default")) desktop.default_refresh_failures = 1;
+  if (scenario.ends_with("-default-slow")) desktop.default_refresh_delay_ms = 4000;
   if (disappeared) desktop.streaming_sink_present = false;
   if (replaced) desktop.stereo_module = 105;
   desktop.effective = desktop.preference = "controller";
@@ -1246,34 +1270,39 @@ void reconnect_retained_audio(std::string_view scenario) {
   }
   active = false;
   manager.app_termination_requested();
-  check(desktop.stereo_creates == (disappeared ? 2u : 1u) &&
+  check(desktop.unload_attempts == (replaced ? 2u : 3u) && desktop.stereo_creates == (disappeared ? 2u : 1u) &&
         (std::ranges::find(desktop.removed_modules, "101") != desktop.removed_modules.end()) == (!disappeared && !replaced) &&
         (std::ranges::find(desktop.removed_modules, "104") != desktop.removed_modules.end()) == disappeared &&
         std::ranges::find(desktop.removed_modules, "105") == desktop.removed_modules.end() &&
         desktop.preference == "controller", "only unload the stereo module still owned by this control");
 }
 
-void restore_late_without_owned_modules(bool newer) {
+void restore_late(bool newer, bool owned, bool stalled) {
   using namespace platf;
   using namespace std::chrono_literals;
   using clock = fixture_std::chrono::steady_clock;
-  desktop.preexisting_null_sinks = true;
+  desktop.preexisting_null_sinks = !owned;
   auto control = std::make_unique<session_audio_control_t>();
   const auto sink = control->sink_info();
-  check(sink && sink->null && control->set_sink(streaming_sink) == 0, "assign a pre-existing virtual sink");
+  check(sink && sink->null && control->set_sink(streaming_sink) == 0, "assign the virtual sink");
   const auto started = clock::now();
   shutdown_phase::watchdog_deadline.store(started + 15s);
   clock::current += 12500ms;
   desktop.ownership_delay_ms = desktop.restore_write_delay_ms = 100;
+  desktop.unload_delay_ms = 100;
+  if (stalled) desktop.ownership_failures = 1000;
   if (newer) desktop.configure("controller");
-  check(control->restore_sink(sink->host) == 0 && desktop.ownership_reads == 1 &&
-        desktop.preference == (newer ? "controller" : hdmi) && desktop.preference_writes == (newer ? 0u : 1u),
+  check(control->restore_sink(sink->host) == (stalled ? -1 : 0) && desktop.ownership_reads > 0 &&
+        desktop.preference == (stalled ? streaming_sink : newer ? "controller" : hdmi) &&
+        desktop.preference_writes == (newer || stalled ? 0u : 1u),
         "use the remaining shutdown time for a fresh ownership check and the guarded restore");
   control.reset();
-  check(desktop.unload_attempts == 0 && clock::now() <= started + 12700ms, "no unload slot for pre-existing modules");
+  check(desktop.unload_attempts == (owned ? 3u : 0u) && desktop.unloaded == desktop.unload_attempts &&
+        clock::now() <= started + (stalled ? 14500ms : owned ? 12800ms : 12700ms),
+        "complete any owned removal under the same shutdown deadline");
 }
 
-void restore_native_stereo(bool newer, bool mixed) {
+void restore_native_stereo(bool newer, bool mixed, bool slow_metadata) {
   using namespace platf;
   desktop.pipewire = false;
   desktop.separate_metadata = mixed;
@@ -1285,7 +1314,8 @@ void restore_native_stereo(bool newer, bool mixed) {
     desktop.server_delay_ms = 9500;
     check(control->set_sink(sink->null->stereo) == audio_control_t::retry_sink_discovery,
           "initial native discovery fails without writing");
-    desktop.server_delay_ms = 500;
+    desktop.server_delay_ms = slow_metadata ? 1300 : 500;
+    desktop.preference_delay_ms = slow_metadata ? 8000 : 0;
   }
   check(control->set_sink(sink->null->stereo) == 0, "assign the recovered native route");
   const auto mic = control->microphone(speaker::map_stereo, 2, 48000, 480, false, false);
@@ -1305,12 +1335,13 @@ int main(int argc, char **argv) {
     reconnect_retained_audio(scenario);
     return 0;
   }
-  if (scenario.starts_with("late-no-modules")) {
-    restore_late_without_owned_modules(scenario.ends_with("-newer"));
+  if (scenario.starts_with("late-no-modules") || scenario.starts_with("late-owned")) {
+    restore_late(scenario.ends_with("-newer"), scenario.starts_with("late-owned"), scenario.ends_with("-stalled"));
     return 0;
   }
   if (scenario.starts_with("native-stereo-")) {
-    restore_native_stereo(scenario.ends_with("-newer"), scenario != "native-stereo-prompt");
+    restore_native_stereo(scenario.ends_with("-newer"), scenario != "native-stereo-prompt",
+                          scenario.starts_with("native-stereo-slow-metadata"));
     return 0;
   }
   if (scenario.starts_with("settle-assignment-")) {

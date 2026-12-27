@@ -188,6 +188,13 @@ context.objects = [ { factory = metadata args = { metadata.name = default } } ]
     def test_query_only_shutdown_preserves_newer_choice(self):
         self.scenario("shutdown-usb-no-worker-newer")
 
+    def test_query_only_shutdown_restores_hdmi_history(self):
+        self.scenario("shutdown-usb-query-only")
+        self.scenario("shutdown-usb-query-only-fast")
+
+    def test_query_only_shutdown_with_time_preserves_newer_choice(self):
+        self.scenario("shutdown-usb-query-only-newer")
+
     def test_paired_shutdown_with_slow_echo_retains_usb(self):
         self.scenario("shutdown-usb-staged-slow")
 
@@ -221,6 +228,15 @@ context.objects = [ { factory = metadata args = { metadata.name = default } } ]
     def test_late_shutdown_without_modules_preserves_newer_choice(self):
         self.scenario("late-no-modules-newer")
 
+    def test_late_shutdown_with_modules_restores_hdmi(self):
+        self.scenario("late-owned")
+
+    def test_late_shutdown_with_modules_preserves_newer_choice(self):
+        self.scenario("late-owned-newer")
+
+    def test_late_shutdown_with_modules_requires_ownership(self):
+        self.scenario("late-owned-stalled")
+
     def test_failed_retained_refresh_defers_module_teardown(self):
         self.scenario("retained-refresh-failed")
 
@@ -232,15 +248,27 @@ context.objects = [ { factory = metadata args = { metadata.name = default } } ]
 
     def test_retained_refresh_reuses_live_owned_stereo(self):
         self.scenario("retained-refresh-healthy")
+        self.scenario("retained-refresh-default-slow")
 
     def test_retained_refresh_leaves_replacement_stereo_unowned(self):
         self.scenario("retained-refresh-replaced")
+
+    def test_retained_refresh_recovers_from_transient_reads(self):
+        for scenario in ("retained-refresh-inventory", "retained-refresh-malformed-reused",
+                         "retained-refresh-slow", "retained-refresh-default"):
+            self.scenario(scenario)
 
     def test_recovered_native_stereo_restores_hdmi(self):
         self.scenario("native-stereo-mixed")
 
     def test_prompt_native_stereo_restores_hdmi(self):
         self.scenario("native-stereo-prompt")
+
+    def test_recovered_native_stereo_with_slow_metadata_restores_hdmi(self):
+        self.scenario("native-stereo-slow-metadata")
+
+    def test_recovered_native_stereo_with_slow_metadata_preserves_newer_choice(self):
+        self.scenario("native-stereo-slow-metadata-newer")
 
     def test_recovered_native_stereo_preserves_newer_choice(self):
         self.scenario("native-stereo-mixed-newer")
@@ -257,6 +285,7 @@ context.objects = [ { factory = metadata args = { metadata.name = default } } ]
 
     def test_discovery_progresses_with_stalled_server_identification(self):
         self.scenario("capture-slow-discovery-stalled")
+        self.scenario("capture-slow-discovery-real-metadata-slow")
 
     def test_discovery_preserves_responsive_pipewire_and_native_capture(self):
         self.scenario("capture-slow-discovery-fast")
