@@ -76,7 +76,7 @@ namespace audio {
   using buffer_t = util::buffer_t<std::uint8_t>;
   using packet_t = std::pair<void *, buffer_t>;
 
-  void capture(safe::mail_t mail, config_t config, void *channel_data, bool stream_audio);
+  void capture(safe::mail_t mail, config_t config, void *channel_data, bool stream_audio, std::shared_ptr<void> *join_hold = nullptr);
 
   /**
    * @brief Get the reference to the audio context.

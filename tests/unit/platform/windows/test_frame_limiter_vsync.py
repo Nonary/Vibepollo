@@ -40,7 +40,8 @@ secondary_join = between(
     "#ifdef _WIN32", "#else"
 )
 application_end = "_app_id = -1;" + between(
-    process, "_app_id = -1;\n#ifdef _WIN32", "#endif"
+    between(process, "\n    _app_id = -1;", "\n    _app_name.clear();"),
+    "#ifdef _WIN32", "#endif"
 )
 
 with tempfile.TemporaryDirectory(prefix="frame-limiter-vsync-test-") as directory:

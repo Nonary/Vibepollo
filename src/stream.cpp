@@ -3813,7 +3813,12 @@ namespace stream {
     session->audio.qos = platf::enable_socket_qos(ref->audio_sock.native_handle(), address, session->audio.peer.port(), platf::qos_data_type_e::audio, session->config.audioQosType != 0);
 
     BOOST_LOG(debug) << "Start capturing Audio"sv;
+#ifdef __linux__
+    // The session broker defers bounded audio cleanup until after the join watchdog.
+    audio::capture(session->mail, session->config.audio, session, !session->audio_disabled, &session->audio_context_guard);
+#else
     audio::capture(session->mail, session->config.audio, session, !session->audio_disabled);
+#endif
   }
 
   namespace session {

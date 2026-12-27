@@ -56,6 +56,7 @@ depends=(
   'numactl'
   'openssl'
   'opus'
+  'pipewire'
   'pkgconf'
   'pyside6'
   'python>=3.9'

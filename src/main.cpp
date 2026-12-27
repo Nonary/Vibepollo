@@ -150,7 +150,7 @@ namespace {
       }
       std::lock_guard lock {mutex_};
       if (state_ == state_e::idle) {
-        state_ = state_e::armed;
+        arm_locked();
         cv_.notify_one();
       }
     }
@@ -179,6 +179,18 @@ namespace {
       firing,
     };
 
+    auto watchdog_interval() const {
+      // The machine host's unit allows 20 seconds for a stop; leave a margin so
+      // the forced exit lands before systemd gives up on the unit.
+      return supervised_machine_host_ ? std::chrono::seconds(15) : std::chrono::seconds(10);
+    }
+
+    void arm_locked() {
+      const auto expires = std::chrono::steady_clock::now() + watchdog_interval();
+      shutdown_phase::watchdog_deadline.store(expires, std::memory_order_release);
+      state_ = state_e::armed;
+    }
+
     void run() {
       std::unique_lock lock {mutex_};
       while (state_ == state_e::idle && (!signal_requested_ || !signal_requested_->load(std::memory_order_relaxed))) {
@@ -188,16 +200,14 @@ namespace {
         cv_.wait_for(lock, std::chrono::milliseconds(50));
       }
       if (state_ == state_e::idle) {
-        state_ = state_e::armed;
+        arm_locked();
       }
       if (state_ != state_e::armed) {
         return;
       }
 
-      // The machine host's unit allows 20 seconds for a stop; leave a margin so
-      // the forced exit lands before systemd gives up on the unit.
-      const auto deadline = supervised_machine_host_ ? std::chrono::seconds(15) : std::chrono::seconds(10);
-      if (cv_.wait_until(lock, std::chrono::steady_clock::now() + deadline, [this] {
+      const auto expires = shutdown_phase::watchdog_deadline.load(std::memory_order_acquire);
+      if (cv_.wait_until(lock, expires, [this] {
             return state_ != state_e::armed;
           })) {
         return;
@@ -212,7 +222,7 @@ namespace {
         // can be blocked by the shutdown path that this watchdog protects.
         std::_Exit(lifetime::desired_exit_code);
       }
-      BOOST_LOG(fatal) << deadline.count() << " seconds passed, yet Vibepollo's still running: Forcing shutdown; active shutdown phase: "sv
+      BOOST_LOG(fatal) << watchdog_interval().count() << " seconds passed, yet Vibepollo's still running: Forcing shutdown; active shutdown phase: "sv
                        << shutdown_phase_.current_name();
       lifetime::debug_trap();
     }
