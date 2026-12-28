@@ -176,6 +176,21 @@ namespace {
     return report;
   }
 
+  lvg::driver::ds5_output_report right_weapon_report() {
+    lvg::driver::ds5_output_report report {};
+    report.report_id = 2;
+    report.valid_flag0 = lvg::driver::k_ds5_flag0_right_trigger_effect;
+    report.right_trigger = {0x25, {0x14, 0, 3}};  // Zones 2 and 4.
+    return report;
+  }
+
+  void expect_trigger_status(const lvg::driver::ds5_input_report &report, int right, int left, int effects) {
+    const auto *bytes = reinterpret_cast<const std::uint8_t *>(&report);
+    EXPECT_EQ(bytes[42], right << 4);
+    EXPECT_EQ(bytes[43], left << 4);
+    EXPECT_EQ(bytes[48], effects);
+  }
+
   class DualSenseUsbipGamepadTests: public testing::Test {
   protected:
     void SetUp() override {
@@ -558,6 +573,98 @@ TEST_F(DualSenseUsbipGamepadTests, IndependentTriggerCommandsKeepEnablesAndOrder
   EXPECT_EQ(messages[0].data.adaptive_triggers.event_flags, DS_EFFECT_LEFT_TRIGGER | DS_EFFECT_RIGHT_TRIGGER);
   EXPECT_EQ(messages[0].data.adaptive_triggers.type_left, 0x01);
   EXPECT_EQ(messages[0].data.adaptive_triggers.type_right, 0);
+}
+
+TEST_F(DualSenseUsbipGamepadTests, WeaponTriggerReportsBreakPointAndRelease) {
+  platf::usbip_gamepad_t backend;
+  auto feedback = queue();
+  ASSERT_EQ(backend.alloc({0, 0}, arrival(0), feedback), 0);
+  auto endpoint = fake_transport::current[0];
+  backend.update(0, {.lt = 255, .rt = 60});
+  expect_trigger_status(endpoint->latest_input(), 0, 0, 0);
+
+  auto command = right_weapon_report();
+  endpoint->hid(command);
+  expect_trigger_status(endpoint->latest_input(), 1, 0, 0x02);
+
+  const auto check_pull = [&](std::uint8_t position, int state) {
+    SCOPED_TRACE(int(position));
+    backend.update(0, {.lt = 255, .rt = position});
+    const auto report = endpoint->latest_input();
+    EXPECT_EQ(report.report_id, 0x01);
+    EXPECT_EQ(report.left_trigger, 255);
+    EXPECT_EQ(report.right_trigger, position);
+    EXPECT_EQ(report.buttons[1] & 0x0c, position ? 0x0c : 0x04);
+    expect_trigger_status(report, state, 0, 0x02);
+  };
+  check_pull(50, 0);
+  check_pull(51, 1);
+  check_pull(101, 1);
+  check_pull(102, 2);
+  check_pull(255, 2);
+  check_pull(0, 0);
+  check_pull(255, 2);
+
+  command.right_trigger = {0x05, {}};  // Off while R2 is still held.
+  endpoint->hid(command);
+  const auto report = endpoint->latest_input();
+  EXPECT_EQ(report.right_trigger, 255);
+  EXPECT_EQ(report.buttons[1] & 0x0c, 0x0c);
+  expect_trigger_status(report, 0, 0, 0);
+}
+
+TEST_F(DualSenseUsbipGamepadTests, WeaponTriggerProgramsRemainIndependentAcrossPartialUpdates) {
+  platf::usbip_gamepad_t backend;
+  auto feedback = queue();
+  ASSERT_EQ(backend.alloc({0, 0}, arrival(), feedback), 0);
+  auto endpoint = fake_transport::current[0];
+  backend.update(0, {.lt = 200, .rt = 102});
+
+  auto command = right_weapon_report();
+  endpoint->hid(command);
+  command.valid_flag0 = lvg::driver::k_ds5_flag0_left_trigger_effect;
+  command.right_trigger = {};  // Ignored in this left-only report.
+  command.left_trigger = {0x25, {0x08, 0x01, 3}};  // Zones 3 and 8.
+  endpoint->hid(command);
+  expect_trigger_status(endpoint->latest_input(), 2, 1, 0x22);
+
+  command = right_weapon_report();
+  command.right_trigger.parameters[0] = 0x04;  // Missing end zone.
+  endpoint->hid(command);
+  expect_trigger_status(endpoint->latest_input(), 0, 1, 0x20);
+  command = right_weapon_report();
+  command.right_trigger.mode = 0x26;
+  endpoint->hid(command);
+  backend.update(0, {.lt = 204, .rt = 255});
+  expect_trigger_status(endpoint->latest_input(), 0, 2, 0x20);
+}
+
+TEST_F(DualSenseUsbipGamepadTests, WeaponTriggerReleasesOnPauseAndKeepsProgramOnlyOnRetainedDevice) {
+  sessions::set_application_active(true);
+  platf::usbip_gamepad_t backend;
+  auto feedback = queue();
+  auto metadata = arrival();
+  metadata.persist_after_disconnect = true;
+  ASSERT_EQ(backend.alloc({0, 0}, metadata, feedback), 0);
+  auto endpoint = fake_transport::current[0];
+  endpoint->hid(right_weapon_report());
+  backend.update(0, {.rt = 255});
+  expect_trigger_status(endpoint->latest_input(), 2, 0, 0x02);
+
+  backend.free(0);
+  EXPECT_EQ(endpoint->latest_input().right_trigger, 0);
+  expect_trigger_status(endpoint->latest_input(), 0, 0, 0x02);
+  ASSERT_EQ(backend.alloc({0, 1}, metadata, feedback), 0);
+  ASSERT_EQ(fake_transport::current[0], endpoint);
+  expect_trigger_status(endpoint->latest_input(), 0, 0, 0x02);
+  backend.update(0, {.rt = 102});
+  expect_trigger_status(endpoint->latest_input(), 2, 0, 0x02);
+
+  backend.free(0, false);
+  ASSERT_EQ(backend.alloc({0, 1}, metadata, feedback), 0);
+  ASSERT_NE(fake_transport::current[0], endpoint);
+  backend.update(0, {.rt = 255});
+  expect_trigger_status(fake_transport::current[0]->latest_input(), 0, 0, 0);
 }
 
 TEST_F(DualSenseUsbipGamepadTests, PausePreservesAudioEndpointAndResumeRebindsFeedback) {
