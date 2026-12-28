@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the real two-PATCH handler and Guide removal interleaving without live I/O.
+"""Run failed config reads and the two-PATCH Guide removal interleaving without live I/O.
 
 HTTP authentication/response, config-file I/O and the full-config apply boundary
 are fakes. The real PATCH handler, hot-apply eligibility, config parser/bool
@@ -19,8 +19,9 @@ from test_delayed_mouse_release import ROOT, function, production_prelude
 HTTP = r'''
 namespace file_handler {
   std::string persisted;
-  std::string read_file(const char *) { return persisted; }
-  void write_file(const char *, const std::string &value) { persisted = value; }
+  bool readable = true;
+  std::string read_file(const char *) { return readable ? persisted : ""; }
+  int write_file(const char *, const std::string &value) { persisted = value; return 0; }
 }
 '''
 APPLY = r'''
@@ -29,8 +30,12 @@ namespace config {
   int applies = 0;
   bool deferred = false;
   void mark_deferred_reload() { deferred = true; }
+  auto read_config_file() {
+    if (!file_handler::readable) throw std::ios_base::failure("unreadable");
+    return parse_config(file_handler::read_file(sunshine.config_file.c_str()));
+  }
   void apply_config_now() {
-    auto vars = parse_config(file_handler::read_file(sunshine.config_file.c_str()));
+    auto vars = read_config_file();
     bool_f(vars, "controller", input.controller);
     ++applies;
   }
@@ -42,7 +47,10 @@ using req_https_t = std::shared_ptr<request_t>;
 bool validateContentType(resp_https_t, req_https_t, const char *) { return true; }
 bool authenticate(resp_https_t, req_https_t) { return true; }
 void print_req(req_https_t) {}
-void bad_request(resp_https_t response, req_https_t, const char *message) { std::cerr << message; std::abort(); }
+void bad_request(resp_https_t response, req_https_t, const char *message) { response->value = {{"error", message}}; }
+void service_unavailable(resp_https_t response, const std::string &message) { response->value = {{"error", message}}; }
+#define SUNSHINE_PLATFORM "linux"
+#define PROJECT_VERSION "test"
 void send_response(resp_https_t response, nlohmann::json value) { response->value = std::move(value); }
 bool has_active_stream_sessions() { return true; }
 '''
@@ -59,17 +67,28 @@ auto patch(const char *json) {
   request->content << json; patchConfig(response, request); return response->value;
 }
 int main() {
+  const std::string original = "controller = true\npyrowave_legacy_protocol = disabled\n";
+  file_handler::persisted = original;
+  file_handler::readable = false;
+  auto response = std::make_shared<response_t>();
+  getConfig(response, std::make_shared<request_t>());
+  assert(response->value.contains("error") && !response->value.contains("status"));
+  assert(patch(R"({"hardware_metrics":true})").contains("error"));
+  assert(file_handler::persisted == original && config::applies == 0 && !config::deferred);
+  file_handler::readable = true;
+  getConfig(response, std::make_shared<request_t>());
+  assert(response->value["status"] == true && response->value.at("pyrowave_legacy_protocol") == "disabled");
   config::input.guide_button_key = 124;
   auto a = std::make_shared<input_t>(), b = std::make_shared<input_t>();
   packet(a, 0, 3, platf::BACK); packet(a, 1, 3); packet(b, 0, 1, platf::HOME);
   key(a); assert(a->gamepads[0].guide_key_down && !task_pool.timers.empty());
-  file_handler::persisted = "controller = true\n";
   auto first = patch(R"({"controller":false})");
   assert(first["deferred"] && !first["appliedNow"] && config::input.controller && config::applies == 0);
   assert(config::parse_config(file_handler::persisted).at("controller") == "false");
   auto second = patch(R"({"realtime_stats_enabled":true})");
   assert(second["appliedNow"] && !second["deferred"] && !config::input.controller && config::applies == 1);
   assert(config::parse_config(file_handler::persisted).at("controller") == "false");
+  assert(config::parse_config(file_handler::persisted).at("pyrowave_legacy_protocol") == "disabled");
   auto b_id = b->gamepads[0].id;
   packet(a, 1, 2, platf::HOME); // remove held target via surviving slot after reload
   assert(a->gamepads[0].id == -1 && !a->gamepads[0].guide_key_down && a->guide_key_pressed);
@@ -110,6 +129,8 @@ def main():
         'bool is_rtx_hdr_live_key(std::string_view key)',
         'void normalize_adapter_config_patch(nlohmann::json &patch_object)',
         'bool can_hot_apply_during_session(const std::set<std::string> &keys)',
+        'void getConfig(resp_https_t response, req_https_t request)',
+        'void persist_config(const std::string &contents, [[maybe_unused]] bool reconcile_vulkan_hdr_layer)',
         'void patchConfig(resp_https_t response, req_https_t request)',
     ))
     handlers = '\n'.join(function(source, signature) for signature in (

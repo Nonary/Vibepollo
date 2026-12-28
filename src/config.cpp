@@ -2507,6 +2507,20 @@ namespace config {
 #endif
   }
 
+  std::unordered_map<std::string, std::string> read_config_file() {
+    std::ifstream file {sunshine.config_file};
+    std::string contents;
+    std::array<char, 4096> buffer;
+    while (file) {
+      file.read(buffer.data(), buffer.size());
+      contents.append(buffer.data(), file.gcount());
+    }
+    if (file.bad() || !file.eof()) {
+      throw std::ios_base::failure("Could not read the configuration file.");
+    }
+    return parse_config(contents);
+  }
+
   int parse(int argc, char *argv[]) {
     std::bitset<flag::FLAG_SIZE> cli_flag_toggles;
     std::unordered_map<std::string, std::string> cmd_vars;
@@ -2573,15 +2587,25 @@ namespace config {
 
       // Seed a new configuration with reserved-only PyroWave negotiation.
       if (!fs::exists(sunshine.config_file)) {
-        auto cfg_file = std::ofstream {sunshine.config_file};
+        std::ofstream cfg_file {sunshine.config_file, std::ios::noreplace};
+        if (!cfg_file) {
+          throw std::ios_base::failure("Could not create the configuration file.");
+        }
         cfg_file << "pyrowave_legacy_protocol = disabled\n";
 #ifdef _WIN32
         cfg_file << "server_cmd = [{\"name\":\"Bubbles\",\"cmd\":\"bubbles.scr\",\"elevated\":false}]\n";
 #endif
+        cfg_file.close();
+        if (!cfg_file) {
+          // Don't leave a failed seed looking like a legacy profile on retry.
+          std::error_code ec;
+          fs::remove(sunshine.config_file, ec);
+          throw std::ios_base::failure("Could not save the new configuration file.");
+        }
       }
 
       // Read config file
-      auto vars = parse_config(file_handler::read_file(sunshine.config_file.c_str()));
+      auto vars = read_config_file();
 
       command_line_overrides = cmd_vars;
       command_line_flag_toggles = cli_flag_toggles;
@@ -2604,6 +2628,8 @@ namespace config {
       // Persist the resolved config (including custom files and command-line overrides)
       // so recovery at next logon does not require a live host/IPC connection.
       statefile::save_display_restore_preference(video.dd.always_restore_from_golden);
+    } catch (const std::ios_base::failure &err) {
+      BOOST_LOG(fatal) << "Failed to load config: "sv << err.what();
     } catch (const std::filesystem::filesystem_error &err) {
       BOOST_LOG(fatal) << "Failed to apply config: "sv << err.what();
     } catch (const boost::filesystem::filesystem_error &err) {
@@ -3413,7 +3439,7 @@ namespace config {
       const auto prev_realtime_stats_enabled = sunshine.realtime_stats_enabled;
       const auto prev_realtime_stats_poll_interval_ms = sunshine.realtime_stats_poll_interval_ms;
 
-      auto vars = parse_config(file_handler::read_file(sunshine.config_file.c_str()));
+      auto vars = read_config_file();
       merge_config_overrides(vars, command_line_overrides);
       update_base_adapter_config_snapshot(vars);
       update_base_session_input_config_snapshot(vars);

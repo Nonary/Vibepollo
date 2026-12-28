@@ -154,17 +154,26 @@ struct {bool limit_framerate=false;int max_bitrate=0;} video;
 @CONFIG_CODEC_GETTER@
 @CONFIG_PARSER@
 @CONFIG_BOOL@
-void apply_codec_config(std::string_view contents) {
-  auto vars = parse_config(contents);
+struct { std::string config_file; } sunshine;
+@CONFIG_READER@
+void apply_codec_config(std::unordered_map<std::string, std::string> vars) {
 @CONFIG_CODEC_OPTION@
 @CONFIG_CODEC_PUBLISH@
 }
+void apply_codec_config(std::string_view contents) {
+  apply_codec_config(parse_config(contents));
+}
 std::string load_codec_config(const std::filesystem::path &path) {
   namespace fs = std::filesystem;
-  const struct { std::string config_file; } sunshine {path.string()};
-@CONFIG_CREATE_FILE@
+  sunshine.config_file = path.string();
+@CONFIG_STARTUP@
+  apply_codec_config(std::move(vars));
   std::ifstream file(path);
   return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+}
+void reload_codec_config() {
+@CONFIG_RELOAD@
+  apply_codec_config(std::move(vars));
 }
 constexpr int ENCRYPTION_MODE_MANDATORY=1;
 void maybe_apply_deferred() {}
@@ -449,7 +458,6 @@ void check_codec_upgrade(const std::filesystem::path &config_dir) {
   std::ofstream(config_file) << existing;
   const auto contents = config::load_codec_config(config_file);
   check(contents == existing, "existing configuration is preserved on upgrade");
-  config::apply_codec_config(contents);
   check(nvhttp::serverinfo_codec_modes(2) == (standard_codecs | reserved_pyrowave | legacy_pyrowave),
         "upgraded host advertises both PyroWave masks with no new key");
   check_codec_announce("upgraded host admits bare format 3 with length-prefixed framing", "3", 3, framing_e::length_prefixed);
@@ -465,7 +473,6 @@ void check_codec_control(const std::filesystem::path &config_dir) {
   const auto config_file = config_dir / "fresh.conf";
   const auto contents = config::load_codec_config(config_file);
   check(contents.find(reserved_only) != std::string::npos, "new configuration persists the reserved-only setting");
-  config::apply_codec_config(contents);
   check(nvhttp::serverinfo_codec_modes(2) == (standard_codecs | reserved_pyrowave),
         "new configuration advertises reserved PyroWave IDs only");
   check_codec_announce("new configuration admits reserved format 100", "100", 3, framing_e::records, record_framing);
@@ -486,7 +493,36 @@ void check_codec_control(const std::filesystem::path &config_dir) {
   check_codec_announce("format 2 selects AV1", "2", 2);
 }
 
-void check_codec_boundary() {
+void check_codec_boundary(const std::filesystem::path &config_dir) {
+  auto io_failure = [](auto action) {
+    try {
+      action();
+      return false;
+    } catch (const std::ios_base::failure &) {
+      return true;
+    }
+  };
+  check(io_failure([&] { config::load_codec_config(config_dir / "missing-parent" / "new.conf"); }),
+        "failed config creation stops startup");
+
+  const auto path = config_dir / "reload.conf";
+  config::load_codec_config(path);
+  for (bool legacy : {false, true}) {
+    std::filesystem::remove(path);
+    check(io_failure(config::reload_codec_config), "missing configuration fails reload");
+    check(nvhttp::serverinfo_codec_modes(2) == (standard_codecs | reserved_pyrowave | (legacy ? legacy_pyrowave : 0)),
+          "failed reload preserves the last advertised policy");
+    if (legacy) {
+      check_codec_announce("failed reload preserves legacy admission", "3", 3, framing_e::length_prefixed);
+    } else {
+      check_codec_announce("failed reload preserves legacy opt-out", "3", -1);
+    }
+    check_codec_announce("failed reload preserves reserved format 100", "100", 3, framing_e::length_prefixed);
+    std::ofstream {path}.close();
+    config::reload_codec_config();
+    check(config::get_pyrowave_legacy_protocol(), "readable empty profile retains upgrade compatibility");
+  }
+
   for (const auto contents : {compatibility_enabled, reserved_only}) {
     config::apply_codec_config(contents);
     check(nvhttp::serverinfo_codec_modes(1) == standard_codecs,
@@ -514,7 +550,7 @@ int main(int argc, char **argv) {
    check_codec_control(config_dir);
  }
  if (codec_check == "boundary" || codec_check == "all") {
-   check_codec_boundary();
+   check_codec_boundary(config_dir);
  }
  if (codec_check != "all") {
    return failures != 0;

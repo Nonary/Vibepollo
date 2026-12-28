@@ -38,6 +38,55 @@ afterEach(() => {
   setActivePinia(undefined);
 });
 
+describe('legacy manual configuration saves', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('blocks full saves after a failed fetch until the complete profile is loaded', async () => {
+    const store = useConfigStore();
+    const get = vi.mocked(http.get);
+    const post = vi.spyOn(http, 'post').mockResolvedValue({ status: 200 } as never);
+    const commands = [{ name: 'Example', cmd: 'example' }];
+    get.mockResolvedValueOnce({ status: 503 } as never);
+    expect(await store.fetchConfig()).toBeNull();
+    store.config.server_cmd = commands;
+    expect(await store.save()).toBe(false);
+    expect(post).not.toHaveBeenCalled();
+
+    get.mockResolvedValueOnce({
+      status: 200,
+      data: { pyrowave_legacy_protocol: 'disabled' },
+    } as never);
+    await store.fetchConfig();
+    store.config.server_cmd = commands;
+    expect(await store.save()).toBe(true);
+    expect(post.mock.calls[0]?.[1]).toMatchObject({
+      pyrowave_legacy_protocol: 'disabled',
+      server_cmd: commands,
+    });
+
+    get.mockRejectedValueOnce(new Error('unavailable'));
+    expect(await store.fetchConfig(true)).toBeNull();
+    expect(await store.save()).toBe(false);
+    expect(post).toHaveBeenCalledTimes(1);
+  });
+
+  it('allows manual saves after fetching a readable empty profile', async () => {
+    const store = useConfigStore();
+    const post = vi.spyOn(http, 'post').mockResolvedValue({ status: 200 } as never);
+    await store.fetchConfig();
+    store.config.server_cmd = [{ name: 'Example', cmd: 'example' }];
+    expect(await store.save()).toBe(true);
+    expect(post.mock.calls[0]?.[1]).not.toHaveProperty('pyrowave_legacy_protocol');
+  });
+});
+
 describe('legacy configuration behavior', () => {
   it('renders the Wayland HDR checkbox only for Linux and writes its real config model', async () => {
     const { store, pinia } = setupConfig({ virtual_display_mode: 'per_client' });

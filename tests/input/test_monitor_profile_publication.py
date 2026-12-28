@@ -19,8 +19,9 @@ def fixture(root):
  code=provider.fixture(root).replace('int main(int argc,char**argv) {','int original_provider_main(int argc,char**argv) {',1)
  code=code.replace('struct request_t { std::stringstream content; };','struct request_t { std::stringstream content; std::vector<std::string> path_match; std::string method="DELETE"; };')
  http=(root/'src/confighttp.cpp').read_text();process=(root/'src/process.cpp').read_text()
- code+='\n#include <format>\nnamespace confighttp {\n'+function(http,'std::optional<size_t> resolve_app_index_token(')+'\n'
- for name in ['void deleteApp(','void purgeAutoSyncedApps(']+(['void reorderApps('] if 'void reorderApps(' in http else []):code+=function(http,name)+'\n'
+ code+=DELETE_CONFIG+function(http,'std::optional<size_t> resolve_app_index_token(')+'\n'
+ code+='#define _WIN32\n'+function(http,'void deleteApp(')+'\n#undef _WIN32\n'
+ for name in ['void purgeAutoSyncedApps(']+(['void reorderApps('] if 'void reorderApps(' in http else []):code+=function(http,name)+'\n'
  code+='}\nnamespace platf::playnite {void force_sync(bool){}}\n'
  code+='namespace config {playnite_t playnite; playnite_t parse_playnite(std::unordered_map<std::string,std::string>&){return playnite;}\n#define _WIN32\n'+function((root/'src/config_playnite.cpp').read_text(),'void apply_playnite(')+'\n#undef _WIN32\n}\n'
  code+='namespace platf::playnite::sync {\n'+function((root/'src/platform/windows/playnite_sync.cpp').read_text(),'void write_and_refresh_apps(')+'\n}\n'
@@ -30,6 +31,25 @@ def fixture(root):
  code+='\nint main(int argc,char**argv){std::string which=argc>1?argv[1]:"all";\n'
  for test in ['purge','deletion','runtime','fullscreen']+(['reorder','migration','repair'] if 'void reorderApps(' in http else []):code+='if(which=="all"||which=="'+test+'")'+test+'_witness();\n'
  code+='}\n';sys.path.pop(0);return code
+DELETE_CONFIG=r'''
+#include <format>
+namespace config {
+ bool readable = true, writable = true;
+ std::string saved;
+ int applies = 0;
+ std::unordered_map<std::string, std::string> read_config_file() {
+  if (!readable) throw std::ios_base::failure("missing profile");
+  return {{"pyrowave_legacy_protocol", "disabled"}};
+ }
+ void apply_config_now() { ++applies; }
+}
+namespace confighttp {
+ std::mutex config_write_mutex;
+ void persist_config(const std::string& contents, bool) {
+  if (!config::writable) throw std::runtime_error("write failed");
+  config::saved = contents;
+ }
+'''
 TESTS=r'''
 const std::string profile_id="a1234567-1234-4234-8234-123456789abc";
 const std::string ordinary_id="b1234567-1234-4234-8234-123456789abc";
@@ -53,6 +73,22 @@ void purge_witness(){
  std::cout<<"PASS complete provider purge: valid/invalid marked auto profiles retained; only ordinary imports counted; strict marker compatibility\n";
 }
 void deletion_witness(){
+ const json fullscreen={{"apps",json::array({{{"name","Playnite (Fullscreen)"},{"playnite-fullscreen",true}}})}};
+ reset(fullscreen);
+ config::readable=false;
+ confighttp::deleteApp(0,deletion_request("0"));
+ assert(fixture_http==400&&fixture_writes==0&&fixture_refreshes==0&&fixture_disk==fullscreen);
+ assert(config::saved.empty()&&config::applies==0);
+ reset(fullscreen);
+ config::readable=true;
+ config::writable=false;
+ confighttp::deleteApp(0,deletion_request("0"));
+ assert(fixture_http==400&&fixture_writes==0&&fixture_refreshes==0&&fixture_disk==fullscreen);
+ assert(config::saved.empty()&&config::applies==0);
+ config::writable=true;
+ confighttp::deleteApp(0,deletion_request("0"));
+ assert(fixture_http==200&&fixture_response["playniteFullscreenDisabled"]==true&&fixture_disk["apps"].empty());
+ assert(config::applies==1&&config::saved.contains("pyrowave_legacy_protocol = disabled")&&config::saved.contains("playnite_fullscreen_entry_enabled = false"));
  auto profile=profile_json(profile_id);auto normal=json{{"name","ordinary"},{"uuid",ordinary_id}};
  reset({{"apps",json::array({profile,normal})}});confighttp::deleteApp(0,deletion_request("1"));
  assert(fixture_http==200&&fixture_writes==1&&fixture_refreshes==1);assert(fixture_disk["apps"]==json::array({profile}));

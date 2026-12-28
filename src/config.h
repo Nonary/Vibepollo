@@ -556,6 +556,8 @@ namespace config {
 
   int parse(int argc, char *argv[]);
   std::unordered_map<std::string, std::string> parse_config(const std::string_view &file_content);
+  // A readable empty profile is valid. Throw std::ios_base::failure on an incomplete read.
+  std::unordered_map<std::string, std::string> read_config_file();
 #ifdef _WIN32
   bool vulkan_hdr_layer_preference(std::string_view file_content);
 #endif
