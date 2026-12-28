@@ -206,7 +206,6 @@ namespace http {
 
   std::string unique_id;
   uuid_util::uuid_t uuid;
-  bool credentials_created_this_run = false;
   net::net_e origin_web_ui_allowed;
 
 #ifdef _WIN32
@@ -236,13 +235,6 @@ namespace http {
       config::nvhttp.pkey = (dir / ("pkey-"s + unique_id)).string();
     }
 
-    const bool had_credential_material = fs::exists(config::nvhttp.pkey) || fs::exists(config::nvhttp.cert);
-    if ((!fs::exists(config::nvhttp.pkey) || !fs::exists(config::nvhttp.cert))) {
-      if (create_creds(config::nvhttp.pkey, config::nvhttp.cert)) {
-        return -1;
-      }
-      credentials_created_this_run = !had_credential_material;
-    }
     // Credential inspection precedes nvhttp pairing-state startup. Restore its
     // snapshot here, before malformed state could abort startup or enable setup.
     if (!clean_slate && !statefile::recover_credentials(config::sunshine.credentials_file)) {
@@ -267,6 +259,18 @@ namespace http {
         BOOST_LOG(error) << "Credential file cannot be used; refusing to start configuration API credential setup from "
                          << config::sunshine.credentials_file;
         return -1;
+    }
+
+    const bool has_key = fs::exists(config::nvhttp.pkey);
+    const bool has_cert = fs::exists(config::nvhttp.cert);
+    // Commit the identity before creating either TLS file. An interrupted
+    // first launch can then reuse it when credential generation is retried.
+    if (!clean_slate && !has_key && !has_cert &&
+        statefile::initialize_pairing_state() == statefile::pairing_initialization_e::write_failed) {
+      return -1;
+    }
+    if ((!has_key || !has_cert) && create_creds(config::nvhttp.pkey, config::nvhttp.cert)) {
+      return -1;
     }
     return 0;
   }

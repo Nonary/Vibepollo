@@ -113,6 +113,24 @@ automatic reset requires colocated `sunshine_state.json` and
    original paths for investigation; using the new path avoids replacing even
    an unreadable original.
 
+### An interrupted first launch left TLS files but no pairing identity
+
+If a previous release was interrupted on its first launch, the TLS files may
+exist with neither a pairing snapshot nor a recovery copy. If you have verified
+that no client has ever paired, stop the host or service and run the following
+using the same configuration and file permissions as the host. Pass the active
+configuration file before the command, including any `file_state` override the
+service uses.
+
+```powershell
+& 'C:\Program Files\Apollo\sunshine.exe' 'C:\Program Files\Apollo\config\sunshine.conf' --initialize-pairing-state --confirm-no-paired-clients
+```
+
+The command keeps the TLS files and initializes only absent or valid
+credential-only or metadata-only state. It refuses damaged or ambiguous state
+and preserves an existing identity, including one recovered from a valid
+backup. Start the service again after initialization succeeds.
+
 ### Duplicate paired-client records after upgrading from 1.x
 
 Vibeshine 1.x added a new paired-client record every time an already-paired

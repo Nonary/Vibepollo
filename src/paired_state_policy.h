@@ -239,4 +239,18 @@ namespace nvhttp::state_policy {
     nlohmann::json typed;
     return primary_tree_json(tree, typed) && normalize_snapshot(typed);
   }
+
+  // The authoritative state selector must have accepted the bootstrap snapshot
+  // or confirmed that both copies are absent before assigning an identity.
+  inline bool initialize_pairing_snapshot(nlohmann::json &tree, const std::string &identity) {
+    if (!tree.is_object() || (tree.contains("root") && !tree["root"].is_object())) return false;
+    auto candidate = tree;
+    auto &root = candidate["root"];
+    if (root.contains("uniqueid") || root.contains("named_devices") || root.contains("devices")) return false;
+    root["uniqueid"] = identity;
+    root["named_devices"] = nlohmann::json::array();
+    if (!normalize_snapshot(candidate)) return false;
+    tree = std::move(candidate);
+    return true;
+  }
 }  // namespace nvhttp::state_policy

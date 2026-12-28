@@ -803,6 +803,7 @@ namespace logging {
       << std::endl
       << "    --help                    | print help"sv << std::endl
       << "    --creds username password | set user credentials for the Web manager"sv << std::endl
+      << "    --initialize-pairing-state --confirm-no-paired-clients | initialize an empty pairing profile while the host is stopped"sv << std::endl
       << "    --pairing-recovery inspect INPUT | inspect copied pairing state without starting the host"sv << std::endl
       << "    --pairing-recovery prepare INPUT --expect-snapshot TOKEN --keep UUID [...] --output NEW_DIRECTORY"sv << std::endl
       << "    --auxiliary-recovery inspect INPUT | inspect zero-filled auxiliary snapshots without starting the host"sv << std::endl

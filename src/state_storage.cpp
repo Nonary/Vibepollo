@@ -8,6 +8,7 @@
 #include "file_handler.h"
 #include "logging.h"
 #include "utility.h"
+#include "uuid.h"
 
 #include <algorithm>
 #include <atomic>
@@ -752,6 +753,25 @@ namespace statefile {
       tree["root"] = nlohmann::json::object();  // Historical empty ptree bootstrap.
     }
     return loaded;
+  }
+
+  pairing_initialization_e initialize_pairing_state() {
+    std::lock_guard lock(state_mutex());
+    nlohmann::json tree;
+    const auto status = load_primary_state(tree);
+    if (status != json_load_result_e::missing && status != json_load_result_e::loaded) {
+      return pairing_initialization_e::unchanged;
+    }
+    try {
+      if (!nvhttp::state_policy::initialize_pairing_snapshot(tree, uuid_util::uuid_t::generate().string())) {
+        return pairing_initialization_e::unchanged;
+      }
+      write_sunshine_state_atomic(tree);
+      return pairing_initialization_e::initialized;
+    } catch (const std::exception &e) {
+      BOOST_LOG(error) << "Couldn't initialize durable Vibepollo pairing state: " << e.what();
+      return pairing_initialization_e::write_failed;
+    }
   }
 
   bool load_json_for_update(const std::string &path, pt::ptree &tree) {

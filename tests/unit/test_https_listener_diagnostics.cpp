@@ -4,6 +4,7 @@
  */
 #include "src/http_auth_request_policy.h"
 #include "src/https_listener_diagnostics.h"
+#include "src/https_listener_startup.h"
 
 #include <atomic>
 #include <boost/asio/read.hpp>
@@ -22,6 +23,74 @@ namespace {
   using namespace std::chrono_literals;
   using Server = SimpleWeb::Server<SimpleWeb::HTTPS>;
   using Clock = confighttp::HttpsListenerDiagnostics::Clock;
+
+  struct BindingServer {
+    struct IoContext {
+      unsigned runs = 0;
+      void run() { ++runs; }
+    } context;
+    IoContext *io_service = &context;
+    SimpleWeb::error_code bind_error;
+    bool open = false;
+    unsigned starts = 0;
+    unsigned stops = 0;
+
+    void start(const std::function<void(unsigned short)> &ready) {
+      EXPECT_FALSE(open);
+      open = true;
+      if (++starts == 1) throw boost::system::system_error(bind_error);
+      ready(47990);
+    }
+
+    void stop() {
+      ++stops;
+      open = false;
+    }
+  };
+
+  struct RetryShutdown {
+    bool stopping = false;
+    unsigned waits = 0;
+    bool peek() const { return false; }
+    bool view(std::chrono::seconds delay) {
+      EXPECT_EQ(delay, 15s);
+      ++waits;
+      return stopping;
+    }
+  };
+
+  TEST(HttpsListenerStartup, FailedBindClosesAcceptorAndRetriesWithoutShuttingDownHost) {
+    for (const auto error : {boost::asio::error::address_in_use, boost::asio::error::access_denied}) {
+      BindingServer server {.bind_error = error};
+      RetryShutdown shutdown;
+      unsigned reports = 0;
+      unsigned short port = 0;
+      confighttp::run_https_listener(server, shutdown, [&](unsigned short value) {
+        port = value;
+      }, [&](const boost::system::system_error &failure) {
+        EXPECT_EQ(failure.code(), error);
+        ++reports;
+      });
+      EXPECT_EQ(server.starts, 2u);
+      EXPECT_EQ(server.stops, 1u);
+      EXPECT_EQ(server.context.runs, 1u);
+      EXPECT_EQ(shutdown.waits, 1u);
+      EXPECT_EQ(reports, 1u);
+      EXPECT_EQ(port, 47990);
+    }
+  }
+
+  TEST(HttpsListenerStartup, ShutdownDuringRetryWaitPreventsRebind) {
+    BindingServer server {.bind_error = boost::asio::error::access_denied};
+    RetryShutdown shutdown {.stopping = true};
+    confighttp::run_https_listener(server, shutdown, [](unsigned short) {
+      ADD_FAILURE() << "listener became ready during shutdown";
+    }, [](const boost::system::system_error &) {});
+    EXPECT_EQ(server.starts, 1u);
+    EXPECT_EQ(server.stops, 1u);
+    EXPECT_EQ(server.context.runs, 0u);
+    EXPECT_EQ(shutdown.waits, 1u);
+  }
 
   struct Credentials {
     std::filesystem::path directory;

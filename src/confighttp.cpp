@@ -60,6 +60,7 @@
 #include "httpcommon.h"
 #include "jthread.h"
 #include "https_listener_diagnostics.h"
+#include "https_listener_startup.h"
 #include "platform/common.h"
 #ifdef _WIN32
   #include "src/platform/windows/image_convert.h"
@@ -6653,26 +6654,20 @@ namespace confighttp {
     server.config.reuse_address = true;
     server.config.address = net::get_bind_address(address_family);
     server.config.port = port_https;
+    server.io_service = std::make_shared<SimpleWeb::io_context>();
 
-    auto accept_and_run = [&](auto *server) {
-      try {
-        platf::set_thread_name("confighttp::tcp");
-        server->start([](unsigned short) {
-          BOOST_LOG(info) << "Configuration UI available at ["sv << get_web_ui_url() << "]";
-        });
-      } catch (boost::system::system_error &err) {
-        // It's possible the exception gets thrown after calling server->stop() from a different thread
-        if (shutdown_event->peek()) {
-          return;
-        }
-        BOOST_LOG(fatal) << "Couldn't start Configuration HTTPS server on port ["sv << port_https << "]: "sv << err.what();
-        shutdown_event->raise(true);
-        return;
-      }
+    auto accept_and_run = [&]() {
+      platf::set_thread_name("confighttp::tcp");
+      run_https_listener(server, *shutdown_event, [](unsigned short) {
+        BOOST_LOG(info) << "Configuration UI available at ["sv << get_web_ui_url() << "]";
+      }, [port_https](const boost::system::system_error &err) {
+        BOOST_LOG(error) << "Configuration HTTPS server unavailable on port ["sv << port_https << "]: "sv
+                         << err.what() << "; retrying in "sv << https_listener_retry_delay.count() << " seconds."sv;
+      });
     };
     api_token_manager.load_api_tokens();
     session_token_manager.load_session_tokens();
-    std::thread tcp {accept_and_run, &server};
+    std::thread tcp {accept_and_run};
 
     // Start a background task to clean up expired session tokens every hour
     util::jthread cleanup_thread([shutdown_event]() {
@@ -6686,9 +6681,9 @@ namespace confighttp {
     // Wait for any event
     shutdown_event->view();
 
-    server.stop();
-
+    server.io_service->stop();
     tcp.join();
+    server.stop();
     blocking_route_pool.stop();
     metadata_route_pool.stop();
     close_route_pool.stop();

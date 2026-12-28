@@ -73,6 +73,15 @@ namespace statefile {
   json_load_result_e load_primary_state(boost::property_tree::ptree &tree);
   json_load_result_e load_primary_state(nlohmann::json &tree);
 
+  enum class pairing_initialization_e {
+    initialized,
+    unchanged,
+    write_failed,
+  };
+
+  // Only for new profiles or explicit offline recovery. Locks state_mutex().
+  pairing_initialization_e initialize_pairing_state();
+
   /**
    * @brief Load an existing JSON file before a read/modify/write update.
    *

@@ -2590,17 +2590,7 @@ namespace nvhttp {
       *views, certificate_identities, records, parsed_certificates);
   }
 
-    bool primary_bootstrap(statefile::json_load_result_e status, const nlohmann::json &snapshot) {
-      if (status == statefile::json_load_result_e::missing) return true;
-      if (status != statefile::json_load_result_e::loaded || !snapshot.is_object() ||
-          (snapshot.contains("root") && !snapshot["root"].is_object())) return false;
-      pt::ptree tree;
-      std::istringstream input(snapshot.dump());
-      pt::read_json(input, tree);
-      return statefile::policy::valid_primary_state(tree, true) && !statefile::policy::valid_primary_state(tree, false);
-    }
-
-    bool save_state_snapshot_locked(const client_t &client, bool allow_missing_state = false) {
+    bool save_state_snapshot_locked(const client_t &client) {
       if (!authorization_state_ready.load(std::memory_order_acquire)) return false;
       const auto &vibeshine_path = statefile::vibeshine_state_path();
       const bool share_state_file = statefile::share_state_file();
@@ -2609,8 +2599,7 @@ namespace nvhttp {
       // This selector is authoritative. A refusal must never be bypassed by
       // independently choosing an older paired backup over changed credentials.
       const auto primary = statefile::load_primary_state(root);
-      if (primary != statefile::json_load_result_e::loaded &&
-          !(allow_missing_state && primary == statefile::json_load_result_e::missing)) {
+      if (primary != statefile::json_load_result_e::loaded) {
         BOOST_LOG(error) << "Refusing to replace unavailable Vibepollo pairing state.";
         return false;
       }
@@ -2866,17 +2855,6 @@ namespace nvhttp {
       const auto original_tree = tree;
       auto parsed = primary == statefile::json_load_result_e::loaded ? parse_state(tree) : std::nullopt;
       if (!parsed) {
-        if (primary_bootstrap(primary, tree) && http::credentials_created_this_run) {
-          http::uuid = uuid_util::uuid_t::generate();
-          http::unique_id = http::uuid.string();
-          authorization_state_ready.store(true, std::memory_order_release);
-          if (!save_state_snapshot_locked(client_t {}, true)) {
-            authorization_state_ready.store(false, std::memory_order_release);
-            return false;
-          }
-          update::notification::apply(update::state, {});
-          return true;
-        }
         BOOST_LOG(error) << "No valid Vibepollo pairing snapshot; refusing to create a replacement identity.";
         return false;
       }
