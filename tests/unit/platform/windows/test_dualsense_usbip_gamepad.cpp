@@ -16,6 +16,7 @@
 #include <thread>
 #include <moonlight-common-c/src/ControllerHaptics.h>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 namespace config {
@@ -535,6 +536,60 @@ TEST_F(DualSenseUsbipGamepadTests, RetiringSaturatedControllerDiscardsItsPending
   }
 }
 
+TEST_F(DualSenseUsbipGamepadTests, PoppedMotorStartCannotReachReusedBinding) {
+  constexpr auto capacity = platf::GAMEPAD_FEEDBACK_QUEUE_CAPACITY;
+  for (const bool with_led : {false, true}) {
+    SCOPED_TRACE(with_led);
+    platf::usbip_gamepad_t backend;
+    auto feedback = queue(capacity);
+    ASSERT_EQ(backend.alloc({7, 3}, arrival(), feedback), 0);
+    if (with_led) {
+      feedback->raise(platf::gamepad_feedback_msg_t::make_rgb_led(9, 1, 2, 3));
+    }
+    fill_actuator_queue(7, capacity - with_led);
+    fake_transport::current[7]->hid(rumble_report(100, 50));
+    backend.update(7, {});
+
+    std::optional<platf::gamepad_feedback_msg_t> held;
+    std::optional<platf::gamepad_feedback_msg_t> led;
+    while (auto message = feedback->try_pop()) {
+      if (message->type == platf::gamepad_feedback_e::rumble) held = std::move(*message);
+      if (message->type == platf::gamepad_feedback_e::set_rgb_led) led = std::move(*message);
+    }
+    ASSERT_TRUE(held);
+    EXPECT_EQ(held->id, 3);
+    EXPECT_EQ(held->data.rumble.lowfreq, 100 << 8);
+    backend.free(7, false);
+    ASSERT_EQ(backend.alloc({7, 3}, arrival(), feedback), 0);
+
+    std::vector<platf::gamepad_feedback_msg_t> sent;
+    const auto admit = [&](const auto &message) {
+      return platf::enqueue_gamepad_feedback_if_current(message, [&] {
+        sent.push_back(message);
+        return 0;
+      });
+    };
+    EXPECT_EQ(admit(*held), 0);
+    EXPECT_TRUE(sent.empty());
+    if (with_led) {
+      ASSERT_TRUE(led);
+      EXPECT_EQ(admit(*led), 0);
+      ASSERT_EQ(sent.size(), 1u);
+      EXPECT_EQ(sent.back().id, 9);
+    }
+    const auto unrelated = platf::gamepad_feedback_msg_t::make_rumble(3, 55, 66);
+    EXPECT_EQ(admit(unrelated), 0);
+    EXPECT_EQ(sent.back().data.rumble.lowfreq, 55);
+    fake_transport::current[7]->hid(rumble_report(75, 25));
+    const auto fresh = feedback->try_pop();
+    ASSERT_TRUE(fresh);
+    ASSERT_EQ(fresh->type, platf::gamepad_feedback_e::rumble);
+    EXPECT_EQ(admit(*fresh), 0);
+    EXPECT_EQ(sent.back().data.rumble.lowfreq, 75 << 8);
+    EXPECT_EQ(sent.back().data.rumble.highfreq, 25 << 8);
+  }
+}
+
 TEST_F(DualSenseUsbipGamepadTests, FailedEnumerationCannotDisplaceActuatorPcm) {
   constexpr auto capacity = platf::GAMEPAD_FEEDBACK_QUEUE_CAPACITY;
   for (const bool drain_during_wait : {true, false}) {
@@ -726,6 +781,12 @@ TEST_F(DualSenseUsbipGamepadTests, RumbleStopReplacesPendingOutputAndSurvivesReb
   EXPECT_EQ(released[0].id, 3);
   EXPECT_EQ(released[0].data.rumble.lowfreq, 0);
   EXPECT_EQ(released[0].data.rumble.highfreq, 0);
+  unsigned stop_sends = 0;
+  EXPECT_EQ(platf::enqueue_gamepad_feedback_if_current(released[0], [&] {
+    ++stop_sends;
+    return 0;
+  }), 0);
+  EXPECT_EQ(stop_sends, 1u);
 
   auto resumed = queue();
   ASSERT_EQ(backend.alloc({0, 4}, metadata, resumed), 0);
@@ -800,8 +861,18 @@ TEST_F(DualSenseUsbipGamepadTests, PausePreservesAudioEndpointAndResumeRebindsFe
   persistent_arrival.persist_after_disconnect = true;
   ASSERT_EQ(backend.alloc({0, 0}, persistent_arrival, old_feedback), 0);
   auto endpoint = fake_transport::current[0];
+  endpoint->hid(rumble_report(85, 42));
+  const auto held = old_feedback->try_pop();
+  ASSERT_TRUE(held);
+  ASSERT_EQ(held->type, platf::gamepad_feedback_e::rumble);
   endpoint->pcm(samples(1));
   backend.free(0);
+  unsigned motor_sends = 0;
+  EXPECT_EQ(platf::enqueue_gamepad_feedback_if_current(*held, [&] {
+    ++motor_sends;
+    return 0;
+  }), 0);
+  EXPECT_EQ(motor_sends, 0u);
   EXPECT_TRUE(endpoint->connected);
   EXPECT_EQ(endpoint->destroyed.load(), 0u);
   EXPECT_FALSE(sessions::has_ready_controller());
@@ -817,6 +888,11 @@ TEST_F(DualSenseUsbipGamepadTests, PausePreservesAudioEndpointAndResumeRebindsFe
   ASSERT_FALSE(replay.empty());
   EXPECT_EQ(replay[0].id, 3);
   EXPECT_EQ(replay[0].data.rumble.lowfreq, 90u << 8);
+  EXPECT_EQ(platf::enqueue_gamepad_feedback_if_current(replay[0], [&] {
+    ++motor_sends;
+    return 0;
+  }), 0);
+  EXPECT_EQ(motor_sends, 1u);
   endpoint->pcm(samples(3));
   auto messages = drain(resumed_feedback);
   ASSERT_EQ(messages.size(), 1);

@@ -63,6 +63,7 @@ namespace platf {
       std::chrono::steady_clock::time_point last_pcm {};
       inline static std::atomic<std::uint64_t> next_rumble_owner {1};
       const std::uint64_t rumble_owner = next_rumble_owner.fetch_add(1, std::memory_order_relaxed);
+      std::shared_ptr<controller_speaker_pcm::producer_epoch> rumble_epoch = std::make_shared<controller_speaker_pcm::producer_epoch>(1);
       vhf_gamepad::rumble_rgb_t last_output {};
       bool pending_rumble = false;
       bool pending_rgb = false;
@@ -96,6 +97,7 @@ namespace platf {
         if (pending_rumble) {
           auto message = gamepad_feedback_msg_t::make_rumble(client_index, last_output.low_frequency, last_output.high_frequency);
           message.data.rumble.usbip_owner = rumble_owner;
+          message.rumble_epoch = rumble_epoch;
           // Replace a pending update in place. Only an enumerated slot may
           // displace queued feedback when a new motor entry needs space.
           if (publish_latest(message) || (ready && raise_gamepad_feedback(*feedback_queue, std::move(message)))) {
@@ -178,6 +180,9 @@ namespace platf {
     }
 
     void usb_slot::release_feedback() {
+      // Close final send admission before either queue cleanup can expose a
+      // popped start to a binding that reuses this client index.
+      rumble_epoch->reset(0);
       clear_pcm();
       if (feedback_queue) {
         feedback_queue->discard_if([owner = rumble_owner](const gamepad_feedback_msg_t &msg) {
@@ -441,6 +446,7 @@ namespace platf {
           retained->speaker_owner = metadata.speaker_owner;
           retained->speaker_capable = metadata.speaker_owner && controller_speaker_pcm::capable(metadata.type, metadata.capabilities);
           retained->persist_after_disconnect = metadata.persist_after_disconnect;
+          retained->rumble_epoch = std::make_shared<controller_speaker_pcm::producer_epoch>(1);
           retained->feedback_queue = feedback_queue;
           retained->clear_pcm();
           retained->active = true;

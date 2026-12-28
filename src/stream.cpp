@@ -1562,6 +1562,11 @@ namespace stream {
             return session->broadcast_ref->control_server.send(payload, session->control.peer, true);
           });
         }
+        if (msg.type == platf::gamepad_feedback_e::rumble) {
+          return platf::enqueue_gamepad_feedback_if_current(msg, [&] {
+            return session->broadcast_ref->control_server.send(payload, session->control.peer, false);
+          });
+        }
         return session->broadcast_ref->control_server.send(payload, session->control.peer, msg.type == platf::gamepad_feedback_e::haptics_pcm);
       },
       [&](const int result) {

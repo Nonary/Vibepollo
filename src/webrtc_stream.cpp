@@ -2203,7 +2203,10 @@ namespace webrtc_stream {
         if (!payload) {
           continue;
         }
-        send_gamepad_feedback_payload(*payload);
+        (void) platf::enqueue_gamepad_feedback_if_current(*next, [&] {
+          send_gamepad_feedback_payload(*payload);
+          return 0;
+        });
       }
     }
 #endif
