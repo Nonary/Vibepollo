@@ -120,6 +120,20 @@ test('gamepad options follow the host platform', () => {
   );
 });
 
+test('shared English gamepad help scopes the Steam Controller driver to Windows', () => {
+  // The modern override editors and legacy settings also use this help on Linux.
+  for (const root of ['..', '../../web-legacy']) {
+    const { config } = JSON.parse(readFileSync(
+      new URL(`${root}/public/assets/locale/en.json`, import.meta.url), 'utf8',
+    ));
+    assert.match(
+      config.gamepad_desc,
+      /Windows-only Steam Controller \(2026\) option requires a Vibepollo driver/,
+      root,
+    );
+  }
+});
+
 test('both settings interfaces explain the Steam Controller client requirement', () => {
   const cases = [
     ['..', getConfigSelectOptions],
@@ -141,7 +155,8 @@ test('both settings interfaces explain the Steam Controller client requirement',
     }
     assert.match(english.gamepad_desc, /driver with the Steam Controller profile/);
     assert.match(english.gamepad_desc, /Steam Controller type and a Steam-specific capability/);
-    assert.match(english.gamepad_desc, /Other controller reports use automatic profile selection/);
+    assert.match(english.gamepad_desc, /Other controller reports use automatic profile selection and may appear as XInput/);
+    assert.match(english.gamepad_desc, /Do not start a Steam Controller firmware update from Steam while streaming/);
   }
 });
 
