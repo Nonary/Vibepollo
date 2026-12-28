@@ -3434,6 +3434,18 @@ PyroWave is unchanged. Example: `pacing_group_demand_limit = true`.
     </tr>
 </table>
 
+### pyrowave_legacy_protocol
+
+When enabled, a PyroWave-capable host advertises the legacy capability bits
+alongside the reserved bits and accepts RTSP ANNOUNCE format `3` for old
+PyroWave clients. These IDs overlap the upstream MPEG-2 and H.263+ allocations.
+Use this option with legacy PyroWave clients on deployments without peers using
+those allocations. The default is `disabled`. See [PyroWave protocol](pyrowave-protocol.md).
+
+```ini
+pyrowave_legacy_protocol = enabled
+```
+
 ### pyrowave_high_priority
 
 <table>

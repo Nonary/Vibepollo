@@ -1141,6 +1141,7 @@ namespace config {
     // reads the mutable/reset-in-progress configuration objects.
     std::atomic<std::uint32_t> g_control_peer_timeout_ms {0};
     std::atomic<bool> g_pyrowave_high_priority {true};
+    std::atomic<bool> g_pyrowave_legacy_protocol {false};
 
     hardware_metrics_config_t g_hardware_metrics_config;
 
@@ -1187,6 +1188,10 @@ namespace config {
 
   bool get_pyrowave_high_priority() {
     return g_pyrowave_high_priority.load(std::memory_order_acquire);
+  }
+
+  bool get_pyrowave_legacy_protocol() {
+    return g_pyrowave_legacy_protocol.load(std::memory_order_acquire);
   }
 
   hardware_metrics_settings_t get_hardware_metrics_settings() {
@@ -1827,6 +1832,8 @@ namespace config {
     bool_f(vars, "pyrowave", video.pyrowave);
     bool pyrowave_high_priority = true;
     bool_f(vars, "pyrowave_high_priority", pyrowave_high_priority);
+    bool pyrowave_legacy_protocol = false;
+    bool_f(vars, "pyrowave_legacy_protocol", pyrowave_legacy_protocol);
     int_f(vars, "min_threads", video.min_threads);
     string_f(vars, "sw_preset", video.sw.sw_preset);
     if (!video.sw.sw_preset.empty()) {
@@ -2489,6 +2496,7 @@ namespace config {
     // A pending CONNECT can keep using the last completed policy during apply.
     g_control_peer_timeout_ms.store(static_cast<std::uint32_t>(control_peer_timeout.count()), std::memory_order_release);
     g_pyrowave_high_priority.store(pyrowave_high_priority, std::memory_order_release);
+    g_pyrowave_legacy_protocol.store(pyrowave_legacy_protocol, std::memory_order_release);
 
     // Publish only after parsing and apply_config side effects succeed. Reset
     // and failed applies leave the preceding completed settings visible.

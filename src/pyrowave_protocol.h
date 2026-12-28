@@ -2,27 +2,61 @@
  * @file src/pyrowave_protocol.h
  * @brief Wire constants for PyroWave over the GameStream/Sunshine protocol.
  *
- * The contract is docs/pyrowave-protocol.md, shared with the moonlight-qt fork.
- * The capability bits and bitStreamFormat value match the Aurora/Solarflare
- * PyroWave implementation. Vibepollo builds against upstream moonlight-common-c,
- * so the host-side constants live here rather than in Limelight.h.
+ * See docs/pyrowave-protocol.md. The host uses the values reserved by
+ * moonlight-common-c #179, which postdate the bundled version.
  */
 #pragma once
 
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string_view>
 
 namespace pyrowave::protocol {
   // ServerCodecModeSupport bits advertised in /serverinfo.
-  constexpr std::uint32_t SCM_PYROWAVE = 0x00800000;  ///< 8-bit 4:2:0
-  constexpr std::uint32_t SCM_PYROWAVE_444 = 0x01000000;  ///< 8-bit 4:4:4
-  constexpr std::uint32_t SCM_PYROWAVE_HDR10 = 0x02000000;  ///< 10-bit 4:2:0 (HDR10 on an HDR display)
-  constexpr std::uint32_t SCM_PYROWAVE_HDR10_444 = 0x04000000;  ///< 10-bit 4:4:4
-  constexpr std::uint32_t SCM_MASK_PYROWAVE = SCM_PYROWAVE | SCM_PYROWAVE_444 | SCM_PYROWAVE_HDR10 | SCM_PYROWAVE_HDR10_444;
+  constexpr std::uint32_t CAPABILITY_8BIT_420 = 0x08000000;
+  constexpr std::uint32_t CAPABILITY_8BIT_444 = 0x10000000;
+  constexpr std::uint32_t CAPABILITY_10BIT_420 = 0x20000000;
+  constexpr std::uint32_t CAPABILITY_10BIT_444 = 0x40000000;
+  constexpr std::uint32_t SERVER_CODEC_MODE_MASK = CAPABILITY_8BIT_420 | CAPABILITY_8BIT_444 | CAPABILITY_10BIT_420 | CAPABILITY_10BIT_444;
+  constexpr std::uint32_t LEGACY_SERVER_CODEC_MODE_MASK = 0x07800000;
+  // Clients parse ServerCodecModeSupport as a signed 32-bit integer.
+  static_assert(((SERVER_CODEC_MODE_MASK | LEGACY_SERVER_CODEC_MODE_MASK) & 0x80000000) == 0);
 
-  /// `x-nv-vqos[0].bitStreamFormat` value selecting PyroWave (0/1/2 are H.264/HEVC/AV1).
+  /// Internal videoFormat used by capture, encoding, and packetization.
   constexpr int BITSTREAM_FORMAT = 3;
+
+  /// RTSP ANNOUNCE x-nv-vqos[0].bitStreamFormat values for PyroWave.
+  constexpr int WIRE_BITSTREAM_FORMAT = 100;
+  constexpr int LEGACY_WIRE_BITSTREAM_FORMAT = 3;
+
+  /// Translate supported wire formats before the request reaches encoder selection.
+  inline std::optional<int> session_video_format(std::string_view value, bool legacy_enabled) {
+    if (value.empty()) {
+      return std::nullopt;
+    }
+    int wire_format = 0;
+    const auto end = value.data() + value.size();
+    const auto [ptr, ec] = std::from_chars(value.data(), end, wire_format);
+    if (ec != std::errc {} || ptr != end) {
+      return std::nullopt;
+    }
+    switch (wire_format) {
+      case 0:  // H.264
+      case 1:  // HEVC
+      case 2:  // AV1
+        return wire_format;
+      case WIRE_BITSTREAM_FORMAT:
+        return BITSTREAM_FORMAT;
+      case LEGACY_WIRE_BITSTREAM_FORMAT:
+        if (legacy_enabled) {
+          return BITSTREAM_FORMAT;
+        }
+        break;
+    }
+    return std::nullopt;
+  }
 
   /// GameStream compatibility identifier for the original and frozen v1 bitstream.
   constexpr std::string_view BITSTREAM_ID = "186f0393";

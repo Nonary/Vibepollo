@@ -28,7 +28,10 @@ def body(s, signature, indent):
 def constants(header, names):
     source=(root/header).read_text()
     return '\n'.join(re.search(r'constexpr int '+name+r'\s*=\s*-?\d+;', source).group() for name in names)
+codec_start = nv.index('      uint32_t codec_mode_flags = SCM_H264;')
+codec_end = nv.index('      tree.put("root.ServerCodecModeSupport", codec_mode_flags);', codec_start)
 fragments={
+'SERVERINFO_CODECS':nv[codec_start:nv.index('\n', codec_end)],
 'INITIAL_PAUSE':body((root/'src/process.cpp').read_text(),'  static rtsp_pause_e initial_rtsp_pause_state()','  '),
 'PACKET_CONSTANTS':constants('src/config.h',('PACKETSIZE_MIN','PACKETSIZE_MAX','PACKETSIZE_SMALL','PACKETSIZE_LARGE')),
 'PACING_RESULT':constants('src/stream.h',('START_PACING_REJECTED',)),

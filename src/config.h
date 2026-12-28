@@ -66,7 +66,7 @@ namespace config {
 
     int hevc_mode;
     int av1_mode;
-    bool pyrowave;  ///< Advertise PyroWave (bitStreamFormat 3) when the capture GPU can encode it.
+    bool pyrowave;  ///< Advertise PyroWave when the capture GPU can encode it.
 
     int min_threads;  // Minimum number of threads/slices for CPU encoding
 
@@ -542,6 +542,8 @@ namespace config {
   std::chrono::milliseconds get_control_peer_timeout();
   // Last completed apply, sampled when a PyroWave session creates its encoder.
   bool get_pyrowave_high_priority();
+  // Last completed apply, used for legacy PyroWave discovery and ANNOUNCE.
+  bool get_pyrowave_legacy_protocol();
   extern nvhttp_t nvhttp;
   extern input_t input;
   extern frame_limiter_t frame_limiter;

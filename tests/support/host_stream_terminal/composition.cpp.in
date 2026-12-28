@@ -6,6 +6,7 @@
 #include "src/app_audio_termination.h"
 #include "src/remote_display_topology.h"
 #include "src/rtsp_launch_registry.h"
+#include "third-party/moonlight-common-c/src/Limelight.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -120,7 +121,16 @@ void join(session_t &session,bool held=false,bool defer_pause_until_unlock=false
  finalize_shared_runtime_if_idle("natural_join");}
 audio::config_t allocated_audio{};
 int allocated_packetsize=0;
-std::shared_ptr<session_t> alloc(const config_t &config,auto &launch) {allocated_audio=config.audio;allocated_packetsize=config.packetsize;auto s=std::make_shared<session_t>();s->audio_context_guard=std::move(launch.audio_context_guard);s->display_power_guard=launch.display_power_guard;return s;}
+int allocated_video_format = -1;
+std::shared_ptr<session_t> alloc(const config_t &config, auto &launch) {
+  allocated_audio = config.audio;
+  allocated_packetsize = config.packetsize;
+  allocated_video_format = config.monitor.videoFormat;
+  auto session = std::make_shared<session_t>();
+  session->audio_context_guard = std::move(launch.audio_context_guard);
+  session->display_power_guard = launch.display_power_guard;
+  return session;
+}
 int start_result=0;bool start_exception=false;
 int start(session_t &s,const std::string &) {if(start_exception)throw std::runtime_error("partial registration");if(start_result)return start_result;++running;armed=true;s.state=state_e::RUNNING;return 0;}
 }
@@ -129,6 +139,8 @@ namespace config {
 @PACKET_CONSTANTS@
 struct {int fec_percentage=0,packetsize=0;std::chrono::seconds ping_timeout{5};} stream;
 struct {bool limit_framerate=false;int max_bitrate=0;} video;
+bool legacy_pyrowave_protocol = false;
+bool get_pyrowave_legacy_protocol() { return legacy_pyrowave_protocol; }
 constexpr int ENCRYPTION_MODE_MANDATORY=1;
 void maybe_apply_deferred() {}
 // Match the production gate's shared-lock ownership and explicit unlock API.
@@ -320,10 +332,31 @@ void shutdown_all_sessions(){std::vector<std::string> ids;{std::lock_guard lock(
 namespace remote_session {void notify_monitor_shutdown(){topology.shutdown();}}
 namespace platf::virtual_display_cleanup {struct Result{bool virtual_displays_removed=true,physical_display_recovered=true;};Result terminate_all(const char *){physical=true;return {};}}
 namespace nvhttp {
+std::uint32_t serverinfo_codec_modes(int pyrowave_mode) {
+  const struct {
+    int hevc_mode = 3;
+    int av1_mode = 3;
+    int pyrowave_mode;
+    std::array<bool, 3> yuv444_for_codec = {true, true, true};
+  } advertised_video {.pyrowave_mode = pyrowave_mode};
+  struct {
+    std::uint32_t mask = 0;
+    void put(std::string_view key, std::uint32_t value) {
+      if (key == "root.ServerCodecModeSupport") {
+        mask = value;
+      }
+    }
+  } tree;
+@SERVERINFO_CODECS@
+  return tree.mask;
+}
 @TERMINAL@
 }
 void reset() {
  stream::session::start_result=0;stream::session::start_exception=false;monitor_lost=0;config::stream={};stream::session::allocated_packetsize=0;
+ stream::session::allocated_video_format = -1;
+ config::legacy_pyrowave_protocol = false;
+ video::active_pyrowave_mode = 2;
  physical=false;terminal_entered=false;late_ordinary=false;armed=true;running=0;finalizer_calls=0;config_applies=0;
  audio::ac3_encoder=true;audio::eac3_encoder=true;config::audio={};stream::session::allocated_audio={};response_status=0;response_audio_codec.clear();response_audio_quality.clear();
  join_pause.reset(false);expiry_pause.reset(false);parser_pause.reset(false);peer_pause.reset(false);
@@ -359,6 +392,58 @@ int main() {
  auto announce=std::async(std::launch::async,[&]{return rtsp_stream::cmd_announce(&server,std::make_shared<socket_t>(),session,std::move(request));});parser_pause.reached();terminal();const int calls=finalizer_calls;parser_pause.resume();check(!announce.get(),"actual target ANNOUNCE claim rejects removed launch after parser cancellation");server.startup_pool.run();server.io_context.run();
  check(running==0 && finalizer_calls==calls,"actual pre-parser ANNOUNCE ticket prevents late runtime finalizer");
  parser_pause.reset(false);
+ constexpr std::uint32_t standard_codecs = SCM_MASK_H264 | SCM_MASK_HEVC | SCM_MASK_AV1;
+ constexpr std::uint32_t reserved_pyrowave = 0x78000000;
+ constexpr std::uint32_t legacy_pyrowave = 0x07800000;
+ check(nvhttp::serverinfo_codec_modes(2) == (standard_codecs | reserved_pyrowave),
+       "serverinfo advertises only the reserved PyroWave bits by default");
+ config::legacy_pyrowave_protocol = true;
+ check(nvhttp::serverinfo_codec_modes(2) == (standard_codecs | reserved_pyrowave | legacy_pyrowave),
+       "serverinfo advertises both PyroWave masks with explicit legacy compatibility");
+ check(nvhttp::serverinfo_codec_modes(1) == standard_codecs,
+       "serverinfo omits both PyroWave masks when encoding is unavailable");
+
+ struct codec_case_t {
+   const char *name;
+   const char *wire_format;
+   bool legacy;
+   int pyrowave_mode;
+   int expected_format;  // -1 means a 400 response with no allocation.
+ };
+ for (const auto &test : std::array {
+        codec_case_t {"ANNOUNCE selects H.264 for 0", "0", false, 2, 0},
+        codec_case_t {"ANNOUNCE selects HEVC for 1", "1", false, 2, 1},
+        codec_case_t {"ANNOUNCE selects AV1 for 2", "2", false, 2, 2},
+        codec_case_t {"ANNOUNCE rejects ambiguous MPEG-2 format 3 by default", "3", false, 2, -1},
+        codec_case_t {"ANNOUNCE rejects unsupported H.263+ format 4", "4", true, 2, -1},
+        codec_case_t {"ANNOUNCE allocates a PyroWave session for 100", "100", false, 2, 3},
+        codec_case_t {"ANNOUNCE also accepts 100 in legacy mode", "100", true, 2, 3},
+        codec_case_t {"ANNOUNCE accepts bare 3 in legacy mode", "3", true, 2, 3},
+        codec_case_t {"ANNOUNCE rejects 100 when PyroWave is unavailable", "100", false, 1, -1},
+        codec_case_t {"ANNOUNCE rejects legacy 3 when PyroWave is unavailable", "3", true, 1, -1},
+        codec_case_t {"ANNOUNCE rejects a format that overflows int", "4294967396", false, 2, -1},
+      }) {
+   reset();
+   config::legacy_pyrowave_protocol = test.legacy;
+   video::active_pyrowave_mode = test.pyrowave_mode;
+   auto launch = std::make_shared<launch_session_t>();
+   server._launch_sessions.entries().push_back({launch, std::chrono::steady_clock::time_point::max()});
+   // Leave room for PyroWave's audio and control overhead.
+   auto codec_payload = payload;
+   constexpr std::string_view bitrate = "bw.maximumBitrateKbps:2";
+   codec_payload.replace(codec_payload.find(bitrate), bitrate.size(), "bw.maximumBitrateKbps:200000");
+   codec_payload.append("a=x-nv-vqos[0].bitStreamFormat:").append(test.wire_format).append("\n");
+   auto codec_request = std::make_shared<Request>();
+   codec_request->payload = codec_payload.data();
+   codec_request->payloadLength = codec_payload.size();
+   const bool admitted = rtsp_stream::cmd_announce(&server, std::make_shared<socket_t>(), launch, codec_request);
+   server.startup_pool.run();
+   server.io_context.run();
+   const bool expected_admission = test.expected_format >= 0;
+   check(admitted == expected_admission && response_status == (expected_admission ? 200 : 400) &&
+         stream::session::allocated_video_format == test.expected_format, test.name);
+   terminal();
+ }
  // Target ANNOUNCE also has an early identity/claim check. Keep a real pending
  // identity across a bounded failed terminal drain to isolate the ticket fence.
  reset();parser_pause.reset(true);session=std::make_shared<launch_session_t>();server._launch_sessions.entries().push_back(rtsp_server_t::pending_launches_t::entry_t{session,std::chrono::steady_clock::now()+1s});
