@@ -48,6 +48,7 @@
 #endif
 // local includes
 #include "config.h"
+#include "input.h"
 #include "config_http_log_policy.h"
 #include "config_http_login_limiter.h"
 #include "host_stream_control.h"
@@ -3594,16 +3595,17 @@ namespace confighttp {
         // we should migrate the config file to straight json and get rid of all this nonsense
         config_stream << k << " = " << (v.is_string() ? v.get<std::string>() : v.dump()) << std::endl;
       }
+      const auto saved_contents = config_stream.str();
       {
 #ifdef _WIN32
         const std::lock_guard lock {config_write_mutex};
         const bool reconcile_vulkan_hdr_layer =
           input_tree.contains("vulkan_hdr_layer") ||
-          (read_vulkan_hdr_layer_preference() != config::vulkan_hdr_layer_preference(config_stream.str()));
+          (read_vulkan_hdr_layer_preference() != config::vulkan_hdr_layer_preference(saved_contents));
 #else
         constexpr bool reconcile_vulkan_hdr_layer = false;
 #endif
-        persist_config(config_stream.str(), reconcile_vulkan_hdr_layer);
+        persist_config(saved_contents, reconcile_vulkan_hdr_layer);
       }
 
       // Detect restart-required keys
@@ -3615,6 +3617,11 @@ namespace confighttp {
         "cert"
       };
       bool restart_required = false;
+#ifdef _WIN32
+      restart_required = config::keyboard_assume_us_layout_preference(saved_contents) != input::initialized_keyboard_assume_us_layout();
+      // A no-op for the initialized keyboard should not defer other live settings.
+      changed_keys.erase("keyboard_assume_us_layout");
+#endif
       for (const auto &k : changed_keys) {
         if (restart_required_keys.count(k)) {
           restart_required = true;
@@ -3712,7 +3719,8 @@ namespace confighttp {
       for (const auto &kv : current) {
         config_stream << kv.first << " = " << kv.second << std::endl;
       }
-      persist_config(config_stream.str(), patch_tree.contains("vulkan_hdr_layer"));
+      const auto saved_contents = config_stream.str();
+      persist_config(saved_contents, patch_tree.contains("vulkan_hdr_layer"));
 #ifdef _WIN32
       vulkan_lock.unlock();
 #endif
@@ -3726,6 +3734,10 @@ namespace confighttp {
         "cert"
       };
       bool restart_required = false;
+#ifdef _WIN32
+      restart_required = config::keyboard_assume_us_layout_preference(saved_contents) != input::initialized_keyboard_assume_us_layout();
+      changed_keys.erase("keyboard_assume_us_layout");
+#endif
       for (const auto &k : changed_keys) {
         if (restart_required_keys.count(k)) {
           restart_required = true;

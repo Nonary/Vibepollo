@@ -1482,6 +1482,14 @@ namespace config {
     bool_f(vars, "vulkan_hdr_layer", enabled);
     return enabled;
   }
+
+  bool keyboard_assume_us_layout_preference(std::string_view file_content) {
+    auto vars = parse_config(file_content);
+    merge_config_overrides(vars, command_line_overrides);
+    bool enabled = default_input.keyboard_assume_us_layout;
+    bool_f(vars, "keyboard_assume_us_layout", enabled);
+    return enabled;
+  }
 #endif
 
   // The merged setting can be empty, in which case bool_f keeps the compiled default.

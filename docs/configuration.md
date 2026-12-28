@@ -747,9 +747,9 @@ controller of another client. This option does not create or redirect controller
 ### keyboard_assume_us_layout
 
 On Windows, set `keyboard_assume_us_layout = enabled` if your client sends US key positions
-but marks its keyboard events as layout-specific. Both VHF and SendInput then use US key
-positions for mapping and Windows applies the active layout. This also applies when
-`always_send_scancodes` is disabled.
+but marks its keyboard events as layout-specific. Both VHF and SendInput then use US
+positions for letters, digits, and layout-dependent punctuation, and Windows applies the
+active layout. This also applies when `always_send_scancodes` is disabled.
 
 The default is `disabled`, which respects the client's keyboard event flags. Leave this
 disabled for clients that send layout-specific key codes. Restart Vibepollo after changing

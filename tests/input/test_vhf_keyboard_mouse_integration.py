@@ -7,6 +7,7 @@ not reimplemented. No Windows driver or input is installed or injected.
 from pathlib import Path
 import subprocess
 import tempfile
+import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 input_source = (ROOT / 'src/platform/windows/input.cpp').read_text(encoding='utf-8')
@@ -120,7 +121,7 @@ constexpr int VK_LEFT=0x25,VK_RIGHT=0x27,VK_DIVIDE=0x6f,VK_APPS=0x5d,VK_PAUSE=0x
 constexpr int SS_KBE_FLAG_NON_NORMALIZED=1, MAPVK_VK_TO_VSC=0,MAPVK_VK_TO_VSC_EX=1;
 // Deliberately provide no cursor-position, async-button or display-metric
 // observers. Production routing must compile without reading desktop state.
-unsigned MapVirtualKeyW(unsigned key,unsigned) {
+unsigned MapVirtualKeyW(unsigned key, unsigned mode) {
   // Spanish-layout results from the #805 report for the five OEM VKs.
   switch (key) {
     case 0x41: return 0x1e;
@@ -129,6 +130,11 @@ unsigned MapVirtualKeyW(unsigned key,unsigned) {
     case 0xba: return 0x1a;
     case 0xdb: return 0x0c;
     case 0xdc: return 0x29;
+    case 0xad: return mode == MAPVK_VK_TO_VSC_EX ? 0xe020 : 0x20;
+    case 0xb3: return mode == MAPVK_VK_TO_VSC_EX ? 0xe022 : 0x22;
+    case 0xa6: return mode == MAPVK_VK_TO_VSC_EX ? 0xe06a : 0x6a;
+    case 0xb4: return mode == MAPVK_VK_TO_VSC_EX ? 0xe06c : 0x6c;
+    case 0x03: return mode == MAPVK_VK_TO_VSC_EX ? 0xe046 : 0x46;
     default: return 0;
   }
 }
@@ -554,7 +560,80 @@ int main() {
 '''
 
 
-def main():
+SEMANTIC_FALLBACK = r'''
+for (int route : {0, 1, 2}) {
+  boundary = {};
+  injected.clear();
+  config::input.keyboard_mouse_backend = route == 0 ? "sendinput" : "auto";
+  if (route == 1) boundary.query_status = ERROR_NOT_SUPPORTED;
+  if (route == 2) boundary.capabilities &= ~lvg::km::consumer;
+  auto state = input();
+  assert(state->vhf_keyboard_mouse == (route == 2));
+  for (const auto vk : {0xad, 0xb3, 0xa6, 0xb4, 0x03}) {
+    injected.clear();
+    keyboard_update(state, vk, false, SS_KBE_FLAG_NON_NORMALIZED);
+    keyboard_update(state, vk, true, SS_KBE_FLAG_NON_NORMALIZED);
+    assert(injected.size() == 2 && boundary.events.empty());
+    for (int i = 0; i < 2; ++i) {
+      const auto &key = injected[i].ki;
+      assert(injected[i].type == INPUT_KEYBOARD && key.wVk == vk && key.wScan == 0);
+      assert(key.dwFlags == (i ? KEYEVENTF_KEYUP : 0));
+    }
+  }
+}
+'''
+
+LAYOUT_CONTROL = r'''
+auto state = input();
+assert(initialized_keyboard_assume_us_layout(state));
+config::input.keyboard_assume_us_layout = false;
+assert(initialized_keyboard_assume_us_layout(state));
+keyboard_update(state, 0xad, false, SS_KBE_FLAG_NON_NORMALIZED);
+keyboard_update(state, 0xad, true, SS_KBE_FLAG_NON_NORMALIZED);
+keyboard_update(state, 0xbd, false, SS_KBE_FLAG_NON_NORMALIZED);
+keyboard_update(state, 0xbd, true, SS_KBE_FLAG_NON_NORMALIZED);
+assert(injected.empty() && boundary.events.size() == 4);
+for (int i = 0; i < 2; ++i) {
+  const auto &mute = boundary.events[i];
+  const auto &minus = boundary.events[i + 2];
+  assert(mute.type == 2 && mute.value == 0xe2 && mute.pressed == 1 - i);
+  assert(minus.type == 1 && minus.value == 0x2d && minus.pressed == 1 - i);
+}
+config::input.keyboard_mouse_backend = "sendinput";
+config::input.keyboard_assume_us_layout = true;
+state = input();
+for (auto [vk, scan] : {std::pair{0xbd, 0x0c}, std::pair{0x59, 0x15}, std::pair{0x5a, 0x2c}}) {
+  injected.clear();
+  keyboard_update(state, vk, false, SS_KBE_FLAG_NON_NORMALIZED);
+  keyboard_update(state, vk, true, SS_KBE_FLAG_NON_NORMALIZED);
+  assert(injected.size() == 2);
+  for (int i = 0; i < 2; ++i) {
+    const auto &key = injected[i].ki;
+    assert(key.wVk == 0 && key.wScan == scan);
+    assert(key.dwFlags == (KEYEVENTF_SCANCODE | (i ? KEYEVENTF_KEYUP : 0)));
+  }
+}
+'''
+
+REMOVAL_BOUNDARY = r'''
+boundary.capabilities &= ~lvg::km::consumer;
+auto state = input();
+keyboard_update(state, 0xad, false, SS_KBE_FLAG_NON_NORMALIZED);
+boundary.statuses.push_back(ERROR_DEVICE_REMOVED);
+keyboard_update(state, 0x41, false, 0);
+assert(boundary.aborts == 1 && boundary.events.size() == 1 && injected.size() == 1);
+keyboard_update(state, 0x41, true, 0);
+keyboard_update(state, 0xad, true, SS_KBE_FLAG_NON_NORMALIZED);
+assert(injected.size() == 2);
+for (int i = 0; i < 2; ++i) {
+  const auto &key = injected[i].ki;
+  assert(key.wVk == 0xad && key.wScan == 0);
+  assert(key.dwFlags == (i ? KEYEVENTF_KEYUP : 0));
+}
+'''
+
+
+def run_routing_test(test):
     submit = block(vhf_source, 'template<class Request>\n    bool submit_keyboard_mouse_locked(')
     prefix = PREFIX.replace('SUBMIT_METHOD', submit)
     vhf_methods = '\n'.join(block(vhf_source, marker) for marker in (
@@ -580,14 +659,38 @@ def main():
         'void keyboard_update(',
         'void unicode(',
     ))
+    if 'initialized_keyboard_assume_us_layout(state)' in test:
+        input_methods += '\n' + block(input_source, 'bool initialized_keyboard_assume_us_layout(')
     with tempfile.TemporaryDirectory(prefix='vhf-host-routing-') as directory:
         source = Path(directory) / 'test.cpp'
         program = Path(directory) / 'test'
-        source.write_text(prefix + vhf_methods + input_methods + TEST, encoding='utf-8')
+        source.write_text(prefix + vhf_methods + input_methods + test, encoding='utf-8')
         subprocess.run(['g++', '-std=c++20', '-Wall', '-Wextra', '-pthread', '-I', str(ROOT), str(source), '-o', str(program)], check=True)
-        subprocess.run([str(program)], check=True)
-    print('VHF keyboard/mouse production routing tests passed')
+        return subprocess.run([str(program)], text=True, capture_output=True)
+
+
+class WindowsKeyboardRoutingTest(unittest.TestCase):
+    def assert_routing(self, test):
+        run = run_routing_test(test)
+        self.assertEqual(run.returncode, 0, run.stderr)
+
+    def test_existing_keyboard_mouse_routing(self):
+        self.assert_routing(TEST)
+
+    def assert_us_override(self, body):
+        self.assert_routing('}\nint main() {\nusing namespace platf;\nusing lvg::boundary;\n'
+                            'config::input.keyboard_assume_us_layout = true;\n'
+                            + body + '\n}\n')
+
+    def test_semantic_keys_keep_their_virtual_key_in_fallback(self):
+        self.assert_us_override(SEMANTIC_FALLBACK)
+
+    def test_consumer_vhf_and_us_positions(self):
+        self.assert_us_override(LAYOUT_CONTROL)
+
+    def test_fallback_mute_release_after_vhf_removal(self):
+        self.assert_us_override(REMOVAL_BOUNDARY)
 
 
 if __name__ == '__main__':
-    main()
+    unittest.main()

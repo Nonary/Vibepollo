@@ -799,9 +799,14 @@ namespace platf {
     return route != 0 && route != vhf_keyboard_mouse::win32_fallback;
   }
 
+  bool initialized_keyboard_assume_us_layout(const input_t &input) {
+    return static_cast<const input_raw_t *>(input.get())->keyboard_assume_us_layout;
+  }
+
   void keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags) {
     auto *raw = (input_raw_t *) input.get();
-    const bool use_us_positions = raw->keyboard_assume_us_layout || !(flags & SS_KBE_FLAG_NON_NORMALIZED);
+    const bool use_us_positions = !(flags & SS_KBE_FLAG_NON_NORMALIZED) ||
+                                  (raw->keyboard_assume_us_layout && is_layout_dependent_vk(static_cast<std::uint8_t>(modcode)));
     const bool vhf_active = use_vhf_keyboard_mouse(raw);
     const bool first_press = !release && raw->vhf_key_routes.keys[modcode] == 0;
     if (vhf_active) {
