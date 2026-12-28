@@ -33,6 +33,7 @@
 #include "src/utility.h"
 #include "vhf_gamepad.h"
 #include "dualsense_haptics.h"
+#include "misc.h"
 #include "vhf_gamepad_policy.h"
 #include "vhf_gamepad_recovery.h"
 #include "vhf_keyboard_mouse_policy.h"
@@ -374,6 +375,7 @@ namespace platf {
     bool keyboard_mouse_consumer {false};
     std::uint8_t mouse_buttons {};
     vhf_keyboard_mouse::mouse_receipt mouse_receipt;
+    bool mouse_receipt_ready {false};
     std::array<std::uint64_t, 3> mouse_report_counts {};
     std::uint64_t max_mouse_submit_us {};
 
@@ -409,11 +411,30 @@ namespace platf {
       return false;
     }
 
+    bool start_mouse_receipt_locked() {
+      if (!mouse_receipt_ready) {
+        mouse_receipt_ready = mouse_receipt.start() && mouse_receipt.bind();
+      }
+      return mouse_receipt_ready;
+    }
+
+    template<class Observe, class OnLockScreen>
+    bool with_mouse_receipt_locked(Observe observe, OnLockScreen on_lock_screen) {
+      if (!platf::is_lock_screen_active()) {
+        if (start_mouse_receipt_locked() && observe()) return true;
+        // A fence can fail while Windows is switching desktops.
+        if (!platf::is_lock_screen_active()) return finish_mouse_receipt_locked(false);
+      }
+      // The normal desktop's Raw Input and hook cannot observe Winlogon.
+      // Retire stale expectations at this boundary and keep the HID child.
+      return finish_mouse_receipt_locked(mouse_receipt.discard_desktop_receipts()) && on_lock_screen();
+    }
+
     template<class Request>
     bool submit_mouse_locked(const Request &request, vhf_keyboard_mouse::mouse_receipt::expectation expected) {
       if (!keyboard_mouse_owned || keyboard_mouse_faulted || recovery.pending()) return false;
       const auto started = std::chrono::steady_clock::now();
-      if (!mouse_receipt.arm(expected)) return finish_mouse_receipt_locked(false);
+      if (!with_mouse_receipt_locked([&] { return mouse_receipt.arm(expected); }, [] { return true; })) return false;
       if (!submit_keyboard_mouse_locked(request)) return false;
       record_mouse_timing_locked(expected.absolute ? 1 : 0, std::chrono::steady_clock::now() - started);
       return true;
@@ -980,7 +1001,8 @@ namespace platf {
     }
     const bool open_attempted = status == ERROR_SUCCESS;
     if (open_attempted) status = impl->client.open_keyboard_mouse();
-    if (status == ERROR_SUCCESS && (!impl->mouse_receipt.start() || !impl->mouse_receipt.bind())) {
+    if (status == ERROR_SUCCESS && !platf::is_lock_screen_active() &&
+        !impl->start_mouse_receipt_locked() && !platf::is_lock_screen_active()) {
       BOOST_LOG(warning) << "VHF mouse receipt observer could not bind the owned input collections"sv;
       status = ERROR_NOT_READY;
     }
@@ -1153,7 +1175,9 @@ namespace platf {
       GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
     if (!primary.inside_primary) {
       const auto started = std::chrono::steady_clock::now();
-      if (impl->finish_mouse_receipt_locked(impl->mouse_receipt.inject_absolute(x, y))) {
+      if (impl->with_mouse_receipt_locked(
+            [&] { return syncThreadDesktop() && impl->mouse_receipt.inject_absolute(x, y); },
+            [&] { return syncThreadDesktop() && impl->mouse_receipt.send_absolute(x, y); })) {
         impl->record_mouse_timing_locked(2, std::chrono::steady_clock::now() - started);
       }
       return;

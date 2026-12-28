@@ -3088,10 +3088,16 @@ namespace display_helper_integration {
         return false;
       }
       auto &state = *pending_apply_state();
+      // A logged-in user's token remains available on Winlogon. Wait for
+      // unlock before starting the grace period or spending a retry.
+      if (platf::is_lock_screen_active()) {
+        state.ready_since.reset();
+        return false;
+      }
       if (!state.ready_since) {
         state.ready_since = now;
         state.next_attempt = now + kDeferredApplyInitialDelay;
-        BOOST_LOG(info) << "Display helper: user session detected; delaying deferred APPLY for "
+        BOOST_LOG(info) << "Display helper: unlocked user desktop detected; delaying deferred APPLY for "
                         << kDeferredApplyInitialDelay.count() << "ms.";
         return false;
       }

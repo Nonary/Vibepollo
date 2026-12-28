@@ -36,15 +36,19 @@ namespace platf::vhf_keyboard_mouse {
     ~mouse_receipt() { stop(); }
 
     bool start() {
-      if (worker.joinable()) return false;
+      if (worker.joinable()) return true;
+      initialized = false;
       worker = std::thread([this] { run(); });
       std::unique_lock lock(mutex);
       changed.wait(lock, [this] { return initialized; });
-      return window != nullptr && hook != nullptr;
+      const bool ready = window != nullptr && hook != nullptr;
+      lock.unlock();
+      if (!ready) worker.join();
+      return ready;
     }
 
-    // Called after OPEN, before admitting any input. Resolve only these two
-    // collections from the producer's dedicated keyboard/mouse container.
+    // Bind before tracking receipts. Resolve only these two collections
+    // from the producer's dedicated keyboard/mouse container.
     bool bind() {
       const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
       do {
@@ -125,6 +129,12 @@ namespace platf::vhf_keyboard_mouse {
       return changed.wait_for(lock, std::chrono::milliseconds(100), [this] { return pending.empty() || removed; }) && !removed;
     }
 
+    bool discard_desktop_receipts() {
+      std::lock_guard lock(mutex);
+      pending.clear();
+      return !removed;
+    }
+
     // SendInput does not produce Raw Input. A unique extra-information tag is
     // acknowledged by the desktop's low-level hook instead. The hook calls the
     // rest of the chain first, and never suppresses or changes input.
@@ -133,14 +143,17 @@ namespace platf::vhf_keyboard_mouse {
       expectation value {};
       value.injected = token;
       if (!arm(value)) return false;
+      return send_absolute(x, y, token);
+    }
+
+    static bool send_absolute(std::uint16_t x, std::uint16_t y, ULONG_PTR tag = 0) {
       INPUT input {};
       input.type = INPUT_MOUSE;
       input.mi.dx = x;
       input.mi.dy = y;
       input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-      input.mi.dwExtraInfo = token;
-      if (SendInput(1, &input, sizeof(input)) != 1) return false;
-      return true;
+      input.mi.dwExtraInfo = tag;
+      return SendInput(1, &input, sizeof(input)) == 1;
     }
 
   private:
@@ -280,13 +293,16 @@ namespace platf::vhf_keyboard_mouse {
     }
 
     void run() {
-      // Raw Input and the hook must live on the active input desktop. Later
-      // desktop switches fail closed at the bounded receipt wait; recovery
-      // deletes the HID child before subsequent ordinary Windows input.
+      // Bind receipts to the interactive desktop. The caller skips Winlogon;
+      // check the opened desktop too in case it switched during startup.
       const HDESK original_desktop = GetThreadDesktop(GetCurrentThreadId());
       HDESK desktop = OpenInputDesktop(0, FALSE,
         DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_CREATEWINDOW | DESKTOP_HOOKCONTROL);
-      const bool desktop_ready = desktop && SetThreadDesktop(desktop);
+      wchar_t name[256] {};
+      DWORD needed = 0;
+      const bool desktop_ready = desktop &&
+        GetUserObjectInformationW(desktop, UOI_NAME, name, sizeof(name), &needed) &&
+        _wcsicmp(name, L"Winlogon") != 0 && SetThreadDesktop(desktop);
       const HINSTANCE module = GetModuleHandleW(nullptr);
       WNDCLASSW cls {};
       cls.lpfnWndProc = procedure;
@@ -321,10 +337,11 @@ namespace platf::vhf_keyboard_mouse {
     }
 
     void stop() {
+      if (!worker.joinable()) return;
       HWND target;
       { std::lock_guard lock(mutex); target = window; }
       if (target) PostMessageW(target, WM_CLOSE, 0, 0);
-      if (worker.joinable()) worker.join();
+      worker.join();
     }
 
     std::mutex mutex;

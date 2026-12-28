@@ -75,7 +75,8 @@ struct fixture {
   std::deque<DWORD> statuses;
   std::vector<event> events, accepted, delivered;
   bool accept_uncertain=false, observer_start=true, observer_bind=true, receipt=true;
-  int waits=0, arms=0;
+  bool locked=false, lock_during_wait=false, receipt_device_removed=false, desktop_sync=true, inject_success=true;
+  int waits=0, arms=0, observer_starts=0, desktop_syncs=0;
 };
 fixture boundary;
 struct client {
@@ -131,7 +132,8 @@ int GetSystemMetrics(int metric) {return metrics[metric];}
 namespace platf::vhf_keyboard_mouse {
   struct mouse_receipt {
     struct expectation {bool absolute=false,motion=false; LONG x=0,y=0; USHORT buttons=0; SHORT wheel=0,pan=0;};
-    bool start(){return lvg::boundary.observer_start;} bool bind(){return lvg::boundary.observer_bind;}
+    bool start(){++lvg::boundary.observer_starts;return lvg::boundary.observer_start;}
+    bool bind(){return lvg::boundary.observer_bind;}
     bool queued=false; bool absolute=false, injected=false;
     struct statistics {std::uint64_t operations=0,barriers=0,blocked_microseconds=0,max_blocked_microseconds=0,coalesced=0;std::size_t peak_pending=0;};
     statistics stats(){return {};}
@@ -141,11 +143,28 @@ namespace platf::vhf_keyboard_mouse {
       if(lvg::boundary.receipt)lvg::boundary.delivered=lvg::boundary.accepted;
       queued=true;absolute=value.absolute;injected=false;return true;
     }
-    bool wait(){++lvg::boundary.waits; if(lvg::boundary.receipt)lvg::boundary.delivered=lvg::boundary.accepted;return lvg::boundary.receipt;}
-    bool inject_absolute(std::uint16_t x,std::uint16_t y){INPUT i{};i.type=INPUT_MOUSE;i.mi.dwFlags=MOUSEEVENTF_MOVE|MOUSEEVENTF_ABSOLUTE|MOUSEEVENTF_VIRTUALDESK;i.mi.dx=x;i.mi.dy=y;if(queued && (!injected) && !wait())return false;send_input(i);queued=true;absolute=false;injected=true;return true;}
+    bool wait(){
+      ++lvg::boundary.waits;
+      if(lvg::boundary.lock_during_wait)lvg::boundary.locked=true;
+      if(lvg::boundary.receipt)lvg::boundary.delivered=lvg::boundary.accepted;
+      return lvg::boundary.receipt;
+    }
+    bool discard_desktop_receipts(){queued=false;return !lvg::boundary.receipt_device_removed;}
+    static bool send_absolute(std::uint16_t x,std::uint16_t y){
+      if(!lvg::boundary.inject_success)return false;
+      INPUT i{};i.type=INPUT_MOUSE;i.mi.dwFlags=MOUSEEVENTF_MOVE|MOUSEEVENTF_ABSOLUTE|MOUSEEVENTF_VIRTUALDESK;
+      i.mi.dx=x;i.mi.dy=y;send_input(i);return true;
+    }
+    bool inject_absolute(std::uint16_t x,std::uint16_t y){
+      if(queued && !injected && !wait())return false;
+      if(!send_absolute(x,y))return false;
+      queued=true;absolute=false;injected=true;return true;
+    }
   };
 }
 namespace platf {
+  [[maybe_unused]] bool is_lock_screen_active(){return lvg::boundary.locked;}
+  [[maybe_unused]] bool syncThreadDesktop(){++lvg::boundary.desktop_syncs;return lvg::boundary.desktop_sync;}
   struct recovery_t { bool waiting=false; bool pending() const {return waiting;} void request(){waiting=true;} void reset(){waiting=false;} };
   class vhf_gamepad_t {
   public:
@@ -165,6 +184,7 @@ namespace platf {
     std::chrono::steady_clock::time_point keyboard_mouse_retry_at{};
     bool keyboard_mouse_consumer=false; std::uint32_t absolute_generation=0;
     std::uint8_t mouse_buttons{}; vhf_keyboard_mouse::mouse_receipt mouse_receipt;
+    [[maybe_unused]] bool mouse_receipt_ready{};
     std::array<std::uint64_t,3> mouse_report_counts{};std::uint64_t max_mouse_submit_us{};
     MOUSE_METHODS
     void observe_status(DWORD s){if(s==ERROR_DEVICE_REMOVED)recovery.request();}
@@ -190,7 +210,12 @@ namespace platf {
 '''
 
 PREFIX = PREFIX.replace('MOUSE_METHODS', '\n'.join(block(vhf_source, marker) for marker in (
-    'void record_mouse_timing_locked(', 'bool finish_mouse_receipt_locked(', 'template<class Request>\n    bool submit_mouse_locked(')))
+    'void record_mouse_timing_locked(',
+    'bool finish_mouse_receipt_locked(',
+    'bool start_mouse_receipt_locked(',
+    'template<class Observe, class OnLockScreen>\n    bool with_mouse_receipt_locked(',
+    'template<class Request>\n    bool submit_mouse_locked(',
+) if marker in vhf_source))
 
 TEST = r'''
 }
@@ -484,6 +509,52 @@ int main() {
   assert(boundary.events.size()==2 && boundary.arms==2 && boundary.waits==2 && injected.size()==1 && injected[0].mi.dx==0);
   metrics={0,0,0,65536,65536,65536,65536};
 
+  // Locking with an outstanding receipt keeps the child and button ownership.
+  boundary={};injected.clear();auto locked_mouse=input();
+  boundary.receipt=false;
+  button_mouse(locked_mouse,1,false);
+  boundary.locked=true;
+  abs_mouse(locked_mouse,target_touch_port,100,100);
+  move_mouse(locked_mouse,3,-4);
+  button_mouse(locked_mouse,1,true);
+  assert(boundary.events.size()==4 && boundary.arms==1 && boundary.waits==0 && boundary.aborts==0);
+  assert(boundary.events[1].type==5 && boundary.events[3].type==3 && boundary.events[3].pressed==0);
+  assert(locked_mouse->vhf_keyboard_mouse && injected.empty());
+  boundary.locked=false; boundary.receipt=true;
+  move_mouse(locked_mouse,1,0);
+  assert(boundary.arms==2 && boundary.waits==0 && boundary.aborts==0);
+  abs_mouse(locked_mouse,target_touch_port,200,200);
+  assert(boundary.waits==1 && boundary.aborts==0); // ordering resumes on unlock
+
+  // A lock screen can also become active between the desktop query and a wait.
+  boundary={};injected.clear();auto changed_during_wait=input();
+  boundary.receipt=false; boundary.lock_during_wait=true;
+  move_mouse(changed_during_wait,1,0);
+  abs_mouse(changed_during_wait,target_touch_port,100,100);
+  assert(boundary.waits==1 && boundary.events.size()==2 && boundary.aborts==0);
+
+  // Starting locked defers the observer. Off-primary injection synchronizes
+  // the desktop and a failed injection leaves the VHF child available.
+  boundary={};injected.clear(); boundary.locked=true; boundary.observer_start=false;
+  auto starts_locked=input();
+  assert(starts_locked->vhf_keyboard_mouse && boundary.observer_starts==0);
+  metrics[SM_XVIRTUALSCREEN]=-65536; metrics[SM_CXVIRTUALSCREEN]=131072;
+  boundary.desktop_sync=false;
+  abs_mouse(starts_locked,target_touch_port,0,100);
+  assert(boundary.desktop_syncs==1 && injected.empty() && boundary.aborts==0);
+  boundary.desktop_sync=true; boundary.inject_success=false;
+  abs_mouse(starts_locked,target_touch_port,0,100);
+  assert(boundary.desktop_syncs==2 && injected.empty() && boundary.aborts==0);
+  boundary.inject_success=true;
+  abs_mouse(starts_locked,target_touch_port,0,100);
+  assert(boundary.desktop_syncs==3 && injected.size()==1 && injected[0].mi.dx==0);
+  boundary.locked=false; boundary.observer_start=true;
+  move_mouse(starts_locked,1,0);
+  assert(boundary.observer_starts==1 && boundary.arms==1 && boundary.aborts==0);
+
+  boundary.locked=true; boundary.receipt_device_removed=true;
+  move_mouse(starts_locked,1,0);
+  assert(boundary.aborts==1 && boundary.events.size()==1);
 }
 '''
 
