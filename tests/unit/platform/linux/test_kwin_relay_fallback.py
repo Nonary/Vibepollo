@@ -30,6 +30,7 @@ start = transaction.index("const auto relay_frame_ready =")
 end = transaction.index("if (rtsp_stream::hdr_capture_required", start)
 program = r"""
 #include "src/framegen_policy.h"
+#include "src/platform/linux/display_power.h"
 #include "src/platform/linux/private_display_restore_policy.h"
 #include <cassert>
 #include "src/platform/linux/private_display_encoded_frame.h"
@@ -57,10 +58,30 @@ namespace kms {
   }
 }
 namespace display_target {
-  struct leases_t { bool begin_mutation() const { return true; } };
+  bool borrowed = false;
+  struct leases_t { bool begin_mutation() const { return !borrowed; } };
   leases_t leases() { return {}; }
 }
-namespace display_power { auto retain_screen() { return std::make_shared<int>(1); } }
+namespace display_power {
+  using platf::display_power::observation_t;
+  using observer_t = std::function<bool(const observation_t &)>;
+  using keep_running_t = std::function<bool()>;
+  std::function<void(const observer_t &, const keep_running_t &)> events;
+  auto retain_screen() { return std::make_shared<int>(1); }
+  void observe_events(const observer_t &callback, const keep_running_t &keep_running) { events(callback, keep_running); }
+}
+namespace stream::session { bool has_capture_runtime_owner() { return true; } }
+namespace mode_policy { bool managed_connector_name(const std::string &name) { return name.starts_with("Virtual-"); } }
+struct TestClock {
+  static inline std::chrono::steady_clock::time_point current;
+  static auto now() { return current; }
+};
+constexpr auto restore_operation_timeout = std::chrono::seconds(30);
+struct restore_context_t {
+  std::chrono::steady_clock::time_point deadline;
+  std::function<bool()> valid;
+};
+const restore_context_t *restore_context = nullptr;
 namespace util {
   template<class F> struct fail_guard {
     F action;
@@ -78,6 +99,7 @@ struct json {
   std::vector<json> outputs;
   int priority = 2, x = 1920, y = 0;
   static json object() { return {}; }
+  bool operator==(const json &) const = default;
   json value(std::string_view key, const json &fallback) const { return key == "pos" ? *this : fallback; }
   const auto &operator[](const char *) const { return outputs; }
   std::string value(std::string_view key, std::string fallback) const {
@@ -166,9 +188,18 @@ struct Fixture {
     std::uint64_t next_retirement_generation = 0;
     // The test clock runs each scheduled production worker explicitly.
     struct { bool submit(std::uint64_t, const auto &) const { return true; } } retirement_dispatcher;
+    struct {
+      std::function<void(std::stop_token)> task;
+      bool submit(std::uint64_t, std::function<void(std::stop_token)> next) {
+        task = std::move(next);
+        return true;
+      }
+    } exclusive_watch_dispatcher;
+    std::uint64_t next_exclusive_watch = 0;
+    std::atomic<std::uint64_t> cleanup_generation {1};
     std::mutex mutex;
     std::map<std::string, reservation_t> reservations;
-    bool snapshot = true;
+    std::optional<json> snapshot;
     std::shared_ptr<void> retained_screen_hold;
   } manager;
   auto &state() { return manager; }
@@ -208,10 +239,16 @@ struct Fixture {
     }
     return true;
   }
-  bool prepared_outputs_unchanged(const pending_retirement_t &, const json &) const { return prepared_unchanged; }
+  @OLD_PREPARED_MATCH@
+  @PREPARED_MATCH@
+  @RECONNECTED@
+  @TARGET_MATCH@
+  @TARGET_PLACED@
   @QUALIFIED_ROUTE@
   @ORIGINAL_OUTPUT@
   @ROLLBACK@
+  @REPAIR@
+  @START_WATCH@
   @FINISH@
   void encoded(capture_route_e route = capture_route_e::session_sdr) {
     const auto gate = manager.pending_retirement.load()->gate;
@@ -224,6 +261,21 @@ struct Fixture {
     const auto pending = manager.pending_retirement.load();
     assert(pending);
     finish_encoded_retirement(pending, std::chrono::steady_clock::now() + std::chrono::seconds(expired ? -1 : 3), {});
+  }
+  void observe_reconnect(const std::function<void()> &change, bool before_ready = false) {
+    auto task = std::move(manager.exclusive_watch_dispatcher.task);
+    using kind = display_power::observation_t::kind_e;
+    display_power::events = [&](const auto &emit, const auto &keep_running) {
+      if (before_ready) change();
+      if (!keep_running() || !emit({kind::baseline_ready, {}, {}}) || !keep_running()) return;
+      change();
+      if (!emit({kind::topology, "DP-3", {}}) || !keep_running()) return;
+      // The observer may receive another notification from the repair itself.
+      if (emit({kind::topology, "DP-1", {}})) (void) keep_running();
+    };
+    if (task) task({});
+    else change();  // Baseline lacks a watcher, but KWin still changes the layout.
+    display_power::events = {};
   }
   rtsp_stream::launch_session_t session;
   json live {"", true, false, {{"Virtual-1"}, {"DP-1"}}};
@@ -248,6 +300,8 @@ struct Fixture {
     session_kwin_capture::expected_fps = 120;
     session_kwin_capture::valid_samples = 2;
     manager.reservations[identity] = reservation;
+    manager.snapshot = live;
+    TestClock::current = {};
   }
   bool target_matches(const json &current) const {
     const auto *output = find_output(current, session.virtual_display_device_id);
@@ -290,7 +344,8 @@ struct Fixture {
     live.outputs[1].active = true; return true;
   }
   static bool process_shutdown_preserve_requested() { return false; }
-  static bool restore_allowed() { return true; }
+  static bool restore_allowed() { return !restore_context || restore_context->valid(); }
+  static bool connector_is_connected(const std::string &name) { return name == "DP-1" || name == "DP-3"; }
   bool wait_for_capture_publication(const std::string &output, const std::optional<std::string> &target) const {
     assert(output == session.virtual_display_device_id && target == session.exclusive_private_capture);
     return kms;
@@ -299,6 +354,7 @@ struct Fixture {
   bool apply() {
     const auto configuration = query_configuration();
     const bool verified_hdr_enabled = live.outputs[0].hdr;
+    [[maybe_unused]] auto verified_target = live.outputs[0];
     @TRANSACTION@
     return true;
   }
@@ -437,6 +493,85 @@ int main() {
   assert(committed_geometry && committed_geometry->valid && committed_geometry->offset_x == 0 &&
          committed_geometry->desktop_logical_width == 1920);
 
+  // KWin can reload the layout before the negotiated frame arrives. The
+  // returning DP-3 stays disabled and remains outside the retirement set.
+  {
+    Fixture pending_reconnect;
+    pending_reconnect.kms = true;
+    assert(pending_reconnect.apply());
+    pending_reconnect.live.outputs.push_back({"DP-3", false});
+    pending_reconnect.live.outputs[0].priority = 2;
+    pending_reconnect.live.outputs[1].x = 0;
+    pending_reconnect.assert_physical_preserved();
+    pending_reconnect.encoded(capture_route_e::direct);
+    pending_reconnect.check_control();
+    assert(pending_reconnect.disable_commands == 1 && !pending_reconnect.live.outputs[1].active);
+    assert(!pending_reconnect.live.outputs[2].active && pending_reconnect.live.outputs[0].priority == 1);
+  }
+  // The same reconnect after retirement can re-enable the physical screen
+  // underneath Virtual-1, while capture is still using the correct output.
+  for (bool before_ready : {false, true}) {
+    Fixture reconnected;
+    reconnected.kms = true;
+    assert(reconnected.apply());
+    reconnected.encoded(capture_route_e::direct);
+    reconnected.check_control();
+    reconnected.observe_reconnect([&] {
+      reconnected.live.outputs[1].active = true;
+      reconnected.live.outputs[0].x = 1920;
+      reconnected.live.outputs[0].priority = 2;
+    }, before_ready);
+    assert(reconnected.disable_commands == 2 && !reconnected.live.outputs[1].active);
+    assert(reconnected.live.outputs[0].x == 0 && reconnected.live.outputs[0].priority == 1);
+    const auto geometry = reconnected.session.capture_qualification->input_geometry();
+    assert(geometry && geometry->valid && geometry->offset_x == 0 && geometry->desktop_logical_width == 1920);
+  }
+  {
+    Fixture immediate;
+    immediate.kms = true;
+    immediate.defer_exclusive_retirement = false;
+    immediate.live.outputs[0].priority = 1;
+    immediate.retirement_arguments.push_back("output.Virtual-1.position.0,0");
+    assert(immediate.apply() && !immediate.manager.pending_retirement.load());
+    immediate.observe_reconnect([&] { immediate.live.outputs[1].active = true; });
+    assert(immediate.disable_commands == 2 && !immediate.live.outputs[1].active);
+  }
+  for (int scenario = 0; scenario < 8; ++scenario) {
+    Fixture guarded;
+    guarded.kms = true;
+    assert(guarded.apply());
+    guarded.encoded(capture_route_e::direct);
+    guarded.check_control();
+    guarded.observe_reconnect([&] {
+      guarded.live.outputs[1].active = true;
+      if (scenario == 0) ++guarded.manager.cleanup_generation;
+      if (scenario == 1) guarded.manager.reservations["peer"] = {"Virtual-2", kms::find_managed_connector("Virtual-2")};
+      if (scenario == 2) guarded.kms = false;
+      if (scenario == 3) ++kms::target_id;
+      if (scenario == 4) TestClock::current += std::chrono::seconds(11);
+      if (scenario == 5) display_target::borrowed = true;
+      if (scenario == 6) guarded.live.outputs[0].active = false;
+      if (scenario == 7) guarded.live.outputs.push_back({"DP-3"}); // Absent from the restore baseline.
+    });
+    assert(guarded.disable_commands == 1 && guarded.live.outputs[1].active);
+    display_target::borrowed = false;
+  }
+  {
+    Fixture repair_rollback;
+    repair_rollback.kms = true;
+    assert(repair_rollback.apply());
+    repair_rollback.encoded(capture_route_e::direct);
+    repair_rollback.check_control();
+    repair_rollback.observe_reconnect([&] {
+      repair_rollback.live.outputs[1].active = true;
+      repair_rollback.unexpected_output_lit = true;
+    });
+    assert(repair_rollback.disable_commands == 2 && repair_rollback.live.outputs[1].active);
+    assert(repair_rollback.live.outputs[2].active);
+    const auto geometry = repair_rollback.session.capture_qualification->input_geometry();
+    assert(geometry && geometry->valid);
+  }
+
   for (bool start_on_kms : {false, true}) {
     Fixture switched;
     switched.kms = start_on_kms;
@@ -559,6 +694,19 @@ for key, body in {
     "CAPTURE_START_ERROR": definition(display, "std::optional<std::string> capture_start_error(").replace('"/sys/class/drm"', '"."'),
     "STREAM_MILLIHZ": definition(display, "std::uint32_t session_stream_millihz("),
     "CAPTURE_FPS": definition(display, "int session_capture_fps("),
+    "OLD_PREPARED_MATCH": definition(display, "bool prepared_outputs_unchanged(const pending_retirement_t &")
+    .replace("return unchanged(pending.prepared", "return prepared_unchanged && unchanged(pending.prepared")
+    if "bool prepared_outputs_unchanged(const pending_retirement_t &" in display else "",
+    "PREPARED_MATCH": definition(display, "bool prepared_outputs_unchanged(const json &")
+    .replace("return unchanged(prepared", "return prepared_unchanged && unchanged(prepared")
+    if "bool prepared_outputs_unchanged(const json &" in display else "",
+    "RECONNECTED": definition(display, "bool inactive_physical_output_reconnected(") if "bool inactive_physical_output_reconnected(" in display else "",
+    "TARGET_MATCH": definition(display, "bool retirement_target_matches(") if "bool retirement_target_matches(" in display else "",
+    "TARGET_PLACED": definition(display, "bool exclusive_target_placed(") if "bool exclusive_target_placed(" in display else "",
+    "REPAIR": definition(display, "bool repair_exclusive_layout(") if "bool repair_exclusive_layout(" in display else "",
+    "START_WATCH": definition(display, "void start_exclusive_layout_watch(")
+    .replace("[&manager, identity", "[this, &manager, identity")
+    .replace("std::chrono::steady_clock", "TestClock") if "void start_exclusive_layout_watch(" in display else "",
     "QUALIFIED_ROUTE": definition(display, "bool qualified_route_ready("),
     "DISABLED_REFRESH": next(line.strip() for line in transaction.splitlines() if "refresh = display_device::Rational" in line),
     "PENDING": definition(display, "struct pending_retirement_t {"),
@@ -568,8 +716,8 @@ for key, body in {
     "START": definition(display, "bool start_encoded_retirement(").replace("[pending, deadline", "[this, pending, deadline"),
     "ORIGINAL_OUTPUT": definition(display, "bool original_retirement_output("),
     "ROLLBACK": definition(display, "bool rollback_encoded_retirement("),
-    "FINISH": definition(display, "void finish_encoded_retirement("),
-    "TRANSACTION": transaction[start:end],
+    "FINISH": definition(display, "void finish_encoded_retirement(").replace("[pending, route =", "[this, pending, route ="),
+    "TRANSACTION": transaction[start:end].replace("[source = *reservation.managed_connector", "[this, source = *reservation.managed_connector"),
     "SUPPORTS": definition(capture, "bool supports("),
     "ALLOW": definition(display, "bool normal_sdr_recovery_allowed("),
     "HAS_FRAME": definition(display, "bool has_session_sdr_frame("),

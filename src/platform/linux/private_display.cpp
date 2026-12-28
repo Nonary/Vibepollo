@@ -163,6 +163,8 @@ namespace platf::linux_private_display {
       std::atomic<std::shared_ptr<pending_retirement_t>> protected_retirement;
       std::uint64_t next_retirement_generation = 0; // Under manager.mutex.
       restore_dispatcher_t retirement_dispatcher;
+      std::uint64_t next_exclusive_watch = 0; // Under manager.mutex.
+      restore_dispatcher_t exclusive_watch_dispatcher;
       // Destroy/join the worker before its snapshot, generation and mutex.
       restore_dispatcher_t restore_dispatcher {[] {
         BOOST_LOG(error) << "Linux display helper: asynchronous restore failed with an exception.";
@@ -1217,16 +1219,20 @@ namespace platf::linux_private_display {
       });
     }
 
+    bool retirement_target_matches(const json &output, const json &saved) {
+      return connected(output) && enabled(output) &&
+             output.value("currentModeId", std::string {}) == saved.value("currentModeId", std::string {}) &&
+             output.value("hdr", false) == saved.value("hdr", false) &&
+             linux_hdr::observed_wcg(&output) == linux_hdr::observed_wcg(&saved) &&
+             std::abs(output.value("scale", 1.0) - saved.value("scale", 1.0)) < 0.01;
+    }
+
     bool qualified_route_ready(const pending_retirement_t &pending, const json &current, capture_route_e route) {
       const auto &source = pending.gate->source;
       const auto *saved = find_output(pending.prepared, source.name);
       const auto *output = find_output(current, source.name);
-      if (!saved || !output || !connected(*output) || !enabled(*output) ||
-          kms::find_managed_connector(source.name) != source ||
-          output->value("currentModeId", std::string {}) != saved->value("currentModeId", std::string {}) ||
-          output->value("hdr", false) != saved->value("hdr", false) ||
-          linux_hdr::observed_wcg(output) != linux_hdr::observed_wcg(saved) ||
-          std::abs(output->value("scale", 1.0) - saved->value("scale", 1.0)) >= 0.01) return false;
+      if (!saved || !output || !retirement_target_matches(*output, *saved) ||
+          kms::find_managed_connector(source.name) != source) return false;
       if (route == capture_route_e::direct) return has_retirement_frame(*output, source);
 #ifdef SUNSHINE_BUILD_SESSION_KWIN_CAPTURE
       const auto [width, height] = mode_size(*output, output->value("currentModeId", std::string {}));
@@ -1238,9 +1244,109 @@ namespace platf::linux_private_display {
 #endif
     }
 
-    bool prepared_outputs_unchanged(const pending_retirement_t &pending, const json &current) {
-      // A hotplug or a manual change between launch and ANNOUNCE supersedes
-      // our plan, even if all original connector names are still present.
+    bool exclusive_target_placed(const json &output) {
+      const auto pos = output.value("pos", json::object());
+      return pos.value("x", -1) == 0 && pos.value("y", -1) == 0 && output.value("priority", 0) == 1;
+    }
+
+    bool repair_exclusive_layout(const json &current, const json &snapshot, const kms::managed_connector_t &source,
+                                 const std::function<bool(const json &)> &frame_ready,
+                                 const std::shared_ptr<encoded_frame_gate_t> &gate) {
+      const auto *target = find_output(current, source.name);
+      if (!target || !connected(*target) || !enabled(*target)) return false;
+      std::set<std::string> connected_names, lit_physical;
+      for (const auto &output : current["outputs"]) {
+        if (!connected(output)) continue;
+        const auto name = output.value("name", std::string {});
+        if (name.empty() || !connected_names.insert(name).second) return false;
+        if (name == source.name || !enabled(output)) continue;
+        // Only switch off physical outputs the saved topology can restore.
+        const auto *saved = find_output(snapshot, name);
+        if (!saved || !connected(*saved) || mode_policy::managed_connector_name(name) ||
+            !connector_is_connected(name)) return false;
+        lit_physical.insert(name);
+      }
+      if ((lit_physical.empty() && exclusive_target_placed(*target)) || !unused_managed_matches(source.name, source) ||
+          !frame_ready(current) || !restore_allowed()) return false;
+
+      std::vector<std::string> arguments;
+      for (const auto &name : lit_physical) arguments.push_back("output." + name + ".disable");
+      arguments.push_back("output." + source.name + ".position.0,0");
+      arguments.push_back("output." + source.name + ".priority.1");
+      if (gate) gate->update_input_geometry(std::nullopt);
+      if (execute_configuration(arguments, "repair exclusive display after topology change") &&
+          wait_for_configuration([&](const json &observed) {
+            const auto *output = find_output(observed, source.name);
+            if (!output || !exclusive_target_placed(*output) || !unused_managed_matches(source.name, source) ||
+                !frame_ready(observed) || std::ranges::any_of(observed["outputs"], [&](const auto &other) {
+                  return connected(other) && enabled(other) && other.value("name", std::string {}) != source.name;
+                })) return false;
+            if (gate) gate->update_input_geometry(output_input_geometry(observed, source.name, mode_size));
+            return true;
+          })) return true;
+      BOOST_LOG(warning) << "Linux private display: could not verify the repaired exclusive layout on " << source.name << '.';
+      if (!lit_physical.empty() && restore_allowed() && !process_shutdown_preserve_requested()) {
+        (void) reactivate_retired_outputs(current, lit_physical);
+      }
+      if (gate && restore_allowed()) {
+        const auto observed = query_configuration();
+        if (observed && unused_managed_matches(source.name, source) && frame_ready(*observed)) {
+          gate->update_input_geometry(output_input_geometry(*observed, source.name, mode_size));
+        }
+      }
+      return true; // One attempt per launch, including a failed application.
+    }
+
+    void start_exclusive_layout_watch(const std::string &identity, const kms::managed_connector_t &source,
+                                      std::function<bool(const json &)> frame_ready,
+                                      std::shared_ptr<encoded_frame_gate_t> gate = nullptr) {
+      auto &manager = state();
+      std::lock_guard lock {manager.mutex};
+      const auto generation = manager.cleanup_generation.load(std::memory_order_acquire);
+      const auto launch_deadline = std::chrono::steady_clock::now() + std::chrono::seconds {10};
+      (void) manager.exclusive_watch_dispatcher.submit(++manager.next_exclusive_watch,
+        [&manager, identity, source, frame_ready = std::move(frame_ready), gate = std::move(gate),
+         generation, launch_deadline](std::stop_token stop) {
+          const auto current = [&] {
+            return !stop.stop_requested() && !process_shutdown_preserve_requested() &&
+                   manager.cleanup_generation.load(std::memory_order_acquire) == generation;
+          };
+          bool check_pending = false;
+          display_power::observe_events([&](const auto &event) {
+            // READY also covers a reconnect between verification and subscription.
+            check_pending |= event.kind == display_power::observation_t::kind_e::baseline_ready ||
+                             event.kind == display_power::observation_t::kind_e::topology;
+            return true;
+          }, [&] {
+            if (!current() || !restore_allowed() || std::chrono::steady_clock::now() >= launch_deadline) return false;
+            if (!check_pending) return true;
+            std::unique_lock lifecycle {nvhttp::stream_lifecycle_mutex(), std::try_to_lock};
+            if (!lifecycle) return true; // Launch may still be holding the gate.
+            if (!stream::session::has_capture_runtime_owner()) return false;
+            auto mutation = display_target::leases().begin_mutation();
+            if (!mutation) return false;
+            std::optional<json> snapshot;
+            {
+              std::lock_guard lock {manager.mutex};
+              const auto owner = manager.reservations.find(identity);
+              if (!manager.snapshot || owner == manager.reservations.end() || owner->second.managed_connector != source ||
+                  manager.pending_retirement.load() || manager.protected_retirement.load() ||
+                  std::ranges::any_of(manager.reservations, [&](const auto &peer) {
+                    return peer.second.managed_connector != source;
+                  })) return false;
+              snapshot = manager.snapshot;
+            }
+            check_pending = false;
+            const restore_context_t context {std::chrono::steady_clock::now() + restore_operation_timeout, current};
+            restore_context = &context;
+            auto context_guard = util::fail_guard([] { restore_context = nullptr; });
+            const auto observed = query_configuration();
+            return !observed || !repair_exclusive_layout(*observed, *snapshot, source, frame_ready, gate);
+          });
+        });
+    }
+
+    bool prepared_outputs_unchanged(const json &prepared, const json &current) {
       const auto unchanged = [](const json &before, const json &after) {
         for (const auto &output : before["outputs"]) {
           if (!connected(output) || !enabled(output)) continue;
@@ -1254,7 +1360,17 @@ namespace platf::linux_private_display {
         }
         return true;
       };
-      return unchanged(pending.prepared, current) && unchanged(current, pending.prepared);
+      return unchanged(prepared, current) && unchanged(current, prepared);
+    }
+
+    bool inactive_physical_output_reconnected(const json &prepared, const json &current) {
+      return std::ranges::any_of(current["outputs"], [&](const auto &output) {
+        if (!connected(output) || enabled(output)) return false;
+        const auto name = output.value("name", std::string {});
+        if (name.empty() || mode_policy::managed_connector_name(name)) return false;
+        const auto *previous = find_output(prepared, name);
+        return (!previous || !connected(*previous)) && connector_is_connected(name);
+      });
     }
 
     void finish_encoded_retirement(const std::shared_ptr<pending_retirement_t> &pending,
@@ -1292,7 +1408,11 @@ namespace platf::linux_private_display {
         return current() && proof && pending->gate->acknowledged_route() == proof && std::chrono::steady_clock::now() < deadline;
       };
       const auto before = query_configuration();
-      if (!before || !prepared_outputs_unchanged(*pending, *before)) return;
+      // KWin can reload the layout when a physical connector returns even
+      // if that connector stays disabled. Use the new layout for the second
+      // readback check, but keep the original retirement set and identities.
+      if (!before || (!prepared_outputs_unchanged(pending->prepared, *before) &&
+                      !inactive_physical_output_reconnected(pending->prepared, *before))) return;
       if (!may_retire() || !physical_identity_matches(*pending, *before) || !qualified_route_ready(*pending, *before, proof->route)) {
         if (current()) restore_prepared_priority(*pending);
         return;
@@ -1301,8 +1421,9 @@ namespace platf::linux_private_display {
       const auto retiring = pending->retiring_outputs();
       for (const auto &name : retiring) retirement_arguments.push_back("output." + name + ".disable");
       retirement_arguments.push_back("output." + source.name + ".position.0,0");
+      retirement_arguments.push_back("output." + source.name + ".priority.1");
       const auto checked = query_configuration();
-      if (!checked || !prepared_outputs_unchanged(*pending, *checked) || !physical_identity_matches(*pending, *checked)) return;
+      if (!checked || !prepared_outputs_unchanged(*before, *checked) || !physical_identity_matches(*pending, *checked)) return;
       if (!may_retire()) {
         if (current()) restore_prepared_priority(*pending);
         return;
@@ -1323,7 +1444,9 @@ namespace platf::linux_private_display {
       };
       const bool retired = execute_configuration(retirement_arguments, "retire physical displays after negotiated encode");
       if (!retired || !wait_for_configuration([&](const json &observed) {
-            return current() && pending->gate->acknowledged_route() == proof && qualified_route_ready(*pending, observed, proof->route) &&
+            const auto *output = find_output(observed, source.name);
+            return output && exclusive_target_placed(*output) &&
+                   current() && pending->gate->acknowledged_route() == proof && qualified_route_ready(*pending, observed, proof->route) &&
                    std::ranges::none_of(observed["outputs"], [&](const json &output) {
                      return connected(output) && enabled(output) && output.value("name", std::string {}) != source.name;
                    }) && std::ranges::all_of(pending->unused_managed, [&](const auto &item) {
@@ -1343,8 +1466,13 @@ namespace platf::linux_private_display {
         auto expected = pending;
         manager.protected_retirement.compare_exchange_strong(expected, nullptr);
         auto hold = display_power::retain_screen();
-        std::lock_guard lock {manager.mutex};
-        if (manager.snapshot && !manager.retained_screen_hold) manager.retained_screen_hold = std::move(hold);
+        {
+          std::lock_guard lock {manager.mutex};
+          if (manager.snapshot && !manager.retained_screen_hold) manager.retained_screen_hold = std::move(hold);
+        }
+        start_exclusive_layout_watch(pending->identity, source, [pending, route = proof->route](const json &observed) {
+          return qualified_route_ready(*pending, observed, route);
+        }, pending->gate);
         BOOST_LOG(info) << "Linux private display: retired previous displays after a negotiated frame on " << source.name;
       }
     }
@@ -2390,6 +2518,7 @@ namespace platf::linux_private_display {
     }
 
     bool verified_hdr_enabled = false;
+    json verified_target;
     const auto target_matches = [&](const json &current) {
       const auto *output = find_output(current, session.virtual_display_device_id);
       if (!base_matches(current)) {
@@ -2400,6 +2529,7 @@ namespace platf::linux_private_display {
         return false;
       }
       verified_hdr_enabled = hdr_capable && output->value("hdr", false);
+      verified_target = *output;
       return true;
     };
     const bool verified = wait_for_configuration(target_matches, require_hdr_stability);
@@ -2416,6 +2546,7 @@ namespace platf::linux_private_display {
       return use_current_output();
     }
 
+    bool exclusive_committed = exclusive && retirement_arguments.empty();
     if (defer_exclusive_retirement) {
       const bool kms_ready = wait_for_configuration([&](const json &current) {
         return target_matches(current) && has_retirement_frame(*find_output(current, session.virtual_display_device_id), reservation.managed_connector);
@@ -2486,7 +2617,17 @@ namespace platf::linux_private_display {
           BOOST_LOG(error) << "Linux private display: could not confirm reactivation of the previous outputs.";
         }
         return false;
+      } else {
+        exclusive_committed = exclusive;
       }
+    }
+
+    if (exclusive_committed && reservation.managed_connector && session.exclusive_private_capture) {
+      start_exclusive_layout_watch(identity, *reservation.managed_connector,
+        [source = *reservation.managed_connector, saved = std::move(verified_target)](const json &observed) {
+          const auto *output = find_output(observed, source.name);
+          return output && retirement_target_matches(*output, saved) && has_retirement_frame(*output, source);
+        });
     }
 
     if (rtsp_stream::hdr_capture_required(session, config::video) && !verified_hdr_enabled) {
@@ -3846,6 +3987,7 @@ namespace platf::linux_private_display {
     discard_encoded_retirement();
     manager.protected_retirement.store(nullptr);
     manager.retirement_dispatcher.stop();
+    manager.exclusive_watch_dispatcher.stop();
     stop_recovery_monitor(manager);
     if (drain) manager.restore_dispatcher.drain();
     manager.restore_dispatcher.stop();
