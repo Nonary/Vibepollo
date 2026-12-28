@@ -1366,6 +1366,7 @@ namespace input {
       0,
       0,
       touch_port.output_name,
+      touch_port.output_source,
     };
   }
 

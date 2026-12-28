@@ -1044,6 +1044,16 @@ namespace platf {
                   }
                 }
 
+                if (input_output_name.empty() && selected_monitor && connector.connected &&
+                    connector.type != DRM_MODE_CONNECTOR_VIRTUAL && !card.requires_presentation_events() &&
+                    linux_display::machine_session_backend("kwin")) {
+                  const auto physical = session_kwin_capture::unique_drm_connector(connector.name);
+                  if (physical && card.matches_sysfs_card(physical->parent_path())) {
+                    input_output_name = connector.name;
+                    input_output_source = touch_port_t::output_source_e::physical_kms;
+                  }
+                }
+
                 auto connector_props = card.connector_props(*connector_id);
                 hdr_metadata_blob_id = card.prop_value_by_name(connector_props, "HDR_OUTPUT_METADATA"sv);
                 break;
@@ -1058,6 +1068,7 @@ namespace platf {
               const auto connector = session_kwin_capture::unique_managed_connector(managed_capture_source->name);
               if (connector && connector->parent_path() == managed_capture_source->sysfs_card) {
                 input_output_name = managed_capture_source->name;
+                input_output_source = touch_port_t::output_source_e::managed_kms;
               }
             }
 

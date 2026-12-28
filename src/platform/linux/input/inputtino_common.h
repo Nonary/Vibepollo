@@ -115,6 +115,8 @@ namespace platf {
     // for each client.
     inputtino::Result<inputtino::TouchScreen> touch;
     inputtino::Result<inputtino::PenTablet> pen;
+    // A DRM fallback can redirect this device across capture generations.
+    bool mapped_managed_touch_output = false;
     // Destroy/join the touch worker before its uinput handle disappears.
     std::shared_ptr<touch::worker_t> touch_worker;
   };

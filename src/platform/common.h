@@ -454,10 +454,17 @@ namespace platf {
 
   // Dimensions for touchscreen input
   struct touch_port_t {
+    enum class output_source_e {
+      compositor,
+      managed_kms,
+      physical_kms,
+    };
+
     int offset_x, offset_y;
     int width, height;
     int logical_width, logical_height;
     std::string output_name; // Compositor connector for native touch association.
+    output_source_e output_source = output_source_e::compositor;
   };
 
   // These values must match Limelight-internal.h's SS_FF_* constants!
@@ -927,6 +934,7 @@ namespace platf {
     int width, height;
     int logical_width, logical_height;
     std::string input_output_name;
+    touch_port_t::output_source_e input_output_source = touch_port_t::output_source_e::compositor;
 #ifdef __linux__
     // Connector actually opened, used to verify explicit switches before delivering frames.
     std::string captured_connector;

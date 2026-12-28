@@ -119,7 +119,11 @@ namespace platf::touch {
       // The machine host has no compositor credentials. Its broker enters the
       // authoritative Wayland session before running the mapping helper.
       const bool machine_host = std::getenv("VIBEPOLLO_MACHINE_HOST") != nullptr;
-      if (!mapping_retry.begin(port.output_name, machine_host || std::getenv("WAYLAND_DISPLAY") != nullptr)) {
+      // Preserve existing compositor assignments on devices that this fallback
+      // has never redirected. A verified physical connector can replace it.
+      const bool allow_output = port.output_source != touch_port_t::output_source_e::physical_kms ||
+                                (machine_host && raw->mapped_managed_touch_output);
+      if (!mapping_retry.begin(port.output_name, allow_output && (machine_host || std::getenv("WAYLAND_DISPLAY") != nullptr))) {
         return;
       }
       if (output_changed) {
@@ -162,6 +166,9 @@ namespace platf::touch {
           g_object_unref(process);
         }
         if (result == 0) {
+          if (port.output_source == touch_port_t::output_source_e::managed_kms) {
+            raw->mapped_managed_touch_output = true;
+          }
           if (mapped_output != port.output_name) {
             BOOST_LOG(info) << "Mapped native touch device " << node << " to " << port.output_name;
           }

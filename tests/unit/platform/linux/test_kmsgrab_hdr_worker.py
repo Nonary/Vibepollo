@@ -27,6 +27,7 @@ PRELUDE = r'''
 #include "src/platform/linux/kmsgrab_hdr.h"
 #include "src/platform/linux/capture_target.h"
 #include "src/platform/linux/session_backend.h"
+#include "src/platform/linux/session_kwin_connector.h"
 #include "src/capture_recovery.h"
 #include "src/video_policy.h"
 #include "src/input_geometry_policy.h"
@@ -119,6 +120,7 @@ namespace config {
 }
 namespace input { struct touch_port_t {}; }
 namespace platf {
+@@TOUCH_PORT@@
   struct img_t {
     std::shared_ptr<void> capture_qualification;
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp, host_processing_timestamp, capture_pacing_timestamp;
@@ -204,7 +206,7 @@ namespace platf {
         return sysfs_card == "/sys/devices/faux/vibeshine/drm/card4" && probe::scenario != "managed-source-wrong-card";
       }
       struct { int el=7; } fd;
-      struct connector_t { int crtc_id=1; unsigned connector_id=91; bool connected=true; std::string name="Virtual-1"; int connection=DRM_MODE_CONNECTED; unsigned encoder_id=4; };
+      struct connector_t { int crtc_id=1; unsigned connector_id=91; bool connected=true; std::string name="Virtual-1"; int connection=DRM_MODE_CONNECTED; unsigned encoder_id=4; unsigned type=DRM_MODE_CONNECTOR_VIRTUAL; };
       std::vector<connector_t> monitors() {
         // Cloned outputs share this CRTC. Only the middle connector was requested.
         return {{1,80,true,"Virtual-2"}, {1,probe::connector_id}, {1,81,true,"Virtual-3"}};
@@ -218,6 +220,8 @@ namespace platf {
       std::optional<encoder_t> encoder(unsigned) { return encoder_t{}; }
     };
     struct display_probe_t: platf::display_t {
+      std::string input_output_name;
+      touch_port_t::output_source_e input_output_source = touch_port_t::output_source_e::compositor;
       int crtc_id=1; card_t card;
       std::optional<simulated_source_t> managed_capture_source;
 @@KMS_CURRENT_GATE@@
@@ -673,6 +677,7 @@ def main():
   }
 '''
     replacements = {
+        '@@TOUCH_PORT@@': function((root / 'src/platform/common.h').read_text(), '  struct touch_port_t {') + ';',
         '@@SYNC_OPEN_FIXTURE@@': sync_open,
         '@@SYNC_OPEN_STATE@@': sync_state,
         '@@SYNC_OPEN_CALL@@': sync_call,

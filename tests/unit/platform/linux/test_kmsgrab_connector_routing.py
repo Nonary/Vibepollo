@@ -7,6 +7,7 @@ from test_kmsgrab_hdr_worker import function
 
 root = Path(sys.argv[1]).resolve()
 source = (root / "src/platform/linux/kmsgrab.cpp").read_text()
+touch = (root / "src/platform/linux/input/inputtino_touch.cpp").read_text()
 start = source.index("            qualified_connector = card_qualified;")
 bind = source[start:source.index("            direct_import_required", start)]
 refresh = function(source, "      inline capture_e refresh(")
@@ -22,12 +23,17 @@ program = r"""
 #include <cassert>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <deque>
+#include <mutex>
 #include <optional>
 #include <memory>
 #include <sstream>
 #include <string>
+#include <thread>
+#include <unordered_set>
 #include <vector>
 using namespace std::literals;
 #define BOOST_LOG(level) std::ostringstream()
@@ -36,21 +42,27 @@ using platf::kms::framebuffer_gap_t;
 using platf::kms::managed_connector_t;
 const auto sysfs = std::filesystem::absolute("sys");
 const managed_connector_t broker_output {sysfs / "devices/faux/vibeshine/drm/card2", "Virtual-1", 17};
+const auto physical_card = sysfs / "devices/pci/drm/card0";
 std::optional<managed_connector_t> find_managed_connector(const std::string &name) {
   return name == broker_output.name ? std::optional {broker_output} : std::nullopt;
 }
 namespace session_kwin_capture {
+  auto unique_drm_connector(const std::string &name) {
+    return platf::session_kwin_capture::unique_drm_connector(name, sysfs);
+  }
   auto unique_managed_connector(const std::string &name) {
     return platf::session_kwin_capture::unique_managed_connector(name, sysfs);
   }
 }
 namespace platf {
 """ + function((root / "src/platform/common.h").read_text(), "  struct touch_port_t {") + r""";
+""" + function((root / "src/platform/common.h").read_text(), "  struct touch_input_t {") + r""";
   struct display_t {
     int width = 2340, height = 1080, offset_x = 0, offset_y = 0;
     int env_width = width, env_height = height;
     int logical_width = 0, logical_height = 0, env_logical_width = 0, env_logical_height = 0;
     std::string input_output_name;
+    touch_port_t::output_source_e input_output_source = touch_port_t::output_source_e::compositor;
     std::uint64_t recovery_capture_instance = 1;
     std::optional<input_geometry_snapshot_t> input_geometry_snapshot() const { return std::nullopt; }
   };
@@ -60,6 +72,7 @@ namespace input {
 }
 struct config_t { int width = 2340, height = 1080; };
 """ + function((root / "src/video.cpp").read_text(), "  input::touch_port_t make_port(") + r"""
+""" + function((root / "src/input.cpp").read_text(), "  std::optional<platf::touch_port_t> monitor_touch_port(") + r"""
 namespace linux_private_display {
   using platf::linux_private_display::encoded_frame_gate_t;
   std::shared_ptr<encoded_frame_gate_t> pending_retirement;
@@ -69,6 +82,7 @@ namespace linux_private_display {
 }
 enum class capture_e { ok, reinit, timeout, error };
 constexpr int DRM_MODE_CONNECTED = 1;
+constexpr unsigned DRM_MODE_CONNECTOR_VIRTUAL = 15;
 struct property_t { std::string name; };
 using prop_t = std::shared_ptr<property_t>;
 using props_t = std::vector<std::pair<prop_t, std::uint64_t>>;
@@ -80,7 +94,7 @@ using plane_t = std::shared_ptr<plane>;
 unsigned plane_crtc = 7;
 plane_t drmModeGetPlane(int, int) { return std::make_shared<plane>(plane_crtc); }
 struct card_t {
-  struct port { unsigned crtc_id, connector_id; bool connected; std::string name; };
+  struct port { unsigned crtc_id, connector_id; bool connected; std::string name; unsigned type = 0; };
   const port original {7, 17, true, "DP-1"}, replacement {7, 18, true, "HDMI-A-1"};
   std::vector<port> ports {original};
   struct { int el = 9; } fd;
@@ -109,6 +123,7 @@ for signature in ("      std::vector<std::pair<prop_t, std::uint64_t>> read_prop
     program += function(source, signature) + "\n"
 program += """
 };
+using platf::touch_port_t;
 struct capture: platf::display_t {
   card_t card;
   bool qualified_connector = false, pending_exported_frame = false;
@@ -135,7 +150,173 @@ struct capture: platf::display_t {
     return capture_e::ok;
   }
 };
-int main() {
+enum { LI_TOUCH_EVENT_DOWN, LI_TOUCH_EVENT_UP, LI_TOUCH_EVENT_MOVE, LI_TOUCH_EVENT_CANCEL,
+       LI_TOUCH_EVENT_CANCEL_ALL, LI_TOUCH_EVENT_HOVER, LI_TOUCH_EVENT_HOVER_LEAVE };
+
+namespace platf::touch {
+  struct touchscreen_t;
+  thread_local touchscreen_t *mapping_device;
+  struct touchscreen_t {
+    std::mutex mutex;
+    std::condition_variable delivered;
+    std::string assignment = "DP-1";
+    std::vector<std::string> taps;
+    std::vector<std::string> requests;
+    bool output_available = true;
+    unsigned releases = 0;
+
+    std::vector<std::string> get_nodes() {
+      mapping_device = this;
+      return {"/dev/input/event27"};
+    }
+    void place_finger(uint32_t, float, float, float, int) {
+      std::lock_guard lock(mutex);
+      taps.push_back(assignment);
+    }
+    void release_finger(uint32_t) {
+      std::lock_guard lock(mutex);
+      ++releases;
+      delivered.notify_one();
+    }
+  };
+  struct GSubprocess { std::string target; };
+  using GSubprocessFlags = int;
+  constexpr int G_SUBPROCESS_FLAGS_STDOUT_SILENCE = 1, G_SUBPROCESS_FLAGS_STDERR_SILENCE = 2;
+  GSubprocess *g_subprocess_new(int, void *, const char *broker, const char *verb,
+                              const char *node, const char *target, std::nullptr_t) {
+    assert(std::string_view(broker) == "/usr/libexec/vibeshine/vibepollo-session-exec");
+    assert(std::string_view(verb) == "touch-map" && std::string_view(node) == "event27");
+    mapping_device->requests.emplace_back(target);
+    return new GSubprocess {target};
+  }
+  GSubprocess *g_subprocess_new(int, void *, const char *, const char *, const char *, std::nullptr_t) {
+    assert(false && "Unexpected standalone touch mapper");
+    return nullptr;
+  }
+  void g_subprocess_force_exit(GSubprocess *) {}
+  void g_object_unref(GSubprocess *process) { delete process; }
+  int wait_for_mapping(GSubprocess *process) {
+    if (!mapping_device->output_available) return 1;
+    mapping_device->assignment = process->target;
+    return 0;
+  }
+  struct worker_t;
+  struct client_input_raw_t {
+    std::optional<touchscreen_t> touch {std::in_place};
+    bool mapped_managed_touch_output = false;
+    std::shared_ptr<worker_t> touch_worker;
+  };
+  namespace { void inject_touch(client_input_raw_t *, const touch_input_t &); }
+""" + function(touch, "  struct worker_t {") + r""";
+  namespace {
+""" + function(touch, "    void inject_touch(client_input_raw_t *raw, const touch_input_t &touch) {") + r"""
+  }
+""" + function(touch, "  void update(client_input_raw_t *raw,") + r"""
+}
+
+struct touch_stream {
+  input::geometry::transport_t geometry;
+  input::touch_port_t active {};
+  platf::touch::client_input_raw_t client;
+  std::uint64_t generation = 0;
+
+  void open(bool managed, std::string correlated_name = {}) {
+    capture display;
+    display.card.sysfs_card = managed ? broker_output.sysfs_card : physical_card;
+    display.card.presentation_events = managed;
+    display.input_output_name = std::move(correlated_name);
+    if (managed) {
+      display.card.ports = {display.card.replacement, {7, 17, true, "Virtual-1", DRM_MODE_CONNECTOR_VIRTUAL}};
+    }
+    assert(display.open(managed, managed ? "Virtual-1" : "DP-1") == 0);
+    const auto port = make_port(&display, {});
+    const platf::input_geometry_snapshot_t snapshot {++generation, 1, true, {}, 0, 0, port.env_width, port.env_height};
+    geometry.refresh_from_event(snapshot, active, port, [&] {
+      platf::touch::update(&client, {}, {.eventType = LI_TOUCH_EVENT_CANCEL_ALL});
+      assert(!client.touch_worker);
+    });
+  }
+  std::string tap() {
+    std::pair coords {800.0f, 400.0f};
+    const auto port = monitor_touch_port(active, coords);
+    assert(port);
+    auto &device = *client.touch;
+    std::unique_lock lock(device.mutex);
+    const auto expected_releases = device.releases + 1;
+    platf::touch::update(&client, *port, {.eventType = LI_TOUCH_EVENT_DOWN, .pointerId = 1, .x = coords.first, .y = coords.second});
+    platf::touch::update(&client, *port, {.eventType = LI_TOUCH_EVENT_UP, .pointerId = 1});
+    assert(device.delivered.wait_for(lock, 3s, [&] { return device.releases == expected_releases; }));
+    return device.taps.back();
+  }
+};
+
+void return_to_physical() {
+  touch_stream stream;
+  stream.open(true);
+  assert(stream.tap() == "Virtual-1");
+  stream.open(false);
+  assert(stream.tap() == "DP-1");
+  assert((stream.client.touch->requests == std::vector<std::string> {"Virtual-1", "DP-1"}));
+}
+
+void existing_routes() {
+  touch_stream physical;
+  physical.open(false);
+  assert(physical.tap() == "DP-1" && physical.client.touch->requests.empty());
+  touch_stream stream;
+  stream.open(true);
+  assert(stream.tap() == "Virtual-1");
+  stream.open(false, "DP-7");
+  assert(stream.tap() == "DP-7");
+  assert((stream.client.touch->requests == std::vector<std::string> {"Virtual-1", "DP-7"}));
+}
+
+void unavailable_targets(const std::filesystem::path &drm_class) {
+  touch_stream virtual_failed;
+  virtual_failed.client.touch->output_available = false;
+  virtual_failed.open(true);
+  assert(virtual_failed.tap() == "DP-1");
+  virtual_failed.open(false);
+  virtual_failed.client.touch->output_available = true;
+  assert(virtual_failed.tap() == "DP-1");
+  assert((virtual_failed.client.touch->requests == std::vector<std::string> {"Virtual-1"}));
+
+  touch_stream stream;
+  stream.open(true);
+  assert(stream.tap() == "Virtual-1");
+  const auto duplicate = drm_class / "card1-DP-1";
+  std::filesystem::create_directory(duplicate);
+  stream.open(false);
+  assert(stream.tap() == "Virtual-1" && stream.client.touch->requests.size() == 1);
+  std::filesystem::remove(duplicate);
+
+  stream.open(false);
+  stream.client.touch->output_available = false;
+  assert(stream.tap() == "Virtual-1");
+  stream.open(false);
+  stream.client.touch->output_available = true;
+  assert(stream.tap() == "DP-1");
+  assert((stream.client.touch->requests == std::vector<std::string> {"Virtual-1", "DP-1", "DP-1"}));
+}
+
+int main(int argc, char **argv) {
+  const auto drm_class = sysfs / "class/drm";
+  std::filesystem::create_directories(drm_class);
+  for (const auto &connector : {broker_output.sysfs_card / "card2-Virtual-1", physical_card / "card0-DP-1"}) {
+    std::filesystem::create_directories(connector);
+    std::filesystem::create_symlink(connector, drm_class / connector.filename());
+  }
+  unsetenv("WAYLAND_DISPLAY");
+  setenv("VIBEPOLLO_MACHINE_HOST", "1", 1);
+  setenv("VIBEPOLLO_SESSION_BACKEND", "kwin", 1);
+  const std::string_view test = argc == 2 ? argv[1] : "all";
+  if (test == "all" || test == "switch") return_to_physical();
+  if (test == "all" || test == "control") existing_routes();
+  if (test == "all" || test == "boundary") unavailable_targets(drm_class);
+  if (test != "all") {
+    assert(test == "switch" || test == "control" || test == "boundary");
+    return 0;
+  }
   capture lost; lost.card.ports = {lost.card.replacement};
   assert(lost.open(true) == -1);
   capture mirrored; mirrored.card.ports.push_back(mirrored.card.replacement);
@@ -147,7 +328,7 @@ int main() {
     managed.card.presentation_events = events;
     managed.input_output_name = correlated_output;
     // The clone on the same CRTC precedes the selected broker output.
-    managed.card.ports = {managed.card.replacement, {7, id, true, broker_output.name}};
+    managed.card.ports = {managed.card.replacement, {7, id, true, broker_output.name, DRM_MODE_CONNECTOR_VIRTUAL}};
     assert(managed.open(true, broker_output.name) == 0 && managed.connector_id == id);
     assert(managed.managed_capture_source == (recognized ? std::optional {broker_output} : std::nullopt));
     assert(managed.input_geometry_owner.load() == (owns_geometry ? linux_private_display::pending_retirement : nullptr));
@@ -158,14 +339,6 @@ int main() {
     assert(retry.begin(port.output_name, std::getenv("VIBEPOLLO_MACHINE_HOST") != nullptr, {}) ==
            (!touch_output.empty() && std::getenv("VIBEPOLLO_MACHINE_HOST") != nullptr));
   };
-  const auto drm_class = sysfs / "class/drm";
-  const auto connector = broker_output.sysfs_card / "card2-Virtual-1";
-  std::filesystem::create_directories(drm_class);
-  std::filesystem::create_directories(connector);
-  std::filesystem::create_symlink(connector, drm_class / connector.filename());
-  unsetenv("WAYLAND_DISPLAY");
-  setenv("VIBEPOLLO_MACHINE_HOST", "1", 1);
-  setenv("VIBEPOLLO_SESSION_BACKEND", "kwin", 1);
   auto &retirement = linux_private_display::pending_retirement;
   retirement = std::make_shared<linux_private_display::encoded_frame_gate_t>(broker_output, false);
   check_private_connector(broker_output.sysfs_card, 17, true, true, true, "Virtual-1");
@@ -208,5 +381,5 @@ int main() {
 with tempfile.TemporaryDirectory() as work:
     cpp, binary = Path(work) / "route.cpp", Path(work) / "route"
     cpp.write_text(program)
-    subprocess.run([sys.argv[2], "-std=c++20", "-I", str(root), cpp, "-o", binary], check=True)
-    subprocess.run([binary], cwd=work, check=True)
+    subprocess.run([sys.argv[2], "-std=c++20", "-pthread", "-I", str(root), cpp, "-o", binary], check=True)
+    subprocess.run([binary, *sys.argv[3:]], cwd=work, check=True)

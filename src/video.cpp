@@ -6071,6 +6071,7 @@ namespace video {
         0,
         0,
         display->input_output_name,
+        display->input_output_source,
       },
       display->env_width,
       display->env_height,

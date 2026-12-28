@@ -60,11 +60,18 @@ void g_object_unref(GSubprocess *) {}
 int wait_for_mapping(GSubprocess *) { return mapping_result; }
 
 namespace platf::touch {
-struct touch_port_t { std::string output_name; };
+struct touch_port_t {
+  enum class output_source_e { compositor, managed_kms, physical_kms };
+  std::string output_name;
+  output_source_e output_source = output_source_e::compositor;
+};
 struct touchscreen_t {
   std::vector<std::string> get_nodes() { return {"/dev/input/event27"}; }
 };
-struct client_input_raw_t { std::optional<touchscreen_t> touch {std::in_place}; };
+struct client_input_raw_t {
+  std::optional<touchscreen_t> touch {std::in_place};
+  bool mapped_managed_touch_output = false;
+};
 struct worker_t {
   client_input_raw_t *raw;
   mapping_retry_t mapping_retry;

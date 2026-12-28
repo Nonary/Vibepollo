@@ -6,9 +6,8 @@
 #include <string_view>
 
 namespace platf::session_kwin_capture {
-  // Wayland exposes the output name without a DRM card number. Accept that
-  // name only when its sole kernel connector belongs to the broker's device.
-  inline std::optional<std::filesystem::path> unique_managed_connector(
+  // Wayland exposes the output name without a DRM card number.
+  inline std::optional<std::filesystem::path> unique_drm_connector(
     std::string_view name, const std::filesystem::path &sysfs = "/sys"
   ) {
     std::optional<std::filesystem::path> result;
@@ -21,9 +20,20 @@ namespace platf::session_kwin_capture {
       if (!card.starts_with("card") || card.size() == 4 ||
           !std::all_of(card.begin() + 4, card.end(), [](char digit) { return digit >= '0' && digit <= '9'; })) continue;
       const auto path = std::filesystem::canonical(it->path(), error);
-      if (error || result || path != sysfs / "devices/faux/vibeshine/drm" / card / entry) return {};
+      if (error || result || path.filename() != entry || path.parent_path().filename() != card) return {};
       result = path;
     }
     return error ? std::nullopt : result;
+  }
+
+  // Managed output identity additionally requires the broker's DRM device.
+  inline std::optional<std::filesystem::path> unique_managed_connector(
+    std::string_view name, const std::filesystem::path &sysfs = "/sys"
+  ) {
+    auto connector = unique_drm_connector(name, sysfs);
+    if (connector && connector->parent_path().parent_path() == sysfs / "devices/faux/vibeshine/drm") {
+      return connector;
+    }
+    return std::nullopt;
   }
 }
