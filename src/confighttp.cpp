@@ -3534,6 +3534,27 @@ namespace confighttp {
     send_response(response, output_tree);
   }
 
+  struct keyboard_layout_save_t {
+    bool restart_pending = false;
+    bool blocks_reload = false;
+  };
+
+#ifdef _WIN32
+  static keyboard_layout_save_t classify_keyboard_layout_save(
+    std::string_view previous_contents, std::string_view saved_contents, std::set<std::string> &changed_keys
+  ) {
+    changed_keys.erase("keyboard_assume_us_layout");
+    const bool saved_layout = config::keyboard_assume_us_layout_preference(saved_contents);
+    const bool restart_pending = saved_layout != input::initialized_keyboard_assume_us_layout();
+    // Report the pending restart on every save. Only block a change to the
+    // effective layout itself, or a save with no other settings to reload.
+    return {
+      restart_pending,
+      restart_pending && (changed_keys.empty() || saved_layout != config::keyboard_assume_us_layout_preference(previous_contents))
+    };
+  }
+#endif
+
   void persist_config(const std::string &contents, [[maybe_unused]] bool reconcile_vulkan_hdr_layer) {
 #ifdef _WIN32
     const bool should_register = reconcile_vulkan_hdr_layer && config::vulkan_hdr_layer_preference(contents);
@@ -3596,9 +3617,13 @@ namespace confighttp {
         config_stream << k << " = " << (v.is_string() ? v.get<std::string>() : v.dump()) << std::endl;
       }
       const auto saved_contents = config_stream.str();
+      keyboard_layout_save_t keyboard_layout_save;
       {
 #ifdef _WIN32
         const std::lock_guard lock {config_write_mutex};
+        keyboard_layout_save = classify_keyboard_layout_save(
+          file_handler::read_file(config::sunshine.config_file.c_str()), saved_contents, changed_keys
+        );
         const bool reconcile_vulkan_hdr_layer =
           input_tree.contains("vulkan_hdr_layer") ||
           (read_vulkan_hdr_layer_preference() != config::vulkan_hdr_layer_preference(saved_contents));
@@ -3616,12 +3641,7 @@ namespace confighttp {
         "pkey",
         "cert"
       };
-      bool restart_required = false;
-#ifdef _WIN32
-      restart_required = config::keyboard_assume_us_layout_preference(saved_contents) != input::initialized_keyboard_assume_us_layout();
-      // A no-op for the initialized keyboard should not defer other live settings.
-      changed_keys.erase("keyboard_assume_us_layout");
-#endif
+      bool restart_required = keyboard_layout_save.blocks_reload;
       for (const auto &k : changed_keys) {
         if (restart_required_keys.count(k)) {
           restart_required = true;
@@ -3646,7 +3666,7 @@ namespace confighttp {
       output_tree["status"] = true;
       output_tree["appliedNow"] = applied_now;
       output_tree["deferred"] = deferred;
-      output_tree["restartRequired"] = restart_required;
+      output_tree["restartRequired"] = restart_required || keyboard_layout_save.restart_pending;
       send_response(response, output_tree);
     } catch (std::exception &e) {
       BOOST_LOG(warning) << "SaveConfig: "sv << e.what();
@@ -3685,9 +3705,8 @@ namespace confighttp {
       std::unique_lock vulkan_lock {config_write_mutex};
 #endif
       // Load existing config into a map
-      std::unordered_map<std::string, std::string> current = config::parse_config(
-        file_handler::read_file(config::sunshine.config_file.c_str())
-      );
+      const auto previous_contents = file_handler::read_file(config::sunshine.config_file.c_str());
+      auto current = config::parse_config(previous_contents);
 
       // Track which keys are being modified to detect restart requirements
       std::set<std::string> changed_keys;
@@ -3720,6 +3739,10 @@ namespace confighttp {
         config_stream << kv.first << " = " << kv.second << std::endl;
       }
       const auto saved_contents = config_stream.str();
+      keyboard_layout_save_t keyboard_layout_save;
+#ifdef _WIN32
+      keyboard_layout_save = classify_keyboard_layout_save(previous_contents, saved_contents, changed_keys);
+#endif
       persist_config(saved_contents, patch_tree.contains("vulkan_hdr_layer"));
 #ifdef _WIN32
       vulkan_lock.unlock();
@@ -3733,11 +3756,7 @@ namespace confighttp {
         "pkey",
         "cert"
       };
-      bool restart_required = false;
-#ifdef _WIN32
-      restart_required = config::keyboard_assume_us_layout_preference(saved_contents) != input::initialized_keyboard_assume_us_layout();
-      changed_keys.erase("keyboard_assume_us_layout");
-#endif
+      bool restart_required = keyboard_layout_save.blocks_reload;
       for (const auto &k : changed_keys) {
         if (restart_required_keys.count(k)) {
           restart_required = true;
@@ -3761,7 +3780,7 @@ namespace confighttp {
       output_tree["status"] = true;
       output_tree["appliedNow"] = applied_now;
       output_tree["deferred"] = deferred;
-      output_tree["restartRequired"] = restart_required;
+      output_tree["restartRequired"] = restart_required || keyboard_layout_save.restart_pending;
       send_response(response, output_tree);
     } catch (std::exception &e) {
       BOOST_LOG(warning) << "PatchConfig: "sv << e.what();

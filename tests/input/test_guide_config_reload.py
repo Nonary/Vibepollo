@@ -20,7 +20,7 @@ HTTP = r'''
 namespace file_handler {
   std::string persisted;
   std::string read_file(const char *) { return persisted; }
-  void write_file(const char *, const std::string &value) { persisted = value; }
+  int write_file(const char *, const std::string &value) { persisted = value; return 0; }
 }
 '''
 APPLY = r'''
@@ -106,10 +106,12 @@ def main():
         'void bool_f(std::unordered_map<std::string, std::string> &vars, const std::string &name, bool &input)',
     ))
     http = (ROOT / 'src/confighttp.cpp').read_text()
-    endpoint = '\n'.join(function(http, signature) for signature in (
+    endpoint = function(http, 'struct keyboard_layout_save_t') + ';\n'
+    endpoint += '\n'.join(function(http, signature) for signature in (
         'bool is_rtx_hdr_live_key(std::string_view key)',
         'void normalize_adapter_config_patch(nlohmann::json &patch_object)',
         'bool can_hot_apply_during_session(const std::set<std::string> &keys)',
+        'void persist_config(',
         'void patchConfig(resp_https_t response, req_https_t request)',
     ))
     handlers = '\n'.join(function(source, signature) for signature in (

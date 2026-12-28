@@ -44,6 +44,7 @@ PREFIX = r'''
 #include <string_view>
 #include <thread>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 #include "src/platform/windows/keylayout.h"
 using namespace std::literals;
@@ -139,7 +140,8 @@ unsigned MapVirtualKeyW(unsigned key, unsigned mode) {
   }
 }
 unsigned MapVirtualKey(unsigned key,unsigned) {return MapVirtualKeyW(key,0);}
-struct INPUT { int type=0; struct {int dwFlags=0,dx=0,dy=0,mouseData=0;} mi; struct {int wScan=0,wVk=0,dwFlags=0;} ki; };
+struct KEYBDINPUT { int wScan=0,wVk=0,dwFlags=0; };
+struct INPUT { int type=0; struct {int dwFlags=0,dx=0,dy=0,mouseData=0;} mi; KEYBDINPUT ki; };
 std::vector<INPUT> injected;
 std::function<void()> before_inject;
 void send_input(INPUT &i) {if (before_inject) before_inject(); injected.push_back(i);}
@@ -198,6 +200,7 @@ namespace platf {
     vigem_t *vigem=nullptr; vhf_gamepad_t *vhf=nullptr; usbip_gamepad_t *usbip=nullptr;
     bool vhf_keyboard_mouse=false, keyboard_assume_us_layout=false; std::uint8_t vhf_held_buttons=0;
     vhf_keyboard_mouse::keyboard_routes vhf_key_routes{};
+    std::unordered_map<std::uint16_t, KEYBDINPUT> win32_held_keys;
     decltype(CreateSyntheticPointerDevice) *fnCreateSyntheticPointerDevice=nullptr;
     decltype(InjectSyntheticPointerInput) *fnInjectSyntheticPointerInput=nullptr;
     decltype(DestroySyntheticPointerDevice) *fnDestroySyntheticPointerDevice=nullptr;
@@ -630,10 +633,29 @@ for (int i = 0; i < 2; ++i) {
   assert(key.wVk == 0xad && key.wScan == 0);
   assert(key.dwFlags == (i ? KEYEVENTF_KEYUP : 0));
 }
+
+// Also cover the inverse transition, from scans to raw VKs, and confirm
+// that the next press uses the new setting after the release.
+config::input.keyboard_assume_us_layout = false;
+config::input.keyboard_mouse_backend = "sendinput";
+config::input.always_send_scancodes = true;
+state = input();
+keyboard_update(state, 0x41, false, SS_KBE_FLAG_NON_NORMALIZED);
+config::input.always_send_scancodes = false;
+keyboard_update(state, 0x41, true, SS_KBE_FLAG_NON_NORMALIZED);
+keyboard_update(state, 0x41, false, SS_KBE_FLAG_NON_NORMALIZED);
+keyboard_update(state, 0x41, true, SS_KBE_FLAG_NON_NORMALIZED);
+assert(injected.size() == 6);
+for (int i = 0; i < 2; ++i) {
+  const auto &scan = injected[i + 2].ki;
+  const auto &vk = injected[i + 4].ki;
+  assert(scan.wVk == 0 && scan.wScan == 0x1e && scan.dwFlags == (KEYEVENTF_SCANCODE | (i ? KEYEVENTF_KEYUP : 0)));
+  assert(vk.wVk == 0x41 && vk.wScan == 0 && vk.dwFlags == (i ? KEYEVENTF_KEYUP : 0));
+}
 '''
 
 
-def run_routing_test(test):
+def run_routing_test(test, config_handlers=''):
     submit = block(vhf_source, 'template<class Request>\n    bool submit_keyboard_mouse_locked(')
     prefix = PREFIX.replace('SUBMIT_METHOD', submit)
     vhf_methods = '\n'.join(block(vhf_source, marker) for marker in (
@@ -656,6 +678,7 @@ def run_routing_test(test):
         'void scroll(',
         'void hscroll(',
         'bool keyboard_uses_native_repeat(',
+        'static KEYBDINPUT win32_keyboard_encoding(',
         'void keyboard_update(',
         'void unicode(',
     ))
@@ -665,7 +688,12 @@ def run_routing_test(test):
         source = Path(directory) / 'test.cpp'
         program = Path(directory) / 'test'
         source.write_text(prefix + vhf_methods + input_methods + test, encoding='utf-8')
-        subprocess.run(['g++', '-std=c++20', '-Wall', '-Wextra', '-pthread', '-I', str(ROOT), str(source), '-o', str(program)], check=True)
+        sources = [str(source)]
+        if config_handlers:
+            config_source = Path(directory) / 'config_handlers.cpp'
+            config_source.write_text(config_handlers, encoding='utf-8')
+            sources.append(str(config_source))
+        subprocess.run(['g++', '-std=c++20', '-Wall', '-Wextra', '-pthread', '-I', str(ROOT), *sources, '-o', str(program)], check=True)
         return subprocess.run([str(program)], text=True, capture_output=True)
 
 

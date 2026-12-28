@@ -15,6 +15,7 @@
 #include <cmath>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 // lib includes
@@ -521,6 +522,7 @@ namespace platf {
     // Pin a key's physical usage (or its Win32 fallback) from press to release,
     // even if the active keyboard layout changes while it is held.
     vhf_keyboard_mouse::keyboard_routes vhf_key_routes {};
+    std::unordered_map<std::uint16_t, KEYBDINPUT> win32_held_keys;
 
     // Slots are allocated one at a time, so both backends can own gamepads simultaneously.
     std::array<gamepad_backend_e, MAX_GAMEPADS> gamepad_backend {};
@@ -803,6 +805,51 @@ namespace platf {
     return static_cast<const input_raw_t *>(input.get())->keyboard_assume_us_layout;
   }
 
+  static KEYBDINPUT win32_keyboard_encoding(std::uint16_t modcode, bool use_us_positions) {
+    KEYBDINPUT ki {};
+    // Layout-specific VKs need the current layout if scancodes are forced.
+    if (use_us_positions) {
+      // Mask off the extended key byte
+      ki.wScan = VK_TO_SCANCODE_MAP[modcode & 0xFF];
+    } else if (config::input.always_send_scancodes && modcode != VK_LWIN && modcode != VK_RWIN && modcode != VK_PAUSE) {
+      // For some reason, MapVirtualKey(VK_LWIN, MAPVK_VK_TO_VSC) doesn't seem to work :/
+      ki.wScan = MapVirtualKey(modcode, MAPVK_VK_TO_VSC);
+    }
+
+    // If we can map this to a scancode, send it as a scancode for maximum game compatibility.
+    if (ki.wScan) {
+      ki.dwFlags = KEYEVENTF_SCANCODE;
+    } else {
+      // If there is no scancode mapping or it's non-normalized, send it as a regular VK event.
+      ki.wVk = modcode;
+    }
+
+    // https://docs.microsoft.com/en-us/windows/win32/inputdev/about-keyboard-input#keystroke-message-flags
+    switch (modcode) {
+      case VK_LWIN:
+      case VK_RWIN:
+      case VK_RMENU:
+      case VK_RCONTROL:
+      case VK_INSERT:
+      case VK_DELETE:
+      case VK_HOME:
+      case VK_END:
+      case VK_PRIOR:
+      case VK_NEXT:
+      case VK_UP:
+      case VK_DOWN:
+      case VK_LEFT:
+      case VK_RIGHT:
+      case VK_DIVIDE:
+      case VK_APPS:
+        ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+        break;
+      default:
+        break;
+    }
+    return ki;
+  }
+
   void keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags) {
     auto *raw = (input_raw_t *) input.get();
     const bool use_us_positions = !(flags & SS_KBE_FLAG_NON_NORMALIZED) ||
@@ -844,63 +891,32 @@ namespace platf {
       // SendInput. A key originally routed to SendInput still needs its up.
       if (vhf_keyboard_mouse::consume_removed_key(raw->vhf_key_routes, modcode, release)) return;
     }
-    INPUT i {};
-    i.type = INPUT_KEYBOARD;
-    auto &ki = i.ki;
-
-    // Layout-specific VKs need the current layout if scancodes are forced.
-    if (use_us_positions) {
-      // Mask off the extended key byte
-      ki.wScan = VK_TO_SCANCODE_MAP[modcode & 0xFF];
-    } else if (config::input.always_send_scancodes && modcode != VK_LWIN && modcode != VK_RWIN && modcode != VK_PAUSE) {
-      // For some reason, MapVirtualKey(VK_LWIN, MAPVK_VK_TO_VSC) doesn't seem to work :/
-      ki.wScan = MapVirtualKey(modcode, MAPVK_VK_TO_VSC);
-    }
-
-    // If we can map this to a scancode, send it as a scancode for maximum game compatibility.
-    if (ki.wScan) {
-      ki.dwFlags = KEYEVENTF_SCANCODE;
-    } else {
-      // If there is no scancode mapping or it's non-normalized, send it as a regular VK event.
-      ki.wVk = modcode;
-    }
-
-    // https://docs.microsoft.com/en-us/windows/win32/inputdev/about-keyboard-input#keystroke-message-flags
-    switch (modcode) {
-      case VK_LWIN:
-      case VK_RWIN:
-      case VK_RMENU:
-      case VK_RCONTROL:
-      case VK_INSERT:
-      case VK_DELETE:
-      case VK_HOME:
-      case VK_END:
-      case VK_PRIOR:
-      case VK_NEXT:
-      case VK_UP:
-      case VK_DOWN:
-      case VK_LEFT:
-      case VK_RIGHT:
-      case VK_DIVIDE:
-      case VK_APPS:
-        ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
-        break;
-      default:
-        break;
-    }
-
-    if (release) {
-      ki.dwFlags |= KEYEVENTF_KEYUP;
-    }
+    const auto inject = [&] {
+      INPUT i {};
+      i.type = INPUT_KEYBOARD;
+      // A reload can change the encoding for new keys. Repeat and release
+      // events must keep the VK or scan and flags used on the original press.
+      auto &held_keys = raw->win32_held_keys;
+      const auto held = held_keys.find(modcode);
+      if (held != held_keys.end()) {
+        i.ki = held->second;
+        if (release) held_keys.erase(held);
+      } else {
+        i.ki = win32_keyboard_encoding(modcode, use_us_positions);
+        if (!release) held_keys.emplace(modcode, i.ki);
+      }
+      if (release) i.ki.dwFlags |= KEYEVENTF_KEYUP;
+      send_input(i);
+    };
 
     // An already-injected fallback key must still be released during teardown.
     // Pin a suppressed first press until its matching release arrives.
     if (vhf_active && !release) {
-      if (!raw->vhf->keyboard_mouse_fallback([&] { send_input(i); }) && first_press) {
+      if (!raw->vhf->keyboard_mouse_fallback(inject) && first_press) {
         raw->vhf_key_routes.keys[modcode] = vhf_keyboard_mouse::suppressed_fallback;
       }
     } else {
-      send_input(i);
+      inject();
     }
   }
 
