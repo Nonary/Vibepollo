@@ -722,6 +722,32 @@ namespace display_helper::v2 {
     }
   }
 
+  bool WinDisplaySettings::is_only_active_display(const std::string &device_id) {
+    if (device_id.empty() || !ensure_initialized()) {
+      return false;
+    }
+
+    display_device::DisplayRecoveryBehaviorGuard recovery_guard(display_device::DisplayRecoveryBehavior::Skip);
+    try {
+      const auto active = win_api_->queryDisplayConfig(display_device::QueryType::Active);
+      // getCurrentTopology() can skip an active path while a waking monitor
+      // has no usable identity. Count the raw paths before looking up the target.
+      if (!active || active->m_paths.size() != 1) {
+        return false;
+      }
+
+      const auto &path = active->m_paths.front();
+      const auto target = display_device::win_utils::getDeviceInfoForValidPath(*win_api_, path, display_device::ValidatedPathType::Active);
+      if (!target || !boost::iequals(target->m_device_id, device_id)) {
+        return false;
+      }
+      const auto source = display_device::win_utils::getSourceIndex(path, active->m_modes);
+      return display_device::win_utils::getSourceMode(source, active->m_modes) != nullptr;
+    } catch (...) {
+      return false;
+    }
+  }
+
   bool WinDisplaySettings::validate_topology(const ActiveTopology &topology) {
     if (!ensure_initialized()) {
       return false;

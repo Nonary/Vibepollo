@@ -33,6 +33,7 @@ namespace display_helper::v2 {
     std::optional<EnumeratedDeviceList> try_enumerate(
       display_device::DeviceEnumerationDetail detail) override;
     ActiveTopology capture_topology() override;
+    bool is_only_active_display(const std::string &device_id) override;
     bool validate_topology(const ActiveTopology &topology) override;
     Snapshot capture_snapshot() override;
     bool apply_snapshot(const Snapshot &snapshot) override;

@@ -1,4 +1,4 @@
-"""Compile the production final recovery-validation chain with CPU-only leaves.
+"""Compile production recovery and Exclusive verification with CPU-only leaves.
 
 Usage: python3 tests/unit/test_display_recovery_confirmation.py [repo]
        [--compiler CXX] [--windows-source before.cpp]
@@ -7,9 +7,9 @@ Usage: python3 tests/unit/test_display_recovery_confirmation.py [repo]
 
 The Windows-source override is a negative control: it exercises the unchanged
 final backend predicate against the same partial-snapshot regression cases.
-Snapshot capture and initialization are controlled leaves. Snapshot types, mode
-comparison, codec, snapshot service and validation operation are compiled from
-production sources; no Windows display APIs or physical monitor claims are made.
+Snapshot capture, Windows active-path queries and initialization are controlled
+leaves. The codec, snapshot service and both verification operations are compiled
+from production sources.
 """
 import argparse
 import pathlib
@@ -47,6 +47,7 @@ def function(source, signature):
 
 
 windows = (args.windows_source or core / "win_display_settings.cpp").read_text()
+exclusive_check = "bool WinDisplaySettings::is_only_active_display("
 
 program = r'''
 #include <algorithm>
@@ -59,14 +60,47 @@ program = r'''
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <boost/algorithm/string/predicate.hpp>
 #include "src/platform/windows/display_helper_v2/operations.h"
 #include "src/platform/windows/display_helper_v2/snapshot_codec.h"
+namespace display_device {
+struct TestPath {
+  std::string m_device_id;
+  bool source_ready = true;
+};
+struct TestPaths {
+  std::vector<TestPath> m_paths;
+  std::vector<int> m_modes;
+};
+struct TestWinApi {
+  std::optional<TestPaths> paths;
+  auto queryDisplayConfig(QueryType) { return paths; }
+};
+namespace win_utils {
+  std::optional<TestPath> getDeviceInfoForValidPath(TestWinApi &, const TestPath &path, ValidatedPathType) {
+    return path.m_device_id.empty() ? std::nullopt : std::optional {path};
+  }
+  std::optional<int> getSourceIndex(const TestPath &path, const std::vector<int> &) {
+    return path.source_ready ? std::optional {0} : std::nullopt;
+  }
+  const int *getSourceMode(const std::optional<int> &index, const std::vector<int> &modes) {
+    return index ? &modes.at(*index) : nullptr;
+  }
+}
+enum class DisplayRecoveryBehavior { Skip };
+struct DisplayRecoveryBehaviorGuard {
+  explicit DisplayRecoveryBehaviorGuard(DisplayRecoveryBehavior) {}
+};
+}
 namespace display_helper::v2 {
 class WinDisplaySettings final : public IDisplaySettings {
 public:
   Snapshot current;
   bool initialized = true, throw_capture = false;
   int captures = 0;
+  display_device::TestWinApi api;
+  display_device::TestWinApi *win_api_ = &api;
+  EXCLUSIVE_DECLARATION
   bool ensure_initialized() { return initialized; }
   Snapshot capture_snapshot() override {
     ++captures;
@@ -79,9 +113,9 @@ public:
   ActiveTopology capture_topology() override { return current.m_topology; }
   bool validate_topology(const ActiveTopology &) override { return false; }
   bool apply_snapshot(const Snapshot &) override { return false; }
-  bool configuration_matches(const SingleDisplayConfiguration &) override { return false; }
+  bool configuration_matches(const SingleDisplayConfiguration &) override { return true; }
   bool set_display_origin(const std::string &, const display_device::Point &) override { return false; }
-  bool is_topology_same(const ActiveTopology &, const ActiveTopology &) override { return false; }
+  bool is_topology_same(const ActiveTopology &lhs, const ActiveTopology &rhs) override { return lhs == rhs; }
   bool snapshot_matches_current(const Snapshot &snapshot) override;
 };
 WINDOWS
@@ -193,9 +227,44 @@ int main() {
   clock.on_sleep = [&] { display.current.m_modes["LG"] = {display_device::Resolution {3840, 2160}, display_device::Rational {59997, 1000}}; };
   check(!passes(requested), "mode changed during final settle must fail");
   std::cout << "production final recovery validation: passed\n";
+
+  VerificationOperation verify(display, clock);
+  ApplyRequest exclusive;
+  exclusive.configuration = SingleDisplayConfiguration {};
+  exclusive.configuration->m_device_id = "VDD";
+  exclusive.virtual_layout = "exclusive";
+  display.current.m_topology = {{"VDD"}};
+  const auto verified = [&] { return verify.run(exclusive, std::nullopt, std::nullopt, token); };
+  const display_device::TestPaths singleton {{{"VDD"}}, {0}};
+  auto returning_monitor = singleton;
+  returning_monitor.m_paths.push_back({"", false});
+  display.api.paths = singleton;
+  clock.on_sleep = [&] { display.api.paths = returning_monitor; };
+  check(!verified(), "an extra active path that returns during Exclusive settle must prevent verification even before it has a device ID");
+
+  clock.on_sleep = {};
+  check(!verified(), "an unresolved active path at the first sample must prevent Exclusive verification");
+  display.api.paths = singleton;
+  check(verified(), "the requested virtual path on its own must verify");
+  display.api.paths->m_paths.front().m_device_id = "PHYSICAL";
+  check(!verified(), "a different singleton must fail Exclusive verification");
+  display.api.paths = singleton;
+  display.api.paths->m_paths.front().source_ready = false;
+  check(!verified(), "a target without a source mode must fail Exclusive verification");
+  display.api.paths.reset();
+  check(!verified(), "a failed active-path query must fail Exclusive verification");
+
+  exclusive.virtual_layout = "extended";
+  check(verify.run(exclusive, std::nullopt, std::nullopt, token), "ordinary APPLY can verify settings without an exact path query");
+  std::cout << "production Exclusive APPLY verification: passed\n";
 }
 '''
-program = program.replace("WINDOWS", function(windows, "bool WinDisplaySettings::snapshot_matches_current("))
+native_functions = function(windows, "bool WinDisplaySettings::snapshot_matches_current(")
+declaration = ""
+if exclusive_check in windows:
+    native_functions += "\n" + function(windows, exclusive_check)
+    declaration = "bool is_only_active_display(const std::string &device_id) override;"
+program = program.replace("WINDOWS", native_functions).replace("EXCLUSIVE_DECLARATION", declaration)
 if args.generate_only:
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(program)
