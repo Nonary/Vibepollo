@@ -30,13 +30,15 @@ int main(int argc, char **argv) {
     result = touch_map_run(argc, argv);
     // outputName readback alone is insufficient: KWin can echo a name for
     // an output which no longer exists. Retain the same wl_output identity.
-    if (result != TOUCH_MAP_ASSIGNMENT_UNCHANGED && !touch_output_available(&probe)) result = 1;
+    if (result != TOUCH_MAP_ASSIGNMENT_UNCHANGED && result != TOUCH_MAP_UNSUPPORTED &&
+        !touch_output_available(&probe)) result = 1;
   }
   touch_output_close(&probe);
 #else
-  const int result = 3; // No Wayland support: retain ordinary touch injection.
+  const int result = TOUCH_MAP_UNSUPPORTED; // No Wayland support: retain ordinary touch injection.
 #endif
-  if (result && result != 3 && result != TOUCH_MAP_ASSIGNMENT_UNCHANGED) {
+  if (result && result != TOUCH_MAP_UNSUPPORTED && result != TOUCH_MAP_ASSIGNMENT_UNCHANGED &&
+      result != TOUCH_MAP_ASSIGNMENT_WRITTEN) {
     fprintf(stderr, "vibepollo-touch-map: unable to map %s to %s (%d)\n", argv[1], argv[2], result);
   }
   return result;

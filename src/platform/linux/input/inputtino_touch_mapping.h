@@ -4,26 +4,45 @@
 #include <mutex>
 #include <set>
 #include <string>
-#include <vector>
 
 namespace platf::touch {
   // One host input instance serves one broker session/seat. KWin can restore
-  // assignments using the seat-specific touchscreen name after uinput closes.
-  class managed_assignments_t {
+  // the saved assignment on the next touchscreen with the same device name.
+  class retired_assignments_t {
   public:
-    void remember_attempt(const std::string &output) {
+    std::set<std::string> attach() {
       std::lock_guard lock(mutex);
-      outputs.insert(output);
+      std::set<std::string> inherited;
+      inherited.swap(retired_outputs);
+      return inherited;
     }
 
-    std::vector<std::string> attempted_outputs() {
+    void detach(std::set<std::string> &outputs) {
       std::lock_guard lock(mutex);
-      return {outputs.begin(), outputs.end()};
+      // Existing devices never see these names. The next device can only
+      // replace a saved assignment if KWin reports a matching name.
+      retired_outputs.merge(outputs);
     }
 
   private:
     std::mutex mutex;
-    std::set<std::string> outputs;
+    std::set<std::string> retired_outputs;
+  };
+
+  struct device_assignments_t {
+    explicit device_assignments_t(retired_assignments_t &retired):
+        retired(retired), managed_outputs(retired.attach()) {}
+    ~device_assignments_t() { retired.detach(managed_outputs); }
+
+    device_assignments_t(const device_assignments_t &) = delete;
+    device_assignments_t &operator=(const device_assignments_t &) = delete;
+
+  private:
+    retired_assignments_t &retired;
+
+  public:
+    std::set<std::string> managed_outputs;
+    std::string physical_output; // Last physical assignment written by this device's mapper.
   };
 
   // Recheck even successful assignments: KWin or an output can be recreated

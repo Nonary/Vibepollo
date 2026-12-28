@@ -3,8 +3,10 @@
 #include <stdbool.h>
 #include <string.h>
 
-// Conditional mapping leaves a different, existing assignment in place.
+#define TOUCH_MAP_UNSUPPORTED 3
+// Conditional mapping distinguishes a deliberate keep from a verified write.
 #define TOUCH_MAP_ASSIGNMENT_UNCHANGED 4
+#define TOUCH_MAP_ASSIGNMENT_WRITTEN 5
 
 enum touch_map_assignment_action {
   TOUCH_MAP_WRITE,
@@ -38,9 +40,10 @@ static inline bool touch_map_arguments_are_safe(const char *node, const char *ou
 }
 
 static inline bool touch_map_request_is_safe(int argc, char *const *argv) {
-  if (argc < 3) return false;
-  for (int i = 2; i < argc; ++i) {
-    if (!touch_map_arguments_are_safe(argv[1], argv[i])) return false;
+  if (argc < 3 || !touch_map_arguments_are_safe(argv[1], argv[2])) return false;
+  for (int i = 3; i < argc; ++i) {
+    // An empty prior assignment explicitly authorizes restoring an unset outputName.
+    if (!argv[i] || (argv[i][0] && !touch_map_arguments_are_safe(argv[1], argv[i]))) return false;
   }
   return true;
 }

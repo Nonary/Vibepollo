@@ -77,7 +77,7 @@ namespace platf {
     // All devices are wrapped in Result because it might be that we aren't able to create them (ex: udev permission denied)
     inputtino::Result<inputtino::Mouse> mouse;
     inputtino::Result<inputtino::Keyboard> keyboard;
-    touch::managed_assignments_t managed_touch_assignments;
+    touch::retired_assignments_t retired_touch_assignments;
 
     /**
      * A list of gamepads that are currently connected.
@@ -88,6 +88,8 @@ namespace platf {
 
   struct client_input_raw_t: public client_input_t {
     client_input_raw_t(input_t &input):
+        global(static_cast<input_raw_t *>(input.get())),
+        touch_assignments(global->retired_touch_assignments),
         touch(inputtino::TouchScreen::create({
           .name = inputtino_name_for_seat("Touch passthrough"sv),
           .vendor_id = 0xBEEF,
@@ -100,7 +102,6 @@ namespace platf {
           .product_id = 0xDEAD,
           .version = 0x111,
         })) {
-      global = (input_raw_t *) input.get();
       if (!touch) {
         BOOST_LOG(warning) << "Unable to create virtual touch screen: " << touch.getErrorMessage();
       }
@@ -110,6 +111,9 @@ namespace platf {
     }
 
     input_raw_t *global;
+    // Retire mapping history only after the worker and uinput device are gone.
+    touch::device_assignments_t touch_assignments;
+    std::optional<touch_port_t::physical_connector_t> checked_touch_connector;
 
     // Device state and handles for pen and touch input must be stored in the per-client
     // input context, because each connected client may be sending their own independent

@@ -6,7 +6,7 @@
 // All D-Bus work runs as the selected unprivileged session user. In particular,
 // never link GIO or connect to a session bus in the capability-bearing broker.
 static int touch_map_device(GDBusConnection *bus, const char *owner, const char *node, const char *output,
-                            int prior_count, const char *const *prior_outputs) {
+                            int prior_count, const char *const *prior_outputs, bool *attempted_write) {
   char path[96];
   g_snprintf(path, sizeof(path), "/org/kde/KWin/InputDevice/%s", node);
   GVariant *reply = g_dbus_connection_call_sync(
@@ -30,9 +30,11 @@ static int touch_map_device(GDBusConnection *bus, const char *owner, const char 
   g_variant_unref(properties);
   g_variant_unref(reply);
   if (!ours) return 126; // Never change a physical input device.
-  if (action == TOUCH_MAP_ALREADY_MAPPED) return 0;
+  if (action == TOUCH_MAP_ALREADY_MAPPED) return prior_count && *attempted_write ? TOUCH_MAP_ASSIGNMENT_WRITTEN : 0;
   if (action == TOUCH_MAP_KEEP_ASSIGNMENT) return TOUCH_MAP_ASSIGNMENT_UNCHANGED;
   if (action == TOUCH_MAP_ASSIGNMENT_UNKNOWN) return 1;
+  // If Set or its readback loses its reply, a later GetAll can confirm the write.
+  *attempted_write = true;
   reply = g_dbus_connection_call_sync(
     bus, owner, path, "org.freedesktop.DBus.Properties", "Set",
     g_variant_new("(ssv)", "org.kde.KWin.InputDevice", "outputName", g_variant_new_string(output)),
@@ -50,11 +52,12 @@ static int touch_map_device(GDBusConnection *bus, const char *owner, const char 
     !strcmp(g_variant_get_string(assigned_value, NULL), output);
   g_variant_unref(assigned_value);
   g_variant_unref(reply);
-  return mapped ? 0 : 1;
+  if (!mapped) return 1;
+  return prior_count ? TOUCH_MAP_ASSIGNMENT_WRITTEN : 0;
 }
 
 static int touch_map_once(GDBusConnection *bus, const char *node, const char *output,
-                          int prior_count, const char *const *prior_outputs) {
+                          int prior_count, const char *const *prior_outputs, bool *attempted_write) {
   // Pin validation, mutation and readback to one compositor. A replacement
   // must never receive a Set authorized against the preceding owner's device.
   GVariant *reply = g_dbus_connection_call_sync(
@@ -64,7 +67,7 @@ static int touch_map_once(GDBusConnection *bus, const char *node, const char *ou
   if (!reply) return 1;
   const char *owner = NULL;
   g_variant_get(reply, "(&s)", &owner);
-  const int result = touch_map_device(bus, owner, node, output, prior_count, prior_outputs);
+  const int result = touch_map_device(bus, owner, node, output, prior_count, prior_outputs, attempted_write);
   g_variant_unref(reply);
   return result;
 }
@@ -85,12 +88,13 @@ static int touch_map_run(int argc, char *const *argv) {
   }
   if (!available) {
     g_object_unref(bus);
-    return owner_queried ? 3 : 1; // Other compositors retain their usual touch handling.
+    return owner_queried ? TOUCH_MAP_UNSUPPORTED : 1;
   }
   const gint64 deadline = g_get_monotonic_time() + G_TIME_SPAN_SECOND;
   int result;
+  bool attempted_write = false;
   do {
-    result = touch_map_once(bus, argv[1], argv[2], argc - 3, (const char *const *) (argv + 3));
+    result = touch_map_once(bus, argv[1], argv[2], argc - 3, (const char *const *) (argv + 3), &attempted_write);
     if (result != 1) break;
     g_usleep(50000);
   } while (g_get_monotonic_time() < deadline);

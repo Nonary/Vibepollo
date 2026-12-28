@@ -65,6 +65,7 @@ struct touch_port_t {
     std::string name;
     std::filesystem::path card;
     uint32_t id;
+    bool operator==(const physical_connector_t &) const = default;
   };
   std::string output_name;
   output_source_e output_source = output_source_e::compositor;
@@ -74,15 +75,16 @@ struct touchscreen_t {
   std::vector<std::string> get_nodes() { return {"/dev/input/event27"}; }
 };
 struct client_input_raw_t {
-  struct { managed_assignments_t managed_touch_assignments; } input;
-  decltype(input) *global = &input;
+  retired_assignments_t retired;
+  device_assignments_t touch_assignments {retired};
+  std::optional<touch_port_t::physical_connector_t> checked_touch_connector;
   std::optional<touchscreen_t> touch {std::in_place};
 };
 struct worker_t {
   client_input_raw_t *raw;
   mapping_retry_t mapping_retry;
   std::string mapped_output;
-  bool physical_touch_ready = false, physical_assignment_checked = false, was_physical = false;
+  std::optional<touch_port_t::physical_connector_t> previous_physical_connector;
   bool stopping = false;
   std::mutex mutex;
   GSubprocess *active_process = nullptr;

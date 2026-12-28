@@ -13,6 +13,7 @@ retry = retry[retry.index("namespace platf::touch"):].replace(
     "std::chrono::steady_clock::now()", "mapping_clock"
 )
 baseline = "bool process_touch(" not in touch
+device_history = "device_assignments_t" in retry
 worker = function(touch, "  struct worker_t {")
 if baseline:
     # Give the pinned worker the same synchronous test entry point. Its
@@ -190,6 +191,8 @@ namespace platf::touch {
     std::vector<std::string> requests;
     std::vector<std::string> writes;
     bool output_available = true;
+    bool launch_available = true;
+    int failure_before_write = 0;
     int reply_after_write = 0;
     std::function<void()> after_write;
 
@@ -213,10 +216,12 @@ namespace platf::touch {
     assert(std::string_view(broker) == "/usr/libexec/vibeshine/vibepollo-session-exec");
     assert(std::string_view(verb) == "touch-map" && node == mapping_device->node);
     mapping_device->requests.emplace_back(target);
+    if (!mapping_device->launch_available) return nullptr;
     return new GSubprocess {target, {}};
   }
   GSubprocess *g_subprocess_newv(const char *const *args, int, void *) {
     auto *process = g_subprocess_new(0, nullptr, args[0], args[1], args[2], args[3], nullptr);
+    if (!process) return nullptr;
     for (auto prior = args + 4; *prior; ++prior) process->prior.push_back(*prior);
     return process;
   }
@@ -228,6 +233,7 @@ namespace platf::touch {
   void g_object_unref(GSubprocess *process) { delete process; }
   int wait_for_mapping(GSubprocess *process) {
     if (!mapping_device->output_available) return 1;
+    if (mapping_device->failure_before_write) return mapping_device->failure_before_write;
 """ + ("" if baseline else r"""
     switch (touch_map_choose_assignment(mapping_device->assignment.c_str(), process->target.c_str(),
                                         process->prior.size(), process->prior.data())) {
@@ -240,16 +246,30 @@ namespace platf::touch {
     mapping_device->writes.push_back(process->target);
     mapping_device->assignment = process->target;
     if (mapping_device->after_write) mapping_device->after_write();
+#ifdef TOUCH_MAP_ASSIGNMENT_WRITTEN
+    if (!process->prior.empty() && !mapping_device->reply_after_write) return TOUCH_MAP_ASSIGNMENT_WRITTEN;
+#endif
     return mapping_device->reply_after_write;
   }
   struct worker_t;
   struct input_raw_t {
-""" + ("" if baseline else r"""
+""" + (r"""
+    retired_assignments_t retired_touch_assignments;
+""" if device_history else "" if baseline else r"""
     managed_assignments_t managed_touch_assignments;
 """) + r"""
   };
   struct client_input_raw_t {
+    explicit client_input_raw_t(input_raw_t *input): global(input)
+""" + (r"""
+        , touch_assignments(input->retired_touch_assignments)
+""" if device_history else "") + r"""
+    {}
     input_raw_t *global;
+""" + (r"""
+    device_assignments_t touch_assignments;
+    std::optional<touch_port_t::physical_connector_t> checked_touch_connector;
+""" if device_history else "") + r"""
     std::optional<touchscreen_t> touch {std::in_place};
     bool mapped_managed_touch_output = false;
     std::shared_ptr<worker_t> touch_worker;
@@ -266,19 +286,24 @@ struct touch_stream {
   platf::touch::input_raw_t input;
   input::geometry::transport_t geometry;
   input::touch_port_t active {};
-  std::optional<platf::touch::client_input_raw_t> client {std::in_place, &input};
+  std::optional<platf::touch::client_input_raw_t> client;
   std::unique_ptr<capture> display;
   std::uint64_t generation = 0;
 
-  void open(bool managed, std::string correlated_name = {}) {
+  explicit touch_stream(platf::touch::input_raw_t *host = nullptr):
+      client(std::in_place, host ? host : &input) {}
+
+  void open(bool managed, std::string correlated_name = {}, bool hdmi = false) {
     display = std::make_unique<capture>();
     display->card.sysfs_card = managed ? broker_output.sysfs_card : physical_card;
     display->card.presentation_events = managed;
     display->input_output_name = std::move(correlated_name);
     if (managed) {
       display->card.ports = {display->card.replacement, {7, 17, true, "Virtual-1", DRM_MODE_CONNECTOR_VIRTUAL}};
+    } else if (hdmi) {
+      display->card.ports = {display->card.replacement};
     }
-    assert(display->open(true, managed ? "Virtual-1" : "DP-1") == 0);
+    assert(display->open(true, managed ? "Virtual-1" : hdmi ? "HDMI-A-1" : "DP-1") == 0);
     const auto port = make_port(display.get(), {});
     const platf::input_geometry_snapshot_t snapshot {++generation, 1, true, {}, 0, 0, port.env_width, port.env_height};
     geometry.refresh_from_event(snapshot, active, port, [&] {
@@ -355,12 +380,16 @@ void lost_completion() {
 
 void restored_assignment() {
   touch_stream stream;
+  touch_stream sibling(&stream.input);
+  sibling.client->touch->node = "event29";
   stream.open(true);
   assert(stream.tap() == "Virtual-1");
   stream.reconnect("Virtual-1");
   stream.open(false);
   assert(stream.tap() == "DP-1");
   assert(stream.client->touch->writes == std::vector<std::string> {"DP-1"});
+  sibling.open(false);
+  assert(sibling.tap() == "DP-1" && sibling.client->touch->requests.empty());
 }
 
 void restored_controls() {
@@ -388,6 +417,9 @@ void manual_assignment() {
   stream.reconnect("HDMI-A-1");
   stream.open(false);
   assert(stream.tap() == "HDMI-A-1" && stream.client->touch->writes.empty());
+  mapping_clock += 5100ms;
+  assert(stream.tap() == "HDMI-A-1" && stream.client->touch->writes.empty());
+  assert((stream.client->touch->requests == std::vector<std::string> {"DP-1", "DP-1"}));
 }
 
 void prewrite_failure() {
@@ -447,16 +479,18 @@ void duplicate_connector(const std::filesystem::path &drm_class, bool remove_dup
   assert(stream.tap() == "Virtual-1");
   const auto duplicate = drm_class / "card1-DP-1";
   std::filesystem::create_directory(duplicate);
+  std::ofstream(duplicate / "status") << "disconnected\n";
   stream.open(false);
   assert(!session_kwin_capture::unique_drm_connector("DP-1"));
+  assert(stream.tap().empty() && stream.client->touch->requests.size() == 1);
   if (!remove_duplicate) {
-    assert(stream.tap().empty() && stream.client->touch->requests.size() == 1);
     touch_stream fresh;
     fresh.open(false);
     assert(fresh.tap() == "DP-1" && fresh.client->touch->requests.empty());
     stream.open(false, "DP-7");
     assert(stream.tap() == "DP-7");
   }
+  std::filesystem::remove(duplicate / "status");
   std::filesystem::remove(duplicate);
   if (remove_duplicate) {
     const auto selected = physical_card / "card0-DP-1";
@@ -466,6 +500,139 @@ void duplicate_connector(const std::filesystem::path &drm_class, bool remove_dup
     assert(stream.tap() == "DP-1");
     assert((stream.client->touch->requests == std::vector<std::string> {"Virtual-1", "DP-1"}));
   }
+}
+
+void second_physical_switch() {
+  touch_stream stream;
+  auto &device = *stream.client->touch;
+  device.assignment = "HDMI-A-1";
+  stream.open(true);
+  assert(stream.tap() == "Virtual-1");
+  stream.open(false);
+  assert(stream.tap() == "DP-1");
+  stream.open(false, {}, true);
+  assert(stream.tap() == "HDMI-A-1");
+  mapping_clock += 5100ms;
+  assert(stream.tap() == "HDMI-A-1");
+  stream.open(false, {}, true);
+  assert(stream.tap() == "HDMI-A-1");
+  assert((device.writes == std::vector<std::string> {"Virtual-1", "DP-1", "HDMI-A-1"}));
+}
+
+void manual_physical_control() {
+  touch_stream stream;
+  auto &device = *stream.client->touch;
+  stream.open(true);
+  assert(stream.tap() == "Virtual-1");
+  device.assignment = "DP-1";
+  stream.open(false);
+  assert(stream.tap() == "DP-1");
+  stream.open(false, {}, true);
+  assert(stream.tap() == "DP-1");
+  assert(device.writes == std::vector<std::string> {"Virtual-1"});
+}
+
+void second_physical_failure() {
+  touch_stream stream;
+  auto &device = *stream.client->touch;
+  stream.open(true);
+  assert(stream.tap() == "Virtual-1");
+  stream.open(false);
+  assert(stream.tap() == "DP-1");
+  stream.open(false, {}, true);
+  device.output_available = false;
+  assert(stream.tap().empty());
+  device.output_available = true;
+  assert(stream.tap().empty());
+  mapping_clock += 5100ms;
+  assert(stream.tap() == "HDMI-A-1");
+}
+
+void managed_no_write(bool unsupported, bool manual) {
+  touch_stream stream;
+  auto &device = *stream.client->touch;
+  if (manual) device.assignment = "Virtual-1";
+  device.launch_available = unsupported;
+  device.failure_before_write = unsupported ? 3 : 0;
+  stream.open(true);
+  stream.tap();
+  stream.open(false);
+  if (manual) {
+    device.launch_available = true;
+    device.failure_before_write = 0;
+  }
+  assert(stream.tap() == (manual ? "Virtual-1" : "DP-1"));
+  mapping_clock += 5100ms;
+  assert(stream.tap() == (manual ? "Virtual-1" : "DP-1"));
+  assert(device.writes.empty() && device.requests == std::vector<std::string> {"Virtual-1"});
+}
+
+void later_managed_launch() {
+  touch_stream stream;
+  auto &device = *stream.client->touch;
+  stream.open(true);
+  device.launch_available = false;
+  assert(stream.tap() == "DP-1");
+  device.launch_available = true;
+  mapping_clock += 5100ms;
+  assert(stream.tap() == "Virtual-1");
+  stream.open(false);
+  assert(stream.tap() == "DP-1");
+  assert((device.writes == std::vector<std::string> {"Virtual-1", "DP-1"}));
+}
+
+void restore_empty_assignment(bool manual) {
+  touch_stream stream;
+  auto &device = *stream.client->touch;
+  stream.open(true);
+  assert(stream.tap() == "Virtual-1");
+  stream.open(false);
+  assert(stream.tap() == "DP-1");
+  device.assignment = manual ? "HDMI-A-1" : "";
+  const std::string expected = manual ? "HDMI-A-1" : "DP-1";
+  mapping_clock += 5100ms;
+  assert(stream.tap() == expected);
+  mapping_clock += 5100ms;
+  assert(stream.tap() == expected);
+  assert(device.writes.size() == (manual ? 2 : 3));
+}
+
+void independent_sibling(const std::filesystem::path &drm_class, bool manual, bool ambiguous) {
+  touch_stream primary;
+  touch_stream sibling(&primary.input);
+  auto &device = *sibling.client->touch;
+  device.node = "event28";
+  device.assignment = manual ? "Virtual-1" : "DP-1";
+  primary.open(true);
+  assert(primary.tap() == "Virtual-1");
+  if (ambiguous) std::filesystem::create_directory(drm_class / "card1-DP-1");
+  device.output_available = manual || ambiguous;
+  sibling.open(false);
+  const std::string expected = manual ? "Virtual-1" : "DP-1";
+  assert(sibling.tap() == expected);
+  mapping_clock += 5100ms;
+  assert(sibling.tap() == expected);
+  assert(device.requests.empty() && device.writes.empty());
+  if (ambiguous) std::filesystem::remove(drm_class / "card1-DP-1");
+}
+
+void reset_physical_worker(bool reopen, bool different_connector) {
+  touch_stream stream;
+  auto &device = *stream.client->touch;
+  stream.open(true);
+  assert(stream.tap() == "Virtual-1");
+  stream.open(false);
+  assert(stream.tap() == "DP-1");
+  device.output_available = false;
+  if (reopen) {
+    stream.open(false, {}, different_connector);
+  } else {
+    platf::touch::update(&*stream.client, {}, {.eventType = LI_TOUCH_EVENT_CANCEL_ALL});
+  }
+  const std::string expected = different_connector ? "" : "DP-1";
+  assert(stream.tap() == expected);
+  mapping_clock += 5100ms;
+  assert(stream.tap() == expected);
 }
 
 void connector_identity() {
@@ -494,6 +661,11 @@ int main(int argc, char **argv) {
     std::ofstream(connector / "connector_id") << "17\n";
     std::ofstream(connector / "status") << "connected\n";
   }
+  const auto hdmi = physical_card / "card0-HDMI-A-1";
+  std::filesystem::create_directory(hdmi);
+  std::filesystem::create_symlink(hdmi, drm_class / hdmi.filename());
+  std::ofstream(hdmi / "connector_id") << "18\n";
+  std::ofstream(hdmi / "status") << "connected\n";
   unsetenv("WAYLAND_DISPLAY");
   setenv("VIBEPOLLO_MACHINE_HOST", "1", 1);
   setenv("VIBEPOLLO_SESSION_BACKEND", "kwin", 1);
@@ -512,6 +684,22 @@ int main(int argc, char **argv) {
     {"duplicate-removed", [&] { duplicate_connector(drm_class, true); }},
     {"ambiguous", [&] { duplicate_connector(drm_class, false); }},
     {"connector-identity", connector_identity},
+    {"second-physical", second_physical_switch},
+    {"manual-physical", manual_physical_control},
+    {"second-physical-failure", second_physical_failure},
+    {"no-child", [] { managed_no_write(false, false); }},
+    {"unsupported", [] { managed_no_write(true, false); }},
+    {"no-child-manual", [] { managed_no_write(false, true); }},
+    {"unsupported-manual", [] { managed_no_write(true, true); }},
+    {"later-managed-launch", later_managed_launch},
+    {"restore-empty", [] { restore_empty_assignment(false); }},
+    {"preserve-manual", [] { restore_empty_assignment(true); }},
+    {"sibling-manual", [&] { independent_sibling(drm_class, true, false); }},
+    {"sibling-ambiguous", [&] { independent_sibling(drm_class, false, true); }},
+    {"sibling-failure", [&] { independent_sibling(drm_class, false, false); }},
+    {"cancel-physical", [] { reset_physical_worker(false, false); }},
+    {"reopen-physical", [] { reset_physical_worker(true, false); }},
+    {"changed-physical", [] { reset_physical_worker(true, true); }},
   };
   for (const auto &[name, test_route] : routes) {
     if (test == name || test == "all") test_route();

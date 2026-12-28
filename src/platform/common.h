@@ -462,6 +462,8 @@ namespace platf {
       std::string name;
       std::filesystem::path card;
       std::uint32_t id;
+
+      bool operator==(const physical_connector_t &) const = default;
     };
 
     int offset_x, offset_y;

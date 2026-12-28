@@ -37,9 +37,7 @@ namespace platf::touch {
     client_input_raw_t *raw;
     std::string mapped_output;
     mapping_retry_t mapping_retry;
-    bool physical_touch_ready = false;
-    bool physical_assignment_checked = false;
-    bool was_physical = false;
+    std::optional<touch_port_t::physical_connector_t> previous_physical_connector;
     bool stopping {false};
     bool overflow {false};
     std::unordered_set<uint32_t> active_fingers;
@@ -134,25 +132,21 @@ namespace platf::touch {
       // The machine host has no compositor credentials. Its broker enters the
       // authoritative Wayland session before running the mapping helper.
       const bool machine_host = std::getenv("VIBEPOLLO_MACHINE_HOST") != nullptr;
-      const bool physical = machine_host && port.physical_connector.has_value();
-      const auto &output = physical ? port.physical_connector->name : port.output_name;
-      const bool output_changed = mapping_retry.output != output || physical != was_physical;
-      if (output_changed) {
-        mapping_retry = {};
-        physical_assignment_checked = false;
-      }
-      was_physical = physical;
+      const auto connector = machine_host ? port.physical_connector : std::nullopt;
+      const auto &output = connector ? connector->name : port.output_name;
+      const bool output_changed = mapping_retry.output != output || connector != previous_physical_connector;
+      if (output_changed) mapping_retry = {};
+      previous_physical_connector = connector;
+
+      auto &checked_connector = raw->checked_touch_connector;
+      if (checked_connector != connector) checked_connector.reset();
+      auto &assignments = raw->touch_assignments;
+      if (connector && assignments.managed_outputs.empty()) return true;
       if (!mapping_retry.begin(output, machine_host || std::getenv("WAYLAND_DISPLAY") != nullptr)) {
-        return !physical || physical_touch_ready;
+        return !connector || checked_connector.has_value();
       }
-      std::vector<std::string> prior_outputs;
-      if (physical) {
-        prior_outputs = raw->global->managed_touch_assignments.attempted_outputs();
-        if (prior_outputs.empty()) return physical_touch_ready = true;
-        const auto &connector = *port.physical_connector;
-        if (!session_kwin_capture::verified_physical_connector(connector.name, connector.card, connector.id)) {
-          return physical_touch_ready = physical_assignment_checked;
-        }
+      if (connector && !session_kwin_capture::verified_physical_connector(connector->name, connector->card, connector->id)) {
+        return checked_connector.has_value();
       }
       if (output_changed) {
         release_contacts();
@@ -169,14 +163,17 @@ namespace platf::touch {
         }
         arguments.push_back(node.c_str());
         arguments.push_back(output.c_str());
-        for (const auto &prior : prior_outputs) {
-          arguments.push_back(prior.c_str());
+        if (connector) {
+          for (const auto &prior : assignments.managed_outputs) {
+            arguments.push_back(prior.c_str());
+          }
+          if (!assignments.physical_output.empty()) {
+            arguments.push_back(assignments.physical_output.c_str());
+            // Restore an empty assignment only when revalidating our own output.
+            if (assignments.physical_output == output) arguments.push_back("");
+          }
         }
         arguments.push_back(nullptr);
-        if (machine_host && port.output_source == touch_port_t::output_source_e::managed_kms) {
-          // A child can write before cancellation, timeout or a lost reply.
-          raw->global->managed_touch_assignments.remember_attempt(output);
-        }
         int result = 1;
         GSubprocess *process = g_subprocess_newv(
           arguments.data(), static_cast<GSubprocessFlags>(G_SUBPROCESS_FLAGS_STDOUT_SILENCE | G_SUBPROCESS_FLAGS_STDERR_SILENCE), nullptr
@@ -195,21 +192,33 @@ namespace platf::touch {
             active_process = nullptr;
           }
           g_object_unref(process);
+          if (machine_host && port.output_source == touch_port_t::output_source_e::managed_kms &&
+              result != TOUCH_MAP_UNSUPPORTED) {
+            // A launched helper can write before cancellation or a lost reply.
+            assignments.managed_outputs.insert(output);
+          }
         }
-        const bool unchanged = physical && result == TOUCH_MAP_ASSIGNMENT_UNCHANGED;
-        all_checked = all_checked && (result == 0 || unchanged);
-        if (result == 0) {
+        const bool unchanged = connector && result == TOUCH_MAP_ASSIGNMENT_UNCHANGED;
+        const bool wrote = connector && result == TOUCH_MAP_ASSIGNMENT_WRITTEN;
+        const bool mapped = result == 0 || wrote;
+        all_checked = all_checked && (mapped || unchanged);
+        if (wrote) {
+          assignments.physical_output = output;
+        } else if (unchanged || (mapped && assignments.physical_output != output)) {
+          assignments.physical_output.clear();
+        }
+        if (mapped) {
           if (mapped_output != output) {
             BOOST_LOG(info) << "Mapped native touch device " << node << " to " << output;
           }
           mapped_output = output;
-        } else if (!unchanged && result != 3) {
+        } else if (!unchanged && result != TOUCH_MAP_UNSUPPORTED) {
           BOOST_LOG(warning) << "Unable to associate native touch device " << node << " with " << output;
         }
       }
-      if (!physical) return true;
-      physical_assignment_checked = physical_assignment_checked || all_checked;
-      return physical_touch_ready = physical_assignment_checked;
+      if (!connector) return true;
+      if (all_checked) checked_connector = connector;
+      return checked_connector.has_value();
     }
   };
 

@@ -116,10 +116,20 @@ static int run_unconditional(char *node, char *output) {
   return touch_map_run(G_N_ELEMENTS(arguments), arguments);
 }
 
+static int map_once(GDBusConnection *bus, const char *node, const char *output,
+                    int prior_count, const char *const *prior) {
+  bool attempted_write = false;
+  return touch_map_once(bus, node, output, prior_count, prior, &attempted_write);
+}
+
 int main(void) {
   g_assert_false(touch_map_arguments_are_safe("event", "Virtual-1"));
   g_assert_false(touch_map_arguments_are_safe("../event27", "Virtual-1"));
   g_assert_false(touch_map_arguments_are_safe("event27", "Virtual-1\nDP-3"));
+  char *restore_request[] = {"touch-map", "event27", "DP-3", "Virtual-1", ""};
+  g_assert_true(touch_map_request_is_safe(G_N_ELEMENTS(restore_request), restore_request));
+  restore_request[2] = "";
+  g_assert_false(touch_map_request_is_safe(G_N_ELEMENTS(restore_request), restore_request));
   GTestDBus *test_bus = g_test_dbus_new(G_TEST_DBUS_NONE);
   g_test_dbus_up(test_bus);
   GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
@@ -136,29 +146,29 @@ int main(void) {
   g_assert_cmpint(g_atomic_int_get(&p.writes), ==, 1);
   g_assert_cmpint(g_atomic_int_get(&p.reads), >=, 2); // Read back the assignment.
   // Repeated input does not rewrite KWin's persistent configuration.
-  g_assert_cmpint(touch_map_once(bus, "event27", "Virtual-1", 0, NULL), ==, 0);
+  g_assert_cmpint(map_once(bus, "event27", "Virtual-1", 0, NULL), ==, 0);
   g_assert_cmpint(g_atomic_int_get(&p.writes), ==, 1);
   // A new capture output replaces the previous stream's association.
   const char *prior[] = {"Virtual-2", "Virtual-1"};
-  g_assert_cmpint(touch_map_once(bus, "event27", "DP-3", G_N_ELEMENTS(prior), prior), ==, 0);
+  g_assert_cmpint(map_once(bus, "event27", "DP-3", G_N_ELEMENTS(prior), prior), ==, TOUCH_MAP_ASSIGNMENT_WRITTEN);
   g_assert_cmpint(g_atomic_int_get(&p.writes), ==, 2);
   // A second client's identically named device must retain its own output.
-  g_assert_cmpint(touch_map_once(bus, "event28", "DP-3", G_N_ELEMENTS(prior), prior), ==, 0);
-  g_assert_cmpint(touch_map_once(bus, "event28", "DP-5", G_N_ELEMENTS(prior), prior), ==, TOUCH_MAP_ASSIGNMENT_UNCHANGED);
+  g_assert_cmpint(map_once(bus, "event28", "DP-3", G_N_ELEMENTS(prior), prior), ==, 0);
+  g_assert_cmpint(map_once(bus, "event28", "DP-5", G_N_ELEMENTS(prior), prior), ==, TOUCH_MAP_ASSIGNMENT_UNCHANGED);
   g_assert_cmpint(g_atomic_int_get(&p.writes), ==, 2);
 
   int *identity_faults[] = {&p.wrong_vendor, &p.wrong_product, &p.wrong_name, &p.wrong_sysname, &p.not_touch};
   for (unsigned i = 0; i < G_N_ELEMENTS(identity_faults); ++i) {
     g_atomic_int_set(identity_faults[i], 1);
-    g_assert_cmpint(touch_map_once(bus, "event27", "Virtual-1", G_N_ELEMENTS(prior), prior), ==, 126);
+    g_assert_cmpint(map_once(bus, "event27", "Virtual-1", G_N_ELEMENTS(prior), prior), ==, 126);
     g_assert_cmpint(g_atomic_int_get(&p.writes), ==, 2);
     g_atomic_int_set(identity_faults[i], 0);
   }
   // An ignored write must not claim successful mapping just because Set returned.
   g_atomic_int_set(&p.ignore_set, 1);
-  g_assert_cmpint(touch_map_once(bus, "event27", "Missing-1", 0, NULL), ==, 1);
+  g_assert_cmpint(map_once(bus, "event27", "Missing-1", 0, NULL), ==, 1);
   g_assert_cmpint(g_atomic_int_get(&p.writes), ==, 3);
-  g_assert_cmpint(touch_map_once(bus, "event99", "Virtual-1", 0, NULL), ==, 1);
+  g_assert_cmpint(map_once(bus, "event99", "Virtual-1", 0, NULL), ==, 1);
   // An output absent during setup can appear later; retry the same device and
   // connector instead of treating the earlier failure as permanent.
   g_atomic_int_set(&p.ignore_set, 0);
@@ -170,6 +180,17 @@ int main(void) {
   g_mutex_unlock(&p.mutex);
   g_assert_cmpint(run_unconditional("event27", "Missing-1"), ==, 0);
   g_assert_cmpint(g_atomic_int_get(&p.writes), ==, 5);
+  // An explicit prior permits repair of an empty value without allowing
+  // replacement of a different nonempty assignment.
+  g_mutex_lock(&p.mutex);
+  p.output[0] = 0;
+  g_mutex_unlock(&p.mutex);
+  const char *restore[] = {"Virtual-1", ""};
+  g_assert_cmpint(touch_map_choose_assignment(NULL, "DP-3", G_N_ELEMENTS(restore), restore), ==, TOUCH_MAP_ASSIGNMENT_UNKNOWN);
+  g_assert_cmpint(map_once(bus, "event27", "DP-3", G_N_ELEMENTS(prior), prior), ==, TOUCH_MAP_ASSIGNMENT_UNCHANGED);
+  g_assert_cmpint(map_once(bus, "event27", "DP-3", G_N_ELEMENTS(restore), restore), ==, TOUCH_MAP_ASSIGNMENT_WRITTEN);
+  g_assert_cmpint(map_once(bus, "event27", "DP-3", G_N_ELEMENTS(restore), restore), ==, 0);
+  g_assert_cmpint(g_atomic_int_get(&p.writes), ==, 6);
   g_assert_cmpint(g_atomic_int_get(&p.unpinned_calls), ==, 0);
 
   g_main_context_invoke(p.context, stop, &p);

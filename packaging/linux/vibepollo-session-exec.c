@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include "vibepollo-session-protocol.h"
+#include "vibepollo-touch-map-policy.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -225,7 +226,9 @@ static int relay_responses(int socket_fd, uint64_t generation) {
         (void) fail("invalid broker exit frame");
         return VIBEPOLLO_SESSION_COMPLETION_UNKNOWN;
       }
-      if (header.status) {
+      const bool touch_map_result = !strcmp(request_operation, "touch-map") &&
+        (header.status == TOUCH_MAP_ASSIGNMENT_UNCHANGED || header.status == TOUCH_MAP_ASSIGNMENT_WRITTEN);
+      if (header.status && !touch_map_result) {
         syslog(LOG_WARNING, "broker operation %.64s failed (status=%d): %s",
                request_operation, header.status, reason_length ? reason : "no failure detail returned");
       }
