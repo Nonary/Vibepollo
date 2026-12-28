@@ -294,13 +294,18 @@ namespace amf {
       unavailable,
       failed,
     };
+    enum class property_fallback_e {
+      reject,
+      driver_default,
+      caller_decides,
+    };
     auto is_definitely_unavailable = [](AMF_RESULT result) {
       return result == AMF_ACCESS_DENIED || result == AMF_NOT_IMPLEMENTED ||
              result == AMF_NOT_SUPPORTED || result == AMF_NOT_FOUND;
     };
-    auto set_optional_property = [&](const wchar_t *property, auto requested, const char *label,
-                                     bool invalid_arg_can_mean_unavailable,
-                                     std::optional<decltype(requested)> *readback = nullptr) {
+    auto set_encoder_property = [&](const wchar_t *property, auto requested, const char *label,
+                                    property_fallback_e fallback,
+                                    std::optional<decltype(requested)> *readback = nullptr) {
       const auto set_result = encoder->SetProperty(property, requested);
       decltype(requested) applied {};
       const auto get_result = encoder->GetProperty(property, &applied);
@@ -311,13 +316,13 @@ namespace amf {
       // property when both operations reject the property identically. This is
       // the old-VCE signature from the affected RX 580, not a blanket exemption
       // for bad values, types, modes, or lifecycle ordering.
-      const bool invalid_arg_means_unavailable = invalid_arg_can_mean_unavailable &&
-                                                 set_result == AMF_INVALID_ARG &&
+      const bool invalid_arg_means_unavailable = set_result == AMF_INVALID_ARG &&
                                                  get_result == AMF_INVALID_ARG;
-      if (is_definitely_unavailable(set_result) || invalid_arg_means_unavailable) {
+      if (fallback != property_fallback_e::reject &&
+          (is_definitely_unavailable(set_result) || invalid_arg_means_unavailable)) {
         BOOST_LOG(info) << "AMF: " << label << " is unavailable on this runtime"
-                        << " (set=" << set_result << ", get=" << get_result
-                        << "); continuing with the driver default";
+                        << " (set=" << set_result << ", get=" << get_result << ')'
+                        << (fallback == property_fallback_e::driver_default ? "; continuing with the driver default" : "");
         return optional_property_result_e::unavailable;
       }
       if (set_result != AMF_OK || get_result != AMF_OK || applied != requested) {
@@ -581,11 +586,11 @@ namespace amf {
 
       // High motion quality boost
       if (config.high_motion_quality_boost_enable) {
-        const auto result = set_optional_property(
+        const auto result = set_encoder_property(
           AMF_VIDEO_ENCODER_HIGH_MOTION_QUALITY_BOOST_ENABLE,
           static_cast<amf_bool>(*config.high_motion_quality_boost_enable),
           "H.264 high-motion quality boost",
-          true
+          property_fallback_e::driver_default
         );
         if (result == optional_property_result_e::failed) {
           return false;
@@ -682,11 +687,11 @@ namespace amf {
 
       // High motion quality boost
       if (config.high_motion_quality_boost_enable) {
-        const auto result = set_optional_property(
+        const auto result = set_encoder_property(
           AMF_VIDEO_ENCODER_HEVC_HIGH_MOTION_QUALITY_BOOST_ENABLE,
           static_cast<amf_bool>(*config.high_motion_quality_boost_enable),
           "HEVC high-motion quality boost",
-          true
+          property_fallback_e::driver_default
         );
         if (result == optional_property_result_e::failed) {
           return false;
@@ -760,11 +765,11 @@ namespace amf {
 
       // AV1 high motion quality boost
       if (config.high_motion_quality_boost_enable) {
-        const auto result = set_optional_property(
+        const auto result = set_encoder_property(
           AMF_VIDEO_ENCODER_AV1_HIGH_MOTION_QUALITY_BOOST,
           static_cast<amf_bool>(*config.high_motion_quality_boost_enable),
           "AV1 high-motion quality boost",
-          true
+          property_fallback_e::driver_default
         );
         if (result == optional_property_result_e::failed) {
           return false;
@@ -835,11 +840,11 @@ namespace amf {
     if (effective_rc_mode) {
       const auto requested_mode = *effective_rc_mode;
       std::optional<amf_int64> applied_rate_control;
-      const auto result = set_optional_property(
+      const auto result = set_encoder_property(
         rate_control_property,
         static_cast<amf_int64>(requested_mode),
         "rate-control mode",
-        true,
+        property_fallback_e::caller_decides,
         &applied_rate_control
       );
       if (result == optional_property_result_e::failed) {
@@ -865,16 +870,16 @@ namespace amf {
     std::optional<amf_bool> applied_preanalysis;
     if (preanalysis_plan.enabled || use_peak_vbr_preset) {
       const auto requested_depth = std::max(1, config.pa_lookahead_depth.value_or(lifecycle::low_latency_preanalysis_lookahead_depth));
-      auto result = set_optional_property(
-        preanalysis_property, static_cast<amf_bool>(true), "PreAnalysis", use_peak_vbr_preset, &applied_preanalysis
+      const auto fallback = use_peak_vbr_preset ? property_fallback_e::caller_decides : property_fallback_e::reject;
+      auto result = set_encoder_property(
+        preanalysis_property, static_cast<amf_bool>(true), "PreAnalysis", fallback, &applied_preanalysis
       );
       if (result == optional_property_result_e::applied) {
-        result = set_optional_property(
-          AMF_PA_LOOKAHEAD_BUFFER_DEPTH, static_cast<amf_int64>(requested_depth), "PreAnalysis lookahead depth", use_peak_vbr_preset
+        result = set_encoder_property(
+          AMF_PA_LOOKAHEAD_BUFFER_DEPTH, static_cast<amf_int64>(requested_depth), "PreAnalysis lookahead depth", fallback
         );
       }
-      if (result == optional_property_result_e::failed ||
-          (result == optional_property_result_e::unavailable && !use_peak_vbr_preset)) {
+      if (result == optional_property_result_e::failed) {
         return false;
       }
       if (result == optional_property_result_e::applied) {
@@ -891,11 +896,11 @@ namespace amf {
         BOOST_LOG(warning) << "AMF: disabling PreAnalysis with H.264/HEVC CBR to avoid corrupted SDR video";
       }
       std::optional<amf_bool> applied_disable;
-      const auto result = set_optional_property(
+      const auto result = set_encoder_property(
         preanalysis_property,
         static_cast<amf_bool>(false),
         "PreAnalysis",
-        true,
+        property_fallback_e::caller_decides,
         &applied_disable
       );
       if (result == optional_property_result_e::failed) {
@@ -914,11 +919,11 @@ namespace amf {
     const wchar_t *skip_frame_property = video_format == 0 ? AMF_VIDEO_ENCODER_RATE_CONTROL_SKIP_FRAME_ENABLE :
                                            video_format == 1 ? AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_SKIP_FRAME_ENABLE :
                                                                AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_SKIP_FRAME;
-    const auto skip_frame_result = set_optional_property(
+    const auto skip_frame_result = set_encoder_property(
       skip_frame_property,
       static_cast<amf_bool>(false),
       "rate-control frame skipping",
-      true
+      property_fallback_e::driver_default
     );
     if (skip_frame_result == optional_property_result_e::failed) {
       return false;

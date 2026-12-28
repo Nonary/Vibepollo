@@ -16,7 +16,7 @@ namespace {
   using amf::AMF_MEMORY_UNKNOWN;
 
   std::ostringstream driver_log;
-#define BOOST_LOG(level) driver_log
+#define BOOST_LOG(level) driver_log << #level << ": "
 
   struct properties_t {
     std::wstring_view rc;
@@ -46,6 +46,7 @@ namespace {
         pa = value != 0;
       } else if (property == AMF_PA_LOOKAHEAD_BUFFER_DEPTH) {
         if (settings["lookahead"] == "absent") return AMF_INVALID_ARG;
+        if (settings["lookahead"] == "read-only") return AMF_ACCESS_DENIED;
         depth = value;
       } else {
         throw std::logic_error("unexpected AMF write");
