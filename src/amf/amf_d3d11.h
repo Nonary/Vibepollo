@@ -229,6 +229,7 @@ namespace amf {
     std::optional<std::size_t> low_latency_pipeline_depth;
     std::deque<uint64_t> accepted_frame_indices;
     bool preanalysis_enabled = false;
+    bool preanalysis_suppressed_for_cbr = false;
     int preanalysis_lookahead_depth = 0;
     bool query_timeout_supported = false;
     bool user_configured_rate_control = false;

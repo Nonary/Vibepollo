@@ -230,8 +230,7 @@ namespace amf {
     }
     // QVBR/HQVBR/HQCBR are documented as supported only while PreAnalysis is
     // enabled, so disabling PA alone still leaves Init returning
-    // AMF_NOT_SUPPORTED on a 10-bit session. Demote the mode as well; SDR is
-    // untouched because the suppression only triggers at bit_depth == 10.
+    // AMF_NOT_SUPPORTED on a 10-bit session. Demote the mode as well.
     const auto effective_rc_mode = lifecycle::effective_rate_control(
       config.rc_mode,
       suppress_preanalysis_for_10bit);
@@ -244,7 +243,9 @@ namespace amf {
     const auto preanalysis_plan = lifecycle::resolve_preanalysis(
       config.rc_mode,
       config.preanalysis,
-      suppress_preanalysis_for_10bit);
+      suppress_preanalysis_for_10bit,
+      video_format);
+    preanalysis_suppressed_for_cbr = preanalysis_plan.suppressed_for_cbr;
     // PreAnalysis needs shader-readable inputs and lookahead surface headroom,
     // not a deeper submission queue, so the user's low-latency queue choice is
     // used as-is; the surface pool expands on its own if a runtime retains more.
@@ -850,7 +851,18 @@ namespace amf {
         configured_rate_control_mode = requested_mode;
       }
     }
-    if (preanalysis_plan.enabled) {
+    if (preanalysis_suppressed_for_cbr) {
+      BOOST_LOG(warning) << "AMF: disabling PreAnalysis with H.264/HEVC CBR to avoid corrupted SDR video";
+      const auto result = set_optional_property(
+        preanalysis_property,
+        static_cast<amf_bool>(false),
+        "PreAnalysis",
+        true
+      );
+      if (result == optional_property_result_e::failed) {
+        return false;
+      }
+    } else if (preanalysis_plan.enabled) {
       if (!set_verified_bool(preanalysis_property, true, "PreAnalysis")) {
         return false;
       }
@@ -1185,19 +1197,22 @@ namespace amf {
     // value while constructing the hardware pipeline. Verify only properties
     // that configure_encoder() successfully applied; unavailable old-VCE
     // controls were deliberately left at their usage-preset defaults.
-    if (preanalysis_enabled) {
+    if (preanalysis_enabled || preanalysis_suppressed_for_cbr) {
       const wchar_t *preanalysis_property = video_format == 0 ? AMF_VIDEO_ENCODER_PRE_ANALYSIS_ENABLE :
                                             video_format == 1 ? AMF_VIDEO_ENCODER_HEVC_PRE_ANALYSIS_ENABLE :
                                                                 AMF_VIDEO_ENCODER_AV1_PRE_ANALYSIS_ENABLE;
       amf_bool applied_preanalysis = false;
       const auto preanalysis_result = encoder->GetProperty(preanalysis_property, &applied_preanalysis);
-      if (preanalysis_result != AMF_OK || !static_cast<bool>(applied_preanalysis)) {
+      if ((preanalysis_result == AMF_OK && static_cast<bool>(applied_preanalysis) != preanalysis_enabled) ||
+          (preanalysis_result != AMF_OK && preanalysis_enabled)) {
         BOOST_LOG(error) << "AMF: driver changed the requested PreAnalysis state after Init"
-                         << " (requested=true"
+                         << " (requested=" << preanalysis_enabled
                          << ", applied=" << static_cast<bool>(applied_preanalysis)
                          << ", result=" << preanalysis_result << ')';
         return false;
       }
+    }
+    if (preanalysis_enabled) {
       // PAEngineType is optional and defaults to automatic selection. Older
       // AMF runtimes do not expose it through the integrated encoder and
       // return AMF_INVALID_ARG when it is set or queried. Do not turn an
@@ -1519,6 +1534,7 @@ namespace amf {
     last_output_progress = {};
     submit_backpressure_started = {};
     preanalysis_enabled = false;
+    preanalysis_suppressed_for_cbr = false;
     preanalysis_lookahead_depth = 0;
     query_timeout_supported = false;
     configured_rate_control_mode.reset();
