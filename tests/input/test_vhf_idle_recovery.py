@@ -118,6 +118,7 @@ int main(){
   };
   auto allocate=[](vhf_gamepad_t &v,int nr=0,vhf_profile_e profile=vhf_profile_e::xbox_series){feedback_queue_t q=std::make_shared<queue_t>();return v.alloc({nr,nr},q,profile,0);};
   auto lose=[](input_t &in){
+    assert(use_vhf_keyboard_mouse(in.get()));
     lvg::boundary.stale_through=lvg::boundary.connects;
     lvg::boundary.statuses.push_back(ERROR_DEVICE_REMOVED);
     move_mouse(in,1,1);
@@ -139,7 +140,7 @@ int main(){
   // An existing idle feedback thread is not needed to perform the recovery.
   {
     lvg::boundary={};injected.clear();polls=0;
-    auto in=input();assert(allocate(*in->vhf)==0);
+    auto in=input();assert(use_vhf_keyboard_mouse(in.get()));assert(allocate(*in->vhf)==0);
     wait_for([]{return polls.load()>0;});
     in->vhf->free(0);
     assert(in->vhf->impl->feedback_thread.joinable());
@@ -202,7 +203,8 @@ int main(){
   }
   // The real feedback loop still restores an active controller's exact profile.
   {
-    lvg::boundary={};polls=0;auto in=input();assert(allocate(*in->vhf,0,vhf_profile_e::dualsense)==0);
+    lvg::boundary={};polls=0;auto in=input();assert(use_vhf_keyboard_mouse(in.get()));
+    assert(allocate(*in->vhf,0,vhf_profile_e::dualsense)==0);
     {std::unique_lock lock{in->vhf->impl->lifetime};in->vhf->impl->recovery.request();}
     wait_for([&]{std::shared_lock lock{in->vhf->impl->lifetime};return !in->vhf->impl->recovery.pending();});
     {std::shared_lock lock{in->vhf->impl->lifetime};assert(lvg::boundary.live.at(0)==lvg::profile::dualsense);assert(lvg::boundary.creates==2);}
@@ -214,10 +216,11 @@ int main(){
     assert(allocate(*in->vhf)==-1 && !in->vhf->impl->recovery.pending());
     lvg::boundary.connect_status=0;assert(allocate(*in->vhf)==0);
   }
-  // A controller arrival can beat the mouse nudge. Retry a removed-device
-  // create once on a new handle, including when abort cannot prove KM removal.
+  // A controller arrival can discover a stale shared connection first.
+  // Retry on a new handle, including when abort cannot prove KM removal.
   for(DWORD abort_status:{ERROR_SUCCESS,ERROR_ACCESS_DENIED}){
-    lvg::boundary={};auto in=input();lvg::boundary.stale_through=lvg::boundary.connects;
+    lvg::boundary={};auto in=input();assert(use_vhf_keyboard_mouse(in.get()));
+    lvg::boundary.stale_through=lvg::boundary.connects;
     lvg::boundary.abort_status=abort_status;
     assert(!in->vhf->impl->recovery.pending());
     assert(allocate(*in->vhf)==0);
@@ -226,7 +229,8 @@ int main(){
   }
   // Permanent removal must not create an unbounded reconnect loop.
   {
-    lvg::boundary={};auto in=input();lvg::boundary.create_error=ERROR_DEVICE_REMOVED;
+    lvg::boundary={};auto in=input();assert(use_vhf_keyboard_mouse(in.get()));
+    lvg::boundary.create_error=ERROR_DEVICE_REMOVED;
     assert(allocate(*in->vhf)==-1);
     assert(lvg::boundary.connects==2 && lvg::boundary.creates==2 && lvg::boundary.live.empty());
     assert(lvg::boundary.closes==2 && !in->vhf->impl->recovery.pending());
@@ -266,7 +270,8 @@ methods = '\n'.join(block(source, marker) for marker in (
     'void vhf_gamepad_t::keyboard_mouse_button(', 'void vhf_gamepad_t::keyboard_mouse_relative(',
     'void vhf_gamepad_t::keyboard_mouse_absolute('))
 inputs = '\n'.join(block(routing.input_source, marker) for marker in (
-    'input_t input()', 'static bool use_vhf_keyboard_mouse(', 'void move_mouse(', 'void button_mouse(', 'void keyboard_update('))
+    'input_t input()', 'static bool use_vhf_keyboard_mouse(', 'static void move_mouse_with_backend(',
+    'void move_mouse(', 'void button_mouse(', 'void keyboard_update('))
 with tempfile.TemporaryDirectory(prefix='vhf-idle-recovery-') as directory:
     cpp=Path(directory)/'test.cpp';exe=Path(directory)/'test'
     cpp.write_text(prefix+methods+inputs+TEST)

@@ -2363,8 +2363,12 @@ namespace input {
     // Workaround to ensure new frames will be captured when a client connects
     task_pool.pushDelayed([]() {
       if (mouse_controller) {
+#ifdef _WIN32
+        platf::nudge_mouse(platf_input);
+#else
         mouse_controller->move_relative({1, 1});
         mouse_controller->move_relative({-1, -1});
+#endif
       }
     },
                           100ms);

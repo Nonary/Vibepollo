@@ -178,7 +178,8 @@ namespace platf {
   struct input_raw_t {
     ~input_raw_t(){delete vigem;delete vhf;delete usbip;}
     vigem_t *vigem=nullptr; vhf_gamepad_t *vhf=nullptr; usbip_gamepad_t *usbip=nullptr;
-    bool vhf_keyboard_mouse=false; std::uint8_t vhf_held_buttons=0;
+    bool vhf_keyboard_mouse=false, vhf_keyboard_mouse_pending=false;
+    std::uint8_t vhf_held_buttons=0;
     vhf_keyboard_mouse::keyboard_routes vhf_key_routes{};
     decltype(CreateSyntheticPointerDevice) *fnCreateSyntheticPointerDevice=nullptr;
     decltype(InjectSyntheticPointerInput) *fnInjectSyntheticPointerInput=nullptr;
@@ -201,9 +202,24 @@ int main() {
   // event. Missing, old, incomplete, and inaccessible drivers stay on Win32.
   boundary={};injected.clear();
   auto automatic=input();
-  assert(automatic->vhf_keyboard_mouse && boundary.opens==1);
+  assert(!automatic->vhf_keyboard_mouse && boundary.connects==0 && boundary.opens==0);
+  nudge_mouse(automatic);
+  assert(injected.size()==2 && injected[0].mi.dx==1 && injected[1].mi.dx==-1);
+  char initial_text[] = "X";
+  unicode(automatic,initial_text,1);
+  assert(injected.size()==4);
+  assert(boundary.connects==0 && boundary.opens==0);
+  injected.clear();
   keyboard_update(automatic,0x41,false,0);keyboard_update(automatic,0x41,true,0);
+  assert(automatic->vhf_keyboard_mouse && boundary.opens==1);
   assert(injected.empty() && boundary.events.size()==2);
+
+  // A wheel packet queries the backend before accumulating partial detents.
+  boundary={};injected.clear();
+  auto wheel=input();
+  assert(mouse_requires_scroll_ticks(wheel) && boundary.opens==1);
+  scroll(wheel,120);
+  assert(boundary.opens==1 && boundary.events.size()==1 && boundary.events[0].value==1 && injected.empty());
   for(int failure=0;failure<11;++failure){
     boundary={};injected.clear();
     if(failure==0)boundary.connect_status=ERROR_NOT_SUPPORTED;
@@ -230,13 +246,16 @@ int main() {
   // Explicit SendInput bypasses the VHF keyboard/mouse endpoint.
   boundary={};injected.clear();config::input.keyboard_mouse_backend="sendinput";
   auto ordinary=input(); assert(boundary.connects==0); keyboard_update(ordinary,0x41,false,0);
-  assert(boundary.events.empty() && injected.size()==1 && injected[0].type==INPUT_KEYBOARD);
+  assert(boundary.connects==0 && boundary.opens==0 && boundary.events.empty() &&
+         injected.size()==1 && injected[0].type==INPUT_KEYBOARD);
 
   // A missing/old driver falls back before accepting an event and closes only
   // a newly opened handle, preserving the existing SendInput path.
   boundary={};injected.clear();boundary.query_status=ERROR_NOT_SUPPORTED;config::input.keyboard_mouse_backend="vhf";
-  auto missing=input();assert(boundary.connects==1 && boundary.opens==0 && boundary.aborts==0 && boundary.closes==1);
-  button_mouse(missing,1,false);assert(boundary.events.empty() && injected.size()==1 && injected[0].mi.dwFlags==MOUSEEVENTF_LEFTDOWN);
+  auto missing=input();assert(boundary.connects==0 && boundary.opens==0);
+  button_mouse(missing,1,false);
+  assert(boundary.connects==1 && boundary.opens==0 && boundary.aborts==0 && boundary.closes==1);
+  assert(boundary.events.empty() && injected.size()==1 && injected[0].mi.dwFlags==MOUSEEVENTF_LEFTDOWN);
   boundary={};injected.clear();boundary.connect_status=ERROR_ACCESS_DENIED;
   auto denied=input();keyboard_update(denied,0x41,false,0);
   assert(!denied->vhf_keyboard_mouse && boundary.opens==0 && boundary.aborts==0 && injected.size()==1);
@@ -254,8 +273,9 @@ int main() {
   // neutral: attempt same-owner removal and close the newly opened handle
   // even if abort fails, then use Win32 for the first input event.
   boundary={};injected.clear();boundary.open_status=ERROR_ACCESS_DENIED;boundary.abort_status=ERROR_ACCESS_DENIED;
-  auto uncertain_open=input();assert(!uncertain_open->vhf_keyboard_mouse && boundary.aborts==1 && boundary.closes==1);
+  auto uncertain_open=input();
   button_mouse(uncertain_open,1,false);
+  assert(!uncertain_open->vhf_keyboard_mouse && boundary.aborts==1 && boundary.closes==1);
   assert(boundary.events.empty() && injected.size()==1 && injected[0].mi.dwFlags==MOUSEEVENTF_LEFTDOWN);
 
   // A shared pad handle is preserved while attempting best-effort cleanup.
@@ -265,10 +285,14 @@ int main() {
 
   // Real extracted input handlers route keyboard, consumer, mouse and scroll
   // to the shared client; duplicate keys do not gain extra ownership.
-  boundary={};injected.clear();auto active=input();assert(active->vhf_keyboard_mouse && boundary.opens==1);
+  boundary={};injected.clear();auto active=input();
+  // A controller can already own the handle when client keyboard input arrives.
+  assert(active->vhf->impl->client.connect()==ERROR_SUCCESS);
+  active->vhf->impl->active_count=1;
   keyboard_update(active,0x41,false,0);keyboard_update(active,0x41,false,0);keyboard_update(active,0x41,true,0);
   keyboard_update(active,0xad,false,0);keyboard_update(active,0xad,true,0);
   button_mouse(active,2,false);button_mouse(active,2,true);move_mouse(active,5,-4);scroll(active,120);hscroll(active,-120);
+  assert(active->vhf_keyboard_mouse && boundary.connects==1 && boundary.opens==1 && boundary.closes==0);
   assert(injected.empty() && boundary.events.size()==9);
   assert(boundary.events[0].type==1 && boundary.events[0].value==4 && boundary.events[0].pressed==1);
   assert(boundary.events[1].type==1 && boundary.events[1].pressed==0);
@@ -368,6 +392,7 @@ int main() {
   // A reconnected gamepad handle must also pass the PnP open check; do not
   // close it or accept an empty-slot abort as proof of prior child removal.
   boundary={};injected.clear();auto shared_recovery=input();
+  assert(use_vhf_keyboard_mouse(shared_recovery.get()));
   shared_recovery->vhf->impl->active_count=1;
   shared_recovery->vhf->impl->keyboard_mouse_faulted=true;
   shared_recovery->vhf->impl->keyboard_mouse_owned=false;
@@ -383,6 +408,7 @@ int main() {
   // by the shared connection. Retry that abort on the same handle, rather than
   // closing it, reopening another child, or switching to Win32 prematurely.
   boundary={};injected.clear();auto probe_abort=input();
+  assert(use_vhf_keyboard_mouse(probe_abort.get()));
   probe_abort->vhf->impl->active_count=1;
   probe_abort->vhf->impl->keyboard_mouse_faulted=true;
   probe_abort->vhf->impl->keyboard_mouse_owned=false;
@@ -506,10 +532,13 @@ def main():
         'input_t input()',
         'static bool use_vhf_keyboard_mouse(',
         'void abs_mouse(',
+        'static void move_mouse_with_backend(',
         'void move_mouse(',
+        'void nudge_mouse(',
         'void button_mouse(',
         'void scroll(',
         'void hscroll(',
+        'bool mouse_requires_scroll_ticks(',
         'bool keyboard_uses_native_repeat(',
         'void keyboard_update(',
         'void unicode(',

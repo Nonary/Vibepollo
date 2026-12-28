@@ -516,6 +516,7 @@ namespace platf {
     vhf_gamepad_t *vhf;
     usbip_gamepad_t *usbip;
     bool vhf_keyboard_mouse {false};
+    bool vhf_keyboard_mouse_pending {false};
     std::uint8_t vhf_held_buttons {0};
     // Pin a key's physical usage (or its Win32 fallback) from press to release,
     // even if the active keyboard layout changes while it is held.
@@ -580,10 +581,8 @@ namespace platf {
     // ViGEmBus should be reported.
     raw.vhf = new vhf_gamepad_t {};
     const bool vhf_available = raw.vhf->probe();
-    if (config::input.keyboard_mouse_backend == "auto"sv ||
-        config::input.keyboard_mouse_backend == "vhf"sv) {
-      raw.vhf_keyboard_mouse = raw.vhf->open_keyboard_mouse();
-    }
+    raw.vhf_keyboard_mouse_pending = config::input.keyboard_mouse_backend == "auto"sv ||
+                                     config::input.keyboard_mouse_backend == "vhf"sv;
 
     raw.usbip = new usbip_gamepad_t {};
     const bool usbip_available = raw.usbip->probe();
@@ -624,9 +623,15 @@ namespace platf {
     BOOST_LOG(error) << "Couldn't send input"sv;
   }
 
-  // Do not replay the event that failed. A later event may use SendInput once
-  // the driver has confirmed synchronous removal of the VHF child.
-  static bool use_vhf_keyboard_mouse(input_raw_t *raw) {
+  static bool use_vhf_keyboard_mouse(input_raw_t *raw, bool open_if_needed = true) {
+    // Keep the virtual HID collections off the host until a client needs them.
+    // Decide the backend once on the input worker.
+    if (open_if_needed && raw->vhf_keyboard_mouse_pending) {
+      raw->vhf_keyboard_mouse_pending = false;
+      raw->vhf_keyboard_mouse = raw->vhf->open_keyboard_mouse();
+    }
+    // Do not replay a failed event. Later events can use SendInput once the
+    // driver confirms synchronous removal of the VHF child.
     if (raw->vhf_keyboard_mouse && raw->vhf->keyboard_mouse_fallback_safe()) {
       raw->vhf_keyboard_mouse = false;
     }
@@ -681,9 +686,8 @@ namespace platf {
     send_input(i);
   }
 
-  void move_mouse(input_t &input, int deltaX, int deltaY) {
-    auto *raw = (input_raw_t *) input.get();
-    if (use_vhf_keyboard_mouse(raw)) {
+  static void move_mouse_with_backend(input_raw_t *raw, int deltaX, int deltaY, bool open_if_needed) {
+    if (use_vhf_keyboard_mouse(raw, open_if_needed)) {
       raw->vhf->keyboard_mouse_relative(deltaX, deltaY, 0, 0);
       return;
     }
@@ -697,6 +701,17 @@ namespace platf {
     mi.dy = deltaY;
 
     send_input(i);
+  }
+
+  void move_mouse(input_t &input, int deltaX, int deltaY) {
+    move_mouse_with_backend((input_raw_t *) input.get(), deltaX, deltaY, true);
+  }
+
+  void nudge_mouse(input_t &input) {
+    auto *raw = (input_raw_t *) input.get();
+    // The capture wake-up on connect does not need to enumerate a new HID.
+    move_mouse_with_backend(raw, 1, 1, false);
+    move_mouse_with_backend(raw, -1, -1, false);
   }
 
   util::point_t get_mouse_loc(input_t &input) {
@@ -788,7 +803,7 @@ namespace platf {
 
   bool keyboard_uses_native_repeat(input_t &input, std::uint16_t key) {
     auto *raw = (input_raw_t *) input.get();
-    use_vhf_keyboard_mouse(raw);
+    use_vhf_keyboard_mouse(raw, false);
     const auto route = raw->vhf_key_routes.keys[key];
     // A key from a removed VHF child (or one suppressed during teardown) is
     // still logically held by the client. Do not emit software repeats or
@@ -1443,7 +1458,7 @@ namespace platf {
 
   void unicode(input_t &input, char *utf8, int size) {
     auto *raw = (input_raw_t *) input.get();
-    const bool vhf_active = use_vhf_keyboard_mouse(raw);
+    const bool vhf_active = use_vhf_keyboard_mouse(raw, false);
 
     // We can do no worse than one UTF-16 character per byte of UTF-8
     std::vector<WCHAR> wide(size);
