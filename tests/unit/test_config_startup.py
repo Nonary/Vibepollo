@@ -23,6 +23,7 @@ def fixture():
     main = (ROOT / "src/main.cpp").read_text()
     header = (ROOT / "src/config.h").read_text()
     utility = (ROOT / "src/utility.h").read_text()
+    rtss = (ROOT / "src/platform/windows/rtss_integration.cpp").read_text()
     first_reader = next(line for line in source.splitlines() if "std::string> read_config_file(" in line)
     # The simulated stream distinguishes the real path and string constructors.
     readers = between(source, first_reader, "  int parse(").replace("std::ifstream", "profile_stream")
@@ -30,6 +31,8 @@ def fixture():
         "MACROS": "\n".join(between(utility, "#define " + name + "(", "\n\n")
                              for name in ("KITTY_WHILE_LOOP", "TUPLE_2D", "TUPLE_EL_REF", "TUPLE_EL")),
         "PARSER": between(source, "  bool endline(", "\n  template<typename T, typename F>"),
+        "APPLIED_STATE": "\n".join(line for line in source.splitlines()
+                                   if line.endswith((" last_applied_base_config;", " last_applied_runtime_overrides;"))),
         "READERS": readers,
         "PARSE": function(source, "  int parse(").replace("std::this_thread::sleep_for(", "fixture_sleep("),
         "COMMAND_NAME": "\n".join(line for line in header.splitlines() if "constexpr std::string_view nvprefs_undo_command" in line),
@@ -42,6 +45,11 @@ def fixture():
                               "#ifdef __APPLE__"),
         "COMMANDS": between(main, "std::map<std::string_view", "#ifdef _WIN32\nLRESULT"),
         "UNDO": function((ROOT / "src/entry_handler.cpp").read_text(), "  int restore_nvprefs_undo()"),
+        "RTSS_PATH": between(source, '    string_f(vars, "rtss_install_path",', "\n"),
+        "RTSS_ROOT": between(rtss, "    fs::path resolve_rtss_root() {", "\n  }  // namespace"),
+        "RTSS_SNAPSHOT": between(rtss, "    struct recovery_snapshot_t {", "    bool snapshot_has_changes("),
+        "RTSS_RECOVERY": between(rtss, "    bool delete_overrides_file() {", "    bool ensure_profile_exists("),
+        "RTSS_STARTUP": function(rtss, "  void rtss_restore_pending_overrides()"),
     }
     template = Path(__file__).with_suffix(".cpp.in").read_text()
     for key, value in parts.items():
@@ -86,6 +94,24 @@ class Startup(unittest.TestCase):
 
     def test_undo_driver_unavailable(self):
         self.run_case("windows", "undo_no_driver", (0, 0, 0, 0, 0, 0))
+
+    def test_undo_custom_rtss(self):
+        # Startup counters followed by custom limit, default limit (-1 if absent) and pending snapshot.
+        for case, other_limit in (("custom", -1), ("both", 144)):
+            with self.subTest(case=case):
+                self.run_case("windows", "undo_rtss_" + case, (0, 0, 0, 1, 1, 0, 0, other_limit, 0))
+
+    def test_undo_default_rtss(self):
+        self.run_case("windows", "undo_rtss_default", (0, 0, 0, 1, 1, 0, -1, 0, 0))
+
+    def test_undo_rtss_command_line_path(self):
+        self.run_case("windows", "undo_rtss_cli", (0, 0, 0, 1, 0, 0, 0, 144, 0))
+
+    def test_undo_pending_rtss_failure(self):
+        for case, custom_limit in (("locked", 60), ("missing", 60), ("unverified", 60),
+                                   ("absent", -1), ("reload_failed", 0)):
+            with self.subTest(case=case):
+                self.run_case("windows", "undo_rtss_" + case, (0, 0, 0, 1, 1, 0, custom_limit, 144, 1))
 
     def test_exit_on_failed_read(self):
         self.run_case("linux", "locked", (1, 0, 0, 0, 1, 0))

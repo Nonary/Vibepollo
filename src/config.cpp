@@ -1161,7 +1161,7 @@ namespace config {
 
     // Initialized at startup, then accessed under the hot-apply locks.
     std::optional<std::unordered_map<std::string, std::string>> last_applied_base_config;
-    std::unordered_map<std::string, std::string> last_applied_runtime_overrides;
+    std::optional<std::unordered_map<std::string, std::string>> last_applied_runtime_overrides;
 
     void reset_runtime_config_to_defaults() {
       const auto preserved_username = sunshine.username;
@@ -2605,6 +2605,8 @@ namespace config {
 
 #ifdef _WIN32
     if (sunshine.cmd.name == nvprefs_undo_command && !shortcut_launch && !service_admin_launch) {
+      // RTSS recovery may need this override even though undo skips profile initialization.
+      string_f(cmd_vars, "rtss_install_path", rtss.install_path);
       return 0;
     }
 #endif
@@ -2650,7 +2652,7 @@ namespace config {
       // the path is incorrect or inaccessible.
       apply_config(std::unordered_map {vars});
       last_applied_base_config = std::move(vars);
-      last_applied_runtime_overrides.clear();
+      last_applied_runtime_overrides.emplace();
       g_base_stream_audio.store(base_stream_audio);
       config_loaded = true;
 
@@ -3485,6 +3487,9 @@ namespace config {
       }
 
       auto vars = base_vars;
+      // Installation mutates live settings before it can throw. Until it finishes,
+      // even an unchanged override map must rebuild from the last good base.
+      last_applied_runtime_overrides.reset();
       update_base_adapter_config_snapshot(vars);
       update_base_session_input_config_snapshot(vars);
 
@@ -3561,7 +3566,7 @@ namespace config {
                                        (prev_virtual_display_outputs != video.dd.virtual_display_outputs) ||
                                        (prev_dd_snapshot_exclude_devices != video.dd.snapshot_exclude_devices) ||
                                        (prev_dd_dummy_plug != video.dd.wa.dummy_plug_hdr10);
-        return display_transition::state_t {dd_config_changed, last_applied_runtime_overrides.empty(), dd_was_enabled, dd_disabled_now};
+        return display_transition::state_t {dd_config_changed, last_applied_runtime_overrides->empty(), dd_was_enabled, dd_disabled_now};
       };
       auto revert_after_configuration = [&](const display_transition::state_t &state) {
         stream::session::cleanup_reservation_t cleanup_reservation;

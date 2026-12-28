@@ -26,7 +26,6 @@ namespace platf {
   fs::path config_dir;
   fs::path appdata() { return config_dir; }
   namespace frame_limiter_nvcp { void restore_pending_overrides() {} }
-  void rtss_restore_pending_overrides() {}
 }
 namespace file_handler { void make_directory(const std::string &) {} }
 namespace logging {
@@ -112,27 +111,69 @@ namespace config {
     std::string config_file;
     struct { std::string name; int argc = 0; char **argv = nullptr; } cmd;
   } sunshine, default_sunshine;
+  struct { std::string install_path; } rtss;
   struct { struct { int snapshot_exclude_devices = 0; bool always_restore_from_golden = false; } dd; } video;
   const struct { bool stream = true; } default_audio;
-  M command_line_overrides, last_applied_runtime_overrides;
-  std::optional<M> last_applied_base_config;
+  M command_line_overrides;
+@APPLIED_STATE@
   std::bitset<flag::FLAG_SIZE> command_line_flag_toggles;
   std::atomic_bool g_base_stream_audio;
   void merge_config_overrides(M &, const M &) {}
   void update_base_adapter_config_snapshot(const M &) {}
   void update_base_session_input_config_snapshot(const M &) {}
   bool stream_audio_from_vars(const M &, bool fallback) { return fallback; }
+@PARSER@
   void apply_config(M &&vars) {
+@RTSS_PATH@
     if (vars.at("pyrowave_legacy_protocol") != "disabled") {
       std::abort();
     }
     ++applies;
   }
 @COMMAND_NAME@
-@PARSER@
 @READERS@
 @PARSE@
 }
+
+#ifdef _WIN32
+namespace platf {
+  // Model trusted installations and their Global limits. Keep the production
+  // root selection, restoration and snapshot deletion decisions.
+  fs::path program_files;
+  std::map<fs::path, int> limits;
+  bool reload_ok = true, custom_trusted = true;
+  std::optional<fs::path> environment_path(const wchar_t *) { return program_files; }
+  std::optional<fs::path> canonical_trusted_rtss_root(const fs::path &root) {
+    if (!custom_trusted && root.filename() == "Custom RTSS") return std::nullopt;
+    if (root.parent_path() == program_files) return root;
+    return std::nullopt;
+  }
+@RTSS_ROOT@
+  using DWORD = unsigned long;
+@RTSS_SNAPSHOT@
+  std::optional<fs::path> rtss_overrides_file_path() { return config_dir / "rtss_overrides.json"; }
+  std::optional<recovery_snapshot_t> read_overrides_file() {
+    return recovery_snapshot_t {.limit_modified = true, .original_limit = 0};
+  }
+  bool g_recovery_file_owned = false;
+  struct { std::atomic_int active_calls {0}; } call_state, *g_hook_call_state = &call_state;
+  struct { bool module = false; } g_hooks;
+  constexpr DWORD k_rtss_flag_limiter_disabled = 1;
+  bool ensure_rtss_running(const fs::path &root) { return limits.contains(root); }
+  bool rtss_process_confirmed_absent() { return false; }
+  bool load_hooks(const fs::path &) { return true; }
+  void FreeLibrary(bool) {}
+  std::optional<DWORD> set_hook_flags(DWORD, DWORD value) { return value; }
+  bool reload_profiles_from_disk() { return reload_ok; }
+  bool write_framerate_values(const fs::path &root, const std::optional<int> *limit, auto, auto) {
+    limits.at(root) = limit->value();
+    return true;
+  }
+@RTSS_RECOVERY@
+  void rtss_audit_pending_recovery() { maybe_restore_from_overrides_file(); }
+@RTSS_STARTUP@
+}
+#endif
 
 struct {
   bool load() { return driver_available; }
@@ -167,11 +208,30 @@ int main(int argc, char **argv) {
   if (scenario != "fresh") {
     std::ofstream(profile) << "pyrowave_legacy_protocol = disabled\n";
   }
+#ifdef _WIN32
+  const bool pending = scenario.starts_with("undo_rtss_");
+  platf::program_files = parent / "Program Files";
+  const auto custom = platf::program_files / "Custom RTSS";
+  const auto conventional = platf::program_files / "RivaTuner Statistics Server";
+  if (pending) {
+    std::ofstream(*platf::rtss_overrides_file_path()) << "pending";
+    if (scenario != "undo_rtss_default") {
+      if (scenario != "undo_rtss_cli") {
+        std::ofstream(profile, std::ios::app) << "rtss_install_path = " << custom.string() << '\n';
+      }
+      if (scenario != "undo_rtss_absent") platf::limits[custom] = 60;
+    }
+    if (scenario != "undo_rtss_custom") platf::limits[conventional] = scenario == "undo_rtss_default" ? 60 : 144;
+    if (scenario == "undo_rtss_missing") fs::remove(profile);
+    platf::reload_ok = scenario != "undo_rtss_reload_failed";
+    platf::custom_trusted = scenario != "undo_rtss_unverified";
+  }
+#endif
   config::default_sunshine.config_file = profile.string();
   config::sunshine = config::default_sunshine;
   ansi_filename = scenario != "accent_utf8";
   unreadable = scenario == "locked" || scenario == "recoverable" || scenario == "custom_locked" ||
-               scenario == "undo_locked" || scenario == "shortcut";
+               scenario == "undo_locked" || scenario == "undo_rtss_locked" || scenario == "shortcut";
   recovery_possible = scenario == "recoverable";
   driver_available = scenario != "undo_no_driver";
   std::string option;
@@ -186,7 +246,22 @@ int main(int argc, char **argv) {
   } else if (scenario == "cannot_create") {
     option = (parent / "missing" / "sunshine.conf").string();
   }
-  char *args[] = {argv[0], option.data(), nullptr};
-  const int result = run_startup(option.empty() ? 1 : 2, args);
-  std::cout << result << ' ' << applies << ' ' << acl_repairs << ' ' << restores << ' ' << opens << ' ' << logging::handled << '\n';
+  char *args[] = {argv[0], nullptr, nullptr, nullptr};
+  int count = 1;
+#ifdef _WIN32
+  std::string path_option = "rtss_install_path=" + custom.string();
+  if (scenario == "undo_rtss_cli") args[count++] = path_option.data();
+#endif
+  if (!option.empty()) args[count++] = option.data();
+  const int result = run_startup(count, args);
+  std::cout << result << ' ' << applies << ' ' << acl_repairs << ' ' << restores << ' ' << opens << ' ' << logging::handled;
+#ifdef _WIN32
+  if (pending) {
+    for (const auto &root : {custom, conventional}) {
+      std::cout << ' ' << (platf::limits.contains(root) ? platf::limits.at(root) : -1);
+    }
+    std::cout << ' ' << fs::exists(*platf::rtss_overrides_file_path());
+  }
+#endif
+  std::cout << '\n';
 }

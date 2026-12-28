@@ -149,6 +149,10 @@ int start_result=0;bool start_exception=false;
 int start(session_t &s,const std::string &) {if(start_exception)throw std::runtime_error("partial registration");if(start_result)return start_result;++running;armed=true;s.state=state_e::RUNNING;return 0;}
 }
 }
+namespace platf {
+std::filesystem::path config_dir;
+std::filesystem::path appdata() { return config_dir; }
+}
 namespace config {
 namespace fs = std::filesystem;
 namespace nvenc { std::string_view canonical_encoder_name(std::string_view name) { return name; } }
@@ -159,11 +163,12 @@ struct {bool limit_framerate=false;int max_bitrate=0;} video;
 @CONFIG_CODEC_STATE@
 @CONFIG_CODEC_GETTER@
 @CONFIG_PARSER@
+@CONFIG_PATH@
 @CONFIG_BOOL@
 @CONFIG_INT@
 @CONFIG_MERGE@
 @CONFIG_APPLIED_STATE@
-struct { std::string config_file; } sunshine;
+struct { std::string config_file, log_file; } sunshine;
 @CONFIG_READER@
 using config_vars = std::unordered_map<std::string, std::string>;
 config_vars command_line_overrides, runtime_overrides;
@@ -177,8 +182,10 @@ config_vars runtime_overrides_snapshot() { return runtime_overrides; }
 
 void apply_config(config_vars &&vars) {
   video.max_bitrate = 0;
-@CONFIG_BITRATE_OPTION@
+  sunshine.log_file = "sunshine.log";
 @CONFIG_CODEC_OPTION@
+@CONFIG_BITRATE_OPTION@
+@CONFIG_LOG_OPTION@
 @CONFIG_CODEC_PUBLISH@
 }
 void apply_codec_config(std::string_view contents) {
@@ -520,6 +527,42 @@ void check_runtime_bitrate(const std::filesystem::path &config_dir, std::string_
   check_codec_announce("readable profile supersedes the cache", "0", 0, {}, {}, 2, 28988);
 }
 
+void check_interrupted_bitrate(const std::filesystem::path &config_dir) {
+  namespace fs = std::filesystem;
+  const auto profile = config_dir / "interrupted.conf";
+  const auto logs = config_dir / "logs";
+  for (bool cached : {false, true}) {
+    std::ofstream(profile) << reserved_only << "log_path = logs/host/sunshine.log\n";
+    config::load_codec_config(profile);
+    if (cached) {
+      fs::remove(profile);
+    }
+    fs::rename(logs, config_dir / "saved-logs");
+    std::ofstream(logs) << "blocks directory creation";
+    config::runtime_overrides = {{"max_bitrate", "65000"}};
+    bool interrupted = false;
+    try {
+      config::reload_codec_config();
+    } catch (const fs::filesystem_error &) {
+      interrupted = true;
+    }
+    check(interrupted, "log directory failure interrupts installation after bitrate parsing");
+    fs::remove(logs);
+    fs::rename(config_dir / "saved-logs", logs);
+    fs::remove(profile);
+    config::runtime_overrides.clear();
+    try {
+      config::reload_codec_config();
+    } catch (const std::ios_base::failure &) {
+      // The outer hot-apply handler allows launch to continue.
+    }
+    check_codec_announce(cached ? "uncapped after interrupted cached apply" : "uncapped after interrupted file apply",
+                         "0", 0, {}, {}, 2, 198988);
+    check_codec_announce("interrupted apply preserves legacy opt-out", "3", -1);
+    check_codec_announce("interrupted apply preserves reserved admission", "100", 3, framing_e::length_prefixed);
+  }
+}
+
 void check_codec_upgrade(const std::filesystem::path &config_dir) {
   const auto config_file = config_dir / "existing.conf";
   constexpr std::string_view existing = "pyrowave = enabled\n";
@@ -610,6 +653,7 @@ int main(int argc, char **argv) {
    return 2;
  }
  const std::filesystem::path config_dir = argv[1];
+ platf::config_dir = config_dir;
  const std::string_view codec_check = argv[2];
  if (codec_check == "upgrade" || codec_check == "all") {
    check_codec_upgrade(config_dir);
@@ -626,6 +670,9 @@ int main(int argc, char **argv) {
        check_runtime_bitrate(config_dir, mode);
      }
    }
+ }
+ if (codec_check == "limit-interrupted" || codec_check == "all") {
+   check_interrupted_bitrate(config_dir);
  }
  if (codec_check != "all") {
    return failures != 0;
