@@ -18,7 +18,7 @@ p.add_argument('--build-dir', type=Path, required=True)
 p.add_argument('--json-include', default='')
 p.add_argument('--compiler', default='g++')
 p.add_argument('--boost-include', default='')
-p.add_argument('--codec-check', choices=('upgrade', 'control', 'boundary'))
+p.add_argument('--codec-check', choices=('upgrade', 'control', 'boundary', 'limit', 'limit-control', 'limit-boundary'))
 a = p.parse_args()
 root=a.source.resolve(); out=a.build_dir.resolve(); out.mkdir(parents=True, exist_ok=True)
 rtsp=(root/'src/rtsp.cpp').read_text(); nv=(root/'src/nvhttp.cpp').read_text(); web=(root/'src/webrtc_stream.cpp').read_text()
@@ -46,9 +46,18 @@ fragments={
 'CONFIG_CODEC_GETTER':body(config, '  bool get_pyrowave_legacy_protocol()', '  '),
 'CONFIG_CODEC_OPTION':between(config, '    bool pyrowave_legacy_protocol =', '    int_f(vars, "min_threads",'),
 'CONFIG_CODEC_PUBLISH':between(config, '    g_pyrowave_legacy_protocol.store(', '\n'),
-'CONFIG_READER':body(config, '  std::unordered_map<std::string, std::string> read_config_file()', '  '),
-'CONFIG_STARTUP':between(config, '      if (!fs::exists(sunshine.config_file))', '      command_line_overrides = cmd_vars;'),
-'CONFIG_RELOAD':between(config[config.index('  void apply_config_now('):], '      auto vars =', '      merge_config_overrides('),
+'CONFIG_READER':between(config, next(line for line in config.splitlines() if 'std::string> read_config_file(' in line), '  int parse(int argc,'),
+'CONFIG_APPLIED_STATE':'\n'.join(line for line in config.splitlines() if line.startswith((
+    '    std::optional<std::unordered_map<std::string, std::string>> last_applied_base_config;',
+    '    std::unordered_map<std::string, std::string> last_applied_runtime_overrides;',
+))),
+'CONFIG_STARTUP':between(config, '      // Seed a new configuration', '      config_loaded = true;'),
+'CONFIG_RELOAD':between(config, '      const auto prev_realtime_stats_poll_interval_ms', '      // Track old logging params').split('\n', 1)[1],
+'CONFIG_RELOAD_INSTALL':between(config, '      auto install_effective_configuration = [&] {',
+                                '        if (sunshine.session_history_enabled').split('\n', 1)[1],
+'CONFIG_MERGE':body(config, '  void merge_config_overrides(', '  '),
+'CONFIG_BITRATE_OPTION':next(line for line in config.splitlines() if 'int_f(vars, "max_bitrate", video.max_bitrate)' in line),
+'CONFIG_INT':body(config, '  void int_f(std::unordered_map<std::string, std::string> &vars, const std::string &name, int &input)', '  '),
 'INITIAL_PAUSE':body((root/'src/process.cpp').read_text(),'  static rtsp_pause_e initial_rtsp_pause_state()','  '),
 'PACKET_CONSTANTS':constants('src/config.h',('PACKETSIZE_MIN','PACKETSIZE_MAX','PACKETSIZE_SMALL','PACKETSIZE_LARGE')),
 'PACING_RESULT':constants('src/stream.h',('START_PACING_REJECTED',)),

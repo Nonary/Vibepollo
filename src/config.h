@@ -554,6 +554,10 @@ namespace config {
   // Only the last completed apply_config publishes this lock-free snapshot.
   hardware_metrics_settings_t get_hardware_metrics_settings();
 
+#ifdef _WIN32
+  inline constexpr std::string_view nvprefs_undo_command = "restore-nvprefs-undo";
+#endif
+  // Zero continues startup or command dispatch, positive means handled, negative means failure.
   int parse(int argc, char *argv[]);
   std::unordered_map<std::string, std::string> parse_config(const std::string_view &file_content);
   // A readable empty profile is valid. Throw std::ios_base::failure on an incomplete read.

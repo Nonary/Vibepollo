@@ -248,7 +248,7 @@ std::map<std::string_view, std::function<int(const char *name, int argc, char **
      return args::version();
    }},
 #ifdef _WIN32
-  {"restore-nvprefs-undo"sv, [](const char *name, int argc, char **argv) {
+  {config::nvprefs_undo_command, [](const char *name, int argc, char **argv) {
      return args::restore_nvprefs_undo();
    }},
 #endif
@@ -421,8 +421,8 @@ int main(int argc, char *argv[]) {
 #endif
 
   // parse config file
-  if (config::parse(argc, argv)) {
-    return 0;
+  if (const int result = config::parse(argc, argv); result != 0) {
+    return result < 0 ? EXIT_FAILURE : EXIT_SUCCESS;
   }
 
   auto log_deinit_guard = logging::init(config::sunshine.min_log_level, config::sunshine.log_file);
@@ -484,10 +484,9 @@ int main(int argc, char *argv[]) {
   config::modified_config_settings.clear();
 
 #ifdef _WIN32
-  statefile::repair_config_permissions();
-#endif
-
-#ifdef _WIN32
+  if (config::sunshine.cmd.name != config::nvprefs_undo_command) {
+    statefile::repair_config_permissions();
+  }
   platf::frame_limiter_nvcp::restore_pending_overrides();
   platf::rtss_restore_pending_overrides();
 #endif

@@ -66,6 +66,7 @@ void mark_client_last_seen(const std::string &) {}
 }
 namespace util {
 long from_view(std::string_view s) { parser_pause.wait(); return std::stol(std::string(s)); }
+template<class T> T from_hex(std::string_view s) { return static_cast<T>(std::stol(std::string(s), nullptr, 16)); }
 template<class F> struct guard {F fn; bool active=true; ~guard(){if(active) fn();} void disable(){active=false;}};
 template<class F> guard<F> fail_guard(F f){return {f};}
 }
@@ -129,11 +130,13 @@ void join(session_t &session,bool held=false,bool defer_pause_until_unlock=false
 audio::config_t allocated_audio{};
 int allocated_packetsize=0;
 int allocated_video_format = -1;
+int allocated_video_bitrate = 0;
 std::optional<pyrowave::policy::framing_e> allocated_framing;
 std::shared_ptr<session_t> alloc(const config_t &config, auto &launch) {
   allocated_audio = config.audio;
   allocated_packetsize = config.packetsize;
   allocated_video_format = config.monitor.videoFormat;
+  allocated_video_bitrate = config.monitor.bitrate;
   if (allocated_video_format == pyrowave::protocol::BITSTREAM_FORMAT) {
     allocated_framing = config.monitor.pyrowave_framing;
   }
@@ -147,6 +150,9 @@ int start(session_t &s,const std::string &) {if(start_exception)throw std::runti
 }
 }
 namespace config {
+namespace fs = std::filesystem;
+namespace nvenc { std::string_view canonical_encoder_name(std::string_view name) { return name; } }
+namespace amf::lifecycle { std::string_view canonical_encoder_name(std::string_view name) { return name; } }
 @PACKET_CONSTANTS@
 struct {int fec_percentage=0,packetsize=0;std::chrono::seconds ping_timeout{5};} stream;
 struct {bool limit_framerate=false;int max_bitrate=0;} video;
@@ -154,26 +160,41 @@ struct {bool limit_framerate=false;int max_bitrate=0;} video;
 @CONFIG_CODEC_GETTER@
 @CONFIG_PARSER@
 @CONFIG_BOOL@
+@CONFIG_INT@
+@CONFIG_MERGE@
+@CONFIG_APPLIED_STATE@
 struct { std::string config_file; } sunshine;
 @CONFIG_READER@
-void apply_codec_config(std::unordered_map<std::string, std::string> vars) {
+using config_vars = std::unordered_map<std::string, std::string>;
+config_vars command_line_overrides, runtime_overrides;
+unsigned command_line_flag_toggles = 0;
+const struct { bool stream = true; } default_audio;
+std::atomic_bool g_base_stream_audio {default_audio.stream};
+void update_base_adapter_config_snapshot(const config_vars &) {}
+void update_base_session_input_config_snapshot(const config_vars &) {}
+bool stream_audio_from_vars(const config_vars &, bool fallback) { return fallback; }
+config_vars runtime_overrides_snapshot() { return runtime_overrides; }
+
+void apply_config(config_vars &&vars) {
+  video.max_bitrate = 0;
+@CONFIG_BITRATE_OPTION@
 @CONFIG_CODEC_OPTION@
 @CONFIG_CODEC_PUBLISH@
 }
 void apply_codec_config(std::string_view contents) {
-  apply_codec_config(parse_config(contents));
+  apply_config(parse_config(contents));
 }
 std::string load_codec_config(const std::filesystem::path &path) {
-  namespace fs = std::filesystem;
   sunshine.config_file = path.string();
+  const config_vars cmd_vars;
+  const unsigned cli_flag_toggles = 0;
 @CONFIG_STARTUP@
-  apply_codec_config(std::move(vars));
   std::ifstream file(path);
   return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
 }
 void reload_codec_config() {
 @CONFIG_RELOAD@
-  apply_codec_config(std::move(vars));
+@CONFIG_RELOAD_INSTALL@
 }
 constexpr int ENCRYPTION_MODE_MANDATORY=1;
 void maybe_apply_deferred() {}
@@ -385,6 +406,7 @@ std::uint32_t serverinfo_codec_modes(int pyrowave_mode) {
 void reset() {
  stream::session::start_result=0;stream::session::start_exception=false;monitor_lost=0;config::stream={};stream::session::allocated_packetsize=0;
  stream::session::allocated_video_format = -1;
+ stream::session::allocated_video_bitrate = 0;
  stream::session::allocated_framing.reset();
  video::active_pyrowave_mode = 2;
  physical=false;terminal_entered=false;late_ordinary=false;armed=true;running=0;finalizer_calls=0;config_applies=0;
@@ -423,7 +445,8 @@ constexpr std::string_view record_framing = "a=x-ss-video[0].pyrowaveFeatures:1\
 constexpr std::string_view adaptive_fec = "a=x-ss-video[0].pyrowaveAdaptiveFec:0\n";
 
 void check_codec_announce(const char *name, std::string_view wire_format, int expected_format,
-                          std::optional<framing_e> framing = {}, std::string_view attributes = {}, int pyrowave_mode = 2) {
+                          std::optional<framing_e> framing = {}, std::string_view attributes = {}, int pyrowave_mode = 2,
+                          std::optional<int> bitrate_kbps = {}) {
   reset();
   video::active_pyrowave_mode = pyrowave_mode;
   auto launch = std::make_shared<launch_session_t>();
@@ -449,7 +472,52 @@ void check_codec_announce(const char *name, std::string_view wire_format, int ex
     std::cerr << name << " got RTSP " << response_status << ", allocated format " << stream::session::allocated_video_format << '\n';
   }
   check(matches, name);
+  if (bitrate_kbps) {
+    if (stream::session::allocated_video_bitrate != *bitrate_kbps) {
+      std::cerr << name << " allocated " << stream::session::allocated_video_bitrate << " kbps\n";
+    }
+    check(stream::session::allocated_video_bitrate == *bitrate_kbps, "ANNOUNCE uses the effective bitrate limit");
+  }
   terminal();
+}
+
+void check_runtime_bitrate(const std::filesystem::path &config_dir, std::string_view mode) {
+  const auto profile = config_dir / "limits.conf";
+  std::ofstream(profile) << reserved_only;
+  config::load_codec_config(profile);
+  config::runtime_overrides = {{"max_bitrate", "20000"}};
+
+  if (mode == "limit") {
+    std::filesystem::remove(profile);
+    // An existing directory makes the read fail even for a privileged test user.
+    std::filesystem::create_directory(profile);
+  }
+  const auto reload = [] {
+    try {
+      config::reload_codec_config();
+    } catch (const std::ios_base::failure &) {
+      // Production catches this at the outer hot-apply boundary.
+    }
+  };
+  reload();
+  check_codec_announce("idle capped launch", "0", 0, {}, {}, 2, 18988);
+  check_codec_announce("reserved PyroWave remains usable", "100", 3, framing_e::length_prefixed);
+  check_codec_announce("legacy PyroWave remains disabled", "3", -1);
+
+  if (mode == "limit-boundary") {
+    config::runtime_overrides = {{"max_bitrate", "65000"}};
+    reload();
+    check_codec_announce("previous app's cap", "0", 0, {}, {}, 2, 63988);
+    std::filesystem::remove(profile);
+  }
+  config::runtime_overrides.clear();
+  reload();
+  check_codec_announce("next app uses the base limit", "0", 0, {}, {}, 2, 198988);
+
+  std::filesystem::remove(profile);
+  std::ofstream(profile) << reserved_only << "max_bitrate = 30000\n";
+  reload();
+  check_codec_announce("readable profile supersedes the cache", "0", 0, {}, {}, 2, 28988);
 }
 
 void check_codec_upgrade(const std::filesystem::path &config_dir) {
@@ -551,6 +619,13 @@ int main(int argc, char **argv) {
  }
  if (codec_check == "boundary" || codec_check == "all") {
    check_codec_boundary(config_dir);
+ }
+ if (codec_check.starts_with("limit") || codec_check == "all") {
+   for (const auto mode : {"limit", "limit-control", "limit-boundary"}) {
+     if (codec_check == mode || codec_check == "all") {
+       check_runtime_bitrate(config_dir, mode);
+     }
+   }
  }
  if (codec_check != "all") {
    return failures != 0;

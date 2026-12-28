@@ -972,6 +972,13 @@ namespace statefile {
 #endif
   }
 
+#ifdef _WIN32
+  bool repair_config_file_permissions(const std::filesystem::path &path) {
+    std::error_code ec;
+    return fs::is_regular_file(fs::symlink_status(path, ec)) && enable_acl_inheritance(path);
+  }
+#endif
+
   void repair_config_permissions() {
 #ifdef _WIN32
     std::set<fs::path> config_roots;

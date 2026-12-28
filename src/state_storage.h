@@ -2,6 +2,7 @@
 
 #include <boost/property_tree/ptree_fwd.hpp>
 #include <nlohmann/json_fwd.hpp>
+#include <filesystem>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -99,6 +100,11 @@ namespace statefile {
    * touching intentionally private subdirectories such as credentials.
    */
   void repair_config_permissions();
+
+#ifdef _WIN32
+  /** Restore inheritance on the default profile before startup can read it. */
+  bool repair_config_file_permissions(const std::filesystem::path &path);
+#endif
 
   /** Restore the configured credential file before HTTP initialization. Locks state_mutex(). */
   bool recover_credentials(const std::string &path);

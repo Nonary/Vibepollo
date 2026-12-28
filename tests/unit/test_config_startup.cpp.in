@@ -1,0 +1,192 @@
+#include "src/config_key.h"
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bitset>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+
+using namespace std::literals;
+namespace fs = std::filesystem;
+#define BOOST_LOG(level) std::cerr
+@MACROS@
+
+namespace boost::filesystem { struct filesystem_error : std::runtime_error {}; }
+namespace platf {
+  fs::path config_dir;
+  fs::path appdata() { return config_dir; }
+  namespace frame_limiter_nvcp { void restore_pending_overrides() {} }
+  void rtss_restore_pending_overrides() {}
+}
+namespace file_handler { void make_directory(const std::string &) {} }
+namespace logging {
+  int handled = 0;
+  void print_help(const char *) { ++handled; }
+}
+
+int applies = 0, acl_repairs = 0, restores = 0, opens = 0;
+bool unreadable = false, recovery_possible = false, driver_available = true, ansi_filename = false;
+
+class profile_stream : public std::ifstream {
+public:
+  explicit profile_stream(const fs::path &path) {
+    ++opens;
+    if (unreadable) {
+      setstate(std::ios::failbit);
+    } else {
+      open(path);
+    }
+  }
+
+  explicit profile_stream(const std::string &path): profile_stream(narrow_path(path)) {}
+
+private:
+  static fs::path narrow_path(std::string path) {
+    if (ansi_filename) {
+      const auto accent = path.find("é");
+      if (accent != std::string::npos) {
+        path.replace(accent, std::string_view("é").size(), "Ã©");
+      }
+    }
+    return fs::path(path);
+  }
+};
+
+#ifdef MODEL_WINDOWS
+#define _WIN32
+using WCHAR = wchar_t;
+struct SHELLEXECUTEINFOW {
+  unsigned cbSize, fMask;
+  const wchar_t *lpVerb, *lpFile, *lpParameters;
+  int nShow;
+  void *hProcess;
+};
+constexpr unsigned MAX_PATH = 260, SEE_MASK_NOASYNC = 1, SEE_MASK_NO_CONSOLE = 2, SEE_MASK_NOCLOSEPROCESS = 4;
+constexpr int SW_NORMAL = 1, INFINITE = -1;
+#define ARRAYSIZE(array) std::size(array)
+void GetModuleFileNameW(void *, WCHAR *, std::size_t) {}
+bool ShellExecuteExW(SHELLEXECUTEINFOW *) { return true; }
+int GetLastError() { return 0; }
+void WaitForSingleObject(void *, int) {}
+void CloseHandle(void *) {}
+namespace service_ctrl {
+  void start_service() {}
+  bool is_service_running() { return true; }
+  void wait_for_ui_ready() {}
+}
+void launch_ui() { ++logging::handled; }
+// The fatal Windows branch waits before exiting. These tests advance no real clock.
+void fixture_sleep(std::chrono::seconds) {}
+#endif
+
+namespace statefile {
+  bool enable_acl_inheritance(const fs::path &) {
+    ++acl_repairs;
+    if (recovery_possible) {
+      unreadable = false;
+    }
+    // Model a successful inheritance update that can still leave a sharing violation.
+    return true;
+  }
+@REPAIR@
+  void repair_config_permissions() {}
+  void save_snapshot_exclude_devices(int) {}
+  void save_display_restore_preference(bool) {}
+}
+
+namespace config {
+  using M = std::unordered_map<std::string, std::string>;
+  namespace flag { constexpr std::size_t FLAG_SIZE = 8; }
+  bool apply_flags(const char *, std::bitset<flag::FLAG_SIZE> &) { return false; }
+  struct misc_t {
+    std::string config_file;
+    struct { std::string name; int argc = 0; char **argv = nullptr; } cmd;
+  } sunshine, default_sunshine;
+  struct { struct { int snapshot_exclude_devices = 0; bool always_restore_from_golden = false; } dd; } video;
+  const struct { bool stream = true; } default_audio;
+  M command_line_overrides, last_applied_runtime_overrides;
+  std::optional<M> last_applied_base_config;
+  std::bitset<flag::FLAG_SIZE> command_line_flag_toggles;
+  std::atomic_bool g_base_stream_audio;
+  void merge_config_overrides(M &, const M &) {}
+  void update_base_adapter_config_snapshot(const M &) {}
+  void update_base_session_input_config_snapshot(const M &) {}
+  bool stream_audio_from_vars(const M &, bool fallback) { return fallback; }
+  void apply_config(M &&vars) {
+    if (vars.at("pyrowave_legacy_protocol") != "disabled") {
+      std::abort();
+    }
+    ++applies;
+  }
+@COMMAND_NAME@
+@PARSER@
+@READERS@
+@PARSE@
+}
+
+struct {
+  bool load() { return driver_available; }
+  void restore_from_and_delete_undo_file_if_exists() { ++restores; }
+  void unload() {}
+} nvprefs_instance;
+namespace args {
+  int creds(const char *, int, char **) { return 0; }
+  int help(const char *) { return 0; }
+  int version() { return 0; }
+#ifdef _WIN32
+@UNDO@
+#endif
+}
+@COMMANDS@
+int run_startup(int argc, char **argv) {
+@STARTUP_STATUS@
+@POST_PARSE@
+  return 0;
+}
+
+int main(int argc, char **argv) {
+  if (argc != 3) {
+    return 2;
+  }
+  const std::string_view scenario = argv[1];
+  const auto parent = fs::path(argv[2]) /
+                      (scenario == "accent" || scenario == "accent_utf8" || scenario == "fresh" ? "Café" : "Plain");
+  fs::create_directory(parent);
+  platf::config_dir = parent;
+  const auto profile = parent / "sunshine.conf";
+  if (scenario != "fresh") {
+    std::ofstream(profile) << "pyrowave_legacy_protocol = disabled\n";
+  }
+  config::default_sunshine.config_file = profile.string();
+  config::sunshine = config::default_sunshine;
+  ansi_filename = scenario != "accent_utf8";
+  unreadable = scenario == "locked" || scenario == "recoverable" || scenario == "custom_locked" ||
+               scenario == "undo_locked" || scenario == "shortcut";
+  recovery_possible = scenario == "recoverable";
+  driver_available = scenario != "undo_no_driver";
+  std::string option;
+  if (scenario.starts_with("undo")) {
+    option = "--restore-nvprefs-undo";
+  } else if (scenario == "help" || scenario == "shortcut") {
+    option = "--" + std::string(scenario);
+  } else if (scenario == "custom_locked") {
+    const auto custom = parent / "custom.conf";
+    fs::copy_file(profile, custom);
+    option = custom.string();
+  } else if (scenario == "cannot_create") {
+    option = (parent / "missing" / "sunshine.conf").string();
+  }
+  char *args[] = {argv[0], option.data(), nullptr};
+  const int result = run_startup(option.empty() ? 1 : 2, args);
+  std::cout << result << ' ' << applies << ' ' << acl_repairs << ' ' << restores << ' ' << opens << ' ' << logging::handled << '\n';
+}
