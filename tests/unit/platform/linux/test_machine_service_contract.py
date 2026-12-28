@@ -131,6 +131,11 @@ require(controller_unit, "NoNewPrivileges=yes", "controller unit")
 require(controller_unit, "PrivateDevices=yes", "controller unit")
 require(controller_unit, "ProtectHome=tmpfs", "controller unit")
 require(controller_unit, "BindReadOnlyPaths=/run/user", "controller unit")
+# Both SDDM identity probes inherit the controller's procfs mount. They need
+# the peer's cgroup, UID and start time even when KWin is non-dumpable.
+controller_service = controller_unit_directives.split("[Service]\n", 1)[1].split("\n[", 1)[0]
+if re.findall(r"(?m)^[ \t]*ProtectProc[ \t]*=[ \t]*(.*?)[ \t]*$", controller_service) != ["default"]:
+    raise AssertionError("controller must expose non-dumpable SDDM KWin to its identity probes with ProtectProc=default")
 require(controller_unit, "IPAddressDeny=any", "controller unit")
 require(controller_unit, "WantedBy=graphical.target", "controller unit")
 for forbidden in ("Requires=", "CAP_SYS_ADMIN", "CAP_DAC_OVERRIDE", "ConditionPathExists=", "ReadWritePaths="):
