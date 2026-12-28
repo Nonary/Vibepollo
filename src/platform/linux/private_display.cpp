@@ -155,7 +155,8 @@ namespace platf::linux_private_display {
       std::set<std::string> newly_connected_reservations;
       // KDE's idle screen-off reconfigures every GPU. On NVIDIA it wedged GSP
       // while only a retained private output was lit and no client remained,
-      // so a layout without lit physical screens keeps this until restore.
+      // so a layout without lit physical screens keeps this during the idle
+      // retention period and any scheduled restore attempts.
       std::shared_ptr<void> retained_screen_hold;
       std::atomic<std::uint64_t> cleanup_generation {0};
       std::atomic<std::uint64_t> reset_generation {0};
@@ -2776,9 +2777,7 @@ namespace platf::linux_private_display {
     std::vector<std::string> activate_arguments;
     std::vector<std::string> hdr_rearm_arguments;
     std::vector<std::string> hdr_arguments;
-    std::vector<std::string> deactivate_arguments;
-    std::set<std::string> retiring_outputs;
-    bool retiring_active_scanout = false;
+    bool departing_scanout = false;
     int next_priority = 2;
     for (std::size_t i = 0; i < desired.size(); ++i) {
       auto &entry = desired[i];
@@ -2827,16 +2826,9 @@ namespace platf::linux_private_display {
       activate_arguments.push_back(prefix + "priority." + std::to_string(i == primary_index ? 1 : next_priority++));
     }
 
-    for (const auto &output : (*configuration)["outputs"]) {
-      const auto name = output.value("name", std::string {});
-      if (connected(output) && !desired_names.contains(name) && !preserve_physical_for_encoded_owner(name)) {
-        deactivate_arguments.push_back("output." + name + ".disable");
-        retiring_outputs.insert(name);
-      }
-    }
-
-    // Activate and verify the destination before retiring previous scanouts.
-    // A successful KScreen transaction alone does not prove capture readiness.
+    // Apply only the requested layout. Outputs absent from its baseline can
+    // include reconnected physical monitors or unrelated virtual displays.
+    // The coordinator's separate release callback owns connector retirement.
     activate_arguments.insert(activate_arguments.end(), hdr_rearm_arguments.begin(), hdr_rearm_arguments.end());
     if (!execute_configuration(activate_arguments, "Remote Monitor topology activation")) {
       return false;
@@ -2873,12 +2865,6 @@ namespace platf::linux_private_display {
     if (!execute_configuration(hdr_arguments, "Remote Monitor HDR activation")) {
       return false;
     }
-    const auto has_retiring_scanout = [&](const json &current) {
-      return std::ranges::any_of(current["outputs"], [&](const auto &output) {
-        return connected(output) && enabled(output) &&
-               retiring_outputs.contains(output.value("name", std::string {}));
-      });
-    };
     const auto composed_modes_match = [&](const json &current) {
       return topology_matches(current) && std::ranges::all_of(desired, [&](const auto &entry) {
         if (!entry.owned_client) {
@@ -2891,8 +2877,11 @@ namespace platf::linux_private_display {
       });
     };
     const bool verified = wait_for_configuration([&](const json &current) {
-      // KWin can change a previously disabled output during the modeset.
-      retiring_active_scanout = has_retiring_scanout(current);
+      departing_scanout = restore_policy::composition_has_departing_scanout(current, desired_names, [&](const auto &name) {
+        return std::ranges::any_of(manager.reservations, [&](const auto &reservation) {
+          return reservation.second.name == name && reservation.second.managed_connector && reservation.second.still_present();
+        });
+      });
       return composed_modes_match(current);
     }, !hdr_rearm_arguments.empty());
     if (!verified) {
@@ -2907,24 +2896,9 @@ namespace platf::linux_private_display {
         return has_retirement_frame(*find_output(current, entry.name), entry.managed_connector);
       });
     };
-    const auto retirement_result = restore_policy::retire_after_frame(retiring_active_scanout,
-      [&] { return wait_for_configuration(frames_ready); },
-      [] { return !process_shutdown_preserve_requested() && restore_allowed(); },
-      [&] { return execute_configuration(deactivate_arguments, "Remote Monitor topology retirement"); },
-      [&] {
-        return wait_for_configuration([&](const json &current) {
-          return !has_retiring_scanout(current) && frames_ready(current);
-        });
-      });
-    if (retirement_result == restore_policy::retirement_e::no_frame) {
+    if (!restore_allowed() || (departing_scanout && !wait_for_configuration(frames_ready)) ||
+        process_shutdown_preserve_requested() || !restore_allowed()) {
       BOOST_LOG(error) << "Linux Remote Monitor: capture readiness was not confirmed; preserving the previous outputs.";
-      return false;
-    }
-    if (retirement_result != restore_policy::retirement_e::verified) {
-      BOOST_LOG(error) << "Linux Remote Monitor: could not verify the composed outputs after retirement.";
-      if (!reactivate_retired_outputs(*configuration, retiring_outputs)) {
-        BOOST_LOG(error) << "Linux Remote Monitor: could not confirm reactivation of the previous outputs.";
-      }
       return false;
     }
     // Invalidate the old transition only after the composed layout succeeds.
@@ -3796,6 +3770,13 @@ namespace platf::linux_private_display {
             // capture and retained Remote Monitors remain protected.
             if (!process_shutdown_preserve_requested() && !stream::session::has_capture_runtime_owner()) {
               remote_display_topology::instance().complete_restored_normal_game_cleanup();
+            }
+          }, [&manager](const bool last_attempt) {
+            // Recovery keeps the snapshot and connector ownership. When idle
+            // restore cannot retry, let desktop power management resume.
+            if (!process_shutdown_preserve_requested() &&
+                (last_attempt || helper_completion_unknown.load(std::memory_order_acquire))) {
+              manager.retained_screen_hold.reset();
             }
           });
         if (result == cleanup_policy::result_e::failed) {

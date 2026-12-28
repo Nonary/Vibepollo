@@ -20,6 +20,10 @@ namespace platf::linux_private_display::cleanup_policy {
     void operator()(std::uint64_t) const {}
   };
 
+  struct no_failed_attempt_t {
+    void operator()(bool) const {}
+  };
+
   enum class result_e {
     superseded,
     owned,
@@ -149,7 +153,8 @@ namespace platf::linux_private_display::cleanup_policy {
    * a reconnect, replacement request or shutdown cancels all remaining work.
    * Uncertain helper completion must fence retries through retry_allowed.
    */
-  template <typename ProtectedOwner, typename Restore, typename RetryAllowed, typename Complete = no_completion_t>
+  template <typename ProtectedOwner, typename Restore, typename RetryAllowed, typename Complete = no_completion_t,
+            typename FailedAttempt = no_failed_attempt_t>
   result_e run_delayed_restore_with_retries(
     std::mutex &lifecycle_gate,
     std::mutex &display_mutex,
@@ -161,7 +166,8 @@ namespace platf::linux_private_display::cleanup_policy {
     std::span<const std::chrono::milliseconds> retry_delays,
     util::stop_token stop = {},
     std::chrono::steady_clock::duration attempt_timeout = std::chrono::seconds(30),
-    Complete complete = {}
+    Complete complete = {},
+    FailedAttempt failed_attempt = {}
   ) {
     for (std::size_t attempt = 0;; ++attempt) {
       bool claimed = false;
@@ -170,7 +176,13 @@ namespace platf::linux_private_display::cleanup_policy {
         lifecycle_gate, display_mutex, generation, expected_generation, protected_owner,
         [&] {
           claimed = true;
-          return restore(expected_generation + 1, deadline);
+          const auto claimed_generation = expected_generation + 1;
+          const bool restored = restore(claimed_generation, deadline);
+          if (!restored && !stop.stop_requested() && generation.load(std::memory_order_acquire) == claimed_generation) {
+            // The lifecycle and display locks still protect this idle claim.
+            failed_attempt(attempt >= retry_delays.size());
+          }
+          return restored;
         }, stop, deadline, complete);
       if (result != result_e::failed) return result;
       if (claimed) ++expected_generation;

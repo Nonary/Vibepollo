@@ -7,6 +7,7 @@
 #include <future>
 #include <gtest/gtest.h>
 #include <latch>
+#include <memory>
 #include <mutex>
 #include <src/platform/linux/private_display_cleanup_policy.h>
 #include <src/platform/linux/private_display_emergency_policy.h>
@@ -330,6 +331,26 @@ TEST(LinuxPrivateDisplayCleanupPolicy, PersistentFailureStopsAfterConfiguredRetr
   EXPECT_EQ(generation, 4U);
 }
 
+TEST(LinuxPrivateDisplayCleanupPolicy, IdleFailureReleasesRetainedScreenAfterTheLastAttempt) {
+  std::mutex lifecycle, display;
+  std::atomic<std::uint64_t> generation {1};
+  constexpr std::array delays {0ms, 0ms};
+  auto screen_hold = std::make_shared<int>(1);
+  const std::weak_ptr<int> inhibitor = screen_hold;
+  int attempts = 0;
+  EXPECT_EQ(policy::run_delayed_restore_with_retries(lifecycle, display, generation, 1,
+              [] { return false; }, [&](auto, auto) {
+                ++attempts;
+                EXPECT_FALSE(inhibitor.expired());
+                return false;
+              }, [] { return true; }, delays, {}, 30s, policy::no_completion_t {},
+              [&](bool last_attempt) {
+                if (last_attempt) screen_hold.reset();
+              }), policy::result_e::failed);
+  EXPECT_EQ(attempts, 3);
+  EXPECT_TRUE(inhibitor.expired());
+}
+
 TEST(LinuxPrivateDisplayCleanupPolicy, UncertainHelperCompletionFencesAllRetries) {
   std::mutex lifecycle, display;
   std::atomic<std::uint64_t> generation {1};
@@ -351,7 +372,8 @@ TEST(LinuxPrivateDisplayCleanupPolicy, NewAdmissionDuringFailedAttemptCannotBeCl
                 ++attempts;
                 generation.fetch_add(1);
                 return false;
-              }, [] { return true; }, delays), policy::result_e::superseded);
+              }, [] { return true; }, delays, {}, 30s, policy::no_completion_t {},
+              [](bool) { ADD_FAILURE() << "superseded claim ran failure cleanup"; }), policy::result_e::superseded);
   EXPECT_EQ(attempts, 1);
 }
 

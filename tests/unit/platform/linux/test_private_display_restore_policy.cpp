@@ -263,6 +263,21 @@ TEST(LinuxPrivateDisplayRestorePolicy, PreexistingNormalGameStillRequiresItsOwnM
     std::vector {working_monitor, output_t {false, true, true}}, ready));
 }
 
+TEST(LinuxPrivateDisplayRestorePolicy, ReturningPhysicalAndExternalOutputsDoNotEnterManagedRetirement) {
+  const auto output = [](const char *name, bool is_enabled = true) {
+    return json {{"name", name}, {"connected", true}, {"enabled", is_enabled}};
+  };
+  json current {{"outputs", {output("Virtual-1"), output("DP-3"), output("DP-1", false), output("Virtual-2")}}};
+  const std::set<std::string> desired {"Virtual-1"};
+  const auto is_reserved = [](const std::string &name) { return name == "Virtual-1" || name == "Virtual-3"; };
+  EXPECT_FALSE(policy::composition_has_departing_scanout(current, desired, is_reserved));
+
+  current["outputs"].push_back(output("Virtual-3"));
+  EXPECT_TRUE(policy::composition_has_departing_scanout(current, desired, is_reserved));
+  current["outputs"].back()["enabled"] = false;
+  EXPECT_FALSE(policy::composition_has_departing_scanout(current, desired, is_reserved));
+}
+
 TEST(LinuxPrivateDisplayRestorePolicy, RequiresAFrameBeforeRetirementAndAgainAfterModeset) {
   for (bool before : {false, true}) {
     for (bool after : {false, true}) {

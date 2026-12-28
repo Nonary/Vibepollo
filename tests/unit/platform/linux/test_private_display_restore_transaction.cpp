@@ -80,6 +80,8 @@ namespace {
           result.activate.push_back("output." + name + ".enable");
           result.activate.push_back("output." + name + ".mode." + saved.value("currentModeId", std::string {"1"}));
           result.activate.push_back("output." + name + ".priority." + std::to_string(saved.value("priority", 0)));
+          const auto pos = saved.value("pos", json::object());
+          result.activate.push_back("output." + name + ".position." + std::to_string(pos.value("x", 0)) + "," + std::to_string(pos.value("y", 0)));
         } else {
           result.deactivate.push_back("output." + name + ".disable");
         }
@@ -130,7 +132,9 @@ namespace {
             if (block_activation_output == name) continue;
             if (auto *output = find(name); output && output->value("connected", false)) {
               const int priority = output->value("priority", 0);
+              const auto position = output->value("pos", json::object());
               *output = saved;
+              (*output)["pos"] = position;
               // KWin keeps physical priorities shifted until private hot-unplug.
               if (auto *private_output = find("Virtual-1"); private_output && private_output->value("connected", false)) {
                 (*output)["priority"] = priority;
@@ -138,6 +142,12 @@ namespace {
             }
           } else if (argument == "output." + name + ".disable") {
             if (auto *output = find(name)) (*output)["enabled"] = false;
+          } else if (const auto prefix = "output." + name + ".position."; argument.starts_with(prefix)) {
+            const auto coordinates = argument.substr(prefix.size());
+            const int x = std::stoi(coordinates);
+            const int y = std::stoi(coordinates.substr(coordinates.find(',') + 1));
+            if (!disconnected() && (x < 0 || y < 0)) return false;
+            if (auto *output = find(name)) (*output)["pos"] = {{"x", x}, {"y", y}};
           } else if (argument == "output." + name + ".priority." + std::to_string(saved.value("priority", 0))) {
             if (auto *output = find(name)) {
               const auto *private_output = find("Virtual-1");
@@ -374,6 +384,22 @@ TEST(LinuxPrivateDisplayRestoreTransaction, BaselineAtCompositorOutputCapacityRe
   EXPECT_TRUE((*compositor.find("DP-1"))["enabled"]);
   EXPECT_TRUE((*compositor.find("DP-2"))["enabled"]);
   EXPECT_FALSE((*compositor.find("Virtual-1"))["connected"]);
+}
+
+TEST(LinuxPrivateDisplayRestoreTransaction, NegativeSavedGuardPositionIsDeferredUntilFullRestore) {
+  for (const bool recover_after_hotplug : {false, true}) {
+    SCOPED_TRACE(recover_after_hotplug);
+    compositor_t compositor;
+    compositor.baseline["outputs"][1]["pos"] = {{"x", -1920}, {"y", 0}};
+    compositor.disable_guard_after_hotplug = recover_after_hotplug;
+    EXPECT_EQ(compositor.restore(), transaction::result_e::restored);
+    ASSERT_FALSE(compositor.configurations.empty());
+    EXPECT_NE(std::ranges::find(compositor.configurations.front(), "output.DP-1.position.0,0"),
+              compositor.configurations.front().end());
+    EXPECT_NE(std::ranges::find(compositor.configurations.back(), "output.DP-1.position.-1920,0"),
+              compositor.configurations.back().end());
+    EXPECT_TRUE(policy::snapshot_matches(compositor.baseline, compositor.current, true));
+  }
 }
 
 TEST(LinuxPrivateDisplayRestoreTransaction, FirstHotplugThatDisablesGuardPreservesRemainingPrivateScanoutForRetry) {

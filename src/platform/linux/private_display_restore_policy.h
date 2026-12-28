@@ -129,6 +129,18 @@ namespace platf::linux_private_display::restore_policy {
     return has_reserved_target || std::ranges::any_of(desired, has_frame);
   }
 
+  /** Omission from a composition is only a reason to check for a former managed scanout. */
+  template <typename Configuration, typename IsReserved>
+  bool composition_has_departing_scanout(
+    const Configuration &current, const std::set<std::string> &desired, IsReserved is_reserved
+  ) {
+    return std::ranges::any_of(current["outputs"], [&](const auto &output) {
+      const auto name = output.value("name", std::string {});
+      return output.value("connected", false) && output.value("enabled", false) &&
+             !desired.contains(name) && is_reserved(name);
+    });
+  }
+
   enum class retirement_e { verified, no_frame, configuration_failed, capture_lost };
 
   template <typename FrameReady, typename Allowed, typename Retire, typename Verify>
