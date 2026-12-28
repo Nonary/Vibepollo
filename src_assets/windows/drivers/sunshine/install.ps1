@@ -1078,7 +1078,7 @@ function Grant-RegistryKeyAccess {
         $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(
             $subPath,
             [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
-            [System.Security.AccessControl.RegistryRights]::ChangePermissions
+            [System.Security.AccessControl.RegistryRights]'ReadPermissions, ChangePermissions'
         )
         if (-not $key) {
             throw "[SunshineVirtualDisplay] Registry key not found: $Path"
