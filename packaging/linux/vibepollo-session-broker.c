@@ -1496,8 +1496,7 @@ static int execute_request(int argc, char **argv,
   else if (!strcmp(argv[1], "display-power") && argc == 2) operation = DISPLAY_POWER;
   else if (!strcmp(argv[1], "display-wake") && argc == 2) operation = DISPLAY_WAKE;
   else if (!strcmp(argv[1], "display-retain") && argc == 2) operation = DISPLAY_RETAIN;
-  else if (!strcmp(argv[1], "touch-map") && argc == 4 &&
-           touch_map_arguments_are_safe(argv[2], argv[3])) operation = TOUCH_MAP;
+  else if (!strcmp(argv[1], "touch-map") && touch_map_request_is_safe(argc - 1, argv + 1)) operation = TOUCH_MAP;
   else if (!strcmp(argv[1], "display-apply") && display_apply_arguments_are_safe(argc, argv)) operation = DISPLAY_APPLY;
   else if (!strcmp(argv[1], "audio-get-default") && argc == 2) operation = AUDIO_GET_DEFAULT;
   else if (!strcmp(argv[1], "audio-restore-supported") && argc == 2) operation = AUDIO_RESTORE_SUPPORTED;
@@ -1591,8 +1590,7 @@ static int execute_request(int argc, char **argv,
       break;
     }
     case TOUCH_MAP: {
-      char *const arguments[] = {"vibepollo-touch-map", argv[2], argv[3], NULL};
-      execv("/usr/libexec/vibeshine/vibepollo-touch-map", arguments);
+      execv("/usr/libexec/vibeshine/vibepollo-touch-map", argv + 1);
       break;
     }
     case DISPLAY_INHIBIT: {

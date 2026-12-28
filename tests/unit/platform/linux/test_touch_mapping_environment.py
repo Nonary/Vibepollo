@@ -15,7 +15,7 @@ parser.add_argument('--source-tree', type=pathlib.Path,
 args = parser.parse_args()
 root = args.source_tree.resolve()
 source = (root / 'src/platform/linux/input/inputtino_touch.cpp').read_text()
-start = source.index('    void associate_output(const touch_port_t &port) {')
+start = source.index('    bool associate_output(const touch_port_t &port) {')
 brace = source.index('{', start)
 depth, end = 1, brace + 1
 while depth:
@@ -24,6 +24,8 @@ while depth:
 method = source[start:end]
 program = r'''
 #include "src/platform/linux/input/inputtino_touch_mapping.h"
+#include "src/platform/linux/session_kwin_connector.h"
+#include "packaging/linux/vibepollo-touch-map-policy.h"
 #include <cassert>
 #include <cstdlib>
 #include <filesystem>
@@ -44,13 +46,10 @@ int mapping_result = 0;
 std::ostringstream logs;
 #define BOOST_LOG(level) logs
 
-template<class... Args>
-GSubprocess *g_subprocess_new(GSubprocessFlags, void *, Args... args) {
-  const char *arguments[] = {args...};
+GSubprocess *g_subprocess_newv(const char *const *arguments, GSubprocessFlags, void *) {
   std::vector<std::string> command;
-  for (const auto *argument : arguments) {
-    if (!argument) break;
-    command.emplace_back(argument);
+  for (; *arguments; ++arguments) {
+    command.emplace_back(*arguments);
   }
   launches.push_back(std::move(command));
   return &child;
@@ -61,21 +60,29 @@ int wait_for_mapping(GSubprocess *) { return mapping_result; }
 
 namespace platf::touch {
 struct touch_port_t {
-  enum class output_source_e { compositor, managed_kms, physical_kms };
+  enum class output_source_e { compositor, managed_kms };
+  struct physical_connector_t {
+    std::string name;
+    std::filesystem::path card;
+    uint32_t id;
+  };
   std::string output_name;
   output_source_e output_source = output_source_e::compositor;
+  std::optional<physical_connector_t> physical_connector;
 };
 struct touchscreen_t {
   std::vector<std::string> get_nodes() { return {"/dev/input/event27"}; }
 };
 struct client_input_raw_t {
+  struct { managed_assignments_t managed_touch_assignments; } input;
+  decltype(input) *global = &input;
   std::optional<touchscreen_t> touch {std::in_place};
-  bool mapped_managed_touch_output = false;
 };
 struct worker_t {
   client_input_raw_t *raw;
   mapping_retry_t mapping_retry;
   std::string mapped_output;
+  bool physical_touch_ready = false, physical_assignment_checked = false, was_physical = false;
   bool stopping = false;
   std::mutex mutex;
   GSubprocess *active_process = nullptr;

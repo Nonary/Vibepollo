@@ -202,6 +202,7 @@ namespace platf {
     }
     struct card_t {
       bool requires_presentation_events() const { return !probe::scenario.starts_with("hyprland-"); }
+      std::filesystem::path sysfs_card_path() const { return "/sys/devices/faux/vibeshine/drm/card4"; }
       bool matches_sysfs_card(const std::string &sysfs_card) const {
         return sysfs_card == "/sys/devices/faux/vibeshine/drm/card4" && probe::scenario != "managed-source-wrong-card";
       }
@@ -222,6 +223,7 @@ namespace platf {
     struct display_probe_t: platf::display_t {
       std::string input_output_name;
       touch_port_t::output_source_e input_output_source = touch_port_t::output_source_e::compositor;
+      std::optional<touch_port_t::physical_connector_t> input_physical_connector;
       int crtc_id=1; card_t card;
       std::optional<simulated_source_t> managed_capture_source;
 @@KMS_CURRENT_GATE@@

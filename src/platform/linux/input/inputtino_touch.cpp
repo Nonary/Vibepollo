@@ -15,12 +15,14 @@
 #include <unordered_set>
 
 // local includes
+#include "packaging/linux/vibepollo-touch-map-policy.h"
 #include "inputtino_common.h"
 #include "inputtino_touch.h"
 #include "inputtino_touch_mapping.h"
 #include "inputtino_touch_wait.h"
 #include "src/config.h"
 #include "src/logging.h"
+#include "src/platform/linux/session_kwin_connector.h"
 #include "src/platform/common.h"
 #include "src/utility.h"
 
@@ -35,6 +37,9 @@ namespace platf::touch {
     client_input_raw_t *raw;
     std::string mapped_output;
     mapping_retry_t mapping_retry;
+    bool physical_touch_ready = false;
+    bool physical_assignment_checked = false;
+    bool was_physical = false;
     bool stopping {false};
     bool overflow {false};
     std::unordered_set<uint32_t> active_fingers;
@@ -98,58 +103,84 @@ namespace platf::touch {
         auto [port, touch] = std::move(pending.front());
         pending.pop_front();
         lock.unlock();
-        associate_output(port);
-        {
-          std::lock_guard stopped_lock(mutex);
-          if (stopping) {
-            return;
-          }
-        }
-        inject_touch(raw, touch);
-        if (touch.eventType == LI_TOUCH_EVENT_DOWN || touch.eventType == LI_TOUCH_EVENT_MOVE || touch.eventType == LI_TOUCH_EVENT_HOVER) {
-          active_fingers.insert(touch.pointerId);
-        } else {
-          active_fingers.erase(touch.pointerId);
-        }
+        if (!process_touch(port, touch)) return;
       }
     }
 
-    void associate_output(const touch_port_t &port) {
-      const bool output_changed = mapping_retry.output != port.output_name;
+    bool process_touch(const touch_port_t &port, const touch_input_t &touch) {
+      const bool ready = associate_output(port);
+      {
+        std::lock_guard stopped_lock(mutex);
+        if (stopping) return false;
+      }
+      if (!ready) {
+        release_contacts();
+        return true;
+      }
+      // A contact dropped during a pending switch must start again before
+      // sending a move to the newly mapped touchscreen.
+      if (port.physical_connector && touch.eventType != LI_TOUCH_EVENT_DOWN &&
+          touch.eventType != LI_TOUCH_EVENT_HOVER && !active_fingers.contains(touch.pointerId)) return true;
+      inject_touch(raw, touch);
+      if (touch.eventType == LI_TOUCH_EVENT_DOWN || touch.eventType == LI_TOUCH_EVENT_MOVE || touch.eventType == LI_TOUCH_EVENT_HOVER) {
+        active_fingers.insert(touch.pointerId);
+      } else {
+        active_fingers.erase(touch.pointerId);
+      }
+      return true;
+    }
+
+    bool associate_output(const touch_port_t &port) {
       // The machine host has no compositor credentials. Its broker enters the
       // authoritative Wayland session before running the mapping helper.
       const bool machine_host = std::getenv("VIBEPOLLO_MACHINE_HOST") != nullptr;
-      // Preserve existing compositor assignments on devices that this fallback
-      // has never redirected. A verified physical connector can replace it.
-      const bool allow_output = port.output_source != touch_port_t::output_source_e::physical_kms ||
-                                (machine_host && raw->mapped_managed_touch_output);
-      if (!mapping_retry.begin(port.output_name, allow_output && (machine_host || std::getenv("WAYLAND_DISPLAY") != nullptr))) {
-        return;
+      const bool physical = machine_host && port.physical_connector.has_value();
+      const auto &output = physical ? port.physical_connector->name : port.output_name;
+      const bool output_changed = mapping_retry.output != output || physical != was_physical;
+      if (output_changed) {
+        mapping_retry = {};
+        physical_assignment_checked = false;
+      }
+      was_physical = physical;
+      if (!mapping_retry.begin(output, machine_host || std::getenv("WAYLAND_DISPLAY") != nullptr)) {
+        return !physical || physical_touch_ready;
+      }
+      std::vector<std::string> prior_outputs;
+      if (physical) {
+        prior_outputs = raw->global->managed_touch_assignments.attempted_outputs();
+        if (prior_outputs.empty()) return physical_touch_ready = true;
+        const auto &connector = *port.physical_connector;
+        if (!session_kwin_capture::verified_physical_connector(connector.name, connector.card, connector.id)) {
+          return physical_touch_ready = physical_assignment_checked;
+        }
       }
       if (output_changed) {
         release_contacts();
       }
-      for (const auto &device : (*raw->touch).get_nodes()) {
+      const auto nodes = (*raw->touch).get_nodes();
+      bool all_checked = !nodes.empty();
+      for (const auto &device : nodes) {
         const auto node = std::filesystem::path(device).filename().string();
+        std::vector<const char *> arguments;
+        if (machine_host) {
+          arguments = {"/usr/libexec/vibeshine/vibepollo-session-exec", "touch-map"};
+        } else {
+          arguments = {"/usr/libexec/vibeshine/vibepollo-touch-map"};
+        }
+        arguments.push_back(node.c_str());
+        arguments.push_back(output.c_str());
+        for (const auto &prior : prior_outputs) {
+          arguments.push_back(prior.c_str());
+        }
+        arguments.push_back(nullptr);
+        if (machine_host && port.output_source == touch_port_t::output_source_e::managed_kms) {
+          // A child can write before cancellation, timeout or a lost reply.
+          raw->global->managed_touch_assignments.remember_attempt(output);
+        }
         int result = 1;
-        GSubprocess *process = machine_host ?
-                                 g_subprocess_new(
-                                   static_cast<GSubprocessFlags>(G_SUBPROCESS_FLAGS_STDOUT_SILENCE | G_SUBPROCESS_FLAGS_STDERR_SILENCE),
-                                   nullptr,
-                                   "/usr/libexec/vibeshine/vibepollo-session-exec",
-                                   "touch-map",
-                                   node.c_str(),
-                                   port.output_name.c_str(),
-                                   nullptr
-                                 ) :
-                                 g_subprocess_new(
-                                   static_cast<GSubprocessFlags>(G_SUBPROCESS_FLAGS_STDOUT_SILENCE | G_SUBPROCESS_FLAGS_STDERR_SILENCE),
-                                   nullptr,
-                                   "/usr/libexec/vibeshine/vibepollo-touch-map",
-                                   node.c_str(),
-                                   port.output_name.c_str(),
-                                   nullptr
-                                 );
+        GSubprocess *process = g_subprocess_newv(
+          arguments.data(), static_cast<GSubprocessFlags>(G_SUBPROCESS_FLAGS_STDOUT_SILENCE | G_SUBPROCESS_FLAGS_STDERR_SILENCE), nullptr
+        );
         if (process) {
           {
             std::lock_guard lock(mutex);
@@ -165,18 +196,20 @@ namespace platf::touch {
           }
           g_object_unref(process);
         }
+        const bool unchanged = physical && result == TOUCH_MAP_ASSIGNMENT_UNCHANGED;
+        all_checked = all_checked && (result == 0 || unchanged);
         if (result == 0) {
-          if (port.output_source == touch_port_t::output_source_e::managed_kms) {
-            raw->mapped_managed_touch_output = true;
+          if (mapped_output != output) {
+            BOOST_LOG(info) << "Mapped native touch device " << node << " to " << output;
           }
-          if (mapped_output != port.output_name) {
-            BOOST_LOG(info) << "Mapped native touch device " << node << " to " << port.output_name;
-          }
-          mapped_output = port.output_name;
-        } else if (result != 3) {
-          BOOST_LOG(warning) << "Unable to associate native touch device " << node << " with " << port.output_name;
+          mapped_output = output;
+        } else if (!unchanged && result != 3) {
+          BOOST_LOG(warning) << "Unable to associate native touch device " << node << " with " << output;
         }
       }
+      if (!physical) return true;
+      physical_assignment_checked = physical_assignment_checked || all_checked;
+      return physical_touch_ready = physical_assignment_checked;
     }
   };
 

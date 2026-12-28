@@ -457,7 +457,11 @@ namespace platf {
     enum class output_source_e {
       compositor,
       managed_kms,
-      physical_kms,
+    };
+    struct physical_connector_t {
+      std::string name;
+      std::filesystem::path card;
+      std::uint32_t id;
     };
 
     int offset_x, offset_y;
@@ -465,6 +469,7 @@ namespace platf {
     int logical_width, logical_height;
     std::string output_name; // Compositor connector for native touch association.
     output_source_e output_source = output_source_e::compositor;
+    std::optional<physical_connector_t> physical_connector;
   };
 
   // These values must match Limelight-internal.h's SS_FF_* constants!
@@ -935,6 +940,7 @@ namespace platf {
     int logical_width, logical_height;
     std::string input_output_name;
     touch_port_t::output_source_e input_output_source = touch_port_t::output_source_e::compositor;
+    std::optional<touch_port_t::physical_connector_t> input_physical_connector;
 #ifdef __linux__
     // Connector actually opened, used to verify explicit switches before delivering frames.
     std::string captured_connector;

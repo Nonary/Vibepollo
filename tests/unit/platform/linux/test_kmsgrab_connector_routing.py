@@ -8,13 +8,25 @@ from test_kmsgrab_hdr_worker import function
 root = Path(sys.argv[1]).resolve()
 source = (root / "src/platform/linux/kmsgrab.cpp").read_text()
 touch = (root / "src/platform/linux/input/inputtino_touch.cpp").read_text()
+retry = (root / "src/platform/linux/input/inputtino_touch_mapping.h").read_text()
+retry = retry[retry.index("namespace platf::touch"):].replace(
+    "std::chrono::steady_clock::now()", "mapping_clock"
+)
+baseline = "bool process_touch(" not in touch
+worker = function(touch, "  struct worker_t {")
+if baseline:
+    # Give the pinned worker the same synchronous test entry point. Its
+    # dequeue-to-injection code is copied verbatim from run().
+    start = worker.index("        associate_output(port);")
+    end = worker.index("\n      }\n    }", start)
+    worker = worker[:-1] + "\n    void process_touch(const touch_port_t &port, const touch_input_t &touch) {\n" + worker[start:end] + "\n    }\n}"
 start = source.index("            qualified_connector = card_qualified;")
 bind = source[start:source.index("            direct_import_required", start)]
 refresh = function(source, "      inline capture_e refresh(")
 frame_checks = refresh[refresh.index("        fb_t fb;"):refresh.index("        if (pending_exported_frame) {")]
 program = r"""
 #include "src/platform/linux/kmsgrab_framebuffer.h"
-#include "src/platform/linux/input/inputtino_touch_mapping.h"
+#include "packaging/linux/vibepollo-touch-map-policy.h"
 #include "src/platform/linux/private_display_encoded_frame.h"
 #include "src/platform/linux/session_backend.h"
 #include "src/platform/linux/session_kwin_connector.h"
@@ -27,15 +39,19 @@ program = r"""
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <fstream>
 #include <mutex>
 #include <optional>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_set>
 #include <vector>
 using namespace std::literals;
+std::chrono::steady_clock::time_point mapping_clock {};
+""" + retry + r"""
 #define BOOST_LOG(level) std::ostringstream()
 namespace linux_display = platf::linux_display;
 using platf::kms::framebuffer_gap_t;
@@ -54,6 +70,13 @@ namespace session_kwin_capture {
     return platf::session_kwin_capture::unique_managed_connector(name, sysfs);
   }
 }
+""" + ("" if baseline else r"""
+namespace platf::session_kwin_capture {
+  bool verified_physical_connector(const std::string &name, const std::filesystem::path &card, uint32_t id) {
+    return platf::session_kwin_capture::verified_physical_connector(name, card, id, sysfs);
+  }
+}
+""") + r"""
 namespace platf {
 """ + function((root / "src/platform/common.h").read_text(), "  struct touch_port_t {") + r""";
 """ + function((root / "src/platform/common.h").read_text(), "  struct touch_input_t {") + r""";
@@ -63,6 +86,9 @@ namespace platf {
     int logical_width = 0, logical_height = 0, env_logical_width = 0, env_logical_height = 0;
     std::string input_output_name;
     touch_port_t::output_source_e input_output_source = touch_port_t::output_source_e::compositor;
+""" + ("" if baseline else r"""
+    std::optional<touch_port_t::physical_connector_t> input_physical_connector;
+""") + r"""
     std::uint64_t recovery_capture_instance = 1;
     std::optional<input_geometry_snapshot_t> input_geometry_snapshot() const { return std::nullopt; }
   };
@@ -102,6 +128,7 @@ struct card_t {
   std::filesystem::path sysfs_card;
   bool presentation_events = false;
   bool matches_sysfs_card(const std::filesystem::path &expected) const { return sysfs_card == expected; }
+  std::filesystem::path sysfs_card_path() const { return sysfs_card; }
   bool requires_presentation_events() const { return presentation_events; }
   unsigned route = 7, live_reads = 0, encoder_reads = 0, frame_reads = 0;
   std::uint32_t ids[2] {1, 2};
@@ -157,37 +184,41 @@ namespace platf::touch {
   struct touchscreen_t;
   thread_local touchscreen_t *mapping_device;
   struct touchscreen_t {
-    std::mutex mutex;
-    std::condition_variable delivered;
+    std::string node = "event27";
     std::string assignment = "DP-1";
     std::vector<std::string> taps;
     std::vector<std::string> requests;
+    std::vector<std::string> writes;
     bool output_available = true;
-    unsigned releases = 0;
+    int reply_after_write = 0;
+    std::function<void()> after_write;
 
     std::vector<std::string> get_nodes() {
       mapping_device = this;
-      return {"/dev/input/event27"};
+      return {"/dev/input/" + node};
     }
     void place_finger(uint32_t, float, float, float, int) {
-      std::lock_guard lock(mutex);
       taps.push_back(assignment);
     }
-    void release_finger(uint32_t) {
-      std::lock_guard lock(mutex);
-      ++releases;
-      delivered.notify_one();
-    }
+    void release_finger(uint32_t) {}
   };
-  struct GSubprocess { std::string target; };
+  struct GSubprocess {
+    std::string target;
+    std::vector<const char *> prior;
+  };
   using GSubprocessFlags = int;
   constexpr int G_SUBPROCESS_FLAGS_STDOUT_SILENCE = 1, G_SUBPROCESS_FLAGS_STDERR_SILENCE = 2;
   GSubprocess *g_subprocess_new(int, void *, const char *broker, const char *verb,
                               const char *node, const char *target, std::nullptr_t) {
     assert(std::string_view(broker) == "/usr/libexec/vibeshine/vibepollo-session-exec");
-    assert(std::string_view(verb) == "touch-map" && std::string_view(node) == "event27");
+    assert(std::string_view(verb) == "touch-map" && node == mapping_device->node);
     mapping_device->requests.emplace_back(target);
-    return new GSubprocess {target};
+    return new GSubprocess {target, {}};
+  }
+  GSubprocess *g_subprocess_newv(const char *const *args, int, void *) {
+    auto *process = g_subprocess_new(0, nullptr, args[0], args[1], args[2], args[3], nullptr);
+    for (auto prior = args + 4; *prior; ++prior) process->prior.push_back(*prior);
+    return process;
   }
   GSubprocess *g_subprocess_new(int, void *, const char *, const char *, const char *, std::nullptr_t) {
     assert(false && "Unexpected standalone touch mapper");
@@ -197,17 +228,34 @@ namespace platf::touch {
   void g_object_unref(GSubprocess *process) { delete process; }
   int wait_for_mapping(GSubprocess *process) {
     if (!mapping_device->output_available) return 1;
+""" + ("" if baseline else r"""
+    switch (touch_map_choose_assignment(mapping_device->assignment.c_str(), process->target.c_str(),
+                                        process->prior.size(), process->prior.data())) {
+      case TOUCH_MAP_ALREADY_MAPPED: return 0;
+      case TOUCH_MAP_KEEP_ASSIGNMENT: return TOUCH_MAP_ASSIGNMENT_UNCHANGED;
+      case TOUCH_MAP_ASSIGNMENT_UNKNOWN: return 1;
+      case TOUCH_MAP_WRITE: break;
+    }
+""") + r"""
+    mapping_device->writes.push_back(process->target);
     mapping_device->assignment = process->target;
-    return 0;
+    if (mapping_device->after_write) mapping_device->after_write();
+    return mapping_device->reply_after_write;
   }
   struct worker_t;
+  struct input_raw_t {
+""" + ("" if baseline else r"""
+    managed_assignments_t managed_touch_assignments;
+""") + r"""
+  };
   struct client_input_raw_t {
+    input_raw_t *global;
     std::optional<touchscreen_t> touch {std::in_place};
     bool mapped_managed_touch_output = false;
     std::shared_ptr<worker_t> touch_worker;
   };
   namespace { void inject_touch(client_input_raw_t *, const touch_input_t &); }
-""" + function(touch, "  struct worker_t {") + r""";
+""" + worker + r""";
   namespace {
 """ + function(touch, "    void inject_touch(client_input_raw_t *raw, const touch_input_t &touch) {") + r"""
   }
@@ -215,38 +263,47 @@ namespace platf::touch {
 }
 
 struct touch_stream {
+  platf::touch::input_raw_t input;
   input::geometry::transport_t geometry;
   input::touch_port_t active {};
-  platf::touch::client_input_raw_t client;
+  std::optional<platf::touch::client_input_raw_t> client {std::in_place, &input};
+  std::unique_ptr<capture> display;
   std::uint64_t generation = 0;
 
   void open(bool managed, std::string correlated_name = {}) {
-    capture display;
-    display.card.sysfs_card = managed ? broker_output.sysfs_card : physical_card;
-    display.card.presentation_events = managed;
-    display.input_output_name = std::move(correlated_name);
+    display = std::make_unique<capture>();
+    display->card.sysfs_card = managed ? broker_output.sysfs_card : physical_card;
+    display->card.presentation_events = managed;
+    display->input_output_name = std::move(correlated_name);
     if (managed) {
-      display.card.ports = {display.card.replacement, {7, 17, true, "Virtual-1", DRM_MODE_CONNECTOR_VIRTUAL}};
+      display->card.ports = {display->card.replacement, {7, 17, true, "Virtual-1", DRM_MODE_CONNECTOR_VIRTUAL}};
     }
-    assert(display.open(managed, managed ? "Virtual-1" : "DP-1") == 0);
-    const auto port = make_port(&display, {});
+    assert(display->open(true, managed ? "Virtual-1" : "DP-1") == 0);
+    const auto port = make_port(display.get(), {});
     const platf::input_geometry_snapshot_t snapshot {++generation, 1, true, {}, 0, 0, port.env_width, port.env_height};
     geometry.refresh_from_event(snapshot, active, port, [&] {
-      platf::touch::update(&client, {}, {.eventType = LI_TOUCH_EVENT_CANCEL_ALL});
-      assert(!client.touch_worker);
+      platf::touch::update(&*client, {}, {.eventType = LI_TOUCH_EVENT_CANCEL_ALL});
+      assert(!client->touch_worker);
     });
   }
-  std::string tap() {
+  void reconnect(std::string assignment) {
+    client.emplace(&input);
+    client->touch->node = "event28";
+    client->touch->assignment = std::move(assignment);
+  }
+  void contact(std::uint8_t type) {
     std::pair coords {800.0f, 400.0f};
     const auto port = monitor_touch_port(active, coords);
     assert(port);
-    auto &device = *client.touch;
-    std::unique_lock lock(device.mutex);
-    const auto expected_releases = device.releases + 1;
-    platf::touch::update(&client, *port, {.eventType = LI_TOUCH_EVENT_DOWN, .pointerId = 1, .x = coords.first, .y = coords.second});
-    platf::touch::update(&client, *port, {.eventType = LI_TOUCH_EVENT_UP, .pointerId = 1});
-    assert(device.delivered.wait_for(lock, 3s, [&] { return device.releases == expected_releases; }));
-    return device.taps.back();
+    if (!client->touch_worker) client->touch_worker = std::make_shared<platf::touch::worker_t>(&*client);
+    client->touch_worker->process_touch(*port, {.eventType = type, .pointerId = 1, .x = coords.first, .y = coords.second});
+  }
+  std::string tap() {
+    auto &device = *client->touch;
+    const auto old_taps = device.taps.size();
+    contact(LI_TOUCH_EVENT_DOWN);
+    contact(LI_TOUCH_EVENT_UP);
+    return device.taps.size() > old_taps ? device.taps.back() : "";
   }
 };
 
@@ -256,47 +313,176 @@ void return_to_physical() {
   assert(stream.tap() == "Virtual-1");
   stream.open(false);
   assert(stream.tap() == "DP-1");
-  assert((stream.client.touch->requests == std::vector<std::string> {"Virtual-1", "DP-1"}));
+  assert((stream.client->touch->requests == std::vector<std::string> {"Virtual-1", "DP-1"}));
 }
 
 void existing_routes() {
   touch_stream physical;
   physical.open(false);
-  assert(physical.tap() == "DP-1" && physical.client.touch->requests.empty());
+  assert(physical.tap() == "DP-1" && physical.client->touch->requests.empty());
   touch_stream stream;
   stream.open(true);
   assert(stream.tap() == "Virtual-1");
   stream.open(false, "DP-7");
   assert(stream.tap() == "DP-7");
-  assert((stream.client.touch->requests == std::vector<std::string> {"Virtual-1", "DP-7"}));
+  assert((stream.client->touch->requests == std::vector<std::string> {"Virtual-1", "DP-7"}));
 }
 
-void unavailable_targets(const std::filesystem::path &drm_class) {
-  touch_stream virtual_failed;
-  virtual_failed.client.touch->output_available = false;
-  virtual_failed.open(true);
-  assert(virtual_failed.tap() == "DP-1");
-  virtual_failed.open(false);
-  virtual_failed.client.touch->output_available = true;
-  assert(virtual_failed.tap() == "DP-1");
-  assert((virtual_failed.client.touch->requests == std::vector<std::string> {"Virtual-1"}));
+void lost_completion() {
+  for (int status : {1, 125, -1}) {
+    touch_stream stream;
+    stream.open(true);
+    auto &device = *stream.client->touch;
+    device.reply_after_write = status < 0 ? 1 : status;
+    if (status < 0) {
+      device.after_write = [&] {
+        // Model cancellation arriving while the child is reporting the write.
+        auto &worker = *stream.client->touch_worker;
+        std::lock_guard lock(worker.mutex);
+        worker.stopping = true;
+      };
+    }
+    stream.tap();
+    assert(device.writes == std::vector<std::string> {"Virtual-1"});
+    device.reply_after_write = 0;
+    device.after_write = {};
+    stream.open(false);
+    assert(stream.tap() == "DP-1");
+    assert((device.writes == std::vector<std::string> {"Virtual-1", "DP-1"}));
+    assert((device.requests == std::vector<std::string> {"Virtual-1", "DP-1"}));
+  }
+}
 
+void restored_assignment() {
+  touch_stream stream;
+  stream.open(true);
+  assert(stream.tap() == "Virtual-1");
+  stream.reconnect("Virtual-1");
+  stream.open(false);
+  assert(stream.tap() == "DP-1");
+  assert(stream.client->touch->writes == std::vector<std::string> {"DP-1"});
+}
+
+void restored_controls() {
+  touch_stream stream;
+  stream.open(true);
+  assert(stream.tap() == "Virtual-1");
+  stream.reconnect("DP-1");
+  stream.open(false);
+  assert(stream.tap() == "DP-1" && stream.client->touch->writes.empty());
+  stream.reconnect("Virtual-1");
+  stream.open(true);
+  assert(stream.tap() == "Virtual-1");
+  stream.open(false, "DP-7");
+  assert(stream.tap() == "DP-7");
+}
+
+void manual_assignment() {
+  touch_stream fresh;
+  fresh.client->touch->assignment = "HDMI-A-1";
+  fresh.open(false);
+  assert(fresh.tap() == "HDMI-A-1" && fresh.client->touch->requests.empty());
+  touch_stream stream;
+  stream.open(true);
+  assert(stream.tap() == "Virtual-1");
+  stream.reconnect("HDMI-A-1");
+  stream.open(false);
+  assert(stream.tap() == "HDMI-A-1" && stream.client->touch->writes.empty());
+}
+
+void prewrite_failure() {
+  for (const auto *assignment : {"DP-1", "HDMI-A-1"}) {
+    touch_stream stream;
+    auto &device = *stream.client->touch;
+    device.assignment = assignment;
+    device.output_available = false;
+    stream.open(true);
+    assert(stream.tap() == assignment && device.writes.empty());
+    stream.open(false);
+    device.output_available = true;
+    assert(stream.tap() == assignment && device.writes.empty());
+  }
+}
+
+void failed_physical_transition(bool move_after_retry) {
+  touch_stream stream;
+  stream.open(true);
+  assert(stream.tap() == "Virtual-1");
+  stream.open(false);
+  auto &device = *stream.client->touch;
+  device.output_available = false;
+  if (move_after_retry) {
+    stream.contact(LI_TOUCH_EVENT_DOWN);
+    assert(device.taps.size() == 1);
+  } else {
+    assert(stream.tap().empty());
+  }
+  device.output_available = true;
+  if (!move_after_retry) assert(stream.tap().empty());
+  mapping_clock += 5100ms;
+  if (move_after_retry) {
+    stream.contact(LI_TOUCH_EVENT_MOVE);
+    stream.contact(LI_TOUCH_EVENT_UP);
+    assert(device.taps.size() == 1);
+  }
+  assert(stream.tap() == "DP-1");
+  assert((device.requests == std::vector<std::string> {"Virtual-1", "DP-1", "DP-1"}));
+}
+
+void already_physical() {
+  touch_stream stream;
+  stream.open(true);
+  assert(stream.tap() == "Virtual-1");
+  stream.open(false);
+  assert(stream.tap() == "DP-1");
+  stream.client->touch->output_available = false;
+  mapping_clock += 5100ms;
+  assert(stream.tap() == "DP-1");
+  assert((stream.client->touch->requests == std::vector<std::string> {"Virtual-1", "DP-1", "DP-1"}));
+}
+
+void duplicate_connector(const std::filesystem::path &drm_class, bool remove_duplicate) {
   touch_stream stream;
   stream.open(true);
   assert(stream.tap() == "Virtual-1");
   const auto duplicate = drm_class / "card1-DP-1";
   std::filesystem::create_directory(duplicate);
   stream.open(false);
-  assert(stream.tap() == "Virtual-1" && stream.client.touch->requests.size() == 1);
+  assert(!session_kwin_capture::unique_drm_connector("DP-1"));
+  if (!remove_duplicate) {
+    assert(stream.tap().empty() && stream.client->touch->requests.size() == 1);
+    touch_stream fresh;
+    fresh.open(false);
+    assert(fresh.tap() == "DP-1" && fresh.client->touch->requests.empty());
+    stream.open(false, "DP-7");
+    assert(stream.tap() == "DP-7");
+  }
   std::filesystem::remove(duplicate);
+  if (remove_duplicate) {
+    const auto selected = physical_card / "card0-DP-1";
+    assert(session_kwin_capture::unique_drm_connector("DP-1") == selected);
+    assert(stream.display->frame() == capture_e::ok);
+    mapping_clock += 5100ms;
+    assert(stream.tap() == "DP-1");
+    assert((stream.client->touch->requests == std::vector<std::string> {"Virtual-1", "DP-1"}));
+  }
+}
 
-  stream.open(false);
-  stream.client.touch->output_available = false;
+void connector_identity() {
+  touch_stream stream;
+  stream.open(true);
   assert(stream.tap() == "Virtual-1");
   stream.open(false);
-  stream.client.touch->output_available = true;
+  const auto selected = physical_card / "card0-DP-1";
+  std::ofstream(selected / "connector_id") << "18\n";
+  assert(stream.tap().empty() && stream.client->touch->requests.size() == 1);
+  std::ofstream(selected / "connector_id") << "17\n";
+  std::ofstream(selected / "status") << "disconnected\n";
+  mapping_clock += 5100ms;
+  assert(stream.tap().empty() && stream.client->touch->requests.size() == 1);
+  std::ofstream(selected / "status") << "connected\n";
+  mapping_clock += 5100ms;
   assert(stream.tap() == "DP-1");
-  assert((stream.client.touch->requests == std::vector<std::string> {"Virtual-1", "DP-1", "DP-1"}));
 }
 
 int main(int argc, char **argv) {
@@ -305,18 +491,33 @@ int main(int argc, char **argv) {
   for (const auto &connector : {broker_output.sysfs_card / "card2-Virtual-1", physical_card / "card0-DP-1"}) {
     std::filesystem::create_directories(connector);
     std::filesystem::create_symlink(connector, drm_class / connector.filename());
+    std::ofstream(connector / "connector_id") << "17\n";
+    std::ofstream(connector / "status") << "connected\n";
   }
   unsetenv("WAYLAND_DISPLAY");
   setenv("VIBEPOLLO_MACHINE_HOST", "1", 1);
   setenv("VIBEPOLLO_SESSION_BACKEND", "kwin", 1);
   const std::string_view test = argc == 2 ? argv[1] : "all";
-  if (test == "all" || test == "switch") return_to_physical();
-  if (test == "all" || test == "control") existing_routes();
-  if (test == "all" || test == "boundary") unavailable_targets(drm_class);
-  if (test != "all") {
-    assert(test == "switch" || test == "control" || test == "boundary");
-    return 0;
+  const std::pair<std::string_view, std::function<void()>> routes[] = {
+    {"switch", return_to_physical},
+    {"control", existing_routes},
+    {"lost-completion", lost_completion},
+    {"restored", restored_assignment},
+    {"restored-controls", restored_controls},
+    {"manual", manual_assignment},
+    {"prewrite", prewrite_failure},
+    {"physical-fails", [] { failed_physical_transition(false); }},
+    {"orphan-move", [] { failed_physical_transition(true); }},
+    {"already-physical", already_physical},
+    {"duplicate-removed", [&] { duplicate_connector(drm_class, true); }},
+    {"ambiguous", [&] { duplicate_connector(drm_class, false); }},
+    {"connector-identity", connector_identity},
+  };
+  for (const auto &[name, test_route] : routes) {
+    if (test == name || test == "all") test_route();
+    if (test == name) return 0;
   }
+  assert(test == "all");
   capture lost; lost.card.ports = {lost.card.replacement};
   assert(lost.open(true) == -1);
   capture mirrored; mirrored.card.ports.push_back(mirrored.card.replacement);
@@ -383,3 +584,4 @@ with tempfile.TemporaryDirectory() as work:
     cpp.write_text(program)
     subprocess.run([sys.argv[2], "-std=c++20", "-pthread", "-I", str(root), cpp, "-o", binary], check=True)
     subprocess.run([binary, *sys.argv[3:]], cwd=work, check=True)
+    print(f"KMS connector routing assertions passed ({', '.join(sys.argv[3:]) or 'all'})")

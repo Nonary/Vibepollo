@@ -15,6 +15,7 @@
 #include "src/platform/common.h"
 #include "src/platform/linux/input/inputtino_ds4.h"
 #include "src/platform/linux/input/inputtino_seat.h"
+#include "src/platform/linux/input/inputtino_touch_mapping.h"
 #include "src/utility.h"
 
 using namespace std::literals;
@@ -76,6 +77,7 @@ namespace platf {
     // All devices are wrapped in Result because it might be that we aren't able to create them (ex: udev permission denied)
     inputtino::Result<inputtino::Mouse> mouse;
     inputtino::Result<inputtino::Keyboard> keyboard;
+    touch::managed_assignments_t managed_touch_assignments;
 
     /**
      * A list of gamepads that are currently connected.
@@ -115,8 +117,6 @@ namespace platf {
     // for each client.
     inputtino::Result<inputtino::TouchScreen> touch;
     inputtino::Result<inputtino::PenTablet> pen;
-    // A DRM fallback can redirect this device across capture generations.
-    bool mapped_managed_touch_output = false;
     // Destroy/join the touch worker before its uinput handle disappears.
     std::shared_ptr<touch::worker_t> touch_worker;
   };

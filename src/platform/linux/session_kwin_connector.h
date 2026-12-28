@@ -1,7 +1,9 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <optional>
 #include <string_view>
 
@@ -24,6 +26,17 @@ namespace platf::session_kwin_capture {
       result = path;
     }
     return error ? std::nullopt : result;
+  }
+
+  inline bool verified_physical_connector(
+    std::string_view name, const std::filesystem::path &card, std::uint32_t id, const std::filesystem::path &sysfs = "/sys"
+  ) {
+    const auto connector = unique_drm_connector(name, sysfs);
+    if (!connector || connector->parent_path() != card) return false;
+    std::uint32_t live_id;
+    std::string status;
+    return (std::ifstream(*connector / "connector_id") >> live_id) && live_id == id &&
+           (std::ifstream(*connector / "status") >> status) && status == "connected";
   }
 
   // Managed output identity additionally requires the broker's DRM device.

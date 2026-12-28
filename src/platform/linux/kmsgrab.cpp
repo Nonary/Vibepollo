@@ -358,13 +358,18 @@ namespace platf {
     public:
       using connector_interal_t = util::safe_ptr<drmModeConnector, drmModeFreeConnector>;
 
-      bool matches_sysfs_card(const fs::path &expected) const {
+      fs::path sysfs_card_path() const {
         struct stat device {};
-        if (fstat(fd.el, &device) || !S_ISCHR(device.st_mode)) return false;
+        if (fstat(fd.el, &device) || !S_ISCHR(device.st_mode)) return {};
         const auto devnum = std::to_string(major(device.st_rdev)) + ":" + std::to_string(minor(device.st_rdev));
         std::error_code error;
         const auto actual = fs::canonical(fs::path {"/sys/dev/char"} / devnum, error);
-        return !error && actual == expected;
+        return error ? fs::path {} : actual;
+      }
+
+      bool matches_sysfs_card(const fs::path &expected) const {
+        const auto actual = sysfs_card_path();
+        return !actual.empty() && actual == expected;
       }
 
       int init(const char *path, const managed_connector_t *managed = nullptr) {
@@ -1047,10 +1052,13 @@ namespace platf {
                 if (input_output_name.empty() && selected_monitor && connector.connected &&
                     connector.type != DRM_MODE_CONNECTOR_VIRTUAL && !card.requires_presentation_events() &&
                     linux_display::machine_session_backend("kwin")) {
-                  const auto physical = session_kwin_capture::unique_drm_connector(connector.name);
-                  if (physical && card.matches_sysfs_card(physical->parent_path())) {
-                    input_output_name = connector.name;
-                    input_output_source = touch_port_t::output_source_e::physical_kms;
+                  // Keep the captured connector identity even if another card
+                  // currently exposes the same name. Touch rechecks it on demand.
+                  auto sysfs_card = card.sysfs_card_path();
+                  if (!sysfs_card.empty()) {
+                    input_physical_connector = touch_port_t::physical_connector_t {
+                      connector.name, std::move(sysfs_card), connector.connector_id
+                    };
                   }
                 }
 
