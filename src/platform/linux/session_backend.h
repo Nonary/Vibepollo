@@ -2,12 +2,16 @@
 #pragma once
 
 #include <cstdlib>
-#include <cstring>
+#include <string_view>
 
 namespace platf::linux_display {
-  inline bool hyprland_kms_session() {
+  inline bool machine_session_backend(std::string_view expected) {
     const auto *machine = std::getenv("VIBEPOLLO_MACHINE_HOST");
     const auto *backend = std::getenv("VIBEPOLLO_SESSION_BACKEND");
-    return machine && !std::strcmp(machine, "1") && backend && !std::strcmp(backend, "hyprland-kms");
+    return machine && std::string_view {machine} == "1" && backend && backend == expected;
+  }
+
+  inline bool hyprland_kms_session() {
+    return machine_session_backend("hyprland-kms");
   }
 }  // namespace platf::linux_display

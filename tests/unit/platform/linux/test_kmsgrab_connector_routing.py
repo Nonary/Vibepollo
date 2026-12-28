@@ -1,21 +1,27 @@
-"""Exercise the KMS open and pre-delivery checks when another output takes over the same CRTC."""
+"""Exercise KMS connector binding, touch output selection and pre-delivery routing."""
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 from test_kmsgrab_hdr_worker import function
 
-source = (Path(sys.argv[1]) / "src/platform/linux/kmsgrab.cpp").read_text()
+root = Path(sys.argv[1]).resolve()
+source = (root / "src/platform/linux/kmsgrab.cpp").read_text()
 start = source.index("            qualified_connector = card_qualified;")
 bind = source[start:source.index("            direct_import_required", start)]
 refresh = function(source, "      inline capture_e refresh(")
 frame_checks = refresh[refresh.index("        fb_t fb;"):refresh.index("        if (pending_exported_frame) {")]
 program = r"""
 #include "src/platform/linux/kmsgrab_framebuffer.h"
+#include "src/platform/linux/input/inputtino_touch_mapping.h"
 #include "src/platform/linux/private_display_encoded_frame.h"
+#include "src/platform/linux/session_backend.h"
+#include "src/platform/linux/session_kwin_connector.h"
+#include "src/input_geometry_policy.h"
 #include <algorithm>
 #include <cassert>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <optional>
@@ -25,13 +31,35 @@ program = r"""
 #include <vector>
 using namespace std::literals;
 #define BOOST_LOG(level) std::ostringstream()
-namespace linux_display { bool hyprland_kms_session() { return false; } }
+namespace linux_display = platf::linux_display;
 using platf::kms::framebuffer_gap_t;
 using platf::kms::managed_connector_t;
-const managed_connector_t broker_output {"/sys/devices/faux/vibeshine/drm/card2", "Virtual-1", 17};
+const auto sysfs = std::filesystem::absolute("sys");
+const managed_connector_t broker_output {sysfs / "devices/faux/vibeshine/drm/card2", "Virtual-1", 17};
 std::optional<managed_connector_t> find_managed_connector(const std::string &name) {
   return name == broker_output.name ? std::optional {broker_output} : std::nullopt;
 }
+namespace session_kwin_capture {
+  auto unique_managed_connector(const std::string &name) {
+    return platf::session_kwin_capture::unique_managed_connector(name, sysfs);
+  }
+}
+namespace platf {
+""" + function((root / "src/platform/common.h").read_text(), "  struct touch_port_t {") + r""";
+  struct display_t {
+    int width = 2340, height = 1080, offset_x = 0, offset_y = 0;
+    int env_width = width, env_height = height;
+    int logical_width = 0, logical_height = 0, env_logical_width = 0, env_logical_height = 0;
+    std::string input_output_name;
+    std::uint64_t recovery_capture_instance = 1;
+    std::optional<input_geometry_snapshot_t> input_geometry_snapshot() const { return std::nullopt; }
+  };
+}
+namespace input {
+""" + function((root / "src/input.h").read_text(), "  struct touch_port_t:") + r""";
+}
+struct config_t { int width = 2340, height = 1080; };
+""" + function((root / "src/video.cpp").read_text(), "  input::touch_port_t make_port(") + r"""
 namespace linux_private_display {
   using platf::linux_private_display::encoded_frame_gate_t;
   std::shared_ptr<encoded_frame_gate_t> pending_retirement;
@@ -81,7 +109,7 @@ for signature in ("      std::vector<std::pair<prop_t, std::uint64_t>> read_prop
     program += function(source, signature) + "\n"
 program += """
 };
-struct capture {
+struct capture: platf::display_t {
   card_t card;
   bool qualified_connector = false, pending_exported_frame = false;
   unsigned crtc_id = 7, plane_id = 2;
@@ -112,24 +140,50 @@ int main() {
   assert(lost.open(true) == -1);
   capture mirrored; mirrored.card.ports.push_back(mirrored.card.replacement);
   assert(mirrored.open(true) == 0 && mirrored.connector_id == mirrored.card.original.connector_id);
-  auto check_private_connector = [](const std::filesystem::path &card, unsigned id, bool events, bool recognized, bool owns_geometry) {
+  auto check_private_connector = [](const std::filesystem::path &card, unsigned id, bool events, bool recognized,
+                                    bool owns_geometry, std::string_view touch_output, const std::string &correlated_output = "") {
     capture managed;
     managed.card.sysfs_card = card;
     managed.card.presentation_events = events;
+    managed.input_output_name = correlated_output;
     // The clone on the same CRTC precedes the selected broker output.
     managed.card.ports = {managed.card.replacement, {7, id, true, broker_output.name}};
     assert(managed.open(true, broker_output.name) == 0 && managed.connector_id == id);
     assert(managed.managed_capture_source == (recognized ? std::optional {broker_output} : std::nullopt));
     assert(managed.input_geometry_owner.load() == (owns_geometry ? linux_private_display::pending_retirement : nullptr));
+    const auto port = make_port(&managed, {});
+    assert(port.output_name == touch_output);
+    assert(!port.env_logical_width && !port.env_logical_height && port.scalar_tpcoords == 1.0f);
+    platf::touch::mapping_retry_t retry;
+    assert(retry.begin(port.output_name, std::getenv("VIBEPOLLO_MACHINE_HOST") != nullptr, {}) ==
+           (!touch_output.empty() && std::getenv("VIBEPOLLO_MACHINE_HOST") != nullptr));
   };
+  const auto drm_class = sysfs / "class/drm";
+  const auto connector = broker_output.sysfs_card / "card2-Virtual-1";
+  std::filesystem::create_directories(drm_class);
+  std::filesystem::create_directories(connector);
+  std::filesystem::create_symlink(connector, drm_class / connector.filename());
+  unsetenv("WAYLAND_DISPLAY");
+  setenv("VIBEPOLLO_MACHINE_HOST", "1", 1);
+  setenv("VIBEPOLLO_SESSION_BACKEND", "kwin", 1);
   auto &retirement = linux_private_display::pending_retirement;
   retirement = std::make_shared<linux_private_display::encoded_frame_gate_t>(broker_output, false);
-  check_private_connector(broker_output.sysfs_card, 17, true, true, true);
-  check_private_connector("/sys/devices/faux/vibeshine/drm/card0", 17, true, false, false);
-  check_private_connector(broker_output.sysfs_card, 19, true, false, false);
-  check_private_connector(broker_output.sysfs_card, 17, false, false, false);
+  check_private_connector(broker_output.sysfs_card, 17, true, true, true, "Virtual-1");
+  check_private_connector(broker_output.sysfs_card, 17, true, true, true, "Virtual-7", "Virtual-7");
+  check_private_connector(broker_output.sysfs_card.parent_path() / "card0", 17, true, false, false, "");
+  check_private_connector(broker_output.sysfs_card, 19, true, false, false, "");
+  check_private_connector(broker_output.sysfs_card, 17, false, false, false, "");
   retirement->cancel();
-  check_private_connector(broker_output.sysfs_card, 17, true, true, false);
+  check_private_connector(broker_output.sysfs_card, 17, true, true, false, "Virtual-1");
+  const auto duplicate = drm_class / "card0-Virtual-1";
+  std::filesystem::create_directory(duplicate);
+  check_private_connector(broker_output.sysfs_card, 17, true, true, false, "");
+  std::filesystem::remove(duplicate);
+  setenv("VIBEPOLLO_SESSION_BACKEND", "hyprland-kms", 1);
+  check_private_connector(broker_output.sysfs_card, 17, true, true, false, "");
+  unsetenv("VIBEPOLLO_MACHINE_HOST");
+  setenv("VIBEPOLLO_SESSION_BACKEND", "kwin", 1);
+  check_private_connector(broker_output.sysfs_card, 17, true, true, false, "");
 
   for (bool atomic : {true, false}) {
     for (bool event : {true, false}) {
@@ -154,5 +208,5 @@ int main() {
 with tempfile.TemporaryDirectory() as work:
     cpp, binary = Path(work) / "route.cpp", Path(work) / "route"
     cpp.write_text(program)
-    subprocess.run([sys.argv[2], "-std=c++20", "-I", str(Path(sys.argv[1]).resolve()), cpp, "-o", binary], check=True)
-    subprocess.run([binary], check=True)
+    subprocess.run([sys.argv[2], "-std=c++20", "-I", str(root), cpp, "-o", binary], check=True)
+    subprocess.run([binary], cwd=work, check=True)
