@@ -382,7 +382,7 @@ namespace amf::lifecycle {
   // require a per-codec map. PEAK_CONSTRAINED_VBR is also the mode AMD's own
   // PRE_ANALYSIS_ENABLE documentation names as PA's companion, so every runtime
   // that implements PA implements this mode too.
-  inline constexpr int preanalysis_free_rate_control = 2;
+  inline constexpr int peak_constrained_vbr_rate_control = 2;
 
   // AMD documents QVBR/HQVBR/HQCBR as legal only while PreAnalysis is enabled
   // (AMF_Video_Encode_API.md:1082, AMF_Video_Encode_HEVC_API.md:950 and
@@ -402,7 +402,7 @@ namespace amf::lifecycle {
         !rate_control_requires_preanalysis(*rate_control)) {
       return std::nullopt;
     }
-    return preanalysis_free_rate_control;
+    return peak_constrained_vbr_rate_control;
   }
 
   // The single source of truth for the rate-control mode actually written to the

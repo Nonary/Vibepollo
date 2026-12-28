@@ -4641,7 +4641,8 @@ runtime version is written to the log on every AMD HDR HEVC attempt (search for
             Preanalysis can increase encoding quality at the cost of latency. Native `amdvce_experimental` uses a one-frame
             low-latency lookahead and enables PreAnalysis automatically with `qvbr`, `hqvbr`, and `hqcbr` in 8-bit sessions.
             For H.264 and HEVC with `amd_rc = cbr`, the native encoder disables PreAnalysis with a warning to avoid
-            corrupted SDR video. The setting is also forwarded to `amdvce_ffmpeg`.
+            corrupted SDR video. If the driver refuses CBR, PreAnalysis can still run with a confirmed
+            peak-constrained VBR preset. The setting is also forwarded to `amdvce_ffmpeg`.
         </td>
     </tr>
     <tr>
