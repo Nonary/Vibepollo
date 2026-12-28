@@ -37,6 +37,7 @@
 #include "private_display_mode_policy.h"
 #include "scoped_capability.h"
 #include "session_backend.h"
+#include "session_kwin_connector.h"
 #include "src/config.h"
 #include "src/drm_timing_trace.h"
 #include "src/logging.h"
@@ -1050,6 +1051,15 @@ namespace platf {
             }
 
             if (qualified_connector && !connector_id) return -1;
+
+            // Machine-host touch mapping runs in the KWin session. Pass the
+            // managed connector's name only if it uniquely identifies this card.
+            if (input_output_name.empty() && managed_capture_source && linux_display::machine_session_backend("kwin")) {
+              const auto connector = session_kwin_capture::unique_managed_connector(managed_capture_source->name);
+              if (connector && connector->parent_path() == managed_capture_source->sysfs_card) {
+                input_output_name = managed_capture_source->name;
+              }
+            }
 
             direct_import_required = card.requires_direct_import();
             this->card = std::move(card);
