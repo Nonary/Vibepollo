@@ -20,6 +20,7 @@
 #include <shared_mutex>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <tuple>
 
@@ -364,6 +365,7 @@ namespace platf {
     // The KM child belongs to the same exclusive control handle as the pads.
     // A failed submission is never replayed through another backend.
     bool keyboard_mouse_owned {false};
+    bool keyboard_mouse_binding {false};
     bool keyboard_mouse_faulted {false};
     bool keyboard_mouse_teardown_confirmed {false};
     // After the owning handle is lost, a new connection must prove the old
@@ -964,6 +966,7 @@ namespace platf {
 
   bool vhf_gamepad_t::open_keyboard_mouse() {
     std::unique_lock lock {impl->lifetime};
+    if (impl->keyboard_mouse_binding) return false;
     if (impl->keyboard_mouse_owned) return true;
     if (impl->keyboard_mouse_faulted || impl->recovery.pending()) return false;
     const bool already_connected = impl->client.connected();
@@ -980,15 +983,32 @@ namespace platf {
     }
     const bool open_attempted = status == ERROR_SUCCESS;
     if (open_attempted) status = impl->client.open_keyboard_mouse();
-    if (status == ERROR_SUCCESS && (!impl->mouse_receipt.start() || !impl->mouse_receipt.bind())) {
-      BOOST_LOG(warning) << "VHF mouse receipt observer could not bind the owned input collections"sv;
-      status = ERROR_NOT_READY;
+    if (status == ERROR_SUCCESS) {
+      // Reserve the child on this connection before dropping the lock. Freeing
+      // the last pad keeps the handle alive, and recovery can revoke ownership.
+      impl->keyboard_mouse_owned = true;
+      impl->keyboard_mouse_binding = true;
+      lock.unlock();
+      bool bound = false;
+      try {
+        bound = impl->mouse_receipt.start() && impl->mouse_receipt.bind();
+      } catch (const std::system_error &error) {
+        BOOST_LOG(warning) << "VHF mouse receipt observer could not start ("sv << error.what() << ')';
+      }
+      lock.lock();
+      impl->keyboard_mouse_binding = false;
+      if (!impl->keyboard_mouse_owned) return false;  // Recovery already retired this child.
+      if (!bound || impl->recovery.pending()) {
+        BOOST_LOG(warning) << "VHF mouse receipt observer could not bind the owned input collections"sv;
+        status = ERROR_NOT_READY;
+      }
     }
     if (status != ERROR_SUCCESS) {
       // A failed open response does not prove the driver did not create the
-      // neutral child. Try to remove it before closing our new handle; closing
-      // that handle also triggers driver file cleanup if the abort failed.
+      // neutral child. Try to remove it before closing the handle. The last pad
+      // could have retired during discovery, leaving this child as the only owner.
       if (open_attempted) std::ignore = impl->client.abort_keyboard_mouse();
+      impl->keyboard_mouse_owned = false;
       if (config::input.keyboard_mouse_backend == "auto"sv) {
         BOOST_LOG(info) << "Automatic keyboard/mouse input selected Windows SendInput; VHF is unavailable ["sv
                         << util::hex(status).to_string_view() << ']';
@@ -996,10 +1016,9 @@ namespace platf {
         BOOST_LOG(warning) << "VHF keyboard/mouse is unavailable ["sv
                            << util::hex(status).to_string_view() << "]; using Windows SendInput"sv;
       }
-      if (!already_connected && impl->active_count.load(std::memory_order_acquire) == 0) impl->client.close();
+      if (impl->active_count.load(std::memory_order_acquire) == 0) impl->client.close();
       return false;
     }
-    impl->keyboard_mouse_owned = true;
     impl->mouse_buttons = 0;
     impl->keyboard_mouse_teardown_confirmed = false;
     impl->absolute_generation = km_info.absolute_target_generation;
@@ -1322,6 +1341,10 @@ namespace platf {
     slot.reset();
     if (impl->active_count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
       BOOST_LOG(debug) << "Disconnecting from the Vibepollo virtual gamepad driver"sv;
+      if (impl->keyboard_mouse_binding && impl->recovery.pending()) {
+        impl->retire_idle_connection_locked();
+        return;
+      }
       if (!vhf_keyboard_mouse::retain_control_handle(0, impl->keyboard_mouse_owned)) {
         if (impl->keyboard_mouse_faulted && !impl->keyboard_mouse_teardown_confirmed) {
           impl->keyboard_mouse_recovery_needs_probe = true;

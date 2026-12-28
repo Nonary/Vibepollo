@@ -8,6 +8,39 @@ Use --source with an older input.cpp as a regression control.
 """
 import test_disconnect_release as harness
 
+def discovery_handlers(source):
+    boundary = r'''
+using PNV_INPUT_HEADER = decltype(keyboard_packet::header) *;
+std::function<void()> complete_discovery;
+bool discovery_succeeds = false;
+std::vector<std::pair<int, bool>> delivered_packets;
+namespace platf {
+  bool start_keyboard_mouse(input_t &, std::function<void()> ready) {
+    assert(!complete_discovery);
+    complete_discovery = std::move(ready);
+    return true;
+  }
+}
+void dispatch_input_packet(std::shared_ptr<input_t> &input, queued_input_packet_t &entry) {
+  auto *header = reinterpret_cast<PNV_INPUT_HEADER>(entry.data.data());
+  delivered_packets.emplace_back(header->magic, discovery_succeeds);
+  if (header->magic == KEY_DOWN_EVENT_MAGIC || header->magic == KEY_UP_EVENT_MAGIC) {
+    passthrough(input, reinterpret_cast<PNV_KEYBOARD_PACKET>(entry.data.data()));
+  }
+}
+'''
+    declarations = ('static std::list<std::pair<std::weak_ptr<input_t>, queued_input_packet_t>> '
+                    'deferred_keyboard_mouse;')
+    assert declarations in source
+    return boundary + declarations + '\n' + '\n'.join(harness.function(source, marker) for marker in (
+        'static void drain_deferred_keyboard_mouse(',
+        'static bool defer_keyboard_mouse(',
+    )) + r'''
+void connect(std::shared_ptr<input_t> &, int, int, int);
+platf::gamepad_state_t state(const std::shared_ptr<input_t> &);
+bool home(const std::shared_ptr<input_t> &);
+'''
+
 harness.TESTS = r'''
 void connect(std::shared_ptr<input_t> &input, int mask, int flags = 0, int x = 0) {
   controller_packet p {}; p.controllerNumber = 0; p.activeGamepadMask = mask;
@@ -89,9 +122,78 @@ int main(int argc, char **argv) {
   } else if (test == "back_release_still_cancels_long_press") {
     connect(a, 1, platf::BACK); connect(a, 1);
     assert(task_pool.timers.empty() && !home(a));
+@DISCOVERY_CASES@
   } else return 2;
 }
 '''
 
+DISCOVERY_TEST = r'''
+void discovery_case(std::string_view test) {
+  auto active = std::make_shared<input_t>();
+  auto other = std::make_shared<input_t>();
+  const bool short_hold = test == "short_back_and_disconnect_during_discovery";
+  const bool slow_success = test == "back_during_slow_discovery";
+  config::input.back_button_timeout = slow_success ? 100ms : 120ms;
+  connect(active, 1, platf::BACK, 0);
+
+  queued_input_packet_t movement{packet_bytes(MOUSE_MOVE_REL_MAGIC_GEN5)};
+  assert(defer_keyboard_mouse(active, movement));
+  for (int magic : {KEY_DOWN_EVENT_MAGIC, KEY_UP_EVENT_MAGIC}) {
+    keyboard_packet key{{magic}, 0, 0x41, 0};
+    const auto *bytes = reinterpret_cast<const uint8_t *>(&key);
+    queued_input_packet_t packet{{bytes, bytes + sizeof(key)}};
+    assert(defer_keyboard_mouse(other, packet));
+  }
+  assert(complete_discovery && delivered_packets.empty());
+
+  // Advance Back and Home timers while completion is withheld. At 240 ms
+  // the 100 ms shortcut and pulse have expired. At 210 ms after a 120 ms
+  // shortcut, Back is released while Home is still held.
+  if (!short_hold) {
+    task_pool.fire();
+    assert(home(active));
+    if (slow_success) task_pool.fire();
+  }
+  connect(active, 1, 0, 0);
+  if (!task_pool.timers.empty()) task_pool.fire();
+  assert(state(active).buttonFlags == 0 && task_pool.timers.empty());
+  int home_edges = 0;
+  bool previous_home = false;
+  for (const auto &event : platf::gamepad_events) {
+    const bool current_home = (event.second.buttonFlags & platf::HOME) != 0;
+    if (current_home && !previous_home) ++home_edges;
+    previous_home = current_home;
+  }
+  assert(home_edges == (short_hold ? 0 : 1));
+
+  if (short_hold) {
+    reset(other);
+    task_pool.drain();
+  }
+  assert(delivered_packets.empty());
+  discovery_succeeds = slow_success || short_hold;
+  complete_discovery();
+  task_pool.drain();
+  assert(delivered_packets.size() == (short_hold ? 1 : 3));
+  assert(delivered_packets[0] == std::make_pair(MOUSE_MOVE_REL_MAGIC_GEN5, discovery_succeeds));
+  if (!short_hold) {
+    assert(delivered_packets[1] == std::make_pair(KEY_DOWN_EVENT_MAGIC, discovery_succeeds));
+    assert(delivered_packets[2] == std::make_pair(KEY_UP_EVENT_MAGIC, discovery_succeeds));
+  }
+  assert(platf::keyboard_events.size() == (short_hold ? 0 : 2));
+}
+'''
+
+DISCOVERY_CASES = r'''
+  } else if (test == "back_during_slow_discovery" || test == "back_during_failed_discovery" ||
+             test == "short_back_and_disconnect_during_discovery") {
+    discovery_case(test);
+'''
+
 if __name__ == '__main__':
-    raise SystemExit(harness.main())
+    def build_tests(source, tests):
+        if 'static bool defer_keyboard_mouse(' not in source:
+            return tests.replace('@DISCOVERY_CASES@', '')
+        return discovery_handlers(source) + DISCOVERY_TEST + tests.replace('@DISCOVERY_CASES@', DISCOVERY_CASES)
+
+    raise SystemExit(harness.main(build_tests))

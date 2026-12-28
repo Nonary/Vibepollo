@@ -247,6 +247,9 @@ def main():
         '  batch_result_e batch(PNV_INPUT_HEADER',
         '  void passthrough_next_message(std::shared_ptr<input_t> input)',
     )
+    dispatch = '  static void dispatch_input_packet('
+    if dispatch in source:
+        signatures = (*signatures[:-1], dispatch, signatures[-1])
     bodies = [function(source, signature) for signature in signatures]
     prelude = PRELUDE.replace('@QUEUED_PACKET@', function(source, '  struct queued_input_packet_t {') + ';')
     bodies[0] += ';'

@@ -14,7 +14,9 @@
 #include <atomic>
 #include <cmath>
 #include <mutex>
+#include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
 // lib includes
@@ -507,6 +509,7 @@ namespace platf {
 
   struct input_raw_t {
     ~input_raw_t() {
+      if (keyboard_mouse_startup.joinable()) keyboard_mouse_startup.join();
       delete vigem;
       delete vhf;
       delete usbip;
@@ -515,8 +518,10 @@ namespace platf {
     vigem_t *vigem;
     vhf_gamepad_t *vhf;
     usbip_gamepad_t *usbip;
-    bool vhf_keyboard_mouse {false};
+    // Discovery publishes the initial result. The input worker owns routing.
+    std::atomic_bool vhf_keyboard_mouse {false};
     bool vhf_keyboard_mouse_pending {false};
+    std::thread keyboard_mouse_startup;
     std::uint8_t vhf_held_buttons {0};
     // Pin a key's physical usage (or its Win32 fallback) from press to release,
     // even if the active keyboard layout changes while it is held.
@@ -623,13 +628,22 @@ namespace platf {
     BOOST_LOG(error) << "Couldn't send input"sv;
   }
 
-  static bool use_vhf_keyboard_mouse(input_raw_t *raw, bool open_if_needed = true) {
-    // Keep the virtual HID collections off the host until a client needs them.
-    // Decide the backend once on the input worker.
-    if (open_if_needed && raw->vhf_keyboard_mouse_pending) {
-      raw->vhf_keyboard_mouse_pending = false;
-      raw->vhf_keyboard_mouse = raw->vhf->open_keyboard_mouse();
+  bool start_keyboard_mouse(input_t &input, std::function<void()> ready) {
+    auto *raw = (input_raw_t *) input.get();
+    if (!std::exchange(raw->vhf_keyboard_mouse_pending, false)) return false;
+    try {
+      raw->keyboard_mouse_startup = std::thread {[raw, ready = std::move(ready)]() {
+        raw->vhf_keyboard_mouse = raw->vhf->open_keyboard_mouse();
+        task_pool.push(std::move(ready));
+      }};
+    } catch (const std::system_error &error) {
+      BOOST_LOG(warning) << "Using Windows SendInput because VHF keyboard/mouse discovery could not start ("sv << error.what() << ')';
+      return false;
     }
+    return true;
+  }
+
+  static bool use_vhf_keyboard_mouse(input_raw_t *raw) {
     // Do not replay a failed event. Later events can use SendInput once the
     // driver confirms synchronous removal of the VHF child.
     if (raw->vhf_keyboard_mouse && raw->vhf->keyboard_mouse_fallback_safe()) {
@@ -686,8 +700,9 @@ namespace platf {
     send_input(i);
   }
 
-  static void move_mouse_with_backend(input_raw_t *raw, int deltaX, int deltaY, bool open_if_needed) {
-    if (use_vhf_keyboard_mouse(raw, open_if_needed)) {
+  void move_mouse(input_t &input, int deltaX, int deltaY) {
+    auto *raw = (input_raw_t *) input.get();
+    if (use_vhf_keyboard_mouse(raw)) {
       raw->vhf->keyboard_mouse_relative(deltaX, deltaY, 0, 0);
       return;
     }
@@ -703,15 +718,9 @@ namespace platf {
     send_input(i);
   }
 
-  void move_mouse(input_t &input, int deltaX, int deltaY) {
-    move_mouse_with_backend((input_raw_t *) input.get(), deltaX, deltaY, true);
-  }
-
   void nudge_mouse(input_t &input) {
-    auto *raw = (input_raw_t *) input.get();
-    // The capture wake-up on connect does not need to enumerate a new HID.
-    move_mouse_with_backend(raw, 1, 1, false);
-    move_mouse_with_backend(raw, -1, -1, false);
+    move_mouse(input, 1, 1);
+    move_mouse(input, -1, -1);
   }
 
   util::point_t get_mouse_loc(input_t &input) {
@@ -803,7 +812,7 @@ namespace platf {
 
   bool keyboard_uses_native_repeat(input_t &input, std::uint16_t key) {
     auto *raw = (input_raw_t *) input.get();
-    use_vhf_keyboard_mouse(raw, false);
+    use_vhf_keyboard_mouse(raw);
     const auto route = raw->vhf_key_routes.keys[key];
     // A key from a removed VHF child (or one suppressed during teardown) is
     // still logically held by the client. Do not emit software repeats or
@@ -1458,7 +1467,7 @@ namespace platf {
 
   void unicode(input_t &input, char *utf8, int size) {
     auto *raw = (input_raw_t *) input.get();
-    const bool vhf_active = use_vhf_keyboard_mouse(raw, false);
+    const bool vhf_active = use_vhf_keyboard_mouse(raw);
 
     // We can do no worse than one UTF-16 character per byte of UTF-8
     std::vector<WCHAR> wide(size);

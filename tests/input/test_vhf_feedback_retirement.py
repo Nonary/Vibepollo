@@ -37,6 +37,7 @@ code = r'''
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <shared_mutex>
 #include <vector>
@@ -81,8 +82,10 @@ struct impl_t {
     recovery_t recovery;
     bool recovery_failure_logged = false;
     bool keyboard_mouse_owned = false, keyboard_mouse_faulted = false;
+    bool keyboard_mouse_binding = false;
     bool keyboard_mouse_teardown_confirmed = false, keyboard_mouse_recovery_needs_probe = false;
     void observe_status(DWORD) {}
+    void retire_idle_connection_locked() { std::abort(); }  // No device-removal recovery in this fixture.
 };
 struct vhf_gamepad_t { impl_t* impl; void free(int); };
 @RETIRE@

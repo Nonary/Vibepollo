@@ -67,7 +67,8 @@ namespace platf {
   };
   struct input_raw_t { vhf_stub *vhf = nullptr; };
   using input_t = std::shared_ptr<input_raw_t>;
-  bool use_vhf_keyboard_mouse(input_raw_t *, bool = true) { return false; }
+  bool use_vhf_keyboard_mouse(input_raw_t *) { return false; }
+  bool use_vhf_keyboard_mouse(input_raw_t *raw, bool) { return use_vhf_keyboard_mouse(raw); }
   struct touch_port_t { int offset_x, offset_y, width, height; };
   constexpr touch_port_t target_touch_port {0, 0, 65535, 65535};
 }

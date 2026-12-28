@@ -2028,60 +2028,8 @@ namespace input {
     }
   }
 
-  /**
-   * @brief Called on a thread pool thread to process an input message.
-   * @param input The input context pointer.
-   */
-  void passthrough_next_message(std::shared_ptr<input_t> input) {
-    // Geometry notifications share the input worker with packets and synthetic
-    // repeats, so cancellation and map replacement remain serialized.
-    refresh_input_geometry(input);
-
-    // 'entry' backs the 'payload' pointer, so they must remain in scope together
-    queued_input_packet_t entry;
-    PNV_INPUT_HEADER payload;
-
-    // Lock the input queue while batching, but release it before sending
-    // the input to the OS. This avoids potentially lengthy lock contention
-    // in the control stream thread while input is being processed by the OS.
-    {
-      std::lock_guard<std::mutex> lg(input->input_queue_lock);
-
-      // If all entries have already been processed, nothing to do
-      if (input->input_queue.empty()) {
-        input->input_queue_task_scheduled.store(false, std::memory_order_release);
-        return;
-      }
-
-      // Pop off the first entry, which we will send
-      entry = std::move(input->input_queue.front());
-      payload = (PNV_INPUT_HEADER) entry.data.data();
-      input->input_queue.pop_front();
-
-      // Try to batch with remaining items on the queue
-      auto i = input->input_queue.begin();
-      while (!entry.data.empty() && i != input->input_queue.end()) {
-        const auto &batchable_entry = *i;
-        // Empty entries are ordered Guide neutralization after revocation.
-        if (batchable_entry.data.empty()) {
-          break;
-        }
-        auto batchable_payload = (PNV_INPUT_HEADER) batchable_entry.data.data();
-
-        auto batch_result = batch(payload, batchable_payload);
-        if (batch_result == batch_result_e::terminate_batch) {
-          // Stop batching
-          break;
-        } else if (batch_result == batch_result_e::batched) {
-          // Erase this entry since it was batched
-          i = input->input_queue.erase(i);
-        } else {
-          // We couldn't batch this entry, but try to batch later entries.
-          i++;
-        }
-      }
-    }
-
+  static void dispatch_input_packet(std::shared_ptr<input_t> &input, queued_input_packet_t &entry) {
+    auto *payload = reinterpret_cast<PNV_INPUT_HEADER>(entry.data.data());
     if (entry.data.empty()) {
       // Keep the consumed press latch until key-up. Native HOME and Back timer
       // state belong to the controller and survive retiring only this binding.
@@ -2157,6 +2105,123 @@ namespace input {
           passthrough(input, (PSS_STEAM_CONTROLLER_ATTRIBUTES_PACKET) payload);
           break;
       }
+    }
+  }
+
+#ifdef _WIN32
+  // Keep keyboard and mouse delivery ordered during discovery. Controller
+  // packets and their timers continue to run on the same input worker.
+  static std::list<std::pair<std::weak_ptr<input_t>, queued_input_packet_t>> deferred_keyboard_mouse;
+
+  static void drain_deferred_keyboard_mouse() {
+    auto [session, entry] = std::move(deferred_keyboard_mouse.front());
+    deferred_keyboard_mouse.pop_front();
+    if (auto input = session.lock()) {
+      std::unique_lock lock(input->input_queue_lock);
+      if (!input->input_closed) {
+        lock.unlock();
+        dispatch_input_packet(input, entry);
+      }
+    }
+    if (!deferred_keyboard_mouse.empty()) {
+      task_pool.push(drain_deferred_keyboard_mouse);
+    }
+  }
+
+  static bool defer_keyboard_mouse(const std::shared_ptr<input_t> &input, queued_input_packet_t &entry) {
+    if (entry.data.empty()) return false;
+    const auto *payload = reinterpret_cast<PNV_INPUT_HEADER>(entry.data.data());
+    const auto magic = util::endian::little(payload->magic);
+    bool activate;
+    switch (magic) {
+      case MOUSE_MOVE_REL_MAGIC_GEN5:
+      case MOUSE_MOVE_ABS_MAGIC:
+      case MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5:
+      case SCROLL_MAGIC_GEN5:
+      case SS_HSCROLL_MAGIC:
+        activate = config::input.mouse;
+        break;
+      case KEY_DOWN_EVENT_MAGIC:
+      case KEY_UP_EVENT_MAGIC: {
+        const auto *packet = reinterpret_cast<PNV_KEYBOARD_PACKET>(entry.data.data());
+        if (input->guide_button_key != 0 && (packet->keyCode & 0xff) == input->guide_button_key) return false;
+        activate = magic == KEY_DOWN_EVENT_MAGIC && config::input.keyboard;
+        break;
+      }
+      case MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5:
+      case UTF8_TEXT_EVENT_MAGIC:
+        activate = false;
+        break;
+      default:
+        return false;
+    }
+
+    if (deferred_keyboard_mouse.empty() &&
+        (!activate || !platf::start_keyboard_mouse(platf_input, drain_deferred_keyboard_mouse))) {
+      return false;
+    }
+    deferred_keyboard_mouse.emplace_back(input, std::move(entry));
+    return true;
+  }
+#endif
+
+  /**
+   * @brief Called on a thread pool thread to process an input message.
+   * @param input The input context pointer.
+   */
+  void passthrough_next_message(std::shared_ptr<input_t> input) {
+    // Geometry notifications share the input worker with packets and synthetic
+    // repeats, so cancellation and map replacement remain serialized.
+    refresh_input_geometry(input);
+
+    queued_input_packet_t entry;
+
+    // Lock the input queue while batching, but release it before sending
+    // the input to the OS. This avoids potentially lengthy lock contention
+    // in the control stream thread while input is being processed by the OS.
+    {
+      std::lock_guard<std::mutex> lg(input->input_queue_lock);
+
+      // If all entries have already been processed, nothing to do
+      if (input->input_queue.empty()) {
+        input->input_queue_task_scheduled.store(false, std::memory_order_release);
+        return;
+      }
+
+      // Pop off the first entry, which we will send
+      entry = std::move(input->input_queue.front());
+      auto *payload = reinterpret_cast<PNV_INPUT_HEADER>(entry.data.data());
+      input->input_queue.pop_front();
+
+      // Try to batch with remaining items on the queue
+      auto i = input->input_queue.begin();
+      while (!entry.data.empty() && i != input->input_queue.end()) {
+        const auto &batchable_entry = *i;
+        // Empty entries are ordered Guide neutralization after revocation.
+        if (batchable_entry.data.empty()) {
+          break;
+        }
+        auto batchable_payload = (PNV_INPUT_HEADER) batchable_entry.data.data();
+
+        auto batch_result = batch(payload, batchable_payload);
+        if (batch_result == batch_result_e::terminate_batch) {
+          // Stop batching
+          break;
+        } else if (batch_result == batch_result_e::batched) {
+          // Erase this entry since it was batched
+          i = input->input_queue.erase(i);
+        } else {
+          // We couldn't batch this entry, but try to batch later entries.
+          i++;
+        }
+      }
+    }
+
+#ifdef _WIN32
+    if (!defer_keyboard_mouse(input, entry))
+#endif
+    {
+      dispatch_input_packet(input, entry);
     }
 
     bool schedule_next = false;

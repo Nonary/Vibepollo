@@ -106,12 +106,21 @@ struct RAWINPUTDEVICELIST {
   DWORD dwType;
 };
 bool raw_fail = false;
+unsigned raw_vhf_mice = 0;
+int vhf_collection_handles[2];
+namespace vhf_keyboard_mouse {
+  struct mouse_receipt {
+    static bool is_owned_mouse(void *device) {
+      return device == &vhf_collection_handles[0] || device == &vhf_collection_handles[1];
+    }
+  };
+}
 UINT GetRawInputDeviceList(RAWINPUTDEVICELIST *devices, UINT *count, UINT) {
   if (raw_fail) {
     last_error = 31;
     return static_cast<UINT>(-1);
   }
-  const UINT total = raw_mice + 1;  // A keyboard is always listed.
+  const UINT total = raw_mice + raw_vhf_mice + 1;  // A keyboard is always listed.
   if (!devices) {
     *count = total;
     return 0;
@@ -122,6 +131,7 @@ UINT GetRawInputDeviceList(RAWINPUTDEVICELIST *devices, UINT *count, UINT) {
     return static_cast<UINT>(-1);
   }
   for (UINT i = 0; i != total; ++i) devices[i] = {nullptr, i < raw_mice ? RIM_TYPEMOUSE : RIM_TYPEKEYBOARD};
+  for (UINT i = 0; i != raw_vhf_mice; ++i) devices[raw_mice + i] = {&vhf_collection_handles[i], RIM_TYPEMOUSE};
   return total;
 }
 // Delayed tasks run only when a test calls run_polls().
@@ -205,7 +215,7 @@ void reset(MOUSEKEYS initial = original) {
   desktop = initial;
   get_calls = sets = 0;
   mouse_present = fail_get = fail_set = raw_fail = reconnect_on_mouse_keys_off = false;
-  raw_mice = 0;
+  raw_mice = raw_vhf_mice = 0;
   current_session = 1;
   current_logon = 1000;
   fail_session = false;
@@ -229,9 +239,34 @@ bool released(const MOUSEKEYS &expected) {
 #endif
   return desktop == expected && !enabled_mouse_keys && !record_exists() && !lease_open && task_pool.delayed.empty();
 }
+#if MOUSE_KEYS_HAS_RECOVERY
+void recognized_vhf_mouse() {
+  reset(); start_mouse_keys_stream(); raw_vhf_mice = 2; mouse_present = true;
+  restore_mouse_keys();
+  check(released(original), "recognized VHF arrival restores the original settings");
+}
+
+void vhf_and_physical_mouse() {
+  reset(); start_mouse_keys_stream(); raw_vhf_mice = 2; raw_mice = 1;
+  restore_mouse_keys(); run_polls();
+  check(deferred_on(), "a missed physical arrival still defers alongside host VHF");
+  raw_mice = 0; run_polls();
+  check(released(original), "physical removal restores settings with the VHF collections still present");
+}
+#endif
 int main(int argc, char **argv) {
-  if (argc != 2) return 2;
+  if (argc < 2 || argc > 3) return 2;
   record_directory = argv[1];
+#if MOUSE_KEYS_HAS_RECOVERY
+  if (argc == 3) {
+    const std::string_view test = argv[2];
+    if (test == "recognized-vhf") recognized_vhf_mouse();
+    else if (test == "vhf-and-physical") vhf_and_physical_mouse();
+    else return 2;
+    std::cout << cases << " Mouse Keys cases, " << failures << " failed\n";
+    return failures != 0;
+  }
+#endif
 
   reset(); mouse_present = true;
   enable_mouse_keys(); restore_mouse_keys();
@@ -312,6 +347,18 @@ int main(int argc, char **argv) {
   check(deferred_on(), "poll keeps Mouse Keys on while a mouse is listed");
   raw_mice = 0; run_polls();
   check(released(original), "poll restores once no mouse is listed");
+
+  reset(); start_mouse_keys_stream(); start_mouse_keys_stream();
+  raw_vhf_mice = 2;  // Both collections arrive while Mouse Keys is enabled.
+  enable_mouse_keys(); restore_mouse_keys();
+  check(enabled_mouse_keys && desktop == streaming && record_exists(),
+        "the first disconnect preserves cursor support for the remaining stream");
+  restore_mouse_keys();
+  for (unsigned i = 0; i < 30; ++i) run_polls();
+  check(released(original), "virtual-only late arrival restores settings at the last disconnect");
+
+  recognized_vhf_mouse();
+  vhf_and_physical_mouse();
 
   defer_restore(); raw_mice = 0; reconnect_on_mouse_keys_off = true; sets = 0;
   run_polls();
@@ -651,6 +698,7 @@ def main():
     parser.add_argument('--source', type=Path, default=ROOT / 'src/platform/windows/misc.cpp')
     parser.add_argument('--main-source', type=Path, default=ROOT / 'src/main.cpp')
     parser.add_argument('--compiler', default='c++')
+    parser.add_argument('--case', choices=('recognized-vhf', 'vhf-and-physical'))
     args = parser.parse_args()
 
     test_legacy_source_replay()
@@ -671,7 +719,9 @@ def main():
                 raise
             print('UBSan runtime unavailable; running functional assertions without sanitizer')
             subprocess.run(command + [str(cpp), '-o', str(executable)], check=True)
-        return subprocess.run([str(executable), str(records)], check=False).returncode
+        return subprocess.run(
+            [str(executable), str(records), *([args.case] if args.case else [])], check=False
+        ).returncode
 
 
 if __name__ == '__main__':

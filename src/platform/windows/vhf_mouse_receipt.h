@@ -35,6 +35,10 @@ namespace platf::vhf_keyboard_mouse {
 
     ~mouse_receipt() { stop(); }
 
+    static bool is_owned_mouse(HANDLE device) {
+      return owned_collection(device) != 0;
+    }
+
     bool start() {
       if (worker.joinable()) return false;
       worker = std::thread([this] { run(); });
