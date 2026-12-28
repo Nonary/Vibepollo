@@ -208,6 +208,15 @@ namespace http {
   uuid_util::uuid_t uuid;
   net::net_e origin_web_ui_allowed;
 
+  namespace {
+    bool pending_pairing_bootstrap = false;
+
+    bool pairing_state_committed(statefile::pairing_initialization_e result) {
+      return result == statefile::pairing_initialization_e::initialized ||
+             result == statefile::pairing_initialization_e::already_initialized;
+    }
+  }
+
 #ifdef _WIN32
   namespace { std::mutex shared_guid_mutex; std::string shared_virtual_display_guid; }
   std::string shared_virtual_display_guid_snapshot() {
@@ -266,13 +275,23 @@ namespace http {
     // Commit the identity before creating either TLS file. An interrupted
     // first launch can then reuse it when credential generation is retried.
     if (!clean_slate && !has_key && !has_cert &&
-        statefile::initialize_pairing_state() == statefile::pairing_initialization_e::write_failed) {
-      return -1;
+        !pairing_state_committed(statefile::initialize_pairing_state())) {
+      pending_pairing_bootstrap = true;
+      return 0;
     }
     if ((!has_key || !has_cert) && create_creds(config::nvhttp.pkey, config::nvhttp.cert)) {
       return -1;
     }
     return 0;
+  }
+
+  bool pairing_bootstrap_pending_at_startup() {
+    return pending_pairing_bootstrap;
+  }
+
+  bool finish_pairing_bootstrap() {
+    return pairing_state_committed(statefile::initialize_pairing_state()) &&
+           create_creds(config::nvhttp.pkey, config::nvhttp.cert) == 0;
   }
 
   void refresh_origin_acl() {

@@ -25,6 +25,9 @@ namespace {
   using Clock = confighttp::HttpsListenerDiagnostics::Clock;
 
   struct BindingServer {
+    struct {
+      unsigned short port = 47990;
+    } config;
     struct IoContext {
       unsigned runs = 0;
       void run() { ++runs; }
@@ -38,8 +41,8 @@ namespace {
     void start(const std::function<void(unsigned short)> &ready) {
       EXPECT_FALSE(open);
       open = true;
-      if (++starts == 1) throw boost::system::system_error(bind_error);
-      ready(47990);
+      if (++starts == 1 && bind_error) throw boost::system::system_error(bind_error);
+      ready(config.port);
     }
 
     void stop() {
@@ -67,7 +70,8 @@ namespace {
       unsigned short port = 0;
       confighttp::run_https_listener(server, shutdown, [&](unsigned short value) {
         port = value;
-      }, [&](const boost::system::system_error &failure) {
+      }, [&](unsigned short failed_port, const boost::system::system_error &failure) {
+        EXPECT_EQ(failed_port, 47990);
         EXPECT_EQ(failure.code(), error);
         ++reports;
       });
@@ -85,11 +89,40 @@ namespace {
     RetryShutdown shutdown {.stopping = true};
     confighttp::run_https_listener(server, shutdown, [](unsigned short) {
       ADD_FAILURE() << "listener became ready during shutdown";
-    }, [](const boost::system::system_error &) {});
+    }, [](unsigned short, const boost::system::system_error &) {});
     EXPECT_EQ(server.starts, 1u);
     EXPECT_EQ(server.stops, 1u);
     EXPECT_EQ(server.context.runs, 0u);
     EXPECT_EQ(shutdown.waits, 1u);
+  }
+
+  TEST(HttpsListenerStartup, PlainHttpFailureReportsConfiguredPort) {
+    for (const unsigned short port : {47989, 48089}) {
+      BindingServer server {.config = {port}, .bind_error = boost::asio::error::access_denied};
+      RetryShutdown shutdown;
+      std::vector<unsigned short> unavailable;
+      confighttp::run_https_listener(server, shutdown, [port](unsigned short bound_port) {
+        EXPECT_EQ(bound_port, port);
+      }, [&](unsigned short failed_port, const boost::system::system_error &) {
+        unavailable.push_back(failed_port);
+      });
+      EXPECT_EQ(unavailable, std::vector<unsigned short> {port});
+      EXPECT_EQ(server.starts, 2u);
+    }
+  }
+
+  TEST(HttpsListenerStartup, FreeConfiguredPortDoesNotWaitOrReport) {
+    BindingServer server {.config = {47984}};
+    RetryShutdown shutdown;
+    unsigned short port = 0;
+    confighttp::run_https_listener(server, shutdown, [&](unsigned short value) {
+      port = value;
+    }, [](unsigned short, const boost::system::system_error &) {
+      ADD_FAILURE() << "free port reported as unavailable";
+    });
+    EXPECT_EQ(shutdown.waits, 0u);
+    EXPECT_EQ(server.starts, 1u);
+    EXPECT_EQ(port, 47984);
   }
 
   struct Credentials {

@@ -50,6 +50,7 @@
 #include "config.h"
 #include "config_http_log_policy.h"
 #include "config_http_login_limiter.h"
+#include "config_http_policy.h"
 #include "host_stream_control.h"
 #include "update.h"
 #include "confighttp.h"
@@ -76,6 +77,7 @@
 #include "platform/common.h"
 #include "rtsp.h"
 #include "session_history.h"
+#include "state_storage.h"
 #include "stream.h"
 #include "host_stats.h"
 #include "video.h"
@@ -372,10 +374,6 @@ namespace confighttp {
   using resp_https_t = std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTPS>::Response>;
   using req_https_t = std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTPS>::Request>;
 
-  bool is_token_route_eligible(std::string_view path) {
-    return path.rfind("/api/", 0) == 0 && path.rfind("/api/auth/", 0) != 0;
-  }
-
   std::vector<std::string> ordered_methods_for_catalog(const std::set<std::string, std::less<>> &methods) {
     static constexpr std::array<std::string_view, 5> preferred_order = {
       "GET",
@@ -425,7 +423,7 @@ namespace confighttp {
     }
 
     void record_token_route(std::string path, std::string method) {
-      if (!is_token_route_eligible(path)) {
+      if (!policy::is_token_route_eligible(path)) {
         return;
       }
       boost::to_upper(method);
@@ -2783,6 +2781,7 @@ namespace confighttp {
     nlohmann::json named_certs = nvhttp::get_all_clients();
     nlohmann::json output_tree;
     output_tree["named_certs"] = named_certs;
+    output_tree["pairing_state_ready"] = nvhttp::pairing_state_ready();
 #ifdef _WIN32
     output_tree["platform"] = "windows";
 #endif
@@ -3259,6 +3258,28 @@ namespace confighttp {
     nlohmann::json output_tree;
     output_tree["status"] = persisted;
     send_response(response, output_tree);
+  }
+
+  void initializePairing(resp_https_t response, req_https_t request) {
+    if (!validateContentType(response, request, "application/json") || !authenticate(response, request)) return;
+    if (const auto auth = request->header.find("Authorization");
+        auth != request->header.end() && auth->second.starts_with("Bearer ")) {
+      send_unauthorized(response, request);
+      return;
+    }
+
+    const auto input = nlohmann::json::parse(request->content.string(), nullptr, false);
+    if (!input.is_object() || !input.contains("confirm_no_paired_clients") || input["confirm_no_paired_clients"] != true) {
+      bad_request(response, request, "Confirm that no client has ever paired with this host.");
+      return;
+    }
+
+    if (config::sunshine.flags[config::flag::FRESH_STATE] || nvhttp::pairing_state_ready() ||
+        statefile::initialize_pairing_state() != statefile::pairing_initialization_e::initialized) {
+      send_response(response, {{"status", false}});
+      return;
+    }
+    send_response(response, {{"status", true}});
   }
 
   /**
@@ -6409,13 +6430,48 @@ namespace confighttp {
     }
   }
 
+  // The configuration listener can start while the persistent identity is
+  // pending. Load a temporary keypair into this listener's TLS context and
+  // remove it before serving requests. Its paths are never used by NVHTTP.
+  std::unique_ptr<https_server_t> make_bootstrap_config_server() {
+    namespace fs = std::filesystem;
+    const auto dir = fs::temp_directory_path() / ("vibepollo-setup-"s + uuid_util::uuid_t::generate().string());
+    if (!fs::create_directory(dir)) return {};
+    auto remove_temporary_files = util::fail_guard([&] {
+      std::error_code ec;
+      fs::remove_all(dir, ec);
+    });
+#ifdef _WIN32
+    if (!statefile::secure_private_directory(dir.string())) return {};
+#else
+    fs::permissions(dir, fs::perms::owner_all, fs::perm_options::replace);
+#endif
+    const auto key = (dir / "setup.key").string();
+    const auto cert = (dir / "setup.crt").string();
+    if (http::create_creds(key, cert)) return {};
+    return std::make_unique<https_server_t>(cert, key);
+  }
+
   void start() {
     platf::set_thread_name("confighttp");
     auto shutdown_event = mail::man->event<bool>(mail::shutdown);
     auto port_https = net::map_port(PORT_HTTPS);
     auto address_family = net::af_from_enum_string(config::sunshine.address_family);
 
-    https_server_t server(config::nvhttp.cert, config::nvhttp.pkey);
+    auto config_server = http::pairing_bootstrap_pending_at_startup() ? nullptr :
+                           std::make_unique<https_server_t>(config::nvhttp.cert, config::nvhttp.pkey);
+    if (!config_server && !startup::retry(*shutdown_event, [&] {
+      try {
+        config_server = make_bootstrap_config_server();
+        if (config_server) return true;
+      } catch (const std::exception &err) {
+        BOOST_LOG(error) << "Configuration HTTPS credentials unavailable: "sv << err.what();
+      }
+      BOOST_LOG(error) << "Configuration HTTPS credentials unavailable; retrying in "sv
+                       << startup::retry_delay.count() << " seconds."sv;
+      return false;
+    })) return;
+    auto &server = *config_server;
     configure_https_listener_diagnostics(server, [](std::string_view message) {
       BOOST_LOG(warning) << message;
     });
@@ -6570,6 +6626,7 @@ namespace confighttp {
     register_api_route("^/api/apps/([A-Fa-f0-9]{8}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{12})$", "DELETE", deleteApp);
     register_api_route("^/api/apps/([0-9]+)$", "DELETE", deleteApp);
     register_api_route("^/api/clients/unpair-all$", "POST", unpairAll);
+    register_blocking_api_route("^/api/clients/initialize-pairing$", "POST", initializePairing);
     register_api_route("^/api/clients/list$", "GET", getClients);
     register_blocking_api_route("^/api/clients/display-layout$", "GET", getClientDisplayLayout);
     register_blocking_api_route("^/api/clients/display-layout$", "PUT", putClientDisplayLayout);
@@ -6660,8 +6717,8 @@ namespace confighttp {
       platf::set_thread_name("confighttp::tcp");
       run_https_listener(server, *shutdown_event, [](unsigned short) {
         BOOST_LOG(info) << "Configuration UI available at ["sv << get_web_ui_url() << "]";
-      }, [port_https](const boost::system::system_error &err) {
-        BOOST_LOG(error) << "Configuration HTTPS server unavailable on port ["sv << port_https << "]: "sv
+      }, [](unsigned short port, const boost::system::system_error &err) {
+        BOOST_LOG(error) << "Configuration HTTPS server unavailable on port ["sv << port << "]: "sv
                          << err.what() << "; retrying in "sv << https_listener_retry_delay.count() << " seconds."sv;
       });
     };

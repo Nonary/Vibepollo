@@ -760,11 +760,14 @@ namespace statefile {
     nlohmann::json tree;
     const auto status = load_primary_state(tree);
     if (status != json_load_result_e::missing && status != json_load_result_e::loaded) {
-      return pairing_initialization_e::unchanged;
+      return pairing_initialization_e::selection_failed;
     }
     try {
+      if (const auto root = tree.find("root"); root != tree.end() && root->contains("uniqueid")) {
+        return pairing_initialization_e::already_initialized;
+      }
       if (!nvhttp::state_policy::initialize_pairing_snapshot(tree, uuid_util::uuid_t::generate().string())) {
-        return pairing_initialization_e::unchanged;
+        return pairing_initialization_e::selection_failed;
       }
       write_sunshine_state_atomic(tree);
       return pairing_initialization_e::initialized;

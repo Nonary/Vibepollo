@@ -75,11 +75,12 @@ namespace statefile {
 
   enum class pairing_initialization_e {
     initialized,
-    unchanged,
+    already_initialized,
+    selection_failed,
     write_failed,
   };
 
-  // Only for new profiles or explicit offline recovery. Locks state_mutex().
+  // Only for new profiles or explicitly confirmed recovery. Locks state_mutex().
   pairing_initialization_e initialize_pairing_state();
 
   /**

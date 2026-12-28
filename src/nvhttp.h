@@ -77,6 +77,7 @@ namespace nvhttp {
    * @examples_end
    */
   void start();
+  bool pairing_state_ready();
 
   std::string
     get_arg(const args_t &args, const char *name, const char *default_value = nullptr);

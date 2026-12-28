@@ -291,6 +291,7 @@ namespace confighttp {
     EXPECT_TRUE(is_token_route_eligible("/api/token/routes"));
     EXPECT_FALSE(is_token_route_eligible("/api/auth/login"));
     EXPECT_FALSE(is_token_route_eligible("/api/auth/sessions/abc123"));
+    EXPECT_FALSE(is_token_route_eligible("/api/clients/initialize-pairing"));
     EXPECT_FALSE(is_token_route_eligible("/clients"));
   }
 

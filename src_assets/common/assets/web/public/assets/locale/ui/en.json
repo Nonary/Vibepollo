@@ -504,6 +504,16 @@
         "blocked": "Blocked",
         "streaming": "Streaming"
       },
+      "initialize_pairing": {
+        "unavailable": "Pairing state is unavailable",
+        "description": "If setup was interrupted before any device paired, you can create the missing pairing identity.",
+        "action": "Initialize pairing",
+        "title": "Initialize pairing on this host?",
+        "confirmation": "Continue only if you have verified that no device has ever paired with this host.",
+        "confirm": "No device has ever paired",
+        "success": "Pairing identity saved. Pairing becomes available after the host retries.",
+        "error": "Pairing state could not be initialized. Check the state and recovery snapshots."
+      },
       "unpair_all": {
         "action": "Unpair all devices",
         "title": "Unpair every device?",

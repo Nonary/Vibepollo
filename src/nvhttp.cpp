@@ -62,6 +62,7 @@
 #include "hardware_metrics.h"
 #include "hdr_request_policy.h"
 #include "httpcommon.h"
+#include "https_listener_startup.h"
 #include "http_pairing_policy.h"
 #include "tls_client_identity_native.h"
 #include "hdr_request_policy.h"
@@ -7970,6 +7971,10 @@ namespace nvhttp {
     conf_intern.servercert = cert;
   }
 
+  bool pairing_state_ready() {
+    return authorization_state_ready.load(std::memory_order_acquire);
+  }
+
   void start() {
     platf::set_thread_name("nvhttp");
 #if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
@@ -7978,6 +7983,13 @@ namespace nvhttp {
     register_remote_monitor_runtime();
 #endif
     auto shutdown_event = mail::man->event<bool>(mail::shutdown);
+
+    if (http::pairing_bootstrap_pending_at_startup() && !startup::retry(*shutdown_event, [] {
+      if (http::finish_pairing_bootstrap()) return true;
+      BOOST_LOG(error) << "Persistent pairing initialization is pending; retrying in "sv
+                       << startup::retry_delay.count() << " seconds."sv;
+      return false;
+    })) return;
 
     auto port_http = net::map_port(PORT_HTTP);
     auto port_https = net::map_port(PORT_HTTPS);
@@ -8400,21 +8412,14 @@ namespace nvhttp {
     http_server.config.address = net::get_bind_address(address_family);
     http_server.config.port = port_http;
 
-    auto accept_and_run = [&](auto *http_server) {
-      try {
-        std::string name = "nvhttp::" + std::to_string(http_server->config.port);
-        platf::set_thread_name(name);
-        http_server->start();
-      } catch (boost::system::system_error &err) {
-        // It's possible the exception gets thrown after calling http_server->stop() from a different thread
-        if (shutdown_event->peek()) {
-          return;
-        }
-
-        BOOST_LOG(fatal) << "Couldn't start http server on ports ["sv << port_https << ", "sv << port_https << "]: "sv << err.what();
-        shutdown_event->raise(true);
-        return;
-      }
+    https_server.io_service = std::make_shared<SimpleWeb::io_context>();
+    http_server.io_service = std::make_shared<SimpleWeb::io_context>();
+    auto accept_and_run = [&](auto *listener) {
+      platf::set_thread_name("nvhttp::" + std::to_string(listener->config.port));
+      confighttp::run_https_listener(*listener, *shutdown_event, nullptr, [](unsigned short port, const boost::system::system_error &err) {
+        BOOST_LOG(error) << "NVHTTP server unavailable on port ["sv << port << "]: "sv
+                         << err.what() << "; retrying in "sv << startup::retry_delay.count() << " seconds."sv;
+      });
     };
 #ifdef _WIN32
     platf::hotkey::start_end_stream_hotkey();
@@ -8439,6 +8444,8 @@ namespace nvhttp {
 
     // Wait for any event
     shutdown_event->view();
+    https_server.io_service->stop();
+    http_server.io_service->stop();
 
 #if defined(__linux__) && !defined(_WIN32)
     linux_handoff->stop();
@@ -8461,11 +8468,11 @@ namespace nvhttp {
       std::lock_guard pairing_lock {pairing_sessions_mutex};
       map_id_sess.clear();
     }
+    ssl.join();
+    tcp.join();
     https_server.stop();
     http_server.stop();
 
-    ssl.join();
-    tcp.join();
     blocking_route_pool.stop();
     blocking_route_pool.join();
     discovery_route_pool.stop();

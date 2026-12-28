@@ -9,7 +9,8 @@
 
 namespace confighttp::policy {
   bool is_token_route_eligible(std::string_view path) {
-    return path.rfind("/api/", 0) == 0 && path.rfind("/api/auth/", 0) != 0;
+    return path.rfind("/api/", 0) == 0 && path.rfind("/api/auth/", 0) != 0 &&
+           path != "/api/clients/initialize-pairing";
   }
 
   std::vector<std::string> ordered_methods_for_catalog(const std::set<std::string, std::less<>> &methods) {

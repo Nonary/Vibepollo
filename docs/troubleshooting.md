@@ -117,8 +117,12 @@ automatic reset requires colocated `sunshine_state.json` and
 
 If a previous release was interrupted on its first launch, the TLS files may
 exist with neither a pairing snapshot nor a recovery copy. If you have verified
-that no client has ever paired, stop the host or service and run the following
-using the same configuration and file permissions as the host. Pass the active
+that no client has ever paired, sign in to the Web UI, open **Devices**, and
+choose **Initialize pairing**. After confirmation, the host saves a new
+identity and loads it on its next retry.
+
+For offline recovery, stop the host or service and run the following using the
+same configuration and file permissions as the host. Pass the active
 configuration file before the command, including any `file_state` override the
 service uses.
 

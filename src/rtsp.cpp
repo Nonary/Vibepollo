@@ -52,6 +52,7 @@ extern "C" {
 #endif
 #include "hardware_metrics_session.h"
 #include "rtsp.h"
+#include "startup_retry.h"
 #include "rtsp_launch_registry.h"
 #include "rtsp_audio_policy.h"
 #include "rtsp_pending_policy.h"
@@ -798,8 +799,14 @@ namespace rtsp_stream {
         return -1;
       }
 
-      acceptor.set_option(boost::asio::socket_base::reuse_address {true});
+      // Failed attempts must leave the acceptor closed before the next open.
+      auto close_on_failure = util::fail_guard([this] {
+        boost::system::error_code ignored;
+        acceptor.close(ignored);
+      });
 
+      acceptor.set_option(boost::asio::socket_base::reuse_address {true}, ec);
+      if (ec) return -1;
       acceptor.bind(tcp::endpoint(bind_addr, port), ec);
       if (ec) {
         return -1;
@@ -820,6 +827,8 @@ namespace rtsp_stream {
         handle_accept(ec);
       });
 
+      close_on_failure.disable();
+      listening.store(true, std::memory_order_release);
       return 0;
     }
 
@@ -958,6 +967,7 @@ namespace rtsp_stream {
       bool pending_launches_remain = false;
       {
         std::lock_guard<std::mutex> lock(_launch_sessions_mutex);
+        if (!listening.load(std::memory_order_acquire)) return false;
         const auto now = std::chrono::steady_clock::now();
         expired_guids = expire_launch_sessions_locked(now, &expired_owners, &expired_sessions);
         switch (_launch_sessions.add(std::move(launch_session), now, config::stream.ping_timeout, remote_session::max_client_vdds * 2)) {
@@ -1638,6 +1648,10 @@ namespace rtsp_stream {
      * @brief Stop the RTSP server.
      */
     void stop_startup_pool() {
+      {
+        std::lock_guard lock(_launch_sessions_mutex);
+        listening.store(false, std::memory_order_release);
+      }
       stopping.store(true, std::memory_order_release);
       boost::system::error_code ec;
       acceptor.close(ec);
@@ -2009,6 +2023,7 @@ namespace rtsp_stream {
     thread_pool_util::ThreadPool startup_pool;
     host_stream_control::startup_dispatch_t startup_tasks;
     std::atomic_bool stopping {false};
+    std::atomic_bool listening {false};
 
     std::shared_ptr<socket_t> next_socket;
   };
@@ -3141,11 +3156,22 @@ namespace rtsp_stream {
     server.map("ANNOUNCE"sv, &cmd_announce);
     server.map("PLAY"sv, &cmd_play);
 
-    boost::system::error_code ec;
-    if (server.bind(net::af_from_enum_string(config::sunshine.address_family), net::map_port(rtsp_stream::RTSP_SETUP_PORT), ec)) {
-      BOOST_LOG(fatal) << "Couldn't bind RTSP server to port ["sv << net::map_port(rtsp_stream::RTSP_SETUP_PORT) << "], " << ec.message();
-      shutdown_event->raise(true);
-
+    const auto address_family = net::af_from_enum_string(config::sunshine.address_family);
+    const auto port = net::map_port(rtsp_stream::RTSP_SETUP_PORT);
+    bool bound = false;
+    if (!startup::retry(*shutdown_event, [&] {
+      boost::system::error_code ec;
+      bound = server.bind(address_family, port, ec) == 0;
+      if (!bound && !shutdown_event->peek()) {
+        BOOST_LOG(error) << "RTSP server unavailable on port ["sv << port << "]: "sv << ec.message()
+                         << "; retrying in "sv << startup::retry_delay.count() << " seconds."sv;
+      }
+      return bound;
+    })) {
+      if (bound) {
+        server.stop_startup_pool();
+        server.stop();
+      }
       return;
     }
 

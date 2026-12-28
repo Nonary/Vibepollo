@@ -47,6 +47,7 @@ program = r'''
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstdint>
@@ -151,6 +152,7 @@ struct Server {
  using pending_launches_t=rtsp_stream::launch_registry_t<Launch>;
  pending_launches_t _launch_sessions;
  std::mutex _launch_sessions_mutex;
+ std::atomic_bool listening{true};
  std::string plaintext_route_warning;
  bool pending_hdr=true;
  int inserted=0, io_context=0, finished=0;
@@ -186,6 +188,9 @@ void run(int code,bool late,bool can_start=true,bool new_display=false) {
  session->audio_context_guard=hold;
  session->display_power_guard=hold;
  session->exact_target_hold=hold;
+ value.listening=false;
+ assert(!value.session_raise(session));
+ value.listening=true;
  assert(value.session_raise(session));
  assert(value.retain_pending_runtime_holds(launch_session));
  const std::string remote_address="fake",client_uuid="client";
