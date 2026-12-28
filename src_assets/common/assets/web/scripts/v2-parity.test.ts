@@ -120,6 +120,31 @@ test('gamepad options follow the host platform', () => {
   );
 });
 
+test('both settings interfaces explain the Steam Controller client requirement', () => {
+  const cases = [
+    ['..', getConfigSelectOptions],
+    ['../../web-legacy', getLegacyConfigSelectOptions],
+  ] as const;
+  for (const [root, getOptions] of cases) {
+    const readConfig = (locale: string): Record<string, string> => JSON.parse(readFileSync(
+      new URL(`${root}/public/assets/locale/${locale}.json`, import.meta.url), 'utf8',
+    )).config;
+    const english = readConfig('en');
+    for (const locale of ['en', 'en_US', 'en_GB']) {
+      const config = { ...english, ...readConfig(locale) };
+      const t = (key: string) => config[key.replace(/^config\./, '')] ?? key;
+      const option = getOptions('gamepad', { t, platform: 'windows' }).find(
+        (candidate) => candidate.value === 'vhf_steam',
+      );
+      assert.ok(option, `${root} ${locale}`);
+      assert.match(option.label, /Steam Controller, requires client support/, `${root} ${locale}`);
+    }
+    assert.match(english.gamepad_desc, /driver with the Steam Controller profile/);
+    assert.match(english.gamepad_desc, /Steam Controller type and a Steam-specific capability/);
+    assert.match(english.gamepad_desc, /Other controller reports use automatic profile selection/);
+  }
+});
+
 test('both settings interfaces offer the composite DualSense on Windows and preserve saved values', () => {
   for (const getOptions of [getConfigSelectOptions, getLegacyConfigSelectOptions]) {
     const context = { t: (key: string) => key, platform: 'windows' };

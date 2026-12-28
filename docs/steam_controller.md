@@ -1,26 +1,25 @@
 # Steam Controller (2026) over the VHF virtual gamepad
 
-A client that connects a 2026 Steam Controller (today the modified Moonlight
-Android client at <https://github.com/jlobue10/moonlight-android>) reports it
-with the controller type `LI_CTYPE_STEAM`. On Windows, with Vibepollo's own
-virtual gamepad driver installed, the host then creates the driver's
-`steam_controller` profile for that slot: Steam sees a real Steam Controller
-with two trackpads, capacitive grips and stick touch, motion sensors, a
-battery and pad haptics, instead of the DualSense approximation it would get
-otherwise.
+The Windows Steam Controller (2026) profile requires a Vibepollo virtual
+gamepad driver that offers `steam_controller`. The client must report
+`LI_CTYPE_STEAM` and at least one of `LI_CCAP_GRIP_SENSE`,
+`LI_CCAP_STEAM_HAPTIC`, or `LI_CCAP_SC26_BUTTONS` for that controller.
+The modified [Moonlight Android client](https://github.com/jlobue10/moonlight-android)
+supports these reports.
 
 ## Selection
 
-| `gamepad` setting | Steam Controller client gets |
+| `gamepad` setting | Behavior for a qualifying Steam Controller report |
 |---|---|
-| `auto` | the VHF Steam Controller profile when the driver is installed and offers it, otherwise the ViGEmBus fallback |
-| `vhf` | the Steam Controller profile when the driver offers it, otherwise the driver's automatic profile |
-| `vhf_steam` | the Steam Controller profile for every client; refused (no substitution) if the driver lacks it |
+| `auto` or `vhf` | Tries the VHF Steam Controller profile, then the driver's automatic profile. ViGEmBus is the fallback when available if VHF cannot create a controller. |
+| `vhf_steam` | Requests the VHF Steam Controller profile. Allocation fails if the driver cannot create it. |
 
-The host only ever selects profiles the driver advertises in its handshake,
-so with a driver that predates the profile the option is inert rather than a
-failure: `auto` and `vhf` fall back as above, and the log says which profile
-the slot was created with.
+With `vhf_steam` selected, other controller reports use automatic profile
+selection. An Xbox report or a legacy report without controller metadata can
+produce an XInput device. Check the Vibepollo host log for the profile created
+for the slot. On Windows, Steam can recognize the Valve HID device
+(`VID_28DE&PID_1302`) and also reserve an XInput slot, so a browser's XInput
+label alone leaves the Steam Controller's identity ambiguous.
 
 ## What the host maps
 
