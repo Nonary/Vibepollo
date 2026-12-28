@@ -1760,6 +1760,16 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND SUNSHINE_TEST_ENABLE_COMPONENT)
                 "${SUNSHINE_TEST_REPOSITORY_ROOT}" "${CMAKE_CXX_COMPILER}"
                 "$<TARGET_PROPERTY:nlohmann_json::nlohmann_json,INTERFACE_INCLUDE_DIRECTORIES>")
         set_tests_properties(test_component_linux_kms_encoder_tiers PROPERTIES LABELS "component" TIMEOUT 45)
+        add_test(NAME test_component_linux_vaapi_chroma_geometry
+            COMMAND "${CMAKE_COMMAND}" -E env "CXX=${CMAKE_CXX_COMPILER}"
+                "${SUNSHINE_TEST_PYTHON_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_LIST_DIR}/unit/platform/linux/test_vaapi_chroma_geometry.py" -v)
+        set_tests_properties(test_component_linux_vaapi_chroma_geometry PROPERTIES LABELS "component" TIMEOUT 45)
+        add_test(NAME test_component_linux_vaapi_persistent_failure_recovery
+            COMMAND "${CMAKE_COMMAND}" -E env "CXX=${CMAKE_CXX_COMPILER}"
+                "${SUNSHINE_TEST_PYTHON_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_LIST_DIR}/unit/platform/linux/test_vaapi_persistent_failure_recovery.py" -v)
+        set_tests_properties(test_component_linux_vaapi_persistent_failure_recovery PROPERTIES LABELS "component" TIMEOUT 45)
         add_test(NAME test_component_linux_kwin_relay_fallback
             COMMAND "${SUNSHINE_TEST_PYTHON_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/platform/linux/test_kwin_relay_fallback.py"
                 "${SUNSHINE_TEST_REPOSITORY_ROOT}" "${CMAKE_CXX_COMPILER}")

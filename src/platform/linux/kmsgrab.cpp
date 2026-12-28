@@ -1035,6 +1035,7 @@ namespace platf {
                 BOOST_LOG(info) << "Found connector ID ["sv << connector.connector_id << ']';
 
                 connector_id = connector.connector_id;
+                capture_output_id = filestring + ':' + connector.name;
                 if (selected_monitor && connector.connected && card.requires_presentation_events()) {
                   const auto source = find_managed_connector(connector.name);
                   if (source && source->connector_id == *connector_id && card.matches_sysfs_card(source->sysfs_card)) {
@@ -1051,6 +1052,10 @@ namespace platf {
 
             if (qualified_connector && !connector_id) return -1;
 
+            capture_crtc_id = static_cast<std::uint32_t>(crtc_id);
+            if (!connector_id) {
+              capture_output_id = filestring + ":crtc-" + std::to_string(capture_crtc_id);
+            }
             direct_import_required = card.requires_direct_import();
             this->card = std::move(card);
             goto break_loop;
@@ -1150,6 +1155,10 @@ namespace platf {
 
       [[nodiscard]] bool is_event_driven_capture() const override {
         return presentation_mode.event_capture_enabled();
+      }
+
+      [[nodiscard]] std::shared_ptr<const std::atomic<std::chrono::steady_clock::time_point>> framebuffer_gap_progress() const override {
+        return framebuffer_gap.progress();
       }
 
       // Unlike is_hdr(), this predicate never treats unknown or unsupported
@@ -1782,6 +1791,7 @@ namespace platf {
           return;
         }
 
+        initial_presentation_sequence = presentation_sequence;
         presentation_mode.activate();
         presentation_rate_limiter.reset();
         last_source_presentation_timestamp.reset();
@@ -2040,6 +2050,7 @@ namespace platf {
         const pull_free_image_cb_t &pull_free_image_cb,
         bool *cursor
       ) {
+        framebuffer_gap.begin_capture();
         while (presentation_mode.event_capture_enabled()) {
           if (presentation_pending) {
             const auto decision_timestamp = std::chrono::steady_clock::now();
@@ -2163,6 +2174,7 @@ namespace platf {
               // not schedule frame display from this RTP timestamp.
               img_out->frame_timestamp = captured_timestamp;
               img_out->capture_pacing_timestamp = capture_delivery_timestamp;
+              img_out->presentation_sequence = captured_sequence;
             }
 
             switch (status) {
