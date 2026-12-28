@@ -50,8 +50,18 @@ using LONG = long; using USHORT = unsigned short; using SHORT = short;
 constexpr DWORD ERROR_NOT_READY=21;
 constexpr DWORD ERROR_SUCCESS=0, ERROR_BUSY=170, ERROR_NOT_SUPPORTED=50, ERROR_DEVICE_REMOVED=1617, ERROR_ACCESS_DENIED=5;
 constexpr int WHEEL_DELTA=120;
-struct Log { template<class T> Log &operator<<(const T &) { return *this; } };
-#define BOOST_LOG(level) Log{}
+std::string fallback_level;
+struct Log {
+  std::string_view level;
+  template<class T> Log &operator<<(const T &value) {
+    if constexpr (std::is_same_v<T, std::string_view>) {
+      if (value.starts_with("Automatic keyboard/mouse input") ||
+          value.starts_with("VHF keyboard/mouse is unavailable")) fallback_level = level;
+    }
+    return *this;
+  }
+};
+#define BOOST_LOG(level) Log{#level}
 namespace util { struct hex_value { std::string to_string_view() const { return "error"; } }; template<class T> hex_value hex(T) { return {}; } }
 namespace config { struct { std::string keyboard_mouse_backend="auto", gamepad="auto"; bool always_send_scancodes=false; } input; }
 namespace dualsense_usbip_gamepad { bool enabled(){return false;} }
@@ -160,7 +170,8 @@ namespace platf {
     struct impl_t;
     std::unique_ptr<impl_t> impl;
     vhf_gamepad_t(); ~vhf_gamepad_t();
-    bool probe(){return true;} bool open_keyboard_mouse(); bool keyboard_mouse_fallback_safe();
+    bool probe(){return true;} bool open_keyboard_mouse(bool automatic = true); bool close_keyboard_mouse();
+    bool keyboard_mouse_fallback_safe();
     bool keyboard_mouse_fallback(const std::function<void()> &);
     void keyboard_mouse_key(std::uint16_t,bool); bool keyboard_mouse_consumer_supported() const;
     void keyboard_mouse_consumer(std::uint16_t,bool); void keyboard_mouse_button(std::uint8_t,bool);
@@ -187,6 +198,8 @@ namespace platf {
     ~input_raw_t(){if (keyboard_mouse_startup.joinable()) keyboard_mouse_startup.join(); delete vigem;delete vhf;delete usbip;}
     vigem_t *vigem=nullptr; vhf_gamepad_t *vhf=nullptr; usbip_gamepad_t *usbip=nullptr;
     std::atomic_bool vhf_keyboard_mouse{false};
+    std::mutex keyboard_mouse_startup_mutex;
+    bool vhf_keyboard_mouse_automatic=false, vhf_keyboard_mouse_starting=false;
     bool vhf_keyboard_mouse_pending=false;
     std::thread keyboard_mouse_startup;
     std::uint8_t vhf_held_buttons=0;
@@ -226,6 +239,32 @@ int main(int argc, char **argv) {
   using lvg::boundary;
   if (argc == 2) {
     const std::string_view test = argv[1];
+    if (test == "explicit-backend-during-config-restore" || test == "automatic-backend-during-config-change") {
+      const bool automatic = test == "automatic-backend-during-config-change";
+      config::input.keyboard_mouse_backend = automatic ? "auto" : "vhf";
+      auto in = input();
+      boundary.observer_bind = false;
+      during_bind = [=] { config::input.keyboard_mouse_backend = automatic ? "vhf" : "auto"; };
+      activate(in);
+      assert(!in->vhf_keyboard_mouse && boundary.opens == 1 && boundary.aborts == 1);
+      assert(fallback_level == (automatic ? "info" : "warning"));
+      keyboard_update(in, 0x41, false, 0); keyboard_update(in, 0x41, true, 0);
+      assert(injected.size() == 2 && boundary.events.empty());
+      return 0;
+    }
+#if HAS_CURSOR_RETIREMENT
+    if (test == "retire-and-reopen-keyboard-mouse") {
+      auto in = ready_input();
+      in->vhf->impl->active_count = 1;
+      boundary.abort_status = ERROR_BUSY;
+      assert(!retire_keyboard_mouse_for_cursor(in) && in->vhf_keyboard_mouse && boundary.closes == 0);
+      boundary.abort_status = ERROR_SUCCESS;
+      assert(retire_keyboard_mouse_for_cursor(in) && !in->vhf_keyboard_mouse && boundary.closes == 0);
+      activate(in);
+      assert(in->vhf_keyboard_mouse && boundary.opens == 2 && boundary.connects == 1);
+      return 0;
+    }
+#endif
     assert(test == "browser-back" || test == "mixed-key-ownership");
     const bool mixed = test == "mixed-key-ownership";
     auto in = input();
@@ -567,13 +606,23 @@ int main(int argc, char **argv) {
 def main():
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
-    cases = ('browser-back', 'mixed-key-ownership')
+    cases = ('browser-back', 'mixed-key-ownership', 'explicit-backend-during-config-restore',
+             'automatic-backend-during-config-change', 'retire-and-reopen-keyboard-mouse')
     parser.add_argument('--case', choices=cases)
+    parser.add_argument('--vhf-source', type=Path, default=ROOT / 'src/platform/windows/vhf_gamepad.cpp')
+    parser.add_argument('--input-source', type=Path, default=ROOT / 'src/platform/windows/input.cpp')
     args = parser.parse_args()
+    vhf_source = args.vhf_source.read_text(encoding='utf-8')
+    input_source = args.input_source.read_text(encoding='utf-8')
+    has_retirement = 'bool retire_keyboard_mouse_for_cursor(' in input_source
     submit = block(vhf_source, 'template<class Request>\n    bool submit_keyboard_mouse_locked(')
     prefix = PREFIX.replace('SUBMIT_METHOD', submit)
+    if 'bool vhf_gamepad_t::open_keyboard_mouse()' in vhf_source:
+        prefix = prefix.replace('bool open_keyboard_mouse(bool automatic = true)', 'bool open_keyboard_mouse()')
+    prefix = f'#define HAS_CURSOR_RETIREMENT {int(has_retirement)}\n' + prefix
     vhf_methods = '\n'.join(block(vhf_source, marker) for marker in (
-        'bool vhf_gamepad_t::open_keyboard_mouse()',
+        'bool vhf_gamepad_t::open_keyboard_mouse(',
+        'bool vhf_gamepad_t::close_keyboard_mouse()',
         'bool vhf_gamepad_t::keyboard_mouse_fallback_safe()',
         'bool vhf_gamepad_t::keyboard_mouse_fallback(',
         'void vhf_gamepad_t::keyboard_mouse_key(',
@@ -582,10 +631,11 @@ def main():
         'void vhf_gamepad_t::keyboard_mouse_button(',
         'void vhf_gamepad_t::keyboard_mouse_relative(',
         'void vhf_gamepad_t::keyboard_mouse_absolute(',
-    ))
+    ) if marker in vhf_source)
     input_methods = '\n'.join(block(input_source, marker) for marker in (
         'input_t input()',
         'bool start_keyboard_mouse(',
+        'bool retire_keyboard_mouse_for_cursor(',
         'static bool use_vhf_keyboard_mouse(',
         'void abs_mouse(',
         'void move_mouse(',
@@ -597,13 +647,13 @@ def main():
         'bool keyboard_uses_native_repeat(',
         'void keyboard_update(',
         'void unicode(',
-    ))
+    ) if marker in input_source)
     with tempfile.TemporaryDirectory(prefix='vhf-host-routing-') as directory:
         source = Path(directory) / 'test.cpp'
         program = Path(directory) / 'test'
         source.write_text(prefix + vhf_methods + input_methods + ACTIVATE + TEST, encoding='utf-8')
         subprocess.run(['g++', '-std=c++20', '-Wall', '-Wextra', '-pthread', '-I', str(ROOT), str(source), '-o', str(program)], check=True)
-        commands = [[args.case]] if args.case else [[], *([case] for case in cases)]
+        commands = [[args.case]] if args.case else [[], *([case] for case in cases if has_retirement or case != 'retire-and-reopen-keyboard-mouse')]
         for arguments in commands:
             subprocess.run([str(program), *arguments], check=True)
     print('VHF keyboard/mouse production routing tests passed')

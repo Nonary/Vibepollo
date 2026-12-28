@@ -236,6 +236,8 @@ namespace input {
     std::vector<uint8_t> data;
     uint64_t guide_permission_state = 1;
     bool guide_press_allowed = true;
+    std::chrono::steady_clock::time_point received_at = std::chrono::steady_clock::now();
+    std::optional<bool> guide_pressed_at_deferral = std::nullopt;
   };
 
   struct input_t {
@@ -300,6 +302,7 @@ namespace input {
     std::uint64_t observed_touch_port_event_generation {};
 
     thread_pool_util::ThreadPool::task_id_t mouse_left_button_timeout;
+    std::chrono::steady_clock::time_point mouse_left_release_deadline;
     bool mouse_left_button_delay = true;
 
     input::touch_port_t touch_port;
@@ -822,7 +825,16 @@ namespace input {
     );
   }
 
-  void passthrough(std::shared_ptr<input_t> &input, PNV_MOUSE_BUTTON_PACKET packet) {
+  void finish_mouse_left_release(const std::shared_ptr<input_t> &input) {
+    input->mouse_left_button_timeout = nullptr;
+    if (!mouse_press[BUTTON_LEFT] && mouse_press_owner[BUTTON_LEFT] == input.get()) {
+      platf::button_mouse(platf_input, BUTTON_LEFT, true);
+      mouse_press_owner[BUTTON_LEFT] = nullptr;
+    }
+  }
+
+  void passthrough(std::shared_ptr<input_t> &input, PNV_MOUSE_BUTTON_PACKET packet,
+                   std::chrono::steady_clock::time_point received_at = std::chrono::steady_clock::now()) {
     auto release = util::endian::little(packet->header.magic) == MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5;
     if (!config::input.mouse && !release) {
       return;
@@ -859,19 +871,14 @@ namespace input {
      * Keep the coordinate mode separate from the pending task so a mouse
      * move cannot discard the handle needed to cancel a delayed release.
      */
+    if (button == BUTTON_RIGHT && !release && input->mouse_left_button_timeout &&
+        received_at >= input->mouse_left_release_deadline) {
+      task_pool.cancel(input->mouse_left_button_timeout);
+      finish_mouse_left_release(input);
+    }
     if (button == BUTTON_LEFT && release && input->mouse_left_button_delay && !input->mouse_left_button_timeout) {
-      auto f = [input]() {
-        input->mouse_left_button_timeout = nullptr;
-        if (mouse_press[BUTTON_LEFT] || mouse_press_owner[BUTTON_LEFT] != input.get()) {
-          // A newer press must not be released by this old timer.
-          return;
-        }
-        platf::button_mouse(platf_input, BUTTON_LEFT, true);
-        mouse_press_owner[BUTTON_LEFT] = nullptr;
-      };
-
-      input->mouse_left_button_timeout = task_pool.pushDelayed(std::move(f), 10ms).task_id;
-
+      input->mouse_left_release_deadline = received_at + 10ms;
+      input->mouse_left_button_timeout = task_pool.pushDelayed(finish_mouse_left_release, 10ms, input).task_id;
       return;
     }
     if (
@@ -1060,7 +1067,8 @@ namespace input {
     return true;
   }
 
-  void passthrough(std::shared_ptr<input_t> &input, PNV_KEYBOARD_PACKET packet, bool guide_press_allowed = true) {
+  void passthrough(std::shared_ptr<input_t> &input, PNV_KEYBOARD_PACKET packet, bool guide_press_allowed = true,
+                   std::optional<bool> guide_pressed_at_deferral = std::nullopt) {
     const bool release = util::endian::little(packet->header.magic) == KEY_UP_EVENT_MAGIC;
     const uint16_t key_code = packet->keyCode & 0x00FF;
     if (passthrough_guide_key(*input, key_code, release, guide_press_allowed)) {
@@ -1095,7 +1103,7 @@ namespace input {
       for (const auto &[client_key, held] : input->keys) {
         update_shortcutFlags(&client_modifier_flags, client_key, false);
       }
-      if (input->guide_key_pressed) {
+      if (guide_pressed_at_deferral.value_or(input->guide_key_pressed)) {
         update_shortcutFlags(&client_modifier_flags, input->guide_button_key, false);
       }
       if ((packet->modifiers & MODIFIER_SHIFT) && !(client_modifier_flags & input_t::SHIFT)) {
@@ -2053,7 +2061,7 @@ namespace input {
           break;
         case MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5:
         case MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5:
-          passthrough(input, (PNV_MOUSE_BUTTON_PACKET) payload);
+          passthrough(input, (PNV_MOUSE_BUTTON_PACKET) payload, entry.received_at);
           break;
         case SCROLL_MAGIC_GEN5:
           passthrough(input, (PNV_SCROLL_PACKET) payload);
@@ -2067,7 +2075,7 @@ namespace input {
           const bool guide_press_allowed = entry.guide_press_allowed &&
                                            (permission_state & 1) != 0 &&
                                            entry.guide_permission_state == permission_state;
-          passthrough(input, (PNV_KEYBOARD_PACKET) payload, guide_press_allowed);
+          passthrough(input, (PNV_KEYBOARD_PACKET) payload, guide_press_allowed, entry.guide_pressed_at_deferral);
           break;
         }
         case UTF8_TEXT_EVENT_MAGIC:
@@ -2113,6 +2121,10 @@ namespace input {
   // packets and their timers continue to run on the same input worker.
   static std::list<std::pair<std::weak_ptr<input_t>, queued_input_packet_t>> deferred_keyboard_mouse;
 
+  bool retire_keyboard_mouse_for_cursor() {
+    return platf::retire_keyboard_mouse_for_cursor(platf_input);
+  }
+
   static void drain_deferred_keyboard_mouse() {
     auto [session, entry] = std::move(deferred_keyboard_mouse.front());
     deferred_keyboard_mouse.pop_front();
@@ -2124,13 +2136,14 @@ namespace input {
       }
     }
     if (!deferred_keyboard_mouse.empty()) {
-      task_pool.push(drain_deferred_keyboard_mouse);
+      // A continuation belongs behind any timers that are already due.
+      task_pool.pushDelayed(drain_deferred_keyboard_mouse, 0ms);
     }
   }
 
   static bool defer_keyboard_mouse(const std::shared_ptr<input_t> &input, queued_input_packet_t &entry) {
     if (entry.data.empty()) return false;
-    const auto *payload = reinterpret_cast<PNV_INPUT_HEADER>(entry.data.data());
+    auto *payload = reinterpret_cast<PNV_INPUT_HEADER>(entry.data.data());
     const auto magic = util::endian::little(payload->magic);
     bool activate;
     switch (magic) {
@@ -2159,6 +2172,15 @@ namespace input {
     if (deferred_keyboard_mouse.empty() &&
         (!activate || !platf::start_keyboard_mouse(platf_input, drain_deferred_keyboard_mouse))) {
       return false;
+    }
+    if (magic == KEY_DOWN_EVENT_MAGIC) {
+      entry.guide_pressed_at_deferral = input->guide_key_pressed;
+    } else if ((magic == MOUSE_MOVE_REL_MAGIC_GEN5 || magic == MOUSE_MOVE_ABS_MAGIC) &&
+               !deferred_keyboard_mouse.empty() && deferred_keyboard_mouse.back().first.lock() == input) {
+      auto *previous = reinterpret_cast<PNV_INPUT_HEADER>(deferred_keyboard_mouse.back().second.data.data());
+      if (batch(previous, payload) == batch_result_e::batched) {
+        return true;
+      }
     }
     deferred_keyboard_mouse.emplace_back(input, std::move(entry));
     return true;

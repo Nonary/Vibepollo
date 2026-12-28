@@ -33,7 +33,8 @@ using PSS_CONTROLLER_MOTION_PACKET = unused_packet<7> *;
 using PSS_CONTROLLER_BATTERY_PACKET = unused_packet<8> *;
 using PSS_STEAM_CONTROLLER_ATTRIBUTES_PACKET = unused_packet<9> *;
 void passthrough(std::shared_ptr<input_t> &, PNV_REL_MOUSE_MOVE_PACKET) {}
-void passthrough(std::shared_ptr<input_t> &, PNV_MOUSE_BUTTON_PACKET) {}
+void passthrough(std::shared_ptr<input_t> &, PNV_MOUSE_BUTTON_PACKET,
+                 std::chrono::steady_clock::time_point = std::chrono::steady_clock::now()) {}
 void passthrough(std::shared_ptr<input_t> &, PSS_CONTROLLER_ARRIVAL_PACKET) {}
 template<int N> void passthrough(std::shared_ptr<input_t> &, unused_packet<N> *) {}
 void passthrough(PNV_UNICODE_PACKET) {}
@@ -155,6 +156,10 @@ def main():
         code += '\nvoid update_guide_button_permissions(const std::shared_ptr<input_t> &, const crypto::PERM &) {}\n'
     batch_enum = source[source.index('  enum class batch_result_e {'):source.index('  };', source.index('  enum class batch_result_e {')) + len('  };')]
     dispatch = function(source, 'void passthrough_next_message(std::shared_ptr<input_t> input)')
+    dispatch = dispatch.replace('#ifdef _WIN32', '#if 1')
+    if 'defer_keyboard_mouse(' in dispatch:
+        dispatch = ('bool defer_keyboard_mouse(const std::shared_ptr<input_t> &, queued_input_packet_t &) { return false; }\n'
+                    + dispatch)
     dispatcher = 'static void dispatch_input_packet('
     if dispatcher in source:
         dispatch = function(source, dispatcher) + '\n' + dispatch

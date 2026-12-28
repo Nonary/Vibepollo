@@ -321,11 +321,14 @@ prefix = prefix.replace('vhf_gamepad_t::~vhf_gamepad_t()=default;', '')
 methods = '\n'.join(block(source, marker) for marker in (
     'vhf_gamepad_t::~vhf_gamepad_t()', 'void vhf_gamepad_t::impl_t::feedback_loop()',
     'int vhf_gamepad_t::alloc(', 'void vhf_gamepad_t::free(',
-    'bool vhf_gamepad_t::open_keyboard_mouse()', 'bool vhf_gamepad_t::keyboard_mouse_fallback_safe()',
+    'bool vhf_gamepad_t::open_keyboard_mouse(', 'bool vhf_gamepad_t::keyboard_mouse_fallback_safe()',
     'bool vhf_gamepad_t::keyboard_mouse_fallback(', 'void vhf_gamepad_t::keyboard_mouse_key(',
     'bool vhf_gamepad_t::keyboard_mouse_consumer_supported() const', 'void vhf_gamepad_t::keyboard_mouse_consumer(',
     'void vhf_gamepad_t::keyboard_mouse_button(', 'void vhf_gamepad_t::keyboard_mouse_relative(',
     'void vhf_gamepad_t::keyboard_mouse_absolute('))
+if 'bool vhf_gamepad_t::open_keyboard_mouse()' in source:
+    prefix = prefix.replace('bool open_keyboard_mouse(bool automatic = true);',
+                            'bool open_keyboard_mouse(); bool open_keyboard_mouse(bool) { return open_keyboard_mouse(); }')
 inputs = '\n'.join(block(routing.input_source, marker) for marker in (
     'input_t input()', 'bool start_keyboard_mouse(', 'static bool use_vhf_keyboard_mouse(',
     'void move_mouse(', 'void button_mouse(', 'void keyboard_update('))

@@ -520,6 +520,9 @@ namespace platf {
     usbip_gamepad_t *usbip;
     // Discovery publishes the initial result. The input worker owns routing.
     std::atomic_bool vhf_keyboard_mouse {false};
+    std::mutex keyboard_mouse_startup_mutex;
+    bool vhf_keyboard_mouse_automatic {false};
+    bool vhf_keyboard_mouse_starting {false};
     bool vhf_keyboard_mouse_pending {false};
     std::thread keyboard_mouse_startup;
     std::uint8_t vhf_held_buttons {0};
@@ -586,7 +589,8 @@ namespace platf {
     // ViGEmBus should be reported.
     raw.vhf = new vhf_gamepad_t {};
     const bool vhf_available = raw.vhf->probe();
-    raw.vhf_keyboard_mouse_pending = config::input.keyboard_mouse_backend == "auto"sv ||
+    raw.vhf_keyboard_mouse_automatic = config::input.keyboard_mouse_backend == "auto"sv;
+    raw.vhf_keyboard_mouse_pending = raw.vhf_keyboard_mouse_automatic ||
                                      config::input.keyboard_mouse_backend == "vhf"sv;
 
     raw.usbip = new usbip_gamepad_t {};
@@ -630,16 +634,36 @@ namespace platf {
 
   bool start_keyboard_mouse(input_t &input, std::function<void()> ready) {
     auto *raw = (input_raw_t *) input.get();
+    std::lock_guard lock(raw->keyboard_mouse_startup_mutex);
     if (!std::exchange(raw->vhf_keyboard_mouse_pending, false)) return false;
+    if (raw->keyboard_mouse_startup.joinable()) raw->keyboard_mouse_startup.join();
     try {
-      raw->keyboard_mouse_startup = std::thread {[raw, ready = std::move(ready)]() {
-        raw->vhf_keyboard_mouse = raw->vhf->open_keyboard_mouse();
+      raw->keyboard_mouse_startup = std::thread {[raw, automatic = raw->vhf_keyboard_mouse_automatic, ready = std::move(ready)]() {
+        const bool opened = raw->vhf->open_keyboard_mouse(automatic);
+        {
+          std::lock_guard lock(raw->keyboard_mouse_startup_mutex);
+          raw->vhf_keyboard_mouse = opened;
+          raw->vhf_keyboard_mouse_starting = false;
+        }
         task_pool.push(std::move(ready));
       }};
+      raw->vhf_keyboard_mouse_starting = true;
     } catch (const std::system_error &error) {
       BOOST_LOG(warning) << "Using Windows SendInput because VHF keyboard/mouse discovery could not start ("sv << error.what() << ')';
       return false;
     }
+    return true;
+  }
+
+  bool retire_keyboard_mouse_for_cursor(input_t &input) {
+    if (!input) return true;
+    auto *raw = (input_raw_t *) input.get();
+    std::lock_guard lock(raw->keyboard_mouse_startup_mutex);
+    if (raw->vhf_keyboard_mouse_starting) return false;
+    if (!raw->vhf_keyboard_mouse) return true;
+    if (!raw->vhf->close_keyboard_mouse()) return false;
+    raw->vhf_keyboard_mouse = false;
+    raw->vhf_keyboard_mouse_pending = true;
     return true;
   }
 

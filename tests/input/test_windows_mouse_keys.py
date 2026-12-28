@@ -107,6 +107,14 @@ struct RAWINPUTDEVICELIST {
 };
 bool raw_fail = false;
 unsigned raw_vhf_mice = 0;
+bool fail_vhf_retirement = false;
+namespace input {
+  bool retire_keyboard_mouse_for_cursor() {
+    if (fail_vhf_retirement) return false;
+    raw_vhf_mice = 0;
+    return true;
+  }
+}
 int vhf_collection_handles[2];
 namespace vhf_keyboard_mouse {
   struct mouse_receipt {
@@ -216,6 +224,7 @@ void reset(MOUSEKEYS initial = original) {
   get_calls = sets = 0;
   mouse_present = fail_get = fail_set = raw_fail = reconnect_on_mouse_keys_off = false;
   raw_mice = raw_vhf_mice = 0;
+  fail_vhf_retirement = false;
   current_session = 1;
   current_logon = 1000;
   fail_session = false;
@@ -243,7 +252,7 @@ bool released(const MOUSEKEYS &expected) {
 void recognized_vhf_mouse() {
   reset(); start_mouse_keys_stream(); raw_vhf_mice = 2; mouse_present = true;
   restore_mouse_keys();
-  check(released(original), "recognized VHF arrival restores the original settings");
+  check(released(original) && raw_vhf_mice == 2, "recognized VHF arrival keeps both collections and restores settings");
 }
 
 void vhf_and_physical_mouse() {
@@ -251,7 +260,26 @@ void vhf_and_physical_mouse() {
   restore_mouse_keys(); run_polls();
   check(deferred_on(), "a missed physical arrival still defers alongside host VHF");
   raw_mice = 0; run_polls();
-  check(released(original), "physical removal restores settings with the VHF collections still present");
+  check(released(original), "physical removal restores settings after a missed arrival alongside VHF");
+}
+
+void physical_after_vhf() {
+  reset(); start_mouse_keys_stream(); raw_vhf_mice = 2;
+  restore_mouse_keys();
+  check(released(original), "the last stream restores Mouse Keys after a missed VHF arrival");
+  // Windows recognizes the first arrival only if there were no mice while
+  // Mouse Keys was off. Both retained VHF collections count as mice here.
+  mouse_present = raw_vhf_mice == 0 && !(desktop.dwFlags & MKF_MOUSEKEYSON);
+  ++raw_mice;
+  check(mouse_present, "physical reconnect regains the cursor after virtual-only disconnect");
+}
+
+void retry_vhf_retirement() {
+  reset(); start_mouse_keys_stream(); raw_vhf_mice = 2;
+  fail_vhf_retirement = true; restore_mouse_keys();
+  check(deferred_on() && raw_vhf_mice == 2, "failed retirement retains cursor support and the recovery record");
+  fail_vhf_retirement = false; run_polls();
+  check(released(original) && raw_vhf_mice == 0, "successful retirement restores Mouse Keys on retry");
 }
 #endif
 int main(int argc, char **argv) {
@@ -262,6 +290,8 @@ int main(int argc, char **argv) {
     const std::string_view test = argv[2];
     if (test == "recognized-vhf") recognized_vhf_mouse();
     else if (test == "vhf-and-physical") vhf_and_physical_mouse();
+    else if (test == "physical-after-vhf") physical_after_vhf();
+    else if (test == "retry-vhf-retirement") retry_vhf_retirement();
     else return 2;
     std::cout << cases << " Mouse Keys cases, " << failures << " failed\n";
     return failures != 0;
@@ -359,6 +389,8 @@ int main(int argc, char **argv) {
 
   recognized_vhf_mouse();
   vhf_and_physical_mouse();
+  physical_after_vhf();
+  retry_vhf_retirement();
 
   defer_restore(); raw_mice = 0; reconnect_on_mouse_keys_off = true; sets = 0;
   run_polls();
@@ -698,7 +730,8 @@ def main():
     parser.add_argument('--source', type=Path, default=ROOT / 'src/platform/windows/misc.cpp')
     parser.add_argument('--main-source', type=Path, default=ROOT / 'src/main.cpp')
     parser.add_argument('--compiler', default='c++')
-    parser.add_argument('--case', choices=('recognized-vhf', 'vhf-and-physical'))
+    parser.add_argument('--case', choices=('recognized-vhf', 'vhf-and-physical',
+                                          'physical-after-vhf', 'retry-vhf-retirement'))
     args = parser.parse_args()
 
     test_legacy_source_replay()

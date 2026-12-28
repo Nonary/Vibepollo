@@ -964,7 +964,7 @@ namespace platf {
     return impl->driver_available;
   }
 
-  bool vhf_gamepad_t::open_keyboard_mouse() {
+  bool vhf_gamepad_t::open_keyboard_mouse(bool automatic) {
     std::unique_lock lock {impl->lifetime};
     if (impl->keyboard_mouse_binding) return false;
     if (impl->keyboard_mouse_owned) return true;
@@ -1009,7 +1009,7 @@ namespace platf {
       // could have retired during discovery, leaving this child as the only owner.
       if (open_attempted) std::ignore = impl->client.abort_keyboard_mouse();
       impl->keyboard_mouse_owned = false;
-      if (config::input.keyboard_mouse_backend == "auto"sv) {
+      if (automatic) {
         BOOST_LOG(info) << "Automatic keyboard/mouse input selected Windows SendInput; VHF is unavailable ["sv
                         << util::hex(status).to_string_view() << ']';
       } else {
@@ -1024,6 +1024,22 @@ namespace platf {
     impl->absolute_generation = km_info.absolute_target_generation;
     impl->keyboard_mouse_consumer = (km_info.capabilities & lvg::km::consumer) != 0;
     BOOST_LOG(info) << "VHF keyboard/mouse input enabled"sv;
+    return true;
+  }
+
+  bool vhf_gamepad_t::close_keyboard_mouse() {
+    std::unique_lock lock {impl->lifetime};
+    if (impl->keyboard_mouse_binding ||
+        (impl->keyboard_mouse_faulted && !impl->keyboard_mouse_owned && !impl->keyboard_mouse_teardown_confirmed)) return false;
+    if (impl->keyboard_mouse_owned && impl->client.abort_keyboard_mouse() != ERROR_SUCCESS) return false;
+    impl->keyboard_mouse_owned = false;
+    impl->keyboard_mouse_faulted = false;
+    impl->keyboard_mouse_teardown_confirmed = true;
+    impl->keyboard_mouse_recovery_needs_probe = false;
+    if (impl->active_count.load(std::memory_order_acquire) == 0) {
+      impl->client.close();
+      impl->recovery.reset();
+    }
     return true;
   }
 
