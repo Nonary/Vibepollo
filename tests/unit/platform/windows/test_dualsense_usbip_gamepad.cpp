@@ -434,6 +434,36 @@ TEST_F(DualSenseUsbipGamepadTests, StalledFeedbackQueueDropsOnlyThisControllersO
   EXPECT_EQ(messages[2].data.haptics.samples, samples(52));
 }
 
+TEST_F(DualSenseUsbipGamepadTests, RumbleStartAndStopUseProtectedQueueCapacity) {
+  platf::usbip_gamepad_t backend;
+  auto feedback = queue(3);
+  ASSERT_EQ(backend.alloc({6, 2}, arrival(), feedback), 0);
+  ASSERT_EQ(backend.alloc({7, 3}, arrival(), feedback), 0);
+
+  const auto older_pcm = samples(51);
+  const auto newer_pcm = samples(52);
+  std::vector<std::uint8_t> pcm(older_pcm.begin(), older_pcm.end());
+  pcm.insert(pcm.end(), newer_pcm.begin(), newer_pcm.end());
+  for (const auto &report : {rumble_report(100, 50), rumble_report(0, 0)}) {
+    SCOPED_TRACE(report.motor_left);
+    feedback->raise(platf::gamepad_feedback_msg_t::make_rgb_led(9, 1, 2, 3));
+    fake_transport::current[6]->pcm(pcm);
+    fake_transport::current[7]->hid(report);
+
+    const auto messages = drain(feedback);
+    ASSERT_EQ(messages.size(), 3u);
+    EXPECT_EQ(messages[0].type, platf::gamepad_feedback_e::set_rgb_led);
+    EXPECT_EQ(messages[0].id, 9);
+    ASSERT_EQ(messages[1].type, platf::gamepad_feedback_e::haptics_pcm);
+    EXPECT_EQ(messages[1].id, 2);
+    EXPECT_EQ(messages[1].data.haptics.samples, newer_pcm);
+    ASSERT_EQ(messages[2].type, platf::gamepad_feedback_e::rumble);
+    EXPECT_EQ(messages[2].id, 3);
+    EXPECT_EQ(messages[2].data.rumble.lowfreq, report.motor_left << 8);
+    EXPECT_EQ(messages[2].data.rumble.highfreq, report.motor_right << 8);
+  }
+}
+
 TEST_F(DualSenseUsbipGamepadTests, OutputWaitsForQueueCapacityAndKeepsItsLatestState) {
   platf::usbip_gamepad_t backend;
   auto feedback = queue(1);

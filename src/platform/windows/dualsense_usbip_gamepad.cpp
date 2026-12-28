@@ -91,7 +91,10 @@ namespace platf {
         if (pending_gyro_request && request_motion(LI_MOTION_TYPE_GYRO)) {
           pending_gyro_request = false;
         }
-        if (pending_rumble && publish_latest(gamepad_feedback_msg_t::make_rumble(client_index, last_output.low_frequency, last_output.high_frequency))) {
+        // Give rumble the same protected queue admission as VHF feedback so
+        // queued PCM cannot delay a motor start or stop until the next flush.
+        if (pending_rumble && raise_gamepad_feedback(*feedback_queue,
+              gamepad_feedback_msg_t::make_rumble(client_index, last_output.low_frequency, last_output.high_frequency))) {
           pending_rumble = false;
         }
         if (pending_rgb && publish_latest(gamepad_feedback_msg_t::make_rgb_led(client_index, last_output.red, last_output.green, last_output.blue))) {
