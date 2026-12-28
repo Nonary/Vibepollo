@@ -71,13 +71,14 @@ quality guarantee.
 | `SCM_PYROWAVE_HDR10_444` | `0x40000000` | `0x04000000` | 10-bit 4:4:4 |
 
 The reserved values come from [common-c #179](https://github.com/moonlight-stream/moonlight-common-c/pull/179).
-The host advertises them by default and keeps bit 31 clear for clients that
-parse the mask as a signed 32-bit integer. Setting `pyrowave_legacy_protocol = enabled`
-also advertises the legacy bits and accepts ANNOUNCE format `3`. Use this
-setting for deployments with legacy PyroWave clients that need those IDs.
-The legacy bits overlap MPEG-2 and H.263+ capability bits, and legacy
-ANNOUNCE format `3` overlaps MPEG-2. Disable the setting for mixed deployments
-that include peers using those upstream allocations.
+The host advertises them when PyroWave is available and keeps bit 31 clear for
+clients that parse the mask as a signed 32-bit integer. When an existing
+configuration omits `pyrowave_legacy_protocol`, the host also advertises the
+legacy bits and accepts ANNOUNCE format `3`. The host sets
+`pyrowave_legacy_protocol = disabled` when it creates a new configuration file.
+The legacy bits overlap MPEG-2 and H.263+ capability bits, and legacy ANNOUNCE
+format `3` overlaps MPEG-2. Set `disabled` for deployments with peers using
+those upstream allocations.
 
 `SCM_MASK_10BIT` gains the two HDR10 bits and `SCM_MASK_YUV444` the two 4:4:4 bits.
 
@@ -442,9 +443,10 @@ the connection and decoder. Manual and calibrated rates already include overhead
 
 ## Compatibility
 
-Clients that only recognize the legacy PyroWave IDs require
-`pyrowave_legacy_protocol = enabled` on the host. The table assumes the host
-and client share a set of PyroWave IDs.
+Clients that only recognize the legacy PyroWave IDs need legacy compatibility
+on the host. An existing file with the option omitted keeps it enabled. To
+enable it on a newly configured host, set `pyrowave_legacy_protocol = enabled`.
+The table assumes the host and client share a set of PyroWave IDs.
 
 | Client connecting to Vibepollo | Result |
 |---|---|

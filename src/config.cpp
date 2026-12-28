@@ -1832,7 +1832,8 @@ namespace config {
     bool_f(vars, "pyrowave", video.pyrowave);
     bool pyrowave_high_priority = true;
     bool_f(vars, "pyrowave_high_priority", pyrowave_high_priority);
-    bool pyrowave_legacy_protocol = false;
+    // Existing files predate this option. New files explicitly opt out below.
+    bool pyrowave_legacy_protocol = true;
     bool_f(vars, "pyrowave_legacy_protocol", pyrowave_legacy_protocol);
     int_f(vars, "min_threads", video.min_threads);
     string_f(vars, "sw_preset", video.sw.sw_preset);
@@ -2570,9 +2571,10 @@ namespace config {
       // Create appdata folder if it does not exist
       file_handler::make_directory(platf::appdata().string());
 
-      // Create empty config file if it does not exist
+      // Seed a new configuration with reserved-only PyroWave negotiation.
       if (!fs::exists(sunshine.config_file)) {
         auto cfg_file = std::ofstream {sunshine.config_file};
+        cfg_file << "pyrowave_legacy_protocol = disabled\n";
 #ifdef _WIN32
         cfg_file << "server_cmd = [{\"name\":\"Bubbles\",\"cmd\":\"bubbles.scr\",\"elevated\":false}]\n";
 #endif
