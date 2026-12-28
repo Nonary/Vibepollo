@@ -90,6 +90,7 @@ namespace platf {
       std::unique_ptr<dualsense_usbip::controller> controller;
       lvg::driver::ds5_state state {};
       lvg::input_state_request input {};
+      lvg::driver::ds5_input_report input_report {};
       std::map<std::uint32_t, std::uint8_t> contacts;
       std::uint8_t free_contacts = 3;
       dualsense_usbip_gamepad::output_state output;
@@ -142,21 +143,39 @@ namespace platf {
         }
       }
 
-      void write_input_report() {
-        if (!controller) {
-          return;
-        }
-        auto report = lvg::driver::encode_ds5_input(input, &state);
-        const auto right = get_weapon_status(last_output.right_effect, report.right_trigger);
-        const auto left = get_weapon_status(last_output.left_effect, report.left_trigger);
+      bool update_trigger_status() {
+        const auto right = get_weapon_status(last_output.right_effect, input_report.right_trigger);
+        const auto left = get_weapon_status(last_output.left_effect, input_report.left_trigger);
         // Wired report 0x01 offsets include the report ID. Trigger states
         // occupy the high nibbles; byte 48 packs the two effect IDs.
         constexpr auto reserved_offset = offsetof(lvg::driver::ds5_input_report, reserved2);
         static_assert(reserved_offset == 41);
-        report.reserved2[42 - reserved_offset] = right.state << 4;
-        report.reserved2[43 - reserved_offset] = left.state << 4;
-        report.reserved2[48 - reserved_offset] = (left.effect << 4) | right.effect;
-        std::ignore = controller->set_input_report({reinterpret_cast<const std::uint8_t *>(&report), sizeof(report)});
+        auto &right_state = input_report.reserved2[42 - reserved_offset];
+        auto &left_state = input_report.reserved2[43 - reserved_offset];
+        auto &effects = input_report.reserved2[48 - reserved_offset];
+        const auto next_right = right.state << 4;
+        const auto next_left = left.state << 4;
+        const auto next_effects = (left.effect << 4) | right.effect;
+        if (right_state == next_right && left_state == next_left && effects == next_effects) {
+          return false;
+        }
+        right_state = next_right;
+        left_state = next_left;
+        effects = next_effects;
+        return true;
+      }
+
+      void publish_input_report() {
+        std::ignore = controller->set_input_report({reinterpret_cast<const std::uint8_t *>(&input_report), sizeof(input_report)});
+      }
+
+      void write_input_report() {
+        if (!controller) {
+          return;
+        }
+        input_report = lvg::driver::encode_ds5_input(input, &state);
+        update_trigger_status();
+        publish_input_report();
       }
 
       void submit() {
@@ -184,11 +203,12 @@ namespace platf {
         pending_rumble = pending_rumble || change.rumble;
         pending_rgb = pending_rgb || change.rgb;
         pending_triggers |= change.triggers;
-        if (change.triggers) {
-          // A program change can affect the current pull without new client input.
-          submit();
-        } else {
-          flush_output();
+        flush_output();
+        if (change.triggers && controller && update_trigger_status()) {
+          // The cached report already contains the latest published client input
+          // (neutral while retained). Only the sequence and trigger bytes change.
+          input_report.sequence = ++state.sequence;
+          publish_input_report();
         }
       }
 

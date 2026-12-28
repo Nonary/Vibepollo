@@ -7,6 +7,7 @@
 #include "src/platform/windows/dualsense_usbip_transport.h"
 #include "third-party/libvirtualgamepad/driver/src/dualsense.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstring>
@@ -37,6 +38,7 @@ namespace fake_transport {
     std::atomic<unsigned> destroyed {0};
     std::mutex mutex;
     std::vector<std::vector<std::uint8_t>> reports;
+    std::unique_ptr<platf::dualsense_usbip::session> wire;
     std::function<void()> on_destroy;
     std::function<void()> before_ready;
 
@@ -111,7 +113,7 @@ namespace platf::dualsense_usbip {
   bool controller::set_input_report(std::span<const std::uint8_t> report) {
     std::lock_guard lock {state_->endpoint->mutex};
     state_->endpoint->reports.emplace_back(report.begin(), report.end());
-    return connected();
+    return connected() && (!state_->endpoint->wire || state_->endpoint->wire->set_input_report(report));
   }
 
   bool controller::connected() const noexcept {
@@ -189,6 +191,37 @@ namespace {
     EXPECT_EQ(bytes[42], right << 4);
     EXPECT_EQ(bytes[43], left << 4);
     EXPECT_EQ(bytes[48], effects);
+  }
+
+  void expect_retained_trigger_input(platf::dualsense_usbip::session &wire, std::chrono::steady_clock::time_point now, int effect) {
+    // USB/IP CMD_SUBMIT, device 1-1, IN, 64 bytes, no isochronous packets.
+    std::array<std::uint8_t, 48> request {};
+    request[3] = 1;
+    request[9] = request[11] = 1;
+    request[15] = 1;
+    request[27] = 64;
+    std::fill_n(request.begin() + 32, 4, 0xff);
+    for (auto endpoint : {0, 4}) {
+      SCOPED_TRACE(endpoint);
+      request[7] = endpoint + 1;
+      request[19] = endpoint;
+      // GET_REPORT for input report 1 on HID interface 3.
+      constexpr std::array<std::uint8_t, 8> get_report {0xa1, 1, 1, 1, 3, 0, 64, 0};
+      if (endpoint == 0) {
+        std::copy(get_report.begin(), get_report.end(), request.begin() + 40);
+      } else {
+        std::fill_n(request.begin() + 40, get_report.size(), 0);
+      }
+      ASSERT_TRUE(wire.feed(request, now));
+      wire.poll(now);
+      const auto response = wire.take_output();
+      ASSERT_EQ(response.size(), 48 + 64);
+      EXPECT_EQ(response[48], 1);
+      EXPECT_EQ(response[48 + 6], 0);
+      EXPECT_EQ(response[48 + 9] & 0x0c, 0);
+      EXPECT_EQ(response[48 + 42], 0);
+      EXPECT_EQ(response[48 + 48], effect);
+    }
   }
 
   class DualSenseUsbipGamepadTests: public testing::Test {
@@ -613,6 +646,100 @@ TEST_F(DualSenseUsbipGamepadTests, WeaponTriggerReportsBreakPointAndRelease) {
   expect_trigger_status(report, 0, 0, 0);
 }
 
+TEST_F(DualSenseUsbipGamepadTests, ChangedTriggerFeedbackDoesNotAdvanceSensorTime) {
+  platf::usbip_gamepad_t backend;
+  auto feedback = queue();
+  ASSERT_EQ(backend.alloc({0, 1}, arrival(LI_CCAP_GYRO), feedback), 0);
+  auto endpoint = fake_transport::current[0];
+  drain(feedback);
+  backend.motion(0, {{0, 1}, LI_MOTION_TYPE_GYRO, 90, -45, 0});
+  const auto before = endpoint->latest_input();
+  ASSERT_EQ(before.sensor_timestamp, 2666u);
+  ASSERT_NE(before.gyro[0], 0);
+  const auto report_count = endpoint->reports.size();
+
+  auto command = right_weapon_report();
+  command.right_trigger = {0x21, {}};
+  for (std::uint8_t strength = 0; strength < 8; ++strength) {
+    command.right_trigger.parameters[0] = strength;
+    endpoint->hid(command);
+    const auto messages = drain(feedback);
+    ASSERT_EQ(messages.size(), 1u);
+    ASSERT_EQ(messages[0].type, platf::gamepad_feedback_e::set_adaptive_triggers);
+    EXPECT_EQ(messages[0].id, 1);
+    EXPECT_EQ(messages[0].data.adaptive_triggers.event_flags, DS_EFFECT_RIGHT_TRIGGER);
+    EXPECT_EQ(messages[0].data.adaptive_triggers.type_right, 0x21);
+    EXPECT_EQ(messages[0].data.adaptive_triggers.right[0], strength);
+  }
+
+  const auto during = endpoint->latest_input();
+  EXPECT_EQ(during.sensor_timestamp, before.sensor_timestamp);
+  EXPECT_EQ(during.sequence, before.sequence);
+  EXPECT_EQ(endpoint->reports.size(), report_count);
+  EXPECT_EQ(std::memcmp(during.gyro, before.gyro, sizeof(before.gyro)), 0);
+  expect_trigger_status(during, 0, 0, 0);
+  backend.motion(0, {{0, 1}, LI_MOTION_TYPE_GYRO, -90, 45, 0});
+  const auto next = endpoint->latest_input();
+  EXPECT_EQ(next.sensor_timestamp, 3999u);
+  EXPECT_EQ(next.sequence, before.sequence + 1);
+  EXPECT_EQ(next.gyro[0], -before.gyro[0]);
+}
+
+TEST_F(DualSenseUsbipGamepadTests, ChangedWeaponThresholdsUpdateHeldPullWithoutNewMotion) {
+  platf::usbip_gamepad_t backend;
+  auto feedback = queue();
+  ASSERT_EQ(backend.alloc({0, 0}, arrival(0), feedback), 0);
+  auto endpoint = fake_transport::current[0];
+  backend.update(0, {.rt = 110});
+  const auto before = endpoint->latest_input();
+
+  auto command = right_weapon_report();
+  endpoint->hid(command);
+  expect_trigger_status(endpoint->latest_input(), 2, 0, 0x02);
+  command.right_trigger.parameters[0] = 0x24;  // Move the break from zone 4 to 5.
+  endpoint->hid(command);
+  expect_trigger_status(endpoint->latest_input(), 1, 0, 0x02);
+  command.right_trigger = {0x05, {}};
+  endpoint->hid(command);
+  const auto after = endpoint->latest_input();
+  expect_trigger_status(after, 0, 0, 0);
+  EXPECT_EQ(after.right_trigger, 110);
+  EXPECT_EQ(after.sensor_timestamp, before.sensor_timestamp);
+  EXPECT_EQ(after.sequence, before.sequence + 3);
+  backend.update(0, {.rt = 110});
+  EXPECT_EQ(endpoint->latest_input().sequence, after.sequence + 1);
+  EXPECT_EQ(endpoint->latest_input().sensor_timestamp, before.sensor_timestamp + 1333);
+}
+
+TEST_F(DualSenseUsbipGamepadTests, RedundantAndUnrelatedOutputKeepsTheInputReport) {
+  platf::usbip_gamepad_t backend;
+  auto feedback = queue();
+  ASSERT_EQ(backend.alloc({0, 0}, arrival(0), feedback), 0);
+  auto endpoint = fake_transport::current[0];
+  auto command = right_weapon_report();
+  endpoint->hid(command);
+  ASSERT_EQ(drain(feedback).size(), 1u);
+  const auto before = endpoint->latest_input();
+  const auto report_count = endpoint->reports.size();
+
+  endpoint->hid(command);
+  EXPECT_TRUE(drain(feedback).empty());
+  command.report_id = 0x31;
+  command.right_trigger = {0x05, {}};
+  endpoint->hid(command);
+  EXPECT_TRUE(drain(feedback).empty());
+  endpoint->hid(rumble_report());
+  const auto messages = drain(feedback);
+  ASSERT_EQ(messages.size(), 1u);
+  EXPECT_EQ(messages[0].type, platf::gamepad_feedback_e::rumble);
+  EXPECT_EQ(messages[0].data.rumble.lowfreq, 64 << 8);
+  EXPECT_EQ(endpoint->reports.size(), report_count);
+  const auto after = endpoint->latest_input();
+  EXPECT_EQ(after.sensor_timestamp, before.sensor_timestamp);
+  EXPECT_EQ(after.sequence, before.sequence);
+  expect_trigger_status(after, 0, 0, 0x02);
+}
+
 TEST_F(DualSenseUsbipGamepadTests, WeaponTriggerProgramsRemainIndependentAcrossPartialUpdates) {
   platf::usbip_gamepad_t backend;
   auto feedback = queue();
@@ -665,6 +792,75 @@ TEST_F(DualSenseUsbipGamepadTests, WeaponTriggerReleasesOnPauseAndKeepsProgramOn
   ASSERT_NE(fake_transport::current[0], endpoint);
   backend.update(0, {.rt = 255});
   expect_trigger_status(fake_transport::current[0]->latest_input(), 0, 0, 0);
+}
+
+TEST_F(DualSenseUsbipGamepadTests, OffClearsRetainedTriggerReportBeforeRebind) {
+  sessions::set_application_active(true);
+  platf::usbip_gamepad_t backend;
+  auto old_feedback = queue();
+  auto metadata = arrival(0);
+  metadata.persist_after_disconnect = true;
+  ASSERT_EQ(backend.alloc({0, 0}, metadata, old_feedback), 0);
+  auto endpoint = fake_transport::current[0];
+  endpoint->wire = std::make_unique<platf::dualsense_usbip::session>(0);
+  auto &wire = *endpoint->wire;
+  constexpr std::array<std::uint8_t, 40> import {1, 0x11, 0x80, 3, 0, 0, 0, 0, '1', '-', '1'};
+  const auto now = std::chrono::steady_clock::time_point {} + 1s;
+  ASSERT_TRUE(wire.feed(import, now));
+  ASSERT_TRUE(wire.imported());
+  ASSERT_FALSE(wire.take_output().empty());
+
+  auto command = right_weapon_report();
+  endpoint->hid(command);
+  backend.update(0, {.rt = 255});
+  expect_trigger_status(endpoint->latest_input(), 2, 0, 0x02);
+  drain(old_feedback);
+  backend.free(0);
+  ASSERT_TRUE(endpoint->connected);
+  expect_retained_trigger_input(wire, now, 0x02);
+
+  command.right_trigger = {0x05, {}};
+  endpoint->hid(command);
+  expect_retained_trigger_input(wire, now + 4ms, 0);
+  EXPECT_TRUE(drain(old_feedback).empty());
+  auto resumed = queue();
+  ASSERT_EQ(backend.alloc({0, 3}, metadata, resumed), 0);
+  ASSERT_EQ(fake_transport::current[0], endpoint);
+  expect_retained_trigger_input(wire, now + 8ms, 0);
+  const auto replay = drain(resumed);
+  const auto off = std::ranges::find_if(replay, [](const auto &message) {
+    return message.type == platf::gamepad_feedback_e::set_adaptive_triggers;
+  });
+  ASSERT_NE(off, replay.end());
+  EXPECT_EQ(off->id, 3);
+  EXPECT_NE(off->data.adaptive_triggers.event_flags & DS_EFFECT_RIGHT_TRIGGER, 0);
+  EXPECT_EQ(off->data.adaptive_triggers.type_right, 0x05);
+  EXPECT_TRUE(drain(old_feedback).empty());
+}
+
+TEST_F(DualSenseUsbipGamepadTests, TriggerRefreshOnRetainedDeviceUsesPublishedNeutralInput) {
+  sessions::set_application_active(true);
+  platf::usbip_gamepad_t backend;
+  auto feedback = queue();
+  auto metadata = arrival(0);
+  metadata.persist_after_disconnect = true;
+  ASSERT_EQ(backend.alloc({0, 0}, metadata, feedback), 0);
+  auto endpoint = fake_transport::current[0];
+  backend.free(0);
+  const auto neutral = endpoint->latest_input();
+  const auto report_count = endpoint->reports.size();
+
+  backend.update(0, {.rt = 255});
+  backend.motion(0, {{0, 0}, LI_MOTION_TYPE_GYRO, 90, 0, 0});
+  EXPECT_EQ(endpoint->reports.size(), report_count);
+  endpoint->hid(right_weapon_report());
+  const auto after = endpoint->latest_input();
+  EXPECT_EQ(after.right_trigger, 0);
+  EXPECT_EQ(after.gyro[0], 0);
+  EXPECT_EQ(after.sensor_timestamp, neutral.sensor_timestamp);
+  EXPECT_EQ(after.sequence, neutral.sequence + 1);
+  expect_trigger_status(after, 0, 0, 0x02);
+  EXPECT_TRUE(drain(feedback).empty());
 }
 
 TEST_F(DualSenseUsbipGamepadTests, PausePreservesAudioEndpointAndResumeRebindsFeedback) {
