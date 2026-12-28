@@ -137,7 +137,7 @@ namespace platf {
       gamepad_feedback_msg_t msg;
       msg.type = gamepad_feedback_e::rumble;
       msg.id = id;
-      msg.data.rumble = {lowfreq, highfreq};
+      msg.data.rumble = {lowfreq, highfreq, 0};
       return msg;
     }
 
@@ -221,6 +221,7 @@ namespace platf {
       struct {
         std::uint16_t lowfreq;
         std::uint16_t highfreq;
+        std::uint64_t usbip_owner;  ///< Host-only origin for composite DualSense teardown.
       } rumble;
 
       struct {

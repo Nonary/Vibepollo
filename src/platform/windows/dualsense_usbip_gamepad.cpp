@@ -61,6 +61,8 @@ namespace platf {
       dualsense_usbip_gamepad::output_state output;
       dualsense_usbip_gamepad::pcm_packetizer pcm;
       std::chrono::steady_clock::time_point last_pcm {};
+      inline static std::atomic<std::uint64_t> next_rumble_owner {1};
+      const std::uint64_t rumble_owner = next_rumble_owner.fetch_add(1, std::memory_order_relaxed);
       vhf_gamepad::rumble_rgb_t last_output {};
       bool pending_rumble = false;
       bool pending_rgb = false;
@@ -91,11 +93,14 @@ namespace platf {
         if (pending_gyro_request && request_motion(LI_MOTION_TYPE_GYRO)) {
           pending_gyro_request = false;
         }
-        // Give rumble the same protected queue admission as VHF feedback so
-        // queued PCM cannot delay a motor start or stop until the next flush.
-        if (pending_rumble && raise_gamepad_feedback(*feedback_queue,
-              gamepad_feedback_msg_t::make_rumble(client_index, last_output.low_frequency, last_output.high_frequency))) {
-          pending_rumble = false;
+        if (pending_rumble) {
+          auto message = gamepad_feedback_msg_t::make_rumble(client_index, last_output.low_frequency, last_output.high_frequency);
+          message.data.rumble.usbip_owner = rumble_owner;
+          // Replace a pending update in place. Only an enumerated slot may
+          // displace queued feedback when a new motor entry needs space.
+          if (publish_latest(message) || (ready && raise_gamepad_feedback(*feedback_queue, std::move(message)))) {
+            pending_rumble = false;
+          }
         }
         if (pending_rgb && publish_latest(gamepad_feedback_msg_t::make_rgb_led(client_index, last_output.red, last_output.green, last_output.blue))) {
           pending_rgb = false;
@@ -142,6 +147,7 @@ namespace platf {
       }
 
       void haptics_pcm(std::span<const std::uint8_t> bytes);
+      void release_feedback();
       void clear_pcm();
       void clear_actuators();
       void clear_speaker();
@@ -169,6 +175,17 @@ namespace platf {
         }
       }
       return result;
+    }
+
+    void usb_slot::release_feedback() {
+      clear_pcm();
+      if (feedback_queue) {
+        feedback_queue->discard_if([owner = rumble_owner](const gamepad_feedback_msg_t &msg) {
+          return msg.type == gamepad_feedback_e::rumble && msg.data.rumble.usbip_owner == owner &&
+                 (msg.data.rumble.lowfreq || msg.data.rumble.highfreq);
+        });
+        feedback_queue.reset();
+      }
     }
 
     void usb_slot::clear_pcm() {
@@ -466,7 +483,7 @@ namespace platf {
         std::lock_guard slot_lock {slot->mutex};
         slot->advance_speaker_incarnation();
         slot->active = false;
-        slot->clear_pcm();
+        slot->release_feedback();
         controller = std::move(slot->controller);
       }
       // Complete detach before another controller can reserve this index.
@@ -559,8 +576,7 @@ namespace platf {
       std::lock_guard lock {slot->mutex};
       slot->advance_speaker_incarnation();
       slot->active = false;
-      slot->clear_pcm();
-      slot->feedback_queue.reset();
+      slot->release_feedback();
       slot->state.reset();
       slot->contacts.clear();
       slot->free_contacts = 3;
