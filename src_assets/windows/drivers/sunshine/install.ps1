@@ -1336,7 +1336,7 @@ function Repair-RetainedSunshineDevice {
         }
         Invoke-DriverProcess -FilePath $pnputil -ArgumentList @('/scan-devices') -AllowedExitCodes @(0, 3010)
         if ($script:rebootRequired) { Write-DriverRestartRequired; return }
-        $repaired = Get-SunshineDeviceHealth
+        $repaired = Get-SunshineDeviceHealth -RetryOnTimeout
         if (-not $repaired.Node -or $repaired.Node.ConfigManagerErrorCode -ne 0 -or
             -not $repaired.Version -or $repaired.Version -lt $minimum) {
             throw 'Retained virtual display device is still missing, unhealthy or reports an older component; no packages were removed. Native Windows repair is required.'
