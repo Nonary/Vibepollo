@@ -1058,6 +1058,7 @@ namespace config {
     "auto",  // Windows keyboard and mouse input backend
     true,  // controller enabled
     true,  // always send scancodes
+    false,  // keyboard_assume_us_layout
     true,  // high resolution scrolling
     true,  // native pen/touch support
     false,  // enable input only mode
@@ -2313,6 +2314,7 @@ namespace config {
     bool_f(vars, "controller", input.controller);
 
     bool_f(vars, "always_send_scancodes", input.always_send_scancodes);
+    bool_f(vars, "keyboard_assume_us_layout", input.keyboard_assume_us_layout);
 
     bool_f(vars, "high_resolution_scrolling", input.high_resolution_scrolling);
     bool_f(vars, "native_pen_touch", input.native_pen_touch);

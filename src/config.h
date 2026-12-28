@@ -351,6 +351,7 @@ namespace config {
     bool controller;
 
     bool always_send_scancodes;
+    bool keyboard_assume_us_layout;
 
     bool high_resolution_scrolling;
     bool native_pen_touch;

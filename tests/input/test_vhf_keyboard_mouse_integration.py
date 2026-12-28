@@ -35,6 +35,7 @@ PREFIX = r'''
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -43,6 +44,7 @@ PREFIX = r'''
 #include <thread>
 #include <tuple>
 #include <vector>
+#include "src/platform/windows/keylayout.h"
 using namespace std::literals;
 using DWORD = unsigned long;
 using LONG = long; using USHORT = unsigned short; using SHORT = short;
@@ -52,7 +54,7 @@ constexpr int WHEEL_DELTA=120;
 struct Log { template<class T> Log &operator<<(const T &) { return *this; } };
 #define BOOST_LOG(level) Log{}
 namespace util { struct hex_value { std::string to_string_view() const { return "error"; } }; template<class T> hex_value hex(T) { return {}; } }
-namespace config { struct { std::string keyboard_mouse_backend="auto", gamepad="auto"; bool always_send_scancodes=false; } input; }
+namespace config { struct { std::string keyboard_mouse_backend="auto", gamepad="auto"; bool always_send_scancodes=false, keyboard_assume_us_layout=false; } input; }
 namespace dualsense_usbip_gamepad { bool enabled(){return false;} }
 namespace platf { bool vhf_gamepad_selected(){return false;} }
 namespace lvg { namespace km {
@@ -118,10 +120,20 @@ constexpr int VK_LEFT=0x25,VK_RIGHT=0x27,VK_DIVIDE=0x6f,VK_APPS=0x5d,VK_PAUSE=0x
 constexpr int SS_KBE_FLAG_NON_NORMALIZED=1, MAPVK_VK_TO_VSC=0,MAPVK_VK_TO_VSC_EX=1;
 // Deliberately provide no cursor-position, async-button or display-metric
 // observers. Production routing must compile without reading desktop state.
-unsigned MapVirtualKeyW(unsigned key,unsigned) {return key==0x41?0x1e:0;}
+unsigned MapVirtualKeyW(unsigned key,unsigned) {
+  // Spanish-layout results from the #805 report for the five OEM VKs.
+  switch (key) {
+    case 0x41: return 0x1e;
+    case 0xbd: return 0x35;
+    case 0xbf: return 0x2b;
+    case 0xba: return 0x1a;
+    case 0xdb: return 0x0c;
+    case 0xdc: return 0x29;
+    default: return 0;
+  }
+}
 unsigned MapVirtualKey(unsigned key,unsigned) {return MapVirtualKeyW(key,0);}
 struct INPUT { int type=0; struct {int dwFlags=0,dx=0,dy=0,mouseData=0;} mi; struct {int wScan=0,wVk=0,dwFlags=0;} ki; };
-std::array<int,256> VK_TO_SCANCODE_MAP=[] {std::array<int,256> a{};a[0x41]=0x1e;a[0x42]=0x30;return a;}();
 std::vector<INPUT> injected;
 std::function<void()> before_inject;
 void send_input(INPUT &i) {if (before_inject) before_inject(); injected.push_back(i);}
@@ -178,7 +190,7 @@ namespace platf {
   struct input_raw_t {
     ~input_raw_t(){delete vigem;delete vhf;delete usbip;}
     vigem_t *vigem=nullptr; vhf_gamepad_t *vhf=nullptr; usbip_gamepad_t *usbip=nullptr;
-    bool vhf_keyboard_mouse=false; std::uint8_t vhf_held_buttons=0;
+    bool vhf_keyboard_mouse=false, keyboard_assume_us_layout=false; std::uint8_t vhf_held_buttons=0;
     vhf_keyboard_mouse::keyboard_routes vhf_key_routes{};
     decltype(CreateSyntheticPointerDevice) *fnCreateSyntheticPointerDevice=nullptr;
     decltype(InjectSyntheticPointerInput) *fnInjectSyntheticPointerInput=nullptr;
@@ -231,6 +243,59 @@ int main() {
   boundary={};injected.clear();config::input.keyboard_mouse_backend="sendinput";
   auto ordinary=input(); assert(boundary.connects==0); keyboard_update(ordinary,0x41,false,0);
   assert(boundary.events.empty() && injected.size()==1 && injected[0].type==INPUT_KEYBOARD);
+
+  // Check each reported OEM key on press and release, including VHF's
+  // SendInput fallback when the driver is unavailable.
+  struct oem_key { int vk, us_scan, us_usage, es_scan, es_usage; };
+  constexpr oem_key oem_keys[] {
+    {0xbd, 0x0c, 0x2d, 0x35, 0x38},
+    {0xbf, 0x35, 0x38, 0x2b, 0x31},
+    {0xba, 0x27, 0x33, 0x1a, 0x2f},
+    {0xdb, 0x1a, 0x2f, 0x0c, 0x2d},
+    {0xdc, 0x2b, 0x31, 0x29, 0x35},
+  };
+  for (auto backend : {"vhf", "sendinput", "auto"}) {
+    config::input.keyboard_mouse_backend = backend;
+    const bool use_hid = config::input.keyboard_mouse_backend == "vhf";
+    for (bool assume_us : {false, true}) {
+      for (bool always_scan : {false, true}) {
+        config::input.keyboard_assume_us_layout = assume_us;
+        config::input.always_send_scancodes = always_scan;
+        boundary = {};
+        if (config::input.keyboard_mouse_backend == "auto") boundary.query_status = ERROR_NOT_SUPPORTED;
+        auto layout_input = input();
+        assert(layout_input->vhf_keyboard_mouse == use_hid);
+        // A config reload takes effect for this option when input restarts.
+        config::input.keyboard_assume_us_layout = !assume_us;
+        for (int flags : {0, SS_KBE_FLAG_NON_NORMALIZED}) {
+          const bool us_positions = assume_us || flags == 0;
+          for (const auto &key : oem_keys) {
+            boundary.events.clear();
+            injected.clear();
+            keyboard_update(layout_input, key.vk, false, flags);
+            keyboard_update(layout_input, key.vk, true, flags);
+            if (use_hid) {
+              assert(injected.empty() && boundary.events.size() == 2);
+              for (int i = 0; i < 2; ++i) {
+                const auto &ev = boundary.events[i];
+                assert(ev.type == 1 && ev.value == (us_positions ? key.us_usage : key.es_usage) && ev.pressed == 1-i);
+              }
+            } else {
+              assert(boundary.events.empty() && injected.size() == 2);
+              const int scan = us_positions ? key.us_scan : (always_scan ? key.es_scan : 0);
+              for (int i = 0; i < 2; ++i) {
+                const auto &ev = injected[i];
+                assert(ev.type == INPUT_KEYBOARD && ev.ki.wVk == (scan ? 0 : key.vk) && ev.ki.wScan == scan);
+                assert(ev.ki.dwFlags == ((scan ? KEYEVENTF_SCANCODE : 0) | (i ? KEYEVENTF_KEYUP : 0)));
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  config::input.keyboard_assume_us_layout = false;
+  config::input.always_send_scancodes = false;
 
   // A missing/old driver falls back before accepting an event and closes only
   // a newly opened handle, preserving the existing SendInput path.
@@ -303,7 +368,8 @@ int main() {
   auto mixed=input(); keyboard_update(mixed,0xad,false,0);assert(injected.size()==1);
   boundary.statuses.push_back(ERROR_DEVICE_REMOVED); keyboard_update(mixed,0x41,false,0);
   keyboard_update(mixed,0xad,true,0);
-  assert(injected.size()==2 && (injected[1].ki.dwFlags&KEYEVENTF_KEYUP) && injected[1].ki.wVk==0xad);
+  assert(injected.size()==2 && (injected[1].ki.dwFlags&KEYEVENTF_KEYUP));
+  assert(injected[1].ki.wScan==injected[0].ki.wScan && injected[1].ki.wVk==injected[0].ki.wVk);
 
   // Validated BUSY is the only retryable outcome. An immediate second submit
   // remains on the same HID connection, and no Win32 replay is generated.

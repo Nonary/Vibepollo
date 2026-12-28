@@ -516,6 +516,7 @@ namespace platf {
     vhf_gamepad_t *vhf;
     usbip_gamepad_t *usbip;
     bool vhf_keyboard_mouse {false};
+    bool keyboard_assume_us_layout {false};
     std::uint8_t vhf_held_buttons {0};
     // Pin a key's physical usage (or its Win32 fallback) from press to release,
     // even if the active keyboard layout changes while it is held.
@@ -575,6 +576,8 @@ namespace platf {
   input_t input() {
     input_t result {new input_raw_t {}};
     auto &raw = *(input_raw_t *) result.get();
+    // Keep the mapping policy stable across key presses and releases.
+    raw.keyboard_assume_us_layout = config::input.keyboard_assume_us_layout;
 
     // Probe the VHF driver first: whether it is available decides how loudly a missing
     // ViGEmBus should be reported.
@@ -798,6 +801,7 @@ namespace platf {
 
   void keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags) {
     auto *raw = (input_raw_t *) input.get();
+    const bool use_us_positions = raw->keyboard_assume_us_layout || !(flags & SS_KBE_FLAG_NON_NORMALIZED);
     const bool vhf_active = use_vhf_keyboard_mouse(raw);
     const bool first_press = !release && raw->vhf_key_routes.keys[modcode] == 0;
     if (vhf_active) {
@@ -812,9 +816,9 @@ namespace platf {
         if (consumer && raw->vhf->keyboard_mouse_consumer_supported()) {
           usage = vhf_keyboard_mouse::consumer_route | consumer;
         } else {
-          usage = (flags & SS_KBE_FLAG_NON_NORMALIZED) ?
-                    vhf_keyboard_mouse::scan_usage(static_cast<std::uint16_t>(MapVirtualKeyW(modcode, MAPVK_VK_TO_VSC_EX))) :
-                    vhf_keyboard_mouse::key_usage(modcode);
+          usage = use_us_positions ?
+                    vhf_keyboard_mouse::key_usage(modcode) :
+                    vhf_keyboard_mouse::scan_usage(static_cast<std::uint16_t>(MapVirtualKeyW(modcode, MAPVK_VK_TO_VSC_EX)));
         }
       }
       const auto transition = raw->vhf_key_routes.update(modcode, release, usage);
@@ -839,10 +843,8 @@ namespace platf {
     i.type = INPUT_KEYBOARD;
     auto &ki = i.ki;
 
-    // If the client did not normalize this VK code to a US English layout, we can't accurately convert it to a scancode.
-    // If we're set to always send scancodes, we will use the current keyboard layout to convert to a scancode. This will
-    // assume the client and host have the same keyboard layout, but it's probably better than always using US English.
-    if (!(flags & SS_KBE_FLAG_NON_NORMALIZED)) {
+    // Layout-specific VKs need the current layout if scancodes are forced.
+    if (use_us_positions) {
       // Mask off the extended key byte
       ki.wScan = VK_TO_SCANCODE_MAP[modcode & 0xFF];
     } else if (config::input.always_send_scancodes && modcode != VK_LWIN && modcode != VK_RWIN && modcode != VK_PAUSE) {
