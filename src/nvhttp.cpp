@@ -5679,21 +5679,25 @@ namespace nvhttp {
 
         return;
       }
+      // Explicit termination remains available even when RTSP cannot listen.
+      if (!is_input_only &&
+          ((appid == proc::terminate_app_id && proc::terminate_app_id > 0) || appuuid_str == TERMINATE_APP_UUID)) {
+        proc::proc.terminate(false, true, false, true);
+        tree.put("root.resume", 0);
+        tree.put("root.<xmlattr>.status_code", 410);
+        tree.put("root.<xmlattr>.status_message", "App terminated.");
+        return;
+      }
+
+      if (!rtsp_stream::listener_ready()) {
+        tree.put("root.resume", 0);
+        tree.put("root.gamesession", 0);
+        tree.put("root.<xmlattr>.status_code", 409);
+        tree.put("root.<xmlattr>.status_message", "RTSP listener is unavailable");
+        return;
+      }
+
       if (!is_input_only) {
-        // Special handling for the "terminate" app
-        if (
-          (appid == proc::terminate_app_id && proc::terminate_app_id > 0) || appuuid_str == TERMINATE_APP_UUID
-        ) {
-          proc::proc.terminate(false, true, false, true);
-
-          tree.put("root.resume", 0);
-          tree.put("root.<xmlattr>.status_code", 410);
-          tree.put("root.<xmlattr>.status_message", "App terminated.");
-
-
-          return;
-        }
-
         if (
           current_appid > 0 && current_appid != proc::input_only_app_id && ((appid > 0 && appid != current_appid) || (!appuuid_str.empty() && appuuid_str != current_app_uuid))
         ) {
@@ -7984,7 +7988,7 @@ namespace nvhttp {
 #endif
     auto shutdown_event = mail::man->event<bool>(mail::shutdown);
 
-    if (http::pairing_bootstrap_pending_at_startup() && !startup::retry(*shutdown_event, [] {
+    if (http::pairing_bootstrap_pending() && !startup::retry(*shutdown_event, [] {
       if (http::finish_pairing_bootstrap()) return true;
       BOOST_LOG(error) << "Persistent pairing initialization is pending; retrying in "sv
                        << startup::retry_delay.count() << " seconds."sv;

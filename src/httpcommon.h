@@ -18,9 +18,8 @@ namespace http {
   using creds_state = policy::creds_state;
 
   int init();
-  // Set by init() before either listener starts. The configuration listener
-  // uses temporary TLS material while NVHTTP finishes persistent startup.
-  bool pairing_bootstrap_pending_at_startup();
+  // Set by init() and cleared by NVHTTP once persistent TLS can be loaded.
+  bool pairing_bootstrap_pending();
   bool finish_pairing_bootstrap();
   int create_creds(const std::string &pkey, const std::string &cert);
   int save_user_creds(

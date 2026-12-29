@@ -5,6 +5,7 @@
 #define BOOST_BIND_GLOBAL_PLACEHOLDERS
 
 // standard includes
+#include <atomic>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -209,11 +210,17 @@ namespace http {
   net::net_e origin_web_ui_allowed;
 
   namespace {
-    bool pending_pairing_bootstrap = false;
+    std::atomic_bool pending_pairing_bootstrap {false};
 
     bool pairing_state_committed(statefile::pairing_initialization_e result) {
       return result == statefile::pairing_initialization_e::initialized ||
              result == statefile::pairing_initialization_e::already_initialized;
+    }
+
+    bool configured_tls_material_present() {
+      // A dangling link may also be part of a profile being restored.
+      return fs::exists(fs::symlink_status(config::nvhttp.pkey)) ||
+             fs::exists(fs::symlink_status(config::nvhttp.cert));
     }
   }
 
@@ -276,7 +283,7 @@ namespace http {
     // first launch can then reuse it when credential generation is retried.
     if (!clean_slate && !has_key && !has_cert &&
         !pairing_state_committed(statefile::initialize_pairing_state())) {
-      pending_pairing_bootstrap = true;
+      pending_pairing_bootstrap.store(true, std::memory_order_release);
       return 0;
     }
     if ((!has_key || !has_cert) && create_creds(config::nvhttp.pkey, config::nvhttp.cert)) {
@@ -285,13 +292,36 @@ namespace http {
     return 0;
   }
 
-  bool pairing_bootstrap_pending_at_startup() {
-    return pending_pairing_bootstrap;
+  bool pairing_bootstrap_pending() {
+    return pending_pairing_bootstrap.load(std::memory_order_acquire);
   }
 
   bool finish_pairing_bootstrap() {
-    return pairing_state_committed(statefile::initialize_pairing_state()) &&
-           create_creds(config::nvhttp.pkey, config::nvhttp.cert) == 0;
+    try {
+      // Returned TLS material marks an existing profile. Let NVHTTP load its
+      // authoritative snapshot and keep confirmed recovery available through
+      // the Web UI if the snapshot is missing.
+      if (!configured_tls_material_present()) {
+        if (!pairing_state_committed(statefile::initialize_pairing_state())) return false;
+        if (!configured_tls_material_present() &&
+            create_creds(config::nvhttp.pkey, config::nvhttp.cert) != 0) return false;
+      }
+
+      // Publish only a usable pair. Missing or inconsistent material can be
+      // repaired before the next attempt without overwriting either file.
+      boost::asio::ssl::context tls {boost::asio::ssl::context::tls_server};
+      tls.use_certificate_chain_file(config::nvhttp.cert);
+      tls.use_private_key_file(config::nvhttp.pkey, boost::asio::ssl::context::pem);
+      if (SSL_CTX_check_private_key(tls.native_handle()) != 1) {
+        BOOST_LOG(error) << "Persistent TLS private key does not match the certificate.";
+        return false;
+      }
+      pending_pairing_bootstrap.store(false, std::memory_order_release);
+      return true;
+    } catch (const std::exception &err) {
+      BOOST_LOG(error) << "Persistent TLS credentials unavailable: "sv << err.what();
+      return false;
+    }
   }
 
   void refresh_origin_acl() {
@@ -428,6 +458,24 @@ namespace http {
       (void) statefile::secure_private_directory(cert_dir.string());
     }
 
+    // Leave a failed bootstrap generation retryable. Its own unfinished
+    // output must not be mistaken for returned profile material on retry.
+    auto discard_unfinished_bootstrap = util::fail_guard([&] {
+      if (!pairing_bootstrap_pending() || pkey != config::nvhttp.pkey || cert != config::nvhttp.cert) return;
+      const auto discard = [](const std::string &path, const std::string &generated) {
+        try {
+          if (file_handler::read_file(path.c_str()) == generated) {
+            std::error_code ignored;
+            fs::remove(path, ignored);
+          }
+        } catch (const std::exception &err) {
+          BOOST_LOG(error) << "Couldn't clean up unfinished bootstrap TLS credentials: "sv << err.what();
+        }
+      };
+      discard(cert, creds.x509);
+      discard(pkey, creds.pkey);
+    });
+
     if (file_handler::write_file(pkey.c_str(), creds.pkey)) {
       BOOST_LOG(error) << "Couldn't open ["sv << config::nvhttp.pkey << ']';
       return -1;
@@ -455,6 +503,7 @@ namespace http {
       return -1;
     }
 
+    discard_unfinished_bootstrap.disable();
     return 0;
   }
 

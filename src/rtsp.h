@@ -352,6 +352,7 @@ namespace rtsp_stream {
   // Returns false when the per-launch admission registry rejects the request.
   // Encrypted launches are independent; plaintext remains one pending launch
   // per source address because it has no cryptographic routing identity.
+  bool listener_ready();
   bool launch_session_raise(std::shared_ptr<launch_session_t> launch_session);
 
   // Surface the actual plaintext admission warning in the topology UI without

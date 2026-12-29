@@ -786,6 +786,10 @@ namespace rtsp_stream {
     // that state because destruction order relative to nvhttp/stream is unspecified.
     ~rtsp_server_t() = default;
 
+    bool is_listening() const {
+      return listening.load(std::memory_order_acquire);
+    }
+
     int bind(net::af_e af, std::uint16_t port, boost::system::error_code &ec) {
       auto bind_addr_str = net::get_bind_address(af);
       const auto bind_addr = boost::asio::ip::make_address(bind_addr_str, ec);
@@ -2029,6 +2033,10 @@ namespace rtsp_stream {
   };
 
   rtsp_server_t server {};
+
+  bool listener_ready() {
+    return server.is_listening();
+  }
 
   bool launch_session_raise(std::shared_ptr<launch_session_t> launch_session) {
     return server.session_raise(std::move(launch_session));

@@ -6458,11 +6458,11 @@ namespace confighttp {
     auto port_https = net::map_port(PORT_HTTPS);
     auto address_family = net::af_from_enum_string(config::sunshine.address_family);
 
-    auto config_server = http::pairing_bootstrap_pending_at_startup() ? nullptr :
-                           std::make_unique<https_server_t>(config::nvhttp.cert, config::nvhttp.pkey);
-    if (!config_server && !startup::retry(*shutdown_event, [&] {
+    std::unique_ptr<https_server_t> config_server;
+    if (!startup::retry(*shutdown_event, [&] {
       try {
-        config_server = make_bootstrap_config_server();
+        config_server = http::pairing_bootstrap_pending() ? make_bootstrap_config_server() :
+                          std::make_unique<https_server_t>(config::nvhttp.cert, config::nvhttp.pkey);
         if (config_server) return true;
       } catch (const std::exception &err) {
         BOOST_LOG(error) << "Configuration HTTPS credentials unavailable: "sv << err.what();
