@@ -803,10 +803,10 @@ namespace nvhttp {
       auto &coordinator = remote_display_topology::instance();
       // The token may be new to RTSP while a paused WebRTC game still owns the display.
       // Applying an empty composition would also restore the desktop and release that display.
-      if (!coordinator.rollback_normal_game_identity(owner_uuid, token) || retain_existing_display) return;
-      const auto protected_clients = coordinator.protected_remote_monitor_client_ids();
-      if (coordinator.reapply_composed_topology() && std::find(protected_clients.begin(), protected_clients.end(), owner_uuid) == protected_clients.end()) {
-        (void) platf::linux_private_display::remote_remove_owned_display(owner_uuid);
+      if (retain_existing_display) {
+        (void) coordinator.rollback_normal_game_identity(owner_uuid, token);
+      } else {
+        coordinator.release_normal_game_identity(owner_uuid, token);
       }
     }
 
@@ -836,7 +836,7 @@ namespace nvhttp {
       if (!reservation.accepted) {
         // prepare_session() already leased the connector. No coordinator token
         // exists for the usual rollback guard to retire this rejected owner.
-        if (!retain_existing_display && !platf::linux_private_display::remote_remove_owned_display(owner_uuid)) {
+        if (!retain_existing_display && !platf::linux_private_display::release_rejected_preparation(owner_uuid)) {
           BOOST_LOG(error) << "Linux private display: failed to release the capacity-rejected client output.";
         }
         launch_session->normal_vdd_capacity_rejected = true;

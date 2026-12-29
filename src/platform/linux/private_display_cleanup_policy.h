@@ -12,6 +12,7 @@
 #include <optional>
 #include <span>
 #include <thread>
+#include <type_traits>
 
 #include "src/jthread.h"
 
@@ -147,6 +148,27 @@ namespace platf::linux_private_display::cleanup_policy {
     return result_e::restored;
   }
 
+  /** Terminal power cleanup can wait for admission without extending a topology mutation deadline. */
+  template <typename ProtectedOwner, typename Cleanup>
+  void with_idle_generation(std::mutex &lifecycle_gate, std::mutex &display_mutex,
+                            const std::atomic<std::uint64_t> &generation, std::uint64_t expected_generation,
+                            ProtectedOwner protected_owner, Cleanup cleanup, util::stop_token stop = {}) {
+    const auto current = [&] {
+      return !stop.stop_requested() && generation.load(std::memory_order_acquire) == expected_generation;
+    };
+    const auto acquire = [&](std::unique_lock<std::mutex> &lock) {
+      while (current()) {
+        if (lock.try_lock()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+      return false;
+    };
+    std::unique_lock lifecycle_lock {lifecycle_gate, std::defer_lock};
+    if (!acquire(lifecycle_lock) || !current() || protected_owner()) return;
+    std::unique_lock display_lock {display_mutex, std::defer_lock};
+    if (acquire(display_lock) && current()) cleanup();
+  }
+
   /**
    * Retry confirmed failures without retaining either lock across backoff.
    * Each attempt rechecks ownership and claims only this request's generation;
@@ -172,33 +194,40 @@ namespace platf::linux_private_display::cleanup_policy {
     for (std::size_t attempt = 0;; ++attempt) {
       bool claimed = false;
       const auto deadline = std::chrono::steady_clock::now() + attempt_timeout;
-      const auto result = run_delayed_restore(
-        lifecycle_gate, display_mutex, generation, expected_generation, protected_owner,
-        [&] {
-          claimed = true;
-          const auto claimed_generation = expected_generation + 1;
-          const bool restored = restore(claimed_generation, deadline);
-          if (!restored && !stop.stop_requested() && generation.load(std::memory_order_acquire) == claimed_generation) {
-            // The lifecycle and display locks still protect this idle claim.
-            failed_attempt(attempt >= retry_delays.size());
-          }
-          return restored;
-        }, stop, deadline, complete);
+      const auto terminal = [&] {
+        if constexpr (!std::is_same_v<FailedAttempt, no_failed_attempt_t>) {
+          with_idle_generation(lifecycle_gate, display_mutex, generation, expected_generation + claimed,
+                               protected_owner, [&] { failed_attempt(true); }, stop);
+        }
+        return result_e::failed;
+      };
+      result_e result;
+      try {
+        result = run_delayed_restore(
+          lifecycle_gate, display_mutex, generation, expected_generation, protected_owner,
+          [&] {
+            claimed = true;
+            return restore(expected_generation + 1, deadline);
+          }, stop, deadline, complete);
+      } catch (...) {
+        terminal();
+        throw;
+      }
       if (result != result_e::failed) return result;
-      if (claimed) ++expected_generation;
       auto cancelled = [&] {
-        return stop.stop_requested() || generation.load(std::memory_order_acquire) != expected_generation;
+        return stop.stop_requested() || generation.load(std::memory_order_acquire) != expected_generation + claimed;
       };
       if (cancelled()) return result_e::superseded;
-      if (attempt >= retry_delays.size() || !retry_allowed()) return result_e::failed;
+      if (attempt >= retry_delays.size() || !retry_allowed()) return terminal();
       const auto due = std::chrono::steady_clock::now() + retry_delays[attempt];
       while (std::chrono::steady_clock::now() < due) {
         if (cancelled()) return result_e::superseded;
-        if (!retry_allowed()) return result_e::failed;
+        if (!retry_allowed()) return terminal();
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
       }
       if (cancelled()) return result_e::superseded;
-      if (!retry_allowed()) return result_e::failed;
+      if (!retry_allowed()) return terminal();
+      if (claimed) ++expected_generation;
     }
   }
 }  // namespace platf::linux_private_display::cleanup_policy

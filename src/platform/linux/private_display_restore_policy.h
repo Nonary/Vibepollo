@@ -129,7 +129,7 @@ namespace platf::linux_private_display::restore_policy {
     return has_reserved_target || std::ranges::any_of(desired, has_frame);
   }
 
-  /** Omission from a composition is only a reason to check for a former managed scanout. */
+  /** An owned departure requires a guard even when its exact identity is temporarily unreadable. */
   template <typename Configuration, typename IsReserved>
   bool composition_has_departing_scanout(
     const Configuration &current, const std::set<std::string> &desired, IsReserved is_reserved
@@ -139,6 +139,20 @@ namespace platf::linux_private_display::restore_policy {
       return output.value("connected", false) && output.value("enabled", false) &&
              !desired.contains(name) && is_reserved(name);
     });
+  }
+
+  /** Treat inconclusive ownership or publication observations as a pending release. */
+  template <typename IsManaged, typename MatchesIdentity, typename Disconnect, typename Verify>
+  bool disconnect_reserved_connector(IsManaged is_managed, MatchesIdentity matches_identity, Disconnect disconnect, Verify verify) {
+    return is_managed() && matches_identity() && disconnect() && verify();
+  }
+
+  template <typename Configuration, typename HasFrame>
+  bool retirement_survivor_ready(const Configuration &expected, const Configuration &current, HasFrame has_frame) {
+    return current.value("connected", false) && current.value("enabled", false) &&
+           expected.value("currentModeId", std::string {}) == current.value("currentModeId", std::string {}) &&
+           expected.value("size", Configuration::object()) == current.value("size", Configuration::object()) &&
+           has_frame();
   }
 
   enum class retirement_e { verified, no_frame, configuration_failed, capture_lost };
@@ -192,7 +206,7 @@ namespace platf::linux_private_display::restore_policy {
       const bool active = output != current["outputs"].end() &&
                           output->value("connected", false) && output->value("enabled", false);
       if (!saved.value("enabled", false)) {
-        return !final || !active;
+        return !final || !saved.value("connected", true) || !active;
       }
       if (!active) {
         return false;

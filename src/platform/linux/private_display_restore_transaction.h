@@ -82,7 +82,7 @@ namespace platf::linux_private_display::restore_transaction {
     auto guard_output = *arguments.guard_output;
     auto guard_prefix = "output." + guard_output + ".";
     std::optional<std::string> guard_position;
-    const auto snapshot_for_guard = [&](const std::string &name) {
+    const auto snapshot_for_guard = [&](const std::string &name, bool stage) {
       guard_position.reset();
       auto result = Configuration::object();
       result["outputs"] = Configuration::array();
@@ -92,7 +92,7 @@ namespace platf::linux_private_display::restore_transaction {
           const auto pos = saved.value("pos", Configuration::object());
           const int x = pos.value("x", 0);
           const int y = pos.value("y", 0);
-          if (x < 0 || y < 0) {
+          if (stage && (x < 0 || y < 0)) {
             // KWin can reject a negative position while only part of the
             // saved desktop is active. Stage the guard in bounds and verify
             // its exact saved position in the final desktop.
@@ -115,12 +115,15 @@ namespace platf::linux_private_display::restore_transaction {
       }
       return operations.configure(activation, phase);
     };
-    auto guard_snapshot = snapshot_for_guard(guard_output);
-    if (guard_snapshot["outputs"].empty()) return result_e::no_guard;
+    auto exact_guard = snapshot_for_guard(guard_output, false);
+    if (exact_guard["outputs"].empty()) return result_e::no_guard;
+    const bool already_exact = restore_policy::snapshot_matches(exact_guard, current);
+    auto guard_snapshot = snapshot_for_guard(guard_output, !already_exact && !retiring.empty());
     if (!operations.allowed()) return result_e::cancelled;
-    if (!configure_guard(arguments.guard_activate, "topology restore guard activation")) {
+    if (!already_exact && !configure_guard(arguments.guard_activate, "topology restore guard activation")) {
       return result_e::guard_configuration_failed;
     }
+    if (guard_position) operations.note_staged_guard(guard_snapshot);
     if (!operations.wait_snapshot(guard_snapshot, false)) return result_e::guard_activation_failed;
     if (!operations.wait_capture(guard_output)) return result_e::guard_capture_failed;
 
@@ -137,7 +140,9 @@ namespace platf::linux_private_display::restore_transaction {
     if (!operations.allowed()) return result_e::cancelled;
     if (!operations.configure(deactivate, "topology restore deactivation")) return result_e::topology_configuration_failed;
     for (const auto &name : retiring) {
-      if (!operations.wait_snapshot(guard_snapshot, false)) return result_e::guard_activation_lost;
+      if (!operations.wait_snapshot(guard_snapshot, false, guard_position ? &exact_guard : nullptr)) {
+        return result_e::guard_activation_lost;
+      }
       if (!operations.wait_capture(guard_output)) return result_e::guard_capture_lost;
       if (!operations.allowed()) return result_e::cancelled;
       if (!operations.disconnect(name)) return result_e::connector_disconnect_failed;
@@ -151,12 +156,14 @@ namespace platf::linux_private_display::restore_transaction {
     // KWin can switch to a remembered output set on the last hot-unplug. If
     // that disturbed the guard, restore and verify a saved guard before any
     // final transaction can disable a currently active desktop output.
-    bool staged_guard_after_query = false;
-    if (!restore_policy::snapshot_matches(guard_snapshot, *settled) || !operations.wait_capture(guard_output)) {
+    const bool settled_exact = restore_policy::snapshot_matches(exact_guard, *settled);
+    if (settled_exact) guard_position.reset();
+    if ((!settled_exact && !restore_policy::snapshot_matches(guard_snapshot, *settled)) ||
+        !operations.wait_capture(guard_output)) {
       if (!final_arguments.guard_output) return result_e::no_guard;
       guard_output = *final_arguments.guard_output;
       guard_prefix = "output." + guard_output + ".";
-      guard_snapshot = snapshot_for_guard(guard_output);
+      guard_snapshot = snapshot_for_guard(guard_output, false);
       if (guard_snapshot["outputs"].empty()) return result_e::no_guard;
       if (!operations.allowed()) return result_e::cancelled;
       if (!configure_guard(final_arguments.guard_activate, "post-disconnect restore guard activation")) {
@@ -164,9 +171,8 @@ namespace platf::linux_private_display::restore_transaction {
       }
       if (!operations.wait_snapshot(guard_snapshot, false)) return result_e::guard_recovery_activation_failed;
       if (!operations.wait_capture(guard_output)) return result_e::guard_recovery_capture_failed;
-      staged_guard_after_query = guard_position.has_value();
     }
-    if (staged_guard_after_query || !restore_policy::snapshot_matches(snapshot, *settled, true)) {
+    if (!restore_policy::snapshot_matches(snapshot, *settled, true)) {
       std::vector<std::string> final_restore;
       std::ranges::copy_if(final_arguments.deactivate, std::back_inserter(final_restore), [&](const auto &argument) {
         return !argument.starts_with(guard_prefix);

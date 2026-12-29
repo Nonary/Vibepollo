@@ -91,6 +91,7 @@ namespace platf::linux_private_display {
 
   /** Release only this client's connector reservation; topology apply performs the disable. */
   bool remote_remove_owned_display(const std::string &client_uuid);
+  bool release_rejected_preparation(const std::string &client_uuid);
 
   std::optional<display_target::observation_t> observe_exact_target(const display_target::descriptor_t &target);
 
@@ -126,6 +127,9 @@ namespace platf::linux_private_display {
   /** Generation-fenced delayed restore with a lifecycle-specific diagnostic reason. */
   void schedule_revert(std::chrono::milliseconds delay, std::string reason);
   void cancel_scheduled_revert();
+
+  /** Settle screen inhibition after fenced teardown. The caller holds the stream lifecycle gate. */
+  void release_fenced_idle_screen_hold(bool capture_runtime_owned);
 
   /** Drain standalone restoration or cancel pending machine-host work before teardown. */
   void shutdown_restore_worker(bool drain);

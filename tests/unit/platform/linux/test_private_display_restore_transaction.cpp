@@ -44,6 +44,8 @@ namespace {
     bool disconnect_acknowledged_without_removal {false};
     bool prevent_final_repair {false};
     bool disable_guard_after_hotplug {false};
+    bool restore_guard_position_after_hotplug {false};
+    bool reject_repositioning_live_guard {false};
     bool guard_recovery_configured {false}, guard_recovery_checked {false};
     unsigned max_active_outputs {0};
     unsigned allowed_checks {0}, cancel_at_check {0};
@@ -146,7 +148,10 @@ namespace {
             const auto coordinates = argument.substr(prefix.size());
             const int x = std::stoi(coordinates);
             const int y = std::stoi(coordinates.substr(coordinates.find(',') + 1));
-            if (!disconnected() && (x < 0 || y < 0)) return false;
+            if (x < 0 || y < 0) {
+              if ((!retiring.empty() && !disconnected()) ||
+                  (reject_repositioning_live_guard && stage == "final configuration")) return false;
+            }
             if (auto *output = find(name)) (*output)["pos"] = {{"x", x}, {"y", y}};
           } else if (argument == "output." + name + ".priority." + std::to_string(saved.value("priority", 0))) {
             if (auto *output = find(name)) {
@@ -165,15 +170,18 @@ namespace {
       return true;
     }
 
-    bool wait_snapshot(const json &expected, bool final) {
+    bool wait_snapshot(const json &expected, bool final, const json *alternate = nullptr) {
       ++snapshot_checks;
       const auto stage = final ? "final verification" : expected["outputs"].size() == 1 ?
                            (guard_recovery_configured && !guard_recovery_checked ? "guard recovery activation" :
                             snapshot_checks == 1 ? "guard activation" : "guard activation recheck") : "topology activation";
       if (std::string {stage} == "guard recovery activation") guard_recovery_checked = true;
       events.emplace_back(stage);
-      return fail_stage != stage && policy::snapshot_matches(expected, current, final);
+      return fail_stage != stage && (policy::snapshot_matches(expected, current, final) ||
+                                    (alternate && policy::snapshot_matches(*alternate, current, final)));
     }
+
+    void note_staged_guard(const json &) {}
 
     bool wait_capture(const std::string &name) {
       ++capture_checks;
@@ -198,6 +206,7 @@ namespace {
       if (auto *second = find("DP-2")) (*second)["priority"] = 2;
       if (panel_reenabled_by_hotplug) (*find("eDP-1"))["enabled"] = true;
       if (disable_guard_after_hotplug) (*find("DP-1"))["enabled"] = false;
+      if (restore_guard_position_after_hotplug) (*find("DP-1"))["pos"] = baseline["outputs"][1]["pos"];
       return true;
     }
 
@@ -396,10 +405,41 @@ TEST(LinuxPrivateDisplayRestoreTransaction, NegativeSavedGuardPositionIsDeferred
     ASSERT_FALSE(compositor.configurations.empty());
     EXPECT_NE(std::ranges::find(compositor.configurations.front(), "output.DP-1.position.0,0"),
               compositor.configurations.front().end());
-    EXPECT_NE(std::ranges::find(compositor.configurations.back(), "output.DP-1.position.-1920,0"),
-              compositor.configurations.back().end());
+    EXPECT_TRUE(std::ranges::any_of(compositor.configurations, [](const auto &arguments) {
+      return std::ranges::find(arguments, "output.DP-1.position.-1920,0") != arguments.end();
+    }));
     EXPECT_TRUE(policy::snapshot_matches(compositor.baseline, compositor.current, true));
   }
+}
+
+TEST(LinuxPrivateDisplayRestoreTransaction, FailedDisconnectPreservesAnAlreadyExactNegativeGuard) {
+  compositor_t compositor;
+  compositor.baseline["outputs"][1]["pos"]["x"] = -1920;
+  *compositor.find("DP-1") = compositor.baseline["outputs"][1];
+  compositor.fail_stage = "disconnect";
+  EXPECT_EQ(compositor.restore(), transaction::result_e::connector_disconnect_failed);
+  EXPECT_EQ((*compositor.find("DP-1"))["pos"]["x"], -1920);
+}
+
+TEST(LinuxPrivateDisplayRestoreTransaction, RestoresNegativeGuardDirectlyAfterVerifiedRemoval) {
+  compositor_t compositor;
+  compositor.baseline["outputs"][1]["pos"]["x"] = -1920;
+  *compositor.find("Virtual-1") = {{"name", "Virtual-1"}, {"connected", false}, {"enabled", false}};
+  compositor.retiring.clear();
+  compositor.reject_repositioning_live_guard = true;
+  EXPECT_EQ(compositor.restore(), transaction::result_e::restored);
+  EXPECT_TRUE(policy::snapshot_matches(compositor.baseline, compositor.current, true));
+}
+
+TEST(LinuxPrivateDisplayRestoreTransaction, AcceptsExactGuardRememberedBetweenRetirements) {
+  compositor_t compositor;
+  compositor.baseline["outputs"][1]["pos"]["x"] = -1920;
+  compositor.retiring.insert("Virtual-2");
+  compositor.current["outputs"].push_back({{"name", "Virtual-2"}, {"connected", true}, {"enabled", true}});
+  compositor.restore_guard_position_after_hotplug = true;
+  EXPECT_EQ(compositor.restore(), transaction::result_e::restored);
+  EXPECT_FALSE((*compositor.find("Virtual-2"))["connected"]);
+  EXPECT_TRUE(policy::snapshot_matches(compositor.baseline, compositor.current, true));
 }
 
 TEST(LinuxPrivateDisplayRestoreTransaction, FirstHotplugThatDisablesGuardPreservesRemainingPrivateScanoutForRetry) {

@@ -10,6 +10,16 @@
 #include <utility>
 
 namespace platf::linux_private_display::recovery_policy {
+  template <typename Topology>
+  struct staged_layout_t {
+    Topology observed;
+    Topology destination;
+
+    const Topology *destination_for(const Topology &current) const {
+      return current == observed ? &destination : nullptr;
+    }
+  };
+
   struct connector_state_t {
     bool known {false};
     bool connected {false};

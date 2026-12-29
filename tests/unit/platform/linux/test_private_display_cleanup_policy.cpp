@@ -351,6 +351,36 @@ TEST(LinuxPrivateDisplayCleanupPolicy, IdleFailureReleasesRetainedScreenAfterThe
   EXPECT_TRUE(inhibitor.expired());
 }
 
+TEST(LinuxPrivateDisplayCleanupPolicy, ThrowingRestoreStillSettlesScreenInhibition) {
+  std::mutex lifecycle, display;
+  std::atomic<std::uint64_t> generation {1};
+  auto hold = std::make_shared<int>(1);
+  const std::weak_ptr<int> inhibitor = hold;
+  const auto recovery_snapshot = std::make_shared<int>(2);
+  EXPECT_THROW(policy::run_delayed_restore_with_retries(lifecycle, display, generation, 1,
+                 [] { return false; }, [](auto, auto) -> bool { throw std::runtime_error {"invalid output"}; },
+                 [] { return true; }, {}, {}, 30s, policy::no_completion_t {},
+                 [&](bool terminal) { if (terminal) hold.reset(); }),
+               std::runtime_error);
+  EXPECT_TRUE(inhibitor.expired());
+  EXPECT_EQ(*recovery_snapshot, 2);
+}
+
+TEST(LinuxPrivateDisplayCleanupPolicy, UnclaimedDeadlineStillSettlesScreenInhibition) {
+  std::mutex lifecycle, display;
+  std::atomic<std::uint64_t> generation {1};
+  auto hold = std::make_shared<int>(1);
+  const std::weak_ptr<int> inhibitor = hold;
+  EXPECT_EQ(policy::run_delayed_restore_with_retries(lifecycle, display, generation, 1,
+              [] { return false; }, [](auto, auto) {
+                ADD_FAILURE() << "expired restore attempted mutation";
+                return false;
+              }, [] { return true; }, {}, {}, 0ms, policy::no_completion_t {},
+              [&](bool terminal) { if (terminal) hold.reset(); }), policy::result_e::failed);
+  EXPECT_TRUE(inhibitor.expired());
+  EXPECT_EQ(generation, 1U);
+}
+
 TEST(LinuxPrivateDisplayCleanupPolicy, UncertainHelperCompletionFencesAllRetries) {
   std::mutex lifecycle, display;
   std::atomic<std::uint64_t> generation {1};

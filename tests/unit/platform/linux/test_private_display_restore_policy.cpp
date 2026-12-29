@@ -278,6 +278,31 @@ TEST(LinuxPrivateDisplayRestorePolicy, ReturningPhysicalAndExternalOutputsDoNotE
   EXPECT_FALSE(policy::composition_has_departing_scanout(current, desired, is_reserved));
 }
 
+TEST(LinuxPrivateDisplayRestorePolicy, ReservedDisconnectRequiresCurrentMembershipIdentityAndDisappearance) {
+  for (const bool managed : {false, true}) {
+    for (const bool exact : {false, true}) {
+      for (const bool disappeared : {false, true}) {
+        int disconnects = 0;
+        EXPECT_EQ(policy::disconnect_reserved_connector(
+                    [&] { return managed; }, [&] { return exact; },
+                    [&] { ++disconnects; return true; }, [&] { return disappeared; }),
+                  managed && exact && disappeared);
+        EXPECT_EQ(disconnects, managed && exact ? 1 : 0);
+      }
+    }
+  }
+}
+
+TEST(LinuxPrivateDisplayRestorePolicy, RevalidatesThePreviouslyQualifiedModeAndFrame) {
+  const json qualified {{"connected", true}, {"enabled", true}, {"currentModeId", "1080p"},
+                        {"size", {{"width", 1920}, {"height", 1080}}}};
+  auto drifted = qualified;
+  drifted["size"]["width"] = 1280;
+  EXPECT_FALSE(policy::retirement_survivor_ready(qualified, drifted, [] { return true; }));
+  EXPECT_FALSE(policy::retirement_survivor_ready(qualified, qualified, [] { return false; }));
+  EXPECT_TRUE(policy::retirement_survivor_ready(qualified, qualified, [] { return true; }));
+}
+
 TEST(LinuxPrivateDisplayRestorePolicy, RequiresAFrameBeforeRetirementAndAgainAfterModeset) {
   for (bool before : {false, true}) {
     for (bool after : {false, true}) {
@@ -596,6 +621,16 @@ TEST(LinuxPrivateDisplayRestorePolicy, DisabledSavedOutputMayDisappearButActiveO
   EXPECT_TRUE(policy::snapshot_matches(snapshot, current, true));
   current["outputs"] = json::array();
   EXPECT_FALSE(policy::snapshot_matches(snapshot, current, true));
+}
+
+TEST(LinuxPrivateDisplayRestorePolicy, AcceptsAnActiveMonitorThatWasDisconnectedInTheSnapshot) {
+  const json returning {{"name", "DP-3"}, {"connected", true}, {"enabled", true}};
+  const json captured {{"outputs", {{{"name", "DP-3"}, {"connected", false}, {"enabled", false}}}}};
+  const json current {{"outputs", {returning}}};
+  EXPECT_TRUE(policy::snapshot_matches(captured, current, true));
+  auto intentionally_disabled = captured;
+  intentionally_disabled["outputs"][0]["connected"] = true;
+  EXPECT_FALSE(policy::snapshot_matches(intentionally_disabled, current, true));
 }
 
 TEST(LinuxPrivateDisplayRestorePolicy, RetiresReleasedPrivateOutputEvenAfterItsReservationWasErased) {
