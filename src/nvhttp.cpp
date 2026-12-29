@@ -836,7 +836,7 @@ namespace nvhttp {
       if (!reservation.accepted) {
         // prepare_session() already leased the connector. No coordinator token
         // exists for the usual rollback guard to retire this rejected owner.
-        if (!retain_existing_display && !platf::linux_private_display::release_rejected_preparation(owner_uuid)) {
+        if (!retain_existing_display && !platf::linux_private_display::release_rejected_preparation(owner_uuid, launch_session->id)) {
           BOOST_LOG(error) << "Linux private display: failed to release the capacity-rejected client output.";
         }
         launch_session->normal_vdd_capacity_rejected = true;

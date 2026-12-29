@@ -167,7 +167,14 @@ namespace platf::linux_private_display::restore_transaction {
       if (guard_snapshot["outputs"].empty()) return result_e::no_guard;
       if (!operations.allowed()) return result_e::cancelled;
       if (!configure_guard(final_arguments.guard_activate, "post-disconnect restore guard activation")) {
-        return result_e::guard_recovery_configuration_failed;
+        // Some compositors accept a negative position only with the whole
+        // desktop active. Retry in bounds only after a confirmed rejection.
+        guard_snapshot = snapshot_for_guard(guard_output, true);
+        if (!guard_position || !operations.allowed() ||
+            !configure_guard(final_arguments.guard_activate, "post-disconnect restore guard activation")) {
+          return result_e::guard_recovery_configuration_failed;
+        }
+        operations.note_staged_guard(guard_snapshot);
       }
       if (!operations.wait_snapshot(guard_snapshot, false)) return result_e::guard_recovery_activation_failed;
       if (!operations.wait_capture(guard_output)) return result_e::guard_recovery_capture_failed;

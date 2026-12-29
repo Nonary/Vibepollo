@@ -123,6 +123,37 @@ TEST(LinuxPrivateDisplayCleanupPolicy, TerminalActionCannotOverrideSupersedingLa
   EXPECT_FALSE(completed);
 }
 
+TEST(LinuxPrivateDisplayCleanupPolicy, UncertainMaintenanceSettlesOnlyTheCurrentIdleHold) {
+  for (const bool broker_failure : {false, true}) {
+    for (const bool supersede : {false, true}) {
+      std::mutex lifecycle, display;
+      std::atomic<std::uint64_t> generation {1};
+      bool allowed = true;
+      auto hold = std::make_shared<int>(1);
+      const auto outcome = policy::run_delayed_restore(lifecycle, display, generation, 1,
+        [] { return true; }, [&] {
+          const auto result = policy::terminate_outputs(std::array {"Virtual-1"},
+            [&] { allowed = false; return false; },
+            [&](const auto &) { allowed = !broker_failure; return allowed; },
+            [](const auto &) { ADD_FAILURE() << "verified across a fence"; return true; },
+            [&] { return allowed; });
+          if (supersede) ++generation;
+          return result.virtual_displays_removed;
+        }, {}, std::chrono::steady_clock::time_point::max(),
+        [](auto) { ADD_FAILURE() << "reconciled owners after failed removal"; },
+        policy::admission_e::override_owners, [&](auto claim) {
+          std::unique_lock lock {display, std::try_to_lock};
+          EXPECT_TRUE(lock.owns_lock());
+          EXPECT_EQ(claim, 2U);
+          hold.reset();
+        });
+      EXPECT_EQ(outcome, policy::result_e::failed);
+      EXPECT_FALSE(allowed);
+      EXPECT_EQ(bool(hold), supersede);
+    }
+  }
+}
+
 TEST(LinuxPrivateDisplayCleanupPolicy, TerminalRemovalContinuesWithoutPhysicalRestoreAndVerifiesEverySlot) {
   std::vector<std::string> steps;
   const std::array outputs {"Virtual-1", "Virtual-2"};

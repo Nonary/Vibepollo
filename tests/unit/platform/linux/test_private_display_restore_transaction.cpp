@@ -46,6 +46,7 @@ namespace {
     bool disable_guard_after_hotplug {false};
     bool restore_guard_position_after_hotplug {false};
     bool reject_repositioning_live_guard {false};
+    bool require_full_negative_layout {false};
     bool guard_recovery_configured {false}, guard_recovery_checked {false};
     unsigned max_active_outputs {0};
     unsigned allowed_checks {0}, cancel_at_check {0};
@@ -113,6 +114,9 @@ namespace {
       events.push_back(stage);
       configurations.push_back(arguments);
       if (fail_stage == stage) return false;
+      if (require_full_negative_layout &&
+          std::ranges::find(arguments, "output.DP-1.position.-1920,0") != arguments.end() &&
+          std::ranges::find(arguments, "output.DP-2.enable") == arguments.end()) return false;
       if (stage == "guard recovery configuration") guard_recovery_configured = true;
       if (stage == "final configuration" && prevent_final_repair) return true;
       auto proposed = current;
@@ -410,6 +414,16 @@ TEST(LinuxPrivateDisplayRestoreTransaction, NegativeSavedGuardPositionIsDeferred
     }));
     EXPECT_TRUE(policy::snapshot_matches(compositor.baseline, compositor.current, true));
   }
+}
+
+TEST(LinuxPrivateDisplayRestoreTransaction, RestagesLostGuardWhenNegativePlacementNeedsBothMonitors) {
+  compositor_t compositor;
+  compositor.baseline["outputs"][1]["pos"]["x"] = -1920;
+  compositor.disable_guard_after_hotplug = true;
+  compositor.require_full_negative_layout = true;
+  ASSERT_EQ(compositor.restore(), transaction::result_e::restored);
+  EXPECT_TRUE(compositor.guard_recovery_checked);
+  EXPECT_TRUE(policy::snapshot_matches(compositor.baseline, compositor.current, true));
 }
 
 TEST(LinuxPrivateDisplayRestoreTransaction, FailedDisconnectPreservesAnAlreadyExactNegativeGuard) {

@@ -10,6 +10,7 @@
 #include <src/input_geometry_policy.h>
 #include <src/platform/linux/private_display_encoded_frame.h>
 #include <src/platform/linux/private_display_input_geometry.h>
+#include <src/platform/linux/private_display_recovery_policy.h>
 #include <src/platform/linux/private_display_restore_policy.h>
 #include <src/platform/linux/private_display_handoff_policy.h>
 #include <src/platform/linux/private_display_snapshot_policy.h>
@@ -301,6 +302,24 @@ TEST(LinuxPrivateDisplayRestorePolicy, RevalidatesThePreviouslyQualifiedModeAndF
   EXPECT_FALSE(policy::retirement_survivor_ready(qualified, drifted, [] { return true; }));
   EXPECT_FALSE(policy::retirement_survivor_ready(qualified, qualified, [] { return false; }));
   EXPECT_TRUE(policy::retirement_survivor_ready(qualified, qualified, [] { return true; }));
+}
+
+TEST(LinuxPrivateDisplayRestorePolicy, RejectsChangedScanoutEvenWithTheSamePublishedModeId) {
+  auto qualified = saved_mode_output();
+  qualified["wcg"] = true;
+  for (const auto &property : {"hdr", "wcg", "scale", "pixels", "refresh"}) {
+    SCOPED_TRACE(property);
+    auto peer = qualified;
+    const std::string field {property};
+    if (field == "pixels") peer["modes"][0]["size"]["width"] = 1280;
+    else if (field == "refresh") peer["modes"][0]["refreshRate"] = 30.0;
+    else if (field == "scale") peer["scale"] = 1.0;
+    else peer[field] = false;
+    EXPECT_FALSE(policy::retirement_survivor_ready(qualified, peer, [] { return true; }));
+  }
+  auto updated = qualified;
+  updated["modes"].push_back({{"id", "unused"}});
+  EXPECT_TRUE(policy::retirement_survivor_ready(qualified, updated, [] { return true; }));
 }
 
 TEST(LinuxPrivateDisplayRestorePolicy, RequiresAFrameBeforeRetirementAndAgainAfterModeset) {
@@ -621,6 +640,46 @@ TEST(LinuxPrivateDisplayRestorePolicy, DisabledSavedOutputMayDisappearButActiveO
   EXPECT_TRUE(policy::snapshot_matches(snapshot, current, true));
   current["outputs"] = json::array();
   EXPECT_FALSE(policy::snapshot_matches(snapshot, current, true));
+}
+
+TEST(LinuxPrivateDisplayRestorePolicy, AutomaticUnplugAcceptsOnlyTheRememberedGuardMove) {
+  using platf::linux_private_display::recovery_policy::remembered_guard_position;
+  auto destination = external_desktop();
+  const auto verified = destination["outputs"];
+  const auto &guard = verified[1];
+  destination["outputs"][1]["pos"]["x"] = -1920;
+  auto fresh = destination["outputs"];
+  EXPECT_TRUE(remembered_guard_position(verified, fresh, guard, destination));
+  auto shifted = verified;
+  shifted[1]["priority"] = 2;
+  EXPECT_TRUE(remembered_guard_position(shifted, fresh, guard, destination));
+  fresh[0]["enabled"] = true;
+  EXPECT_FALSE(remembered_guard_position(verified, fresh, guard, destination));
+  fresh[0]["enabled"] = false;
+  fresh[1]["pos"]["x"] = 500;
+  EXPECT_FALSE(remembered_guard_position(verified, fresh, guard, destination));
+}
+
+TEST(LinuxPrivateDisplayRestorePolicy, StagingSurvivesCatalogChurnButNotDesktopEdits) {
+  auto destination = external_desktop();
+  destination["outputs"][1] = saved_mode_output();
+  destination["outputs"][1]["pos"]["x"] = -1920;
+  auto physical = destination["outputs"];
+  physical[1]["pos"]["x"] = 0;
+  const platf::linux_private_display::recovery_policy::staged_layout_t stage {
+    policy::staged_layout_signature(physical), destination,
+  };
+  auto &modes = physical[1]["modes"];
+  modes.push_back({{"id", "other"}, {"refreshRate", 30.0}});
+  std::swap(modes[0], modes[1]);
+  const auto *pending = stage.destination_for(policy::staged_layout_signature(physical));
+  ASSERT_NE(pending, nullptr);
+  EXPECT_EQ(*pending, destination);
+  physical[1]["pos"]["x"] = 500;
+  EXPECT_EQ(stage.destination_for(policy::staged_layout_signature(physical)), nullptr);
+  physical[1]["pos"]["x"] = 0;
+  physical[0]["enabled"] = true;
+  EXPECT_EQ(stage.destination_for(policy::staged_layout_signature(physical)), nullptr);
 }
 
 TEST(LinuxPrivateDisplayRestorePolicy, AcceptsAnActiveMonitorThatWasDisconnectedInTheSnapshot) {

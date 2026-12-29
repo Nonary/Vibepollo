@@ -94,7 +94,8 @@ namespace platf::linux_private_display::cleanup_policy {
    * New reservations cancel their old generation under the display lock, so a
    * callback already waiting for that lock cannot retire the new reservation.
    */
-  template <typename ProtectedOwner, typename Restore, typename Complete = no_completion_t>
+  template <typename ProtectedOwner, typename Restore, typename Complete = no_completion_t,
+            typename Failed = no_completion_t>
   result_e run_delayed_restore(
     std::mutex &lifecycle_gate,
     std::mutex &display_mutex,
@@ -105,7 +106,8 @@ namespace platf::linux_private_display::cleanup_policy {
     util::stop_token stop = {},
     std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max(),
     Complete complete = {},
-    admission_e admission = admission_e::respect_owners
+    admission_e admission = admission_e::respect_owners,
+    Failed failed = {}
   ) {
     auto acquire = [&](std::unique_lock<std::mutex> &lock) {
       while (!lock.try_lock()) {
@@ -136,16 +138,17 @@ namespace platf::linux_private_display::cleanup_policy {
     if (!generation.compare_exchange_strong(claim, expected_generation + 1, std::memory_order_acq_rel)) {
       return result_e::superseded;
     }
-    if (!restore()) return result_e::failed;
+    const bool restored = restore();
     // Reconcile logical ownership before a new launch can enter, but after
     // releasing the display lock: coordinator callbacks acquire these locks
     // in the opposite order. A superseding cancellation cannot commit this
     // request's ownership cleanup.
     display_lock.unlock();
     if (!stop.stop_requested() && generation.load(std::memory_order_acquire) == expected_generation + 1) {
-      complete(expected_generation + 1);
+      if (restored) complete(expected_generation + 1);
+      else failed(expected_generation + 1);
     }
-    return result_e::restored;
+    return restored ? result_e::restored : result_e::failed;
   }
 
   /** Terminal power cleanup can wait for admission without extending a topology mutation deadline. */

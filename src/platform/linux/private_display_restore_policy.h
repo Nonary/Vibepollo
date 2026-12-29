@@ -147,11 +147,52 @@ namespace platf::linux_private_display::restore_policy {
     return is_managed() && matches_identity() && disconnect() && verify();
   }
 
+  // Logical output size can stay unchanged when KScreen reuses a mode ID
+  // with different scanout dimensions. Only the active catalog entry matters.
+  template <typename Configuration>
+  auto active_mode(const Configuration &output) {
+    const auto id = output.value("currentModeId", std::string {});
+    const auto modes = output.find("modes");
+    if (modes != output.end()) {
+      for (const auto &mode : *modes) {
+        if (mode.value("id", std::string {}) == id) {
+          return std::pair {mode.value("size", Configuration::object()), mode.value("refreshRate", 0.0)};
+        }
+      }
+    }
+    return std::pair {Configuration::object(), 0.0};
+  }
+
+  /** Compare desktop settings, excluding unused advertised modes and other
+   * KScreen metadata that can change on wake without a layout edit. */
+  template <typename Configuration>
+  Configuration staged_layout_signature(const Configuration &physical_outputs) {
+    auto result = Configuration::array();
+    for (const auto &output : physical_outputs) {
+      auto settings = Configuration::object();
+      for (const auto key : {"name", "connected", "enabled"}) {
+        if (output.contains(key)) settings[key] = output[key];
+      }
+      if (output.value("connected", false) && output.value("enabled", false)) {
+        for (const auto key : {"pos", "size", "rotation", "scale", "priority", "hdr", "wcg", "currentModeId"}) {
+          if (output.contains(key)) settings[key] = output[key];
+        }
+        settings["mode"] = active_mode(output);
+      }
+      result.push_back(std::move(settings));
+    }
+    return result;
+  }
+
   template <typename Configuration, typename HasFrame>
   bool retirement_survivor_ready(const Configuration &expected, const Configuration &current, HasFrame has_frame) {
     return current.value("connected", false) && current.value("enabled", false) &&
            expected.value("currentModeId", std::string {}) == current.value("currentModeId", std::string {}) &&
            expected.value("size", Configuration::object()) == current.value("size", Configuration::object()) &&
+           active_mode(expected) == active_mode(current) &&
+           std::abs(expected.value("scale", 1.0) - current.value("scale", 1.0)) < 0.01 &&
+           expected.value("hdr", false) == current.value("hdr", false) &&
+           linux_hdr::observed_wcg(&expected) == linux_hdr::observed_wcg(&current) &&
            has_frame();
   }
 

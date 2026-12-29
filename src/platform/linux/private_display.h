@@ -89,9 +89,9 @@ namespace platf::linux_private_display {
     const remote_display_topology::mode_t &mode
   );
 
-  /** Release only this client's connector reservation; topology apply performs the disable. */
+  /** Release only this client's connector reservation after a guarded handoff. */
   bool remote_remove_owned_display(const std::string &client_uuid);
-  bool release_rejected_preparation(const std::string &client_uuid);
+  bool release_rejected_preparation(const std::string &client_uuid, std::uint32_t session_id);
 
   std::optional<display_target::observation_t> observe_exact_target(const display_target::descriptor_t &target);
 
