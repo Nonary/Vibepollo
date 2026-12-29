@@ -76,12 +76,14 @@ namespace statefile {
   enum class pairing_initialization_e {
     initialized,
     already_initialized,
+    tls_present,
     selection_failed,
     write_failed,
   };
 
-  // Only for new profiles or explicitly confirmed recovery. Locks state_mutex().
-  pairing_initialization_e initialize_pairing_state();
+  // Recheck automatic eligibility under state_mutex(). Explicitly confirmed
+  // recovery may initialize a profile that already has TLS material.
+  pairing_initialization_e initialize_pairing_state(bool (*tls_material_present)() = nullptr);
 
   /**
    * @brief Load an existing JSON file before a read/modify/write update.

@@ -222,6 +222,60 @@ namespace http {
       return fs::exists(fs::symlink_status(config::nvhttp.pkey)) ||
              fs::exists(fs::symlink_status(config::nvhttp.cert));
     }
+
+    // Owned by the bootstrap worker until both files are published or a
+    // restored pair takes their place. Only remove our private staging names.
+    struct bootstrap_files_t {
+      const std::string suffix = ".bootstrap-" + uuid_util::uuid_t::generate().string();
+      const std::string staged_key = config::nvhttp.pkey + suffix;
+      const std::string staged_cert = config::nvhttp.cert + suffix;
+      crypto::sha256_t key_hash {};
+      std::string certificate;
+
+      ~bootstrap_files_t() {
+        std::error_code ec;
+        fs::remove(staged_key, ec);
+        fs::remove(staged_cert, ec);
+      }
+    };
+
+    bool publish_bootstrap_credentials(std::optional<bootstrap_files_t> &pending) {
+      const auto &key = config::nvhttp.pkey;
+      const auto &cert = config::nvhttp.cert;
+      // Finish both private files before making either visible. A link in
+      // the same directory publishes a complete file only if the name is
+      // still free, even if a restore races the last presence check.
+      const auto publish = [](const std::string &source, const std::string &target) {
+        std::error_code ec;
+        fs::create_hard_link(source, target, ec);
+        if (ec && ec != std::errc::file_exists) {
+          throw fs::filesystem_error("Could not publish bootstrap credentials", target, ec);
+        }
+        return !ec;
+      };
+      if (!pending) {
+        auto &files = pending.emplace();
+        auto discard = util::fail_guard([&] { pending.reset(); });
+        if (create_creds(files.staged_key, files.staged_cert)) return false;
+        const auto key_bytes = file_handler::read_file(files.staged_key.c_str());
+        files.certificate = file_handler::read_file(files.staged_cert.c_str());
+        if (key_bytes.empty() || files.certificate.empty()) return false;
+        files.key_hash = crypto::hash(key_bytes);
+        if (configured_tls_material_present() || !publish(files.staged_key, key)) return true;
+        discard.disable();
+      } else if (file_handler::read_file(pending->staged_cert.c_str()) != pending->certificate) {
+        if (file_handler::write_file(pending->staged_cert.c_str(), pending->certificate)) return false;
+        fs::permissions(pending->staged_cert, fs::perms::owner_read | fs::perms::owner_write);
+      }
+
+      // If the directory became read-only after publishing the key, resume
+      // only for that unchanged key. A competing certificate goes through
+      // the same TLS validation as one we published ourselves.
+      if (!fs::is_regular_file(fs::symlink_status(key)) ||
+          crypto::hash(file_handler::read_file(key.c_str())) != pending->key_hash) return false;
+      publish(pending->staged_cert, cert);
+      return true;
+    }
   }
 
 #ifdef _WIN32
@@ -297,14 +351,21 @@ namespace http {
   }
 
   bool finish_pairing_bootstrap() {
+    static std::optional<bootstrap_files_t> pending;
     try {
       // Returned TLS material marks an existing profile. Let NVHTTP load its
       // authoritative snapshot and keep confirmed recovery available through
       // the Web UI if the snapshot is missing.
       if (!configured_tls_material_present()) {
-        if (!pairing_state_committed(statefile::initialize_pairing_state())) return false;
-        if (!configured_tls_material_present() &&
-            create_creds(config::nvhttp.pkey, config::nvhttp.cert) != 0) return false;
+        pending.reset();
+        const auto result = statefile::initialize_pairing_state(configured_tls_material_present);
+        if (pairing_state_committed(result)) {
+          if (!configured_tls_material_present() && !publish_bootstrap_credentials(pending)) return false;
+        } else if (result != statefile::pairing_initialization_e::tls_present) {
+          return false;
+        }
+      } else if (pending && !fs::exists(fs::symlink_status(config::nvhttp.cert))) {
+        if (!publish_bootstrap_credentials(pending)) return false;
       }
 
       // Publish only a usable pair. Missing or inconsistent material can be
@@ -316,6 +377,7 @@ namespace http {
         BOOST_LOG(error) << "Persistent TLS private key does not match the certificate.";
         return false;
       }
+      pending.reset();
       pending_pairing_bootstrap.store(false, std::memory_order_release);
       return true;
     } catch (const std::exception &err) {
@@ -458,24 +520,6 @@ namespace http {
       (void) statefile::secure_private_directory(cert_dir.string());
     }
 
-    // Leave a failed bootstrap generation retryable. Its own unfinished
-    // output must not be mistaken for returned profile material on retry.
-    auto discard_unfinished_bootstrap = util::fail_guard([&] {
-      if (!pairing_bootstrap_pending() || pkey != config::nvhttp.pkey || cert != config::nvhttp.cert) return;
-      const auto discard = [](const std::string &path, const std::string &generated) {
-        try {
-          if (file_handler::read_file(path.c_str()) == generated) {
-            std::error_code ignored;
-            fs::remove(path, ignored);
-          }
-        } catch (const std::exception &err) {
-          BOOST_LOG(error) << "Couldn't clean up unfinished bootstrap TLS credentials: "sv << err.what();
-        }
-      };
-      discard(cert, creds.x509);
-      discard(pkey, creds.pkey);
-    });
-
     if (file_handler::write_file(pkey.c_str(), creds.pkey)) {
       BOOST_LOG(error) << "Couldn't open ["sv << config::nvhttp.pkey << ']';
       return -1;
@@ -503,7 +547,6 @@ namespace http {
       return -1;
     }
 
-    discard_unfinished_bootstrap.disable();
     return 0;
   }
 

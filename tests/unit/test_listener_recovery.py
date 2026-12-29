@@ -17,7 +17,11 @@ TLS_PROGRAM = r'''
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <memory>
+#include <mutex>
+#include <nlohmann/json.hpp>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -25,7 +29,6 @@ TLS_PROGRAM = r'''
 #include "src/startup_retry.h"
 
 using namespace std::literals;
-namespace fs = std::filesystem;
 struct Log { auto &operator<<(const auto &) { return *this; } } log_sink;
 #define BOOST_LOG(level) log_sink
 
@@ -45,24 +48,70 @@ void write_pair(std::string_view id) {
   std::ofstream(config::nvhttp.cert) << id;
 }
 
+// Run restores at precise I/O boundaries without relying on thread timing or
+// the account running the tests being subject to directory permissions.
+std::function<void()> before_lock, during_generation, before_publish, before_certificate;
+bool deny_after_key = false;
+namespace fs {
+  using namespace std::filesystem;
+  bool remove(const path &target, std::error_code &ec) {
+    if (deny_after_key && std::filesystem::exists(config::nvhttp.pkey)) {
+      ec = std::make_error_code(std::errc::permission_denied);
+      return false;
+    }
+    return std::filesystem::remove(target, ec);
+  }
+  void create_hard_link(const path &source, const path &target, std::error_code &ec) {
+    if (target == config::nvhttp.pkey && before_publish) before_publish();
+    if (target == config::nvhttp.cert && before_certificate) before_certificate();
+    if (deny_after_key && target == config::nvhttp.cert) {
+      ec = std::make_error_code(std::errc::permission_denied);
+      return;
+    }
+    std::filesystem::create_hard_link(source, target, ec);
+  }
+}
+
+namespace uuid_util {
+  struct uuid_t {
+    static uuid_t generate() { return {}; }
+    std::string string() const { return "new-host"; }
+  };
+}
+namespace nvhttp::state_policy {
+  bool initialize_pairing_snapshot(nlohmann::json &tree, const std::string &id) {
+    tree["root"]["uniqueid"] = id;
+    return true;
+  }
+}
+
 // The selector and writer are independent of the TLS filesystem. An existing
 // UUID represents an identity already selected from the primary or backup.
 namespace statefile {
-  enum class pairing_initialization_e { initialized, already_initialized, selection_failed, write_failed };
+  @STATE_DECL@
+  enum class json_load_result_e { missing, loaded, failed };
   enum class Storage { writable, write_denied, selection_denied };
   Storage storage = Storage::writable;
   std::string identity;
   unsigned writes = 0;
   bool secure_private_directory(const std::string &) { return true; }
-  auto initialize_pairing_state() {
-    using Result = pairing_initialization_e;
-    if (storage == Storage::selection_denied) return Result::selection_failed;
-    if (!identity.empty()) return Result::already_initialized;
-    if (storage == Storage::write_denied) return Result::write_failed;
-    identity = "new-host";
-    ++writes;
-    return Result::initialized;
+  std::mutex &state_mutex() {
+    static std::mutex mutex;
+    if (before_lock) before_lock();
+    return mutex;
   }
+  auto load_primary_state(nlohmann::json &tree) {
+    if (storage == Storage::selection_denied) return json_load_result_e::failed;
+    if (identity.empty()) return json_load_result_e::missing;
+    tree["root"]["uniqueid"] = identity;
+    return json_load_result_e::loaded;
+  }
+  void write_sunshine_state_atomic(const nlohmann::json &tree) {
+    if (storage == Storage::write_denied) throw std::runtime_error("write denied");
+    identity = tree.at("root").at("uniqueid");
+    ++writes;
+  }
+  @STATE_INIT@
 }
 
 namespace boost::asio::ssl {
@@ -83,7 +132,10 @@ namespace boost::asio::ssl {
 namespace file_handler {
   bool fail_cert_once = false;
   int write_file(const char *path, const std::string &contents) {
-    if (path == config::nvhttp.cert && std::exchange(fail_cert_once, false)) return -1;
+    if (path == config::nvhttp.pkey && before_publish) before_publish();
+    if (path == config::nvhttp.cert && before_certificate) before_certificate();
+    if (path == config::nvhttp.cert && deny_after_key) return -1;
+    if (std::string_view(path).starts_with(config::nvhttp.cert) && std::exchange(fail_cert_once, false)) return -1;
     return (std::ofstream(path) << contents) ? 0 : -1;
   }
   std::string read_file(const char *path) {
@@ -102,10 +154,13 @@ namespace util {
 
 namespace http { unsigned generated = 0; }
 namespace crypto {
+  using sha256_t = std::string;
+  sha256_t hash(const std::string &bytes) { return bytes; }
   struct credentials { std::string x509, pkey; };
   credentials gen_creds(std::string_view, int) {
     assert(!statefile::identity.empty());
     ++http::generated;
+    if (during_generation) during_generation();
     return {"generated", "generated"};
   }
 }
@@ -179,7 +234,9 @@ int main(int argc, char **argv) {
     return 0;
   }
 
-  storage = test == "BackupReturnsWithTls" || test == "SelectionRetry"
+  const bool late_restore = test == "RestoreDuringGeneration" || test == "RestoreBeforePublication" ||
+                            test == "RestoreBeforeCertificate";
+  storage = test == "BackupReturnsWithTls" || test == "SelectionRetry" || late_restore
     ? Storage::selection_denied : Storage::write_denied;
   assert(http::init() == 0);
   assert(identity.empty() && !fs::exists(config::nvhttp.pkey));
@@ -194,6 +251,50 @@ int main(int argc, char **argv) {
     start_configuration(&shutdown, served_id);
     assert(served_id == "generated" && temp_attempts == 1 && shutdown.waits == 1);
     assert(writes == 1 && http::generated == 1);
+  } else if (test == "TlsDuringStateWait") {
+    storage = Storage::writable;
+    before_lock = [] { write_pair("restored"); };
+    assert(http::finish_pairing_bootstrap());
+    assert(read(config::nvhttp.cert) == "restored" && read(config::nvhttp.pkey) == "restored");
+    assert(identity.empty() && writes == 0 && http::generated == 0);
+    before_lock = {};
+    assert(initialize_pairing_state() == pairing_initialization_e::initialized);
+    assert(writes == 1 && initialize_pairing_state() == pairing_initialization_e::already_initialized);
+  } else if (late_restore) {
+    storage = Storage::writable;
+    identity = "backup-host";
+    auto restore = [] { write_pair("restored"); };
+    if (test == "RestoreDuringGeneration") during_generation = restore;
+    if (test == "RestoreBeforePublication") before_publish = restore;
+    if (test == "RestoreBeforeCertificate") before_certificate = restore;
+    assert(http::finish_pairing_bootstrap());
+    assert(identity == "backup-host" && writes == 0 && http::generated == 1);
+    assert(read(config::nvhttp.cert) == "restored" && read(config::nvhttp.pkey) == "restored");
+    assert(!http::pairing_bootstrap_pending());
+  } else if (test == "DeniedCleanup" || test == "ReplacedKeyAfterFailure" ||
+             test == "RestoredAfterFailure" || test == "LostStagedCertificate") {
+    storage = Storage::writable;
+    deny_after_key = true;
+    assert(!http::finish_pairing_bootstrap() && http::pairing_bootstrap_pending());
+    assert(read(config::nvhttp.pkey) == "generated" && !fs::exists(config::nvhttp.cert));
+    deny_after_key = false;
+    if (test == "ReplacedKeyAfterFailure") {
+      std::ofstream(config::nvhttp.pkey) << "restored";
+      assert(!http::finish_pairing_bootstrap());
+      assert(read(config::nvhttp.pkey) == "restored" && !fs::exists(config::nvhttp.cert));
+    }
+    if (test == "LostStagedCertificate") {
+      for (const auto &file : fs::directory_iterator("credentials")) {
+        if (file.path().generic_string().starts_with(config::nvhttp.cert)) std::filesystem::remove(file.path());
+      }
+    }
+    const bool restored = test == "ReplacedKeyAfterFailure" || test == "RestoredAfterFailure";
+    if (restored) write_pair("restored");
+    assert(http::finish_pairing_bootstrap());
+    const auto expected = restored ? "restored" : "generated";
+    assert(read(config::nvhttp.pkey) == expected && read(config::nvhttp.cert) == expected);
+    assert(!http::pairing_bootstrap_pending() && identity == "new-host" && writes == 1 && http::generated == 1);
+    assert(std::distance(fs::directory_iterator("credentials"), fs::directory_iterator{}) == 2);
   } else if (test == "FailedTlsWriteRecovers") {
     storage = Storage::writable;
     file_handler::fail_cert_once = true;
@@ -323,6 +424,8 @@ TLS_CASES = (
     "ExistingTlsOnEntry", "HealthyWithoutTemp", "NoTempAfterRecovery", "TemporaryWhilePending", "ShutdownBeforeRecovery",
     "DelayedWrite", "SelectionRetry", "BackupReturnsWithTls", "PrimaryAndTlsReturn", "OnlyTlsReturns",
     "IncompleteTls", "FailedTlsWriteRecovers",
+    "TlsDuringStateWait", "RestoreDuringGeneration", "RestoreBeforePublication", "RestoreBeforeCertificate",
+    "DeniedCleanup", "ReplacedKeyAfterFailure", "RestoredAfterFailure", "LostStagedCertificate",
 )
 LAUNCH_CASES = ("BlockedLaunch", "ListeningLaunch", "StoppedBeforeAdmission", "ExplicitTeardown")
 
@@ -332,6 +435,8 @@ def make_program(read_source, group):
         http = read_source("httpcommon.cpp")
         config = read_source("confighttp.cpp")
         return (TLS_PROGRAM
+                .replace("@STATE_DECL@", section(read_source("state_storage.h"), "  enum class pairing_initialization_e", "\n  /**"))
+                .replace("@STATE_INIT@", section(read_source("state_storage.cpp"), "  pairing_initialization_e initialize_pairing_state(", "  bool load_json_for_update("))
                 .replace("@HTTP_PRIVATE@", section(http, "  namespace {\n", "\n#ifdef _WIN32", http.index("namespace http {")))
                 .replace("@HTTP_INIT@", section(http, "    const bool has_key", "\n  }", http.index("  int init()")))
                 .replace("@HTTP_FINISH@", section(http, "  bool pairing_bootstrap_pending", "  void refresh_origin_acl"))
@@ -357,6 +462,7 @@ def make_program(read_source, group):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", default="c++")
+    parser.add_argument("--json-include", default="")
     parser.add_argument("--case", choices=TLS_CASES + LAUNCH_CASES)
     parser.add_argument("--revision", help="Read the tested source from a local Git revision")
     args = parser.parse_args()
@@ -377,7 +483,8 @@ def main():
             source = build / f"{group}.cpp"
             source.write_text(make_program(read_source, group))
             binary = build / f"{group}.exe"
-            subprocess.run([args.compiler, "-std=c++20", "-Wall", "-Wextra", "-Werror",
+            includes = [f"-I{path}" for path in args.json_include.split(";") if path]
+            subprocess.run([args.compiler, "-std=c++20", "-Wall", "-Wextra", "-Werror", *includes,
                             "-I", str(root), str(source), "-o", str(binary)], check=True)
             for case in selected:
                 work = build / case

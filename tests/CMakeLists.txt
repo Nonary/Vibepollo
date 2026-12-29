@@ -2233,7 +2233,8 @@ if(Python3_Interpreter_FOUND AND SUNSHINE_TEST_GXX)
             --compiler "${CMAKE_CXX_COMPILER}")
     add_test(NAME regression_listener_recovery
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_listener_recovery.py"
-            --compiler "${CMAKE_CXX_COMPILER}")
+            --compiler "${CMAKE_CXX_COMPILER}"
+            --json-include "$<TARGET_PROPERTY:nlohmann_json::nlohmann_json,INTERFACE_INCLUDE_DIRECTORIES>")
     add_test(NAME regression_display_helper_pipe_authority
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_display_helper_pipe_authority.py"
             --compiler "${CMAKE_CXX_COMPILER}")

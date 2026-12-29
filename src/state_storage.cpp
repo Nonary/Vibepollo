@@ -755,7 +755,7 @@ namespace statefile {
     return loaded;
   }
 
-  pairing_initialization_e initialize_pairing_state() {
+  pairing_initialization_e initialize_pairing_state(bool (*tls_material_present)()) {
     std::lock_guard lock(state_mutex());
     nlohmann::json tree;
     const auto status = load_primary_state(tree);
@@ -768,6 +768,9 @@ namespace statefile {
       }
       if (!nvhttp::state_policy::initialize_pairing_snapshot(tree, uuid_util::uuid_t::generate().string())) {
         return pairing_initialization_e::selection_failed;
+      }
+      if (tls_material_present && tls_material_present()) {
+        return pairing_initialization_e::tls_present;
       }
       write_sunshine_state_atomic(tree);
       return pairing_initialization_e::initialized;
