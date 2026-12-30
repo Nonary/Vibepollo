@@ -138,6 +138,7 @@ program = r'''
 #include <set>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 #include "src/platform/windows/display_helper_borrow_gate.h"
@@ -159,9 +160,10 @@ namespace display_helper::borrow {
 }
 struct NullLog { template<class T> NullLog &operator<<(const T &) { return *this; } };
 #define BOOST_LOG(level) NullLog {}
-constexpr int info = 0, warning = 1, debug = 2;
 
 namespace integration_fake {
+  int app_id = -1;
+  bool stream_active = false, rtsp_pending = false, webrtc_capture = false;
   int ownership_checks = 0, cancels = 0, verification_invalidations = 0;
   int queue_clears = 0, helper_calls = 0, helper_starts = 0, revert_sends = 0, active_clears = 0;
   bool cleanup_allowed = true, physical_restore_allowed = true, helper_start_result = true, send_result = true;
@@ -173,6 +175,8 @@ namespace integration_fake {
   std::atomic<unsigned long long> restore_generation {0};
   std::atomic<std::uint64_t> cleanup_generation {0}, control_generation {0};
   void reset() {
+    app_id = -1;
+    stream_active = rtsp_pending = webrtc_capture = false;
     ownership_checks = cancels = verification_invalidations = queue_clears = 0;
     helper_calls = helper_starts = revert_sends = active_clears = 0;
     cleanup_allowed = physical_restore_allowed = helper_start_result = send_result = true;
@@ -260,7 +264,16 @@ namespace remote_display_topology {
   };
   Topology &instance() { static Topology topology; return topology; }
 }
-namespace proc { void defer_display_revert() {} }
+namespace proc {
+  void defer_display_revert() {}
+  struct Proc { int current_app_id() const { return integration_fake::app_id; } } proc;
+}
+namespace rtsp_stream {
+  bool has_pending_launch_or_startup() { return integration_fake::rtsp_pending; }
+}
+namespace webrtc_stream {
+  bool has_capture_active() { return integration_fake::webrtc_capture; }
+}
 namespace VDISPLAY {
   enum class ensure_display_backend_e { none, sunshine, sudovda };
   struct TrackedDisplayCleanupTarget {
@@ -307,6 +320,7 @@ namespace {
   void clear_active_session() { ++integration_fake::active_clears; }
 }
 namespace display_helper_integration {
+  bool stream_is_active_or_pending() { return integration_fake::stream_active; }
 ''' + ticket_declaration + integration + r'''
 ''' + integration_wrapper + r'''
 }
@@ -362,6 +376,23 @@ static void test_foreign_owner_defers_without_touching_recovery() {
   reset(); cleanup_allowed = false;
   assert(display_helper_integration::revert(true, true, false));
   assert(ownership_checks == 1 && cancels == 1 && helper_starts == 1 && revert_sends == 1);
+}
+
+static void test_interrupted_resume_releases_idle_generation_when_helper_unavailable() {
+  using namespace integration_fake;
+  // Resume published a new APPLY, but never reached watchdog startup. A
+  // leftover session generation makes the retained worker reject its stop.
+  for (std::string_view owner : {"paused", "stream", "startup", "capture", "idle"}) {
+    reset();
+    app_id = owner == "paused" ? 1 : -1;
+    stream_active = owner == "stream";
+    rtsp_pending = owner == "startup";
+    webrtc_capture = owner == "capture";
+    helper_start_result = false;
+    assert(!display_helper_integration::revert(true, false, false));
+    assert(helper_starts == 1 && revert_sends == 0 && !restore_expected.load());
+    assert(active_clears == int(owner == "idle"));
+  }
 }
 
 static void test_failed_helper_start_and_failed_send_never_report_success() {
@@ -748,6 +779,7 @@ int main() {
   test_disabled_configuration_still_cleans_up_existing_mutation();
   test_ordinary_disabled_revert_does_not_start_or_send();
   test_foreign_owner_defers_without_touching_recovery();
+  test_interrupted_resume_releases_idle_generation_when_helper_unavailable();
   test_failed_helper_start_and_failed_send_never_report_success();
 #if HAS_RECOVERY_TICKET
   test_incident_captures_targets_before_dispatch_and_rejects_failed_or_override_dispatch();

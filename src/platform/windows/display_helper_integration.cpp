@@ -2798,6 +2798,13 @@ namespace display_helper_integration {
     // ordinary app-end REVERTs gated so an always-disabled configuration does
     // not unexpectedly launch the helper and restore a saved golden layout.
     if (!ensure_helper_started(false, allow_disabled_recovery)) {
+      // Resume can publish an APPLY before the retained watchdog adopts its
+      // generation. Once idle, retire that session under the APPLY lock as
+      // on a failed send, or the watchdog will reject the app-end stop.
+      if (proc::proc.current_app_id() <= 0 && !stream_is_active_or_pending() && !webrtc_stream::has_capture_active() &&
+          !rtsp_stream::has_pending_launch_or_startup()) {
+        clear_active_session();
+      }
       BOOST_LOG(info) << "Display helper unavailable; cannot send revert.";
       return false;
     }
