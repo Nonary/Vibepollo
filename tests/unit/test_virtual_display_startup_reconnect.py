@@ -55,6 +55,7 @@ common = r'''
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 using namespace std::chrono_literals;
 using Time = std::chrono::steady_clock::time_point;
@@ -114,6 +115,7 @@ def admission(preflight=False):
                             'fake_now = std::min(wait_deadline, next_poll)')
                    if settle_signature in integration else '')
     timing_header = (root / 'src/platform/windows/display_helper_v2/timing.h').as_posix()
+    policy_header = (root / 'src/platform/windows/virtual_display_policy.h').as_posix()
     factory_signature = 'std::function<void()> make_stream_start_restore_disarm('
     if factory_signature in nvhttp:
         disarm_factory = function(nvhttp, factory_signature)
@@ -218,15 +220,28 @@ def admission(preflight=False):
   std::cout << "16 ordered launch/resume recovery cases plus 12 interruption/budget/generation cases passed\n";
 '''
     settle_tests = r'''
-  reset(); first_send_ok = true;
-  g_last_revert_us = now_steady_us();
-  g_last_revert_ticket_id = g_last_revert_connection_generation = 1;
-  restore_settles_at = fake_now + 6s;
-  advance(500);
-  const auto fast_resume = fake_now;
-  make_stream_start_restore_disarm({}, fake_now + 8s)();
-  require(status_queries == 0 && fast_calls == 1 && fake_now == fast_resume + 1ms,
-          "resume during REVERT grace delayed DISARM");
+  for (int age_ms : {500, 2407}) {
+    reset(); first_send_ok = true;
+    g_last_revert_us = now_steady_us();
+    g_last_revert_ticket_id = g_last_revert_connection_generation = 1;
+    restore_settles_at = fake_now + 6s;
+    advance(age_ms);
+    const auto fast_resume = fake_now;
+    const auto deadline = fake_now + 8s;
+    const auto cancelled = production_startup_cancelled_1(deadline);
+    const auto disarm = make_stream_start_restore_disarm(cancelled, deadline);
+    production_preflight_1(disarm, deadline, cancelled);
+    require(admit(deadline, cancelled, disarm), "fast resume was denied after DISARM");
+    require(status_queries == 0 && fast_calls == 1 && fake_now == fast_resume + 1ms,
+            "resume during REVERT grace delayed DISARM");
+    // The driver still has the active, owned display with the requested mode.
+    const auto plan = VDISPLAY::policy::reclaimed_display_plan_for_session(
+      true, fake_now >= restore_settles_at, true, true);
+    require(plan.action == VDISPLAY::policy::reclaimed_display_action::reuse && plan.activation_apply_required,
+            "fast resume departed the active connector instead of reapplying the session");
+    production_preapply_1(disarm, deadline, cancelled);
+    require(fast_calls == 1, "fast resume sent a second DISARM before APPLY");
+  }
 
   reset(); first_send_ok = true;
   g_last_revert_us = now_steady_us();
@@ -236,6 +251,28 @@ def admission(preflight=False):
   make_stream_start_restore_disarm({}, fake_now + 8s)();
   require(status_queries == 3 && fast_calls == 1 && fake_now == restore_settles_at + 1ms,
           "resume after grace failed to wait for the active restore before DISARM");
+
+  using display_helper_integration::RecoveryStatus;
+  for (const auto status : {RecoveryStatus::Unknown, RecoveryStatus::Failed}) {
+    reset(); first_send_ok = true;
+    g_last_revert_us = now_steady_us();
+    g_last_revert_ticket_id = g_last_revert_connection_generation = 1;
+    display_helper_integration::reported_status = status;
+    advance(5100);
+    const auto start = fake_now;
+    make_stream_start_restore_disarm({}, start + 8s)();
+    require(status_queries == 1 && fast_calls == 1 && fake_now == start + 1ms,
+            "superseded or failed restore consumed the settlement budget");
+  }
+
+  reset(); first_send_ok = true;
+  g_last_revert_us = now_steady_us();
+  g_last_revert_ticket_id = g_last_revert_connection_generation = 1;
+  restore_settles_at = fake_now + 6s;
+  advance(5100);
+  make_stream_start_restore_disarm([] { return status_queries != 0; }, fake_now + 8s)();
+  require(status_queries == 1 && fast_calls == 0 && g_restore_expected,
+          "cancelled settlement disarmed the outstanding restore");
 
   reset(); first_send_ok = true;
   g_last_revert_us = now_steady_us();
@@ -276,7 +313,10 @@ def admission(preflight=False):
             "REVERT settlement consumed the launch/resume display setup budget");
   }
 ''' if settle_wait else ''
-    return common + f'\n#include "{timing_header}"\n' + r'''
+    headers = f'\n#include "{timing_header}"\n'
+    if preflight:
+        headers += f'#include "{policy_header}"\n'
+    return common + headers + r'''
 std::atomic<bool> g_restore_expected {true};
 std::atomic<long long> g_last_revert_us {0}, g_last_disarm_attempt_us {0}, g_last_disarm_success_us {0};
 std::atomic<unsigned long long> g_restore_generation {1}, g_disarm_generation_sent {0}, g_last_apply_generation {0};
@@ -356,7 +396,8 @@ namespace display_helper_integration {
   bool disarm_pending_restore(std::function<bool()> = {}, Time = Time::max(), bool = false);
   bool restore_in_progress(std::function<bool()> = {}, Time = Time::max());
   struct RecoveryTicket { std::uint64_t id, connection_generation; };
-  enum class RecoveryStatus { Active, Failed, Restored };
+  enum class RecoveryStatus { Unknown, Active, Failed, Restored };
+  std::optional<RecoveryStatus> reported_status;
   struct RecoveryStatusSnapshot { RecoveryStatus status; };
   std::optional<RecoveryStatusSnapshot> query_recovery_status(
     const RecoveryTicket &ticket, bool park, std::chrono::milliseconds timeout) {
@@ -364,7 +405,8 @@ namespace display_helper_integration {
             "startup poll lost the restore ticket or attempted to park it");
     ++status_queries;
     status_timeout = timeout;
-    return RecoveryStatusSnapshot {fake_now < restore_settles_at ? RecoveryStatus::Active : RecoveryStatus::Restored};
+    return RecoveryStatusSnapshot {reported_status.value_or(
+      fake_now < restore_settles_at ? RecoveryStatus::Active : RecoveryStatus::Restored)};
   }
 ''' + public_functions + '\n' + settle_wait + r'''
 }
@@ -407,6 +449,7 @@ void reset() {
   g_last_revert_us = 0; g_last_disarm_attempt_us = 0; g_last_disarm_success_us = 0;
   g_last_revert_ticket_id = g_last_revert_connection_generation = 0;
   status_queries = 0;
+  display_helper_integration::reported_status.reset();
   status_timeout = {};
   restore_settles_at = {};
   g_disarm_generation_sent = 0; g_last_apply_generation = 0; fast_calls = reset_calls = ping_calls = killed = 0;
@@ -936,6 +979,7 @@ namespace VDISPLAY::policy { using retained_resume_recovery_rearm_t = int; }
 namespace rtsp_stream {
   struct launch_session_t {
     bool input_only = false, display_config_preapply_attempted = false, display_config_preapplied = false;
+    bool stream_audio = true, stream_audio_inherited = false;
     std::shared_ptr<void> audio_context_guard;
   };
 }
@@ -983,6 +1027,9 @@ void production_ordinary_launch_entry(int appid, const std::string &appuuid_str)
   audio::display_change_hold_t request_audio_hold {[] { return std::shared_ptr<void>{}; }};
   int host_audio = 0, args = 0, verified_client = 0, request_client_identity = 0, request = 0, trace_id = 0;
   bool no_active_sessions = true;
+  // In production these collaborators are prepared before the extracted entry.
+  const std::optional<bool> request_stream_audio {true};
+  const std::unordered_map<std::string, std::string> requested_runtime_overrides;
   [[maybe_unused]] bool revert_display_configuration = false;
 """ + classification + r"""
   entry_input_only = is_input_only;

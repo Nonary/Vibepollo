@@ -2349,23 +2349,33 @@ namespace confighttp {
    */
 
   /**
-   * @brief Close the currently running application.
+   * @brief Queue a close for the application running when the request is accepted.
    * @param response The HTTP response object.
    * @param request The HTTP request object.
+   * @param worker_pool The worker that can wait for application cleanup.
    *
    * @api_examples{/api/apps/close| POST| null}
    */
-  void closeApp(resp_https_t response, req_https_t request) {
-    if (!validateContentType(response, request, "application/json") || !authenticate(response, request)) {
+  void closeApp(resp_https_t response, req_https_t request, thread_pool_util::ThreadPool &worker_pool) {
+    if (!authenticate(response, request) || !validateContentType(response, request, "application/json")) {
       return;
     }
 
+    const auto instance = proc::proc.current_app_instance();
     print_req(request);
-
-    proc::proc.terminate();
-    nlohmann::json output_tree;
-    output_tree["status"] = true;
-    send_response(response, output_tree);
+    worker_pool.push([response, request, instance] {
+      try {
+        nlohmann::json output_tree;
+        output_tree["status"] = proc::proc.terminate_if_current(instance);
+        send_response(response, output_tree);
+      } catch (const std::exception &e) {
+        BOOST_LOG(error) << "Close application failed: " << e.what();
+        bad_request(response, request, "Internal server error");
+      } catch (...) {
+        BOOST_LOG(error) << "Close application failed with an unknown exception";
+        bad_request(response, request, "Internal server error");
+      }
+    });
   }
 
   /**
@@ -3011,9 +3021,11 @@ namespace confighttp {
   }
 
   /**
-   * @brief Unpair a client.
+   * @brief Update a paired client.
    * @param response The HTTP response object.
    * @param request The HTTP request object.
+   *
+   * Only `uuid` is required. A field that is left out keeps its stored value.
    *
    * The body for the POST request should be JSON serialized in the following format:
    * @code{.json}
@@ -3089,15 +3101,29 @@ namespace confighttp {
         return;
       }
 
-      std::string name = input_tree.value("name", "");
-      std::string display_mode = input_tree.value("display_mode", "");
-      std::string output_name_override = input_tree.value("output_name_override", "");
-      bool enable_legacy_ordering = input_tree.value("enable_legacy_ordering", true);
-      bool allow_client_commands = input_tree.value("allow_client_commands", true);
-      bool always_use_virtual_display = input_tree.value("always_use_virtual_display", false);
+      // A field the caller leaves out keeps its stored value. Without this, a
+      // request that carries only config_overrides would reset the name,
+      // permissions and commands of the client.
+      nlohmann::json stored = nlohmann::json::object();
+      for (const auto &client : nvhttp::get_all_clients()) {
+        if (client.value("uuid", "") == uuid) {
+          stored = client;
+          break;
+        }
+      }
+      const auto source = [&](const char *key) -> const nlohmann::json & {
+        return input_tree.contains(key) ? input_tree : stored;
+      };
+
+      std::string name = source("name").value("name", "");
+      std::string display_mode = source("display_mode").value("display_mode", "");
+      std::string output_name_override = source("output_name_override").value("output_name_override", "");
+      bool enable_legacy_ordering = source("enable_legacy_ordering").value("enable_legacy_ordering", true);
+      bool allow_client_commands = source("allow_client_commands").value("allow_client_commands", true);
+      bool always_use_virtual_display = source("always_use_virtual_display").value("always_use_virtual_display", false);
       bool prefer_10bit_sdr = false;
-      if (input_tree.contains("prefer_10bit_sdr") && !input_tree["prefer_10bit_sdr"].is_null()) {
-        prefer_10bit_sdr = util::get_non_string_json_value<bool>(input_tree, "prefer_10bit_sdr", false);
+      if (const auto &tree = source("prefer_10bit_sdr"); tree.contains("prefer_10bit_sdr") && !tree["prefer_10bit_sdr"].is_null()) {
+        prefer_10bit_sdr = util::get_non_string_json_value<bool>(tree, "prefer_10bit_sdr", false);
       }
       std::optional<std::unordered_map<std::string, std::string>> config_overrides;
       if (input_tree.contains("config_overrides")) {
@@ -3125,11 +3151,11 @@ namespace confighttp {
           config_overrides = std::move(overrides);
         }
       }
-      std::string virtual_display_mode = input_tree.value("virtual_display_mode", "");
-      std::string virtual_display_layout = input_tree.value("virtual_display_layout", "");
-      auto do_cmds = nvhttp::extract_command_entries(input_tree, "do");
-      auto undo_cmds = nvhttp::extract_command_entries(input_tree, "undo");
-      auto perm = static_cast<crypto::PERM>(input_tree.value("perm", static_cast<uint32_t>(crypto::PERM::_no)) & static_cast<uint32_t>(crypto::PERM::_all));
+      std::string virtual_display_mode = source("virtual_display_mode").value("virtual_display_mode", "");
+      std::string virtual_display_layout = source("virtual_display_layout").value("virtual_display_layout", "");
+      auto do_cmds = nvhttp::extract_command_entries(source("do"), "do");
+      auto undo_cmds = nvhttp::extract_command_entries(source("undo"), "undo");
+      auto perm = static_cast<crypto::PERM>(source("perm").value("perm", static_cast<uint32_t>(crypto::PERM::_no)) & static_cast<uint32_t>(crypto::PERM::_all));
       bool updated = nvhttp::update_device_info(
         uuid,
         name,
@@ -3148,7 +3174,7 @@ namespace confighttp {
       if (config_overrides.has_value() || hdr_profile.has_value() || input_tree.contains("requested_resolution_only")) {
         updated = nvhttp::update_device_info(
           uuid,
-          name,
+          input_tree.contains("name") ? std::optional<std::string> {name} : std::nullopt,
           display_mode,
           output_name_override,
           always_use_virtual_display,
@@ -3745,10 +3771,11 @@ namespace confighttp {
     // blocking every Web UI request while stream teardown waits after resume.
     // The RTSP and control loops own cleanup; report their current snapshots.
     const int active = rtsp_stream::session_count_no_cleanup() + static_cast<int>(webrtc_stream::active_session_count());
-    const bool app_running = proc::proc.current_app_id() > 0;
+    const auto app = proc::proc.current_app_metadata();
+    const bool app_running = app && app->id > 0;
     output_tree["activeSessions"] = active;
     output_tree["appRunning"] = app_running;
-    output_tree["appName"] = app_running ? proc::proc.get_last_run_app_name() : "";
+    output_tree["appName"] = app_running ? app->name : "";
     output_tree["paused"] = app_running && active == 0;
     output_tree["lastEncoderProbeFailed"] = video::last_encoder_probe_failed();
     output_tree["status"] = true;
@@ -6418,6 +6445,8 @@ namespace confighttp {
     blocking_route_pool.start(1);
     thread_pool_util::ThreadPool metadata_route_pool;
     metadata_route_pool.start(1);
+    thread_pool_util::ThreadPool close_route_pool;
+    close_route_pool.start(1);
     clear_token_route_catalog();
     auto register_api_route = [&](const char *pattern, const char *method, const auto &handler, bool stream_start = false) {
       server.resource[pattern][method] = [method, handler, stream_start](resp_https_t response, req_https_t request) {
@@ -6489,7 +6518,9 @@ namespace confighttp {
     register_api_route("^/api/apps/reorder$", "POST", reorderApps);
     register_api_route("^/api/apps/delete$", "POST", deleteApp);
     register_blocking_api_route("^/api/apps/launch$", "POST", launchApp, nullptr, true);
-    register_api_route("^/api/apps/close$", "POST", closeApp);
+    register_api_route("^/api/apps/close$", "POST", [&close_route_pool](auto response, auto request) {
+      closeApp(std::move(response), std::move(request), close_route_pool);
+    });
     register_api_route("^/api/apps/system/(desktop|monitor|input)/restore$", "POST", restoreSystemApp);
 #if defined(_WIN32) || defined(__linux__)
     register_api_route("^/api/apps/rtx_hdr/live$", "POST", updateAppRtxHdrLive);
@@ -6545,7 +6576,6 @@ namespace confighttp {
     register_api_route("^/api/clients/update$", "POST", updateClient);
     register_api_route("^/api/clients/unpair$", "POST", unpair);
     register_api_route("^/api/clients/disconnect$", "POST", disconnectClient);
-    register_api_route("^/api/apps/close$", "POST", closeApp);
     register_api_route("^/api/session/status$", "GET", getSessionStatus);
     register_api_route("^/api/host/stats$", "GET", getHostStats);
     register_api_route("^/api/host/info$", "GET", getHostInfo);
@@ -6661,8 +6691,10 @@ namespace confighttp {
     tcp.join();
     blocking_route_pool.stop();
     metadata_route_pool.stop();
+    close_route_pool.stop();
     blocking_route_pool.join();
     metadata_route_pool.join();
+    close_route_pool.join();
     webrtc_stream::shutdown_all_sessions();
     // util::jthread (cleanup_thread) auto-joins on destruction, no need for joinable/join
   }

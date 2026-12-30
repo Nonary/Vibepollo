@@ -478,6 +478,30 @@ TEST(ThreadSafeEventTests, NonblockingDrainCannotWaitAfterAnotherConsumerWins) {
   EXPECT_LT(std::chrono::steady_clock::now() - drain_started, 50ms);
 }
 
+TEST(ThreadSafeEventTests, DiscardKeepsStopStateAndPublicationHistory) {
+  using namespace std::chrono_literals;
+  safe::event_t<int> event;
+  const auto is_older = [](int value, int latest) { return value < latest; };
+  ASSERT_TRUE(event.raise_monotonic(7, is_older));
+  const auto generation = event.generation();
+
+  event.discard();
+  EXPECT_TRUE(event.running());
+  EXPECT_FALSE(event.peek());
+  EXPECT_EQ(event.generation(), generation);
+  EXPECT_FALSE(event.raise_monotonic(6, is_older));
+  ASSERT_TRUE(event.raise_monotonic(8, is_older));
+  EXPECT_EQ(event.pop(0ms), 8);
+
+  event.raise(9);
+  event.stop();
+  event.discard();
+  EXPECT_FALSE(event.running());
+  EXPECT_FALSE(event.peek());
+  event.raise(10);
+  EXPECT_FALSE(event.pop(0ms));
+}
+
 TEST(ThreadSafeEventTests, GenerationViewsBroadcastOncePerObserver) {
   safe::event_t<int> event;
   std::uint64_t first_observer {};
@@ -675,4 +699,44 @@ TEST(ThreadSafeQueueTests, StopWakesTimedConsumerAndReadinessWaiter) {
   EXPECT_EQ(waiter.wait_for(1s), std::future_status::ready);
   EXPECT_FALSE(consumer.get());
   EXPECT_FALSE(waiter.get());
+}
+
+TEST(ThreadSafeQueueTests, RaiseRecentKeepsABacklogAndDropsOnlyTheOldestMatch) {
+  using namespace std::chrono_literals;
+  using block_t = std::pair<int, int>;  // owner, sequence
+  safe::queue_t<block_t> queue(16);
+  const auto of_owner = [](int owner) {
+    return [owner](const block_t &pending) {
+      return pending.first == owner;
+    };
+  };
+
+  // Several blocks produced at once must all be kept, in order
+  for (int sequence = 0; sequence < 3; ++sequence) {
+    ASSERT_TRUE(queue.raise_recent(block_t {1, sequence}, 3, of_owner(1)));
+  }
+  ASSERT_TRUE(queue.raise_recent(block_t {2, 100}, 3, of_owner(2)));
+
+  // Past the limit, only the oldest block of the same owner goes
+  ASSERT_TRUE(queue.raise_recent(block_t {1, 3}, 3, of_owner(1)));
+
+  std::vector<block_t> popped;
+  while (auto value = queue.pop(0ms)) {
+    popped.push_back(*value);
+  }
+  const std::vector<block_t> expected {{1, 1}, {1, 2}, {2, 100}, {1, 3}};
+  EXPECT_EQ(popped, expected);
+}
+
+TEST(ThreadSafeQueueTests, RaiseRecentRefusesWhenFullOfOtherProducersAndWhenStopped) {
+  safe::queue_t<int> queue(2);
+  const auto never = [](int) {
+    return false;
+  };
+  ASSERT_TRUE(queue.raise_recent(1, 4, never));
+  ASSERT_TRUE(queue.raise_recent(2, 4, never));
+  EXPECT_FALSE(queue.raise_recent(3, 4, never));  // never evicts what it doesn't match
+
+  queue.stop();
+  EXPECT_FALSE(queue.raise_recent(4, 4, never));
 }

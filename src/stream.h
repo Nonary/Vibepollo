@@ -140,6 +140,8 @@ namespace stream {
     int start(session_t &session, const std::string &addr_string);
     void stop(session_t &session);
     void graceful_stop(session_t &session);
+    // Called with the lifecycle mutex held, before a tracked game's cleanup.
+    void notify_tracked_game_exit();
     void join(session_t &session, bool lifecycle_lock_held = false, bool defer_pause_until_unlock = false);
 
     /**

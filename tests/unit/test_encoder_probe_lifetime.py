@@ -49,12 +49,18 @@ def main():
 using namespace std::literals;
 std::ostringstream log_output;
 struct config_t {
-  int width, height, framerate, bitrate, slices, refs, csc, videoFormat,
-      dynamicRange, unused, chromaSamplingType;
+  int width, height, framerate, framerateX100, bitrate, slicesPerFrame,
+      numRefFrames, encoderCscMode, videoFormat, dynamicRange;
+  bool prefer_sdr_10bit = false;
+  bool force_sdr = false;
+  bool rtx_hdr_active = false;
+  int rtx_hdr_peak_nits = 1000;
+  int chromaSamplingType = 0;
 };
 int live = 0, created = 0, peak = 0;
 bool hdr = false, unsupported = false, invalid = false, throws = false;
 int codec_attempts = 0;
+bool reject_h264_444 = false, fail_h264_444_encode = false;
 namespace platf {
   using adapter_id_t = int;
   enum class mem_type_e { system, gpu };
@@ -62,7 +68,10 @@ namespace platf {
     display_t() { ++created; peak = std::max(peak, ++live); }
     ~display_t() { --live; }
     std::optional<adapter_id_t> capture_adapter_id() { return 7; }
-    bool is_codec_supported(const std::string &, const config_t &config) {
+    bool is_codec_supported(const std::string &codec, const config_t &config) {
+      if (codec == "h264" && config.chromaSamplingType == 1) {
+        return !reject_h264_444 && !config.dynamicRange && !config.prefer_sdr_10bit;
+      }
       return !unsupported && (!config.dynamicRange || hdr);
     }
   };
@@ -108,13 +117,15 @@ namespace video {
     platf::mem_type_e, const config_t &, const std::optional<int> &) {
     return std::make_shared<platf::display_t>();
   }
-  int validate_config(const std::shared_ptr<platf::display_t> &, const encoder_t &, const config_t &, safe::signal_t *shutdown,
+  int validate_config(const std::shared_ptr<platf::display_t> &, const encoder_t &, const config_t &config, safe::signal_t *shutdown,
                       const encoder_t::codec_flags_t &, bool &) {
     if (shutdown && shutdown->peek()) return -1;
     ++codec_attempts;
     if (shutdown) shutdown->stopped = true;
     if (throws) throw std::runtime_error("driver failure");
-    return invalid ? -1 : VUI_PARAMS;
+    const bool rejected_chroma = fail_h264_444_encode && config.videoFormat == 0 &&
+                                 config.chromaSamplingType == 1;
+    return invalid || rejected_chroma ? -1 : VUI_PARAMS;
   }
 '''
     suffix = r'''
@@ -147,6 +158,17 @@ int main() {
   catch (const std::runtime_error &) {}
   require(live == 0, "exception retained a probe GPU source");
   throws = false;
+  encoder.flags = YUV444_SUPPORT;
+  require(run() && flags.h264[encoder_t::YUV444], "supported H.264 4:4:4 must be advertised");
+  reject_h264_444 = true;
+  require(run() && flags.h264[encoder_t::PASSED] && !flags.h264[encoder_t::YUV444],
+          "H.264 must remain available when the backend rejects 4:4:4");
+  reject_h264_444 = false;
+  fail_h264_444_encode = true;
+  require(run() && flags.h264[encoder_t::PASSED] && !flags.h264[encoder_t::YUV444],
+          "H.264 must remain available when 4:4:4 encoding fails");
+  fail_h264_444_encode = false;
+  encoder.flags = 0;
   hdr = true;
   active_hevc_mode = active_av1_mode = 0;
   const int before = created;

@@ -94,6 +94,8 @@ namespace rtsp_stream {
 
     bool input_only;
     bool host_audio;
+    bool stream_audio = true;
+    bool stream_audio_inherited = false;  ///< An inherited enable can be vetoed by a completed global mute before startup.
     int width;
     int height;
     int fps;
@@ -359,7 +361,7 @@ namespace rtsp_stream {
   bool disconnect_remote_role_session(std::string_view client_uuid, remote_session::role_e role, std::uint64_t generation, bool lifecycle_lock_held = false);
 
   /**
-   * @brief Clear state for the specified launch session.
+   * @brief Mark the launch attached and defer release of its runtime holds.
    * @param launch_session_id The ID of the session to clear.
    */
   void launch_session_clear(uint32_t launch_session_id);
@@ -407,6 +409,9 @@ namespace rtsp_stream {
 
   std::vector<std::shared_ptr<stream::session_t>>
     get_sessions_snapshot();
+
+  // Observe running sessions for the exact device UUID without extending their lifetime.
+  std::vector<std::weak_ptr<stream::session_t>> get_running_session_refs(std::string_view uuid);
 
   /**
    * @brief Terminates all running streaming sessions.

@@ -68,6 +68,7 @@ extern "C" {
 #include "session_history.h"
 #include "steam_controller_protocol.h"
 #include "stream.h"
+#include "audio_transport_policy.h"
 #include "stream_broadcast_runtime.h"
 #include "sync.h"
 #include "system_tray.h"
@@ -532,29 +533,9 @@ namespace stream {
 
 #pragma pack(pop)
 
-  constexpr std::size_t round_to_pkcs7_padded(std::size_t size) {
-    return ((size + 15) / 16) * 16;
-  }
-
-  constexpr std::size_t MAX_AUDIO_PACKET_SIZE = 4096;
-
-  using audio_aes_t = std::array<char, round_to_pkcs7_padded(MAX_AUDIO_PACKET_SIZE)>;
-
   using av_session_id_t = std::variant<asio::ip::address, std::string>;  // IP address or SS-Ping-Payload from RTSP handshake
   using message_queue_t = std::shared_ptr<safe::queue_t<std::pair<udp::endpoint, std::string>>>;
   using message_queue_queue_t = std::shared_ptr<safe::queue_t<std::tuple<socket_e, av_session_id_t, message_queue_t>>>;
-
-  // return bytes written on success
-  // return -1 on error
-  static inline int encode_audio(bool encrypted, const audio::buffer_t &plaintext, uint8_t *destination, crypto::aes_t &iv, crypto::cipher::cbc_t &cbc) {
-    // If encryption isn't enabled
-    if (!encrypted) {
-      std::copy(std::begin(plaintext), std::end(plaintext), destination);
-      return (int) plaintext.size();
-    }
-
-    return cbc.encrypt(std::string_view {(char *) std::begin(plaintext), plaintext.size()}, destination, &iv);
-  }
 
   static inline void while_starting_do_nothing(std::atomic<session::state_e> &state) {
     while (state.load(std::memory_order_acquire) == session::state_e::STARTING) {
@@ -651,6 +632,7 @@ namespace stream {
     none,
     abrupt,
     graceful,
+    app_exited,
   };
 
   struct session_t {
@@ -663,6 +645,7 @@ namespace stream {
     int stream_fps = 0;
     int stream_fps_scaled = 0;
     std::uint32_t client_display_refresh_millihz = 0;
+    std::atomic_bool tracked_game_exited {false};
     bool secondary_game_client = false;
     remote_session::role_e remote_role {remote_session::role_e::game};
     std::uint64_t remote_role_generation {};
@@ -692,7 +675,7 @@ namespace stream {
       std::string ping_payload;
 
       std::uint32_t lowseq;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
       // The UDP sender owns this unwrapped clock for the lifetime of the session.
       std::optional<std::int64_t> last_sent_rtp_tick;
 #endif
@@ -760,6 +743,7 @@ namespace stream {
 
       net::peer_t peer;
       std::uint32_t seq;
+      std::optional<std::chrono::steady_clock::time_point> app_exit_deadline;
 
       platf::feedback_queue_t feedback_queue;
       std::array<haptics_gain_t, platf::MAX_GAMEPADS> haptics_gains;
@@ -1178,8 +1162,8 @@ namespace stream {
       return nullptr;
     }
 
-    // Once the control stream connection is established, RTSP launch state can
-    // be torn down without holding the control-session collection lock.
+    // Remove the attached launch from pending decisions before servicing
+    // more events. Only resource cleanup waits for the lifecycle gate.
     rtsp_stream::launch_session_clear(matched_launch_session_id);
     return matched_session;
   }
@@ -1229,6 +1213,9 @@ namespace stream {
         case ENET_EVENT_TYPE_RECEIVE:
           {
             net::packet_t packet {event.packet};
+            if (session->state.load(std::memory_order_acquire) == session::state_e::STOPPING) {
+              break;
+            }
 
             std::string_view packet_bytes {
               reinterpret_cast<const char *>(packet->data),
@@ -1740,6 +1727,10 @@ namespace stream {
     }
   }
 
+  namespace session {
+    static void stop_for_app_exit(session_t &session);
+  }
+
   void controlBroadcastThread(control_server_t *server) {
     server->map(capture_clock_request, [server](session_t *session, const std::string_view &request) {
       const auto received = capture_clock_microseconds();
@@ -2106,6 +2097,7 @@ namespace stream {
     auto shutdown_event = mail::man->event<bool>(mail::shutdown);
     auto broadcast_shutdown_event = mail::man->event<bool>(mail::broadcast_shutdown);
     constexpr auto pending_peer_termination_grace = std::chrono::seconds(1);
+    constexpr auto app_exit_termination_grace = std::chrono::seconds(1);
     std::optional<std::chrono::steady_clock::time_point> process_terminated_since;
 
     // Reuse the normal graceful termination packet when an ended game must be
@@ -2120,20 +2112,18 @@ namespace stream {
       termination_encrypted_payload;
     auto send_termination = [&](session_t *session) {
       if (!session->control.peer) {
-        return;
+        return false;
       }
       auto payload = encode_control(session, util::view(termination_plaintext), termination_encrypted_payload);
       if (payload.empty() || server->send(payload, session->control.peer)) {
         TUPLE_2D(port, addr, platf::from_sockaddr_ex((sockaddr *) &session->control.peer->address.address));
         BOOST_LOG(warning) << "Couldn't send termination code to ["sv << addr << ':' << port << ']';
+        return false;
       }
+      return true;
     };
 
     while (!shutdown_event->peek() && !broadcast_shutdown_event->peek()) {
-      // running() performs synchronous process cleanup when it observes an
-      // exited app. current_app_id() then gives the logical lifetime without
-      // mistaking lifecycle-gate contention for a terminal app exit.
-      (void) proc::proc.running();
       const bool launch_or_startup_pending = rtsp_stream::has_pending_launch_or_startup();
       const bool game_runtime_active = proc::proc.current_app_id() > 0;
       bool has_processless_live_session = false;
@@ -2163,7 +2153,36 @@ namespace stream {
           haptics_client |= (session->config.mlFeatureFlags & (ML_FF_HAPTICS_PCM | controller_speaker_pcm::session_feature)) != 0 ||
                             input::has_gamepad(session->input);
 
-          if (now > session->pingTimeout) {
+          const bool game_session_requires_shutdown =
+            rtsp_stream::pending_policy::game_session_requires_shutdown(
+              game_runtime_active && !session->tracked_game_exited.load(std::memory_order_acquire),
+              session->remote_role
+            );
+          const auto state = session->state.load(std::memory_order_acquire);
+          if (game_session_requires_shutdown && session->control.peer && state == session::state_e::RUNNING) {
+            BOOST_LOG(info) << "Stopping game control session because the app terminated."sv;
+            session::stop_for_app_exit(*session);
+          }
+
+          if (session->control.peer && !session->client_disconnected.load(std::memory_order_acquire) &&
+              session->state.load(std::memory_order_acquire) == session::state_e::STOPPING &&
+              session->stop_reason.load(std::memory_order_relaxed) == stop_reason_e::app_exited) {
+            auto &deadline = session->control.app_exit_deadline;
+            if (!deadline && send_termination(session)) {
+              server->flush();
+              deadline = now + app_exit_termination_grace;
+            }
+            // Moonlight normally disconnects after reading the termination. Keep
+            // servicing ENet so a transport disconnect cannot overtake the packet.
+            if (deadline && now < *deadline) {
+              has_game_session_pending_or_draining = true;
+              ++pos;
+              continue;
+            }
+          }
+
+          if (now > session->pingTimeout &&
+              session->state.load(std::memory_order_acquire) != session::state_e::STOPPING) {
             auto address = session->control.peer ? platf::from_sockaddr((sockaddr *) &session->control.peer->address.address) : session->control.expected_peer_address;
             BOOST_LOG(info) << address << ": Ping Timeout"sv;
             if (!session->control.peer) {
@@ -2209,12 +2228,6 @@ namespace stream {
             continue;
           }
 
-          const bool game_session_requires_shutdown =
-            rtsp_stream::pending_policy::game_session_requires_shutdown(
-              game_runtime_active,
-              session->remote_role
-            );
-
           // Remember if we have a session that's waiting for a peer to connect to the
           // control stream. This ensures the clients are properly notified even when
           // the app terminates before they finish connecting.
@@ -2234,15 +2247,6 @@ namespace stream {
               has_processless_live_session = true;
             }
           } else {
-            if (game_session_requires_shutdown) {
-              BOOST_LOG(info) << "Stopping game control session because the app terminated."sv;
-              send_termination(session);
-              session::stop(*session);
-              has_game_session_pending_or_draining = true;
-              ++pos;
-              continue;
-            }
-
             if (session->remote_role != remote_session::role_e::game) {
               has_processless_live_session = true;
             }
@@ -2301,8 +2305,10 @@ namespace stream {
     for (auto pos = std::begin(*server->_sessions); pos != std::end(*server->_sessions); ++pos) {
       auto session = *pos;
 
-      // We may not have gotten far enough to have an ENet connection yet.
-      send_termination(session);
+      // A game exit already in flight has its reliable termination queued.
+      if (!session->control.app_exit_deadline) {
+        send_termination(session);
+      }
 
       input::reset(session->input);
       session->shutdown_event->raise(true);
@@ -2726,12 +2732,12 @@ namespace stream {
       BOOST_LOG(verbose) << "Generating "sv << fec_blocks_needed << " FEC blocks"sv;
 
       std::size_t frame_packets_accepted = 0;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
       std::int64_t frame_rtp_tick = 0;
 #endif
       const auto bytes_per_packet = blocksize + (session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0);
       auto account_accepted_packets = util::fail_guard([&] {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
         if (frame_packets_accepted != 0) {
           session->video.last_sent_rtp_tick = frame_rtp_tick;
         }
@@ -2973,6 +2979,8 @@ namespace stream {
           // had the encode time to deliver those presents.
           packet->frame_timestamp = platf::dxgi::present_timing::refine_send_timestamp(*packet->frame_timestamp);
         }
+#endif
+#if defined(_WIN32) || defined(__linux__)
         // A repeat sent during a capture stall can have a newer stamp than
         // the recovered image's source time. Advance only the RTP wire clock
         // in that case and keep the source stamp for timing diagnostics.
@@ -3458,33 +3466,42 @@ namespace stream {
 
       auto &shards_p = session->audio.shards_p;
 
-      auto bytes = encode_audio(session->config.encryptionFlagsEnabled & SS_ENC_AUDIO, packet_data, shards_p[sequenceNumber % RTPA_DATA_SHARDS], iv, session->audio.cipher);
-      if (bytes < 0) {
-        BOOST_LOG(error) << "Couldn't encode audio packet"sv;
-        break;
-      }
-
-      BOOST_LOG(verbose) << "Audio [seq "sv << sequenceNumber << ", pts "sv << timestamp << "] ::  send..."sv;
-
       audio_packet.rtp.sequenceNumber = util::endian::big(sequenceNumber);
       audio_packet.rtp.timestamp = util::endian::big(timestamp);
 
-      session->audio.sequenceNumber++;
-      session->audio.timestamp += session->config.audio.packetDuration;
-
       auto peer_address = session->audio.peer.address();
       try {
-        auto send_info = platf::send_info_t {
-          (const char *) &audio_packet,
-          sizeof(audio_packet),
-          (const char *) shards_p[sequenceNumber % RTPA_DATA_SHARDS],
-          (size_t) bytes,
-          (uintptr_t) sock.native_handle(),
-          peer_address,
-          session->audio.peer.port(),
-          session->localAddress,
-        };
-        platf::send(send_info);
+        auto bytes = encode_and_write_audio(
+          session->config.encryptionFlagsEnabled & SS_ENC_AUDIO,
+          packet_data,
+          shards_p[sequenceNumber % RTPA_DATA_SHARDS],
+          MAX_AUDIO_PACKET_BUFFER_SIZE,
+          [&session, &iv](std::string_view plaintext, std::uint8_t *destination) {
+            return session->audio.cipher.encrypt(plaintext, destination, &iv);
+          },
+          [&](const std::uint8_t *data, std::size_t size) {
+            auto send_info = platf::send_info_t {
+              (const char *) &audio_packet,
+              sizeof(audio_packet),
+              (const char *) data,
+              size,
+              (uintptr_t) sock.native_handle(),
+              peer_address,
+              session->audio.peer.port(),
+              session->localAddress,
+            };
+            platf::send(send_info);
+          }
+        );
+        if (bytes < 0) {
+          BOOST_LOG(error) << "Couldn't encode audio packet"sv;
+          break;
+        }
+
+        BOOST_LOG(verbose) << "Audio [seq "sv << sequenceNumber << ", pts "sv << timestamp << "] ::  send..."sv;
+
+        session->audio.sequenceNumber++;
+        session->audio.timestamp += session->config.audio.packetDuration;
 
         auto &fec_packet = session->audio.fec_packet;
         // initialize the FEC header at the beginning of the FEC block
@@ -3798,7 +3815,12 @@ namespace stream {
     session->audio.qos = platf::enable_socket_qos(ref->audio_sock.native_handle(), address, session->audio.peer.port(), platf::qos_data_type_e::audio, session->config.audioQosType != 0);
 
     BOOST_LOG(debug) << "Start capturing Audio"sv;
-    audio::capture(session->mail, session->config.audio, session);
+#ifdef __linux__
+    // The session broker defers bounded audio cleanup until after the join watchdog.
+    audio::capture(session->mail, session->config.audio, session, !session->audio_disabled, &session->audio_context_guard);
+#else
+    audio::capture(session->mail, session->config.audio, session, !session->audio_disabled);
+#endif
   }
 
   namespace session {
@@ -4243,6 +4265,18 @@ namespace stream {
 
     void graceful_stop(session_t &session) {
       request_stop(session, stop_reason_e::graceful);
+    }
+
+    static void stop_for_app_exit(session_t &session) {
+      request_stop(session, stop_reason_e::app_exited);
+    }
+
+    void notify_tracked_game_exit() {
+      for (const auto &session : rtsp_stream::get_sessions_snapshot()) {
+        if (session->remote_role == remote_session::role_e::game) {
+          session->tracked_game_exited.store(true, std::memory_order_release);
+        }
+      }
     }
 
     void join(session_t &session, const bool lifecycle_lock_held, const bool defer_pause_until_unlock) {
@@ -4785,7 +4819,7 @@ namespace stream {
       session->input_only =
         launch_session.input_only || launch_session.role == remote_session::role_e::input;
       session->audio_disabled =
-        session->input_only ||
+        !launch_session.stream_audio || session->input_only ||
         !remote_session::uses_audio(
           launch_session.role,
           config::video.remote_monitor_mute_audio
@@ -4849,7 +4883,7 @@ namespace stream {
       }
 
       if (!session->audio_disabled) {
-        constexpr auto max_block_size = crypto::cipher::round_to_pkcs7_padded(MAX_AUDIO_PACKET_SIZE);
+        constexpr auto max_block_size = MAX_AUDIO_PACKET_BUFFER_SIZE;
         util::buffer_t<char> shards {RTPA_TOTAL_SHARDS * max_block_size};
         util::buffer_t<uint8_t *> shards_p {RTPA_TOTAL_SHARDS};
         for (auto x = 0; x < RTPA_TOTAL_SHARDS; ++x) shards_p[x] = (uint8_t *) &shards[x * max_block_size];

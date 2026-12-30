@@ -2986,7 +2986,7 @@ namespace display_helper_integration {
         break;
       }
       const auto status = query_recovery_status(ticket, false, std::min(remaining, kStatusQueryTimeout));
-      if (!status) {
+      if (!status || status->status == RecoveryStatus::Unknown) {
         // The ticket was superseded or the helper connection changed; there is
         // no longer a single restore to wait for.
         BOOST_LOG(info) << "Display helper: recent REVERT status unavailable; continuing stream start.";

@@ -133,6 +133,16 @@ class ArchiveTests(unittest.TestCase):
         with package() as archive:
             self.assertNotIn(helper, deploy.inspect_archive(archive, VERSION))
 
+    def test_session_audio_query_is_optional_and_admitted_by_exact_name(self):
+        helper = 'usr/libexec/vibeshine/vibepollo-session-audio-query'
+        with package() as archive:
+            self.assertNotIn(helper, deploy.inspect_archive(archive, VERSION))
+        with package(extra=[tarfile.TarInfo(helper)]) as archive:
+            self.assertIn(helper, deploy.inspect_archive(archive, VERSION))
+        with package(extra=[tarfile.TarInfo(helper + '.unexpected')]) as archive:
+            with self.assertRaisesRegex(deploy.DeployError, 'Unexpected artifact/type'):
+                deploy.inspect_archive(archive, VERSION)
+
     def test_missing_recovery_helper_fails_preflight(self):
         with package(omit=['usr/libexec/vibeshine/vibepollo-display-power']) as archive:
             with self.assertRaises(deploy.DeployError):
@@ -449,7 +459,9 @@ class NativePackageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)
             candidate = base / 'candidate.tar.gz'
-            with package() as fixture, tarfile.open(candidate, 'w:gz') as output:
+            helper = tarfile.TarInfo('usr/libexec/vibeshine/vibepollo-session-audio-query')
+            helper.mode = 0o755
+            with package(extra=[helper]) as fixture, tarfile.open(candidate, 'w:gz') as output:
                 for member in fixture:
                     output.addfile(member, fixture.extractfile(member) if member.isfile() else None)
             destination = base / 'candidate.pkg.tar.gz'
@@ -463,6 +475,7 @@ class NativePackageTests(unittest.TestCase):
                 self.assertEqual(result.extractfile('.INSTALL').read(),
                                  (ROOT / 'packaging/linux/Arch/vibepollo.install').read_bytes())
                 self.assertEqual(result.getmember('usr/libexec/vibeshine/vibepollo-host').mode, 0o750)
+                self.assertEqual(result.getmember(helper.name).mode, 0o755)
                 self.assertEqual(result.getmember('usr/share/vibepollo').mode, 0o755)
                 for member in result:
                     self.assertEqual((member.uid, member.gid), (0, 0))

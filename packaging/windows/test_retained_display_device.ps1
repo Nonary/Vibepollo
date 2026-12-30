@@ -159,7 +159,10 @@ try {
     function Assert-Administrator {}
     function Assert-Artifact { param($Path) }
     function Resolve-SystemToolPath { param($ToolName) $ToolName }
-    function Initialize-DriverStateRegistryAccess { $script:calls += 'registry' }
+    function Initialize-DriverStateRegistryAccess {
+        param([string]$DeviceInstanceId)
+        $script:calls += if ($DeviceInstanceId) { "registry:$DeviceInstanceId" } else { 'registry' }
+    }
     function Stop-ApolloForDriverInstall { $script:calls += 'stop-service' }
     function Stop-VirtualDisplayBrokerForDriverInstall { $script:calls += 'stop-broker' }
     function Start-VirtualDisplayBrokerIfNeeded { $script:calls += 'restore-broker' }
@@ -195,6 +198,9 @@ try {
             $creates=@($script:calls | Where-Object { $_.StartsWith('--create-device-node|') })
             Assert-That ($creates.Count -eq $(if ($FixtureCase.StartsWith('broken-')) {0} else {1})) 'Node creation must follow actual presence'
             Assert-That ((@($script:calls -match '^/restart-device\|').Count -gt 0) -eq $FixtureCase.StartsWith('broken-')) 'Only present failed devices may restart'
+        } elseif ($FixtureCase -eq 'healthy-equal') {
+            # This is also the state left by a successful bind followed by a failed inventory.
+            Assert-That (($script:calls -join ',') -eq "registry:$($node.DeviceID)") 'A healthy equal-version retry must prepare registry access for the bound device'
         } elseif ($FixtureCase -in @('reboot-pending','sticky-reboot','native-reboot')) {
             Assert-That ($script:calls -contains 'reboot-warning') 'Reboot must stop further repair and emit the established marker'
             Assert-That (-not ($script:calls -match '^/add-driver|^/restart-device|^/scan-devices')) 'No native work may follow a reboot-required result'

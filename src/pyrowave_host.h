@@ -34,6 +34,7 @@ namespace pyrowave::host {
     bool yuv444 = false;
     video::sunshine_colorspace_t colorspace {};
     bool rtx_hdr = false;
+    bool high_queue_priority = false;
     int framerate = 0;
     int bitrate_kbps = 0;  ///< Video wire budget (audio and control overhead removed).
     policy::framing_e framing = policy::framing_e::records;

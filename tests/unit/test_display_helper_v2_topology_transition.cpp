@@ -47,11 +47,11 @@ namespace {
 
   class FakeDisplaySettings final : public IDisplaySettings {
   public:
-    ApplyStatus apply(const display_device::SingleDisplayConfiguration &) override {
+    ApplyStatus apply(const display_device::SingleDisplayConfiguration &, const std::function<bool()> &) override {
       return ApplyStatus::Ok;
     }
 
-    ApplyStatus apply_topology(const ActiveTopology &) override {
+    ApplyStatus apply_topology(const ActiveTopology &, const std::function<bool()> &) override {
       ++apply_topology_calls;
       events.push_back("apply_topology");
       current_topology = topology_after_apply;
@@ -183,6 +183,33 @@ TEST(DisplayHelperV2TopologyTransition, RepeatedFailedRestoresBackOffDisplayStac
   clock.sleep_for(std::chrono::seconds(61));
   EXPECT_EQ(transition.run(requested, cancellation.token()).status, ApplyStatus::Retryable);
   EXPECT_EQ(display.recover_calls, 3);
+}
+
+TEST(DisplayHelperV2TopologyTransition, FailedStackRecoveryCooldownCapsAtFifteenMinutes) {
+  using namespace std::chrono_literals;
+  FakeClock clock;
+  FakeDisplaySettings display;
+  display.current_topology = display.topology_after_apply = {{"PHYSICAL"}};
+  TopologyTransition transition(display, clock);
+  CancellationSource cancellation;
+  const auto retry = [&] {
+    const int previous_attempts = display.apply_topology_calls;
+    EXPECT_EQ(transition.run({{"RESTORED"}}, cancellation.token()).status, ApplyStatus::Retryable);
+    EXPECT_EQ(display.apply_topology_calls, previous_attempts + 2);
+  };
+
+  retry();
+  int recoveries = 1;
+  for (const auto cooldown : {60s, 120s, 240s, 480s, 900s, 900s}) {
+    // Failed transitions take 10.5 seconds each on the fake clock.
+    clock.sleep_for(cooldown - 30s);
+    retry();
+    EXPECT_EQ(display.recover_calls, recoveries);
+    clock.sleep_for(10s);
+    retry();
+    ++recoveries;
+    EXPECT_EQ(display.recover_calls, recoveries);
+  }
 }
 
 TEST(DisplayHelperV2TopologyTransition, FreshPrimaryRestoreAllowsOneStackRecoveryDuringCooldown) {

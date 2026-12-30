@@ -40,6 +40,10 @@ production_helper = extract_function(
     "bool existing_virtual_display_supports_refresh(",
 )
 helper_takes_client = "ControlClient" in production_helper.split("{", 1)[0]
+presence_start = SOURCE.index("enum class ExistingVirtualDisplayPresence")
+presence = SOURCE[presence_start:SOURCE.index("};", presence_start) + 2]
+plan_start = SOURCE.index("const bool requested_refresh_available =")
+session_plan = SOURCE[plan_start:SOURCE.index(");", SOURCE.index("const auto reclaimed_plan =", plan_start)) + 2]
 
 
 PROGRAM = r'''
@@ -123,8 +127,19 @@ bool matches_virtual_display_id_identity(
 namespace VDISPLAY_SUNSHINE {
 '''
 
-PROGRAM += production_helper
+PROGRAM += presence + "\n" + production_helper
 PROGRAM += r'''
+
+  auto reclaim_session(
+    sunshine_driver::ControlClient &client, std::uint64_t display_id,
+    std::uint32_t width, std::uint32_t height, std::uint32_t requested_fps,
+    ExistingVirtualDisplayPresence existing_presence,
+    bool reusable_with_current_provenance = true, bool requested_resolution_only = false
+  ) {
+    constexpr bool replace_existing = true;
+''' + session_plan + r'''
+    return reclaimed_plan;
+  }
 
   bool invoke(
     sunshine_driver::ControlClient &client,
@@ -234,6 +249,40 @@ int main() {
   };
   expect(VDISPLAY_SUNSHINE::invoke(client, id, width, height, refresh), true,
          "positive helper rate remains supported");
+  // DISARM during the five-second REVERT grace leaves the securely reclaimed
+  // monitor active. Exercise the full-catalog decision that precedes removal.
+  using presence = VDISPLAY_SUNSHINE::ExistingVirtualDisplayPresence;
+  using action = VDISPLAY::policy::reclaimed_display_action;
+  const auto reclaim = [&](presence state, bool provenance = true, bool requested_only = false) {
+    return VDISPLAY_SUNSHINE::reclaim_session(client, id, width, height, refresh, state, provenance, requested_only);
+  };
+  const auto resumed = reclaim(presence::active);
+  expect(resumed.action == action::reuse && resumed.preserve_device_identity && resumed.activation_apply_required,
+         true, "fast resume keeps the active connector for session APPLY");
+  expect(reclaim(presence::inactive).action == action::reuse, true, "completed restore keeps the inactive connector");
+  expect(reclaim(presence::missing).action == action::recreate, true, "missing full-catalog target is not active");
+  expect(reclaim(presence::active, false).action == action::recreate, true, "active target requires adapter provenance");
+  expect(reclaim(presence::active, true, true).action == action::reuse, true, "requested-only reuse is preserved");
+  coordinator.devices->front().m_supported_refresh_rates = {{60, 1}};
+  expect(reclaim(presence::active).action == action::recreate, true, "active target lacks the requested refresh");
+  coordinator.devices->front().m_supported_refresh_rates = {{1'000, 1}};
+#if HELPER_TAKES_CLIENT
+  // A Windows rate match must not certify a descriptor of a different size:
+  // the driver cannot switch the reused target to the new client resolution.
+  client.state.entries[0].width = width + 16;
+  expect(reclaim(presence::active).action == action::recreate, true, "active target has the wrong resolution");
+  expect(VDISPLAY_SUNSHINE::invoke(client, id, width, height, refresh), false,
+         "positive helper rate with a different descriptor size is rejected");
+  client.state.entries[0].width = width;
+  client.state.entries[0].display_id = id + 1;
+  expect(reclaim(presence::active).action == action::recreate, true, "peer descriptor cannot prove active resolution");
+  client.state.entries[0].display_id = id;
+  client.query_succeeds = false;
+  expect(reclaim(presence::active).action == action::recreate, true, "refresh alone cannot prove active resolution");
+  expect(VDISPLAY_SUNSHINE::invoke(client, id, width, height, refresh), true,
+         "positive helper rate survives a failed descriptor query");
+  client.query_succeeds = true;
+#endif
 
   coordinator.devices = display_device::EnumeratedDeviceList {
     display_device::EnumeratedDevice {.virtual_display = true, .stable_display_id = id}
