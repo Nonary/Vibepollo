@@ -65,7 +65,8 @@ terminate = function(process, "void proc_t::terminate(")
 transition = terminate[terminate.index("_app_metadata.begin_teardown();"):
                        terminate.index("_app_focus.reset();")]
 ownership = function(terminate, "if (!_active_client_uuid.empty() && _active_client_vdd_identity_token != 0)")
-owner_check = terminate.index("const bool other_streaming_session_active =")
+owner_check = terminate.index("bool other_streaming_session_active =")
+owner_check = terminate.rindex("\n", 0, owner_check)
 ownership += "\n" + terminate[owner_check:terminate.index("#ifdef _WIN32", owner_check)]
 restore = terminate[terminate.index("if (should_dispatch_revert && skip_display_revert)"):
                     terminate.index("_active_client_uuid.clear();")]
@@ -145,11 +146,14 @@ namespace remote_display_topology {
   struct Topology {
     unsigned identities = 1;
     bool restore_allowed = true;
+    bool queue_startup_during_drain = false;
     void release_normal_game_identity(const std::string &uuid, std::uint64_t token) {
       assert(uuid == "game-client" && token == 42 && identities > 0);
       --identities;
     }
-    void release_drained_normal_game_identities() {}
+    void release_drained_normal_game_identities() {
+      if (std::exchange(queue_startup_during_drain, false)) fake::rtsp_pending = true;
+    }
     unsigned managed_client_identity_count() const { return identities; }
     bool physical_display_restore_allowed() const { return restore_allowed; }
     bool generic_virtual_display_cleanup_allowed() const { return identities == 0; }
@@ -327,6 +331,33 @@ int main() {
   fake::watchdog = false;
   start_shared_platform_if_needed();
   assert(fake::watchdog && fake::platform_starts == 0);
+
+  // A pause without a per-client reservation releases scheduling but keeps
+  // the watchdog. Resume arms cleanup before RTSP admission can fail.
+  reset();
+  proc::proc._active_client_vdd_identity_token = 0;
+  remote_display_topology::topology.identities = 0;
+  assert(finalize_shared_runtime_if_idle("pause", {}));
+  assert(!shared_platform_started && fake::watchdog && fake::platform_stops == 1);
+  arm_shared_runtime_cleanup();
+  proc::proc.terminate();
+  assert(!shared_runtime_cleanup_armed && !fake::watchdog);
+  assert(fake::platform_stops == 1 && fake::dispatches == 2);
+  start_shared_platform_if_needed();
+  assert(fake::watchdog && fake::platform_starts == 1);
+
+  // An RTSP worker can be queued after the first app-exit ownership check.
+  // A deferred finalizer must not fall through to standalone app cleanup.
+  reset();
+  config::video.dd.config_revert_on_disconnect = false;
+  remote_display_topology::topology.queue_startup_during_drain = true;
+  proc::proc.terminate();
+  assert(fake::rtsp_pending && shared_runtime_cleanup_armed && fake::watchdog);
+  assert(fake::deferred_revert && fake::dispatches == 0 && fake::config_applies == 0);
+  fake::rtsp_pending = false;
+  assert(finalize_shared_runtime_if_idle("rtsp_startup_finished", {}));
+  assert(fake::dispatches == 1 && fake::config_applies == 1 && !fake::watchdog);
+  assert(!fake::deferred_revert && !shared_runtime_cleanup_armed);
 
   // A failed helper dispatch must not leave platform scheduling latched.
   reset();

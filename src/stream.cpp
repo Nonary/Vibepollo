@@ -4134,6 +4134,13 @@ namespace stream {
         platf::streaming_will_stop();
         shared_platform_started = false;
       }
+#ifdef _WIN32
+      else if (!is_paused) {
+        // A pause can release scheduling but retain the watchdog. A resume
+        // that never starts capture can still have rearmed idle cleanup.
+        display_helper_integration::stop_watchdog();
+      }
+#endif
 
       // A Remote Input/Monitor record can own the runtime configuration without
       // ever launching a process. Restore the global settings once the last

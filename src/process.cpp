@@ -3606,7 +3606,7 @@ namespace proc {
 
     // A draining normal capture or retained Remote Monitor keeps cleanup and
     // REVERT pending until the final capture reference has been released.
-    const bool other_streaming_session_active =
+    bool other_streaming_session_active =
       stream::session::has_shared_runtime_owner();
 
 #ifdef _WIN32
@@ -3728,11 +3728,17 @@ namespace proc {
         return;
       }
 
-      // Standalone app launches may never have armed a stream runtime.
-      const bool reverted = display_helper_integration::revert();
-      if (reverted && rtsp_stream::session_count_no_cleanup() == 0) {
-        BOOST_LOG(debug) << "Display helper: stopping watchdog after app termination.";
-        display_helper_integration::stop_watchdog();
+      // A queued startup can reserve the runtime before acquiring lifecycle.
+      // The finalizer returns false for both deferred and unarmed cleanup.
+      other_streaming_session_active = stream::session::has_shared_runtime_owner();
+      if (other_streaming_session_active) {
+        defer_display_revert();
+      } else {
+        const bool reverted = display_helper_integration::revert();
+        if (reverted && rtsp_stream::session_count_no_cleanup() == 0) {
+          BOOST_LOG(debug) << "Display helper: stopping watchdog after app termination.";
+          display_helper_integration::stop_watchdog();
+        }
       }
     }
 #endif
