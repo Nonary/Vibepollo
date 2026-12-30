@@ -105,7 +105,8 @@ namespace fake {
   int dispatches = 0, removals = 0, platform_starts = 0, platform_stops = 0;
   int config_applies = 0, pending_clears = 0;
   bool watchdog = true, deferred_revert = false;
-  bool dispatch_ok = true, rtsp_pending = false, webrtc_active = false, webrtc_capture = false;
+  bool dispatch_ok = true, queue_startup_on_revert = false;
+  bool rtsp_pending = false, webrtc_active = false, webrtc_capture = false;
   unsigned rtsp_sessions = 0, webrtc_teardown = 0;
 }
 namespace config {
@@ -146,7 +147,10 @@ namespace remote_display_topology {
     unsigned identities = 1;
     bool restore_allowed = true;
     bool queue_startup_during_drain = false;
+    bool release_pending = false;
     void release_all_normal_game_identities() {
+      release_pending = display_target::leases().protected_output();
+      if (release_pending) return;
       // A retained Remote Monitor keeps its role even on the same identity.
       identities = restore_allowed ? 0 : 1;
     }
@@ -155,11 +159,16 @@ namespace remote_display_topology {
       --identities;
     }
     void release_drained_normal_game_identities() {
+      if (release_pending) release_all_normal_game_identities();
       if (std::exchange(queue_startup_during_drain, false)) fake::rtsp_pending = true;
     }
     unsigned managed_client_identity_count() const { return identities; }
-    bool physical_display_restore_allowed() const { return restore_allowed; }
-    bool generic_virtual_display_cleanup_allowed() const { return identities == 0; }
+    bool physical_display_restore_allowed() const {
+      return restore_allowed && !display_target::leases().protected_output();
+    }
+    bool generic_virtual_display_cleanup_allowed() const {
+      return identities == 0 && !display_target::leases().protected_output();
+    }
     std::vector<std::string> idle_normal_game_recovery_client_ids(bool) { return {}; }
   } topology;
   Topology &instance() { return topology; }
@@ -184,6 +193,7 @@ namespace display_helper_integration {
               FinalRestoreDisplayPolicy retention = FinalRestoreDisplayPolicy::Retain) {
     last_retention_policy = retention;
     ++fake::dispatches;
+    if (fake::queue_startup_on_revert) fake::rtsp_pending = true;
     assert(remote_display_topology::topology.identities == 0 ||
            policy == RevertOwnershipPolicy::RetainPausedNormalGame);
     return fake::dispatch_ok;
@@ -268,7 +278,8 @@ void reset() {
   fake::config_applies = fake::pending_clears = 0;
   fake::watchdog = true;
   fake::deferred_revert = false;
-  fake::dispatch_ok = true; fake::rtsp_pending = fake::webrtc_active = fake::webrtc_capture = false;
+  fake::dispatch_ok = true;
+  fake::queue_startup_on_revert = fake::rtsp_pending = fake::webrtc_active = fake::webrtc_capture = false;
   fake::rtsp_sessions = fake::webrtc_teardown = 0;
   remote_display_topology::topology = {};
   config::video = {}; proc::proc = {};
@@ -281,25 +292,6 @@ void reset() {
 }
 int main() {
   using namespace stream::session;
-  {
-    const display_target::descriptor_t target {
-      display_target::platform_e::windows_device,
-      display_target::kind_e::physical,
-      "DISPLAY-LEASED"
-    };
-    const display_target::mode_t mode {1920, 1080, 60000, false};
-    auto protected_target = display_target::leases().acquire(
-      "paused-restore-test", 1, target, mode,
-      [&](const display_target::descriptor_t &requested) -> std::optional<display_target::observation_t> {
-        return display_target::observation_t {requested, mode, "\\\\.\\DISPLAY1", {}};
-      });
-    assert(protected_target);
-    reset();
-    assert(!finalize_shared_runtime_if_idle("borrowed-output", {}));
-    assert(fake::dispatches == 1 && fake::removals == 0 && fake::platform_stops == 0);
-    assert(display_helper_integration::last_retention_policy == display_helper_integration::FinalRestoreDisplayPolicy::Retain);
-    display_target::leases().release("paused-restore-test", 1);
-  }
   assert(heartbeat_timeout_seconds(false) == 150);
   for (bool revert_on_disconnect : {true, false}) {
     reset();
@@ -334,6 +326,32 @@ int main() {
   fake::watchdog = false;
   start_shared_platform_if_needed();
   assert(fake::watchdog && fake::platform_starts == 0);
+
+  {
+    const display_target::descriptor_t target {
+      display_target::platform_e::windows_device,
+      display_target::kind_e::physical,
+      "DISPLAY-LEASED"
+    };
+    const display_target::mode_t mode {1920, 1080, 60000, false};
+    auto protected_target = display_target::leases().acquire(
+      "paused-restore-test", 1, target, mode,
+      [&](const display_target::descriptor_t &requested) -> std::optional<display_target::observation_t> {
+        return display_target::observation_t {requested, mode, "\\\\.\\DISPLAY1", {}};
+      });
+    assert(protected_target);
+    reset();
+    proc::proc._active_client_vdd_identity_token = 0;
+    assert(!finalize_shared_runtime_if_idle("borrowed-output", {}));
+    proc::proc.terminate();
+    assert(fake::dispatches == 0 && fake::removals == 0 && fake::platform_stops == 0);
+    assert(shared_runtime_cleanup_armed && fake::watchdog && fake::deferred_revert);
+    display_target::leases().release("paused-restore-test", 1);
+    assert(!finalize_shared_runtime_if_idle("borrower-still-capturing"));
+    protected_target.hold.reset();
+    assert(finalize_shared_runtime_if_idle("borrower-released"));
+    assert(fake::dispatches == 1 && fake::platform_stops == 1 && !fake::watchdog);
+  }
 
   // A pause without a per-client reservation releases scheduling but keeps
   // the watchdog. Resume arms cleanup before RTSP admission can fail.
@@ -390,6 +408,55 @@ int main() {
     assert(shared_runtime_cleanup_armed && fake::watchdog && !fake::dispatches);
   }
 
+  // Resume reserved the display, then the app exited before the last owner
+  // drained. No proc_t token exists to mark the game role for release.
+  for (std::string_view owner : {"rtsp-startup", "webrtc", "rtsp-join", "cancel"}) {
+    reset();
+    config::video.dd.config_revert_on_disconnect = false;
+    proc::proc._active_client_vdd_identity_token = 0;
+    fake::rtsp_pending = owner == "rtsp-startup";
+    fake::webrtc_capture = owner == "webrtc";
+    teardown_sessions = owner == "rtsp-join";
+    if (owner == "cancel") proc::proc.rtsp_pause = proc::rtsp_pause_e::terminating;
+    proc::proc.terminate();
+    assert(fake::deferred_revert && fake::watchdog && fake::dispatches == 0);
+    if (owner != "cancel") assert(!finalize_shared_runtime_if_idle("peer-active"));
+    assert(remote_display_topology::topology.identities == 1);
+    fake::rtsp_pending = fake::webrtc_capture = false;
+    shared_runtime_finalize_context_t context {};
+    context.ignore_current_rtsp_teardown = owner == "rtsp-join";
+    assert(finalize_shared_runtime_if_idle("owner-released", context));
+    assert(remote_display_topology::topology.identities == 0);
+    assert(!fake::deferred_revert && fake::dispatches == 1 && fake::platform_stops == 1);
+    assert(!fake::watchdog && !shared_runtime_cleanup_armed);
+  }
+
+  // A replacement that adopts the reservation before the transport drains
+  // keeps its display, even after it pauses without any capture references.
+  reset();
+  config::video.dd.config_revert_on_disconnect = false;
+  proc::proc._active_client_vdd_identity_token = 0;
+  fake::rtsp_pending = true;
+  proc::proc.terminate();
+  proc::proc = {};
+  proc::clear_deferred_display_revert();
+  fake::rtsp_pending = false;
+  assert(!finalize_shared_runtime_if_idle("replacement-paused"));
+  assert(remote_display_topology::topology.identities == 1 && fake::watchdog && !fake::dispatches);
+
+  // The original launch token only releases its own role. A separate
+  // Resume reservation must also drain, while the monitor stays protected.
+  reset();
+  remote_display_topology::topology.identities = 3;
+  remote_display_topology::topology.restore_allowed = false;
+  proc::proc.terminate();
+  assert(remote_display_topology::topology.identities == 1);
+  assert(fake::deferred_revert && fake::watchdog && !fake::dispatches);
+  remote_display_topology::topology.identities = 0;
+  remote_display_topology::topology.restore_allowed = true;
+  nvhttp::cleanup_virtual_display_if_idle_locked();
+  assert(!fake::watchdog && fake::dispatches == 1 && fake::platform_stops == 1);
+
   // A failed helper dispatch must not leave platform scheduling latched.
   reset();
   fake::dispatch_ok = false;
@@ -421,6 +488,27 @@ int main() {
   shared_runtime_cleanup_armed = shared_platform_started = false;
   proc::proc.terminate();
   assert(fake::dispatches == 1 && fake::config_applies == 1 && !fake::watchdog);
+
+  // A pause that released scheduling leaves only the watchdog alive.
+  // A failed app-end REVERT must not keep that idle worker running.
+  for (bool queued : {false, true}) {
+    reset();
+    proc::proc._active_client_vdd_identity_token = 0;
+    remote_display_topology::topology.identities = 0;
+    config::video.dd.config_revert_on_disconnect = false;
+    assert(finalize_shared_runtime_if_idle("pause"));
+    assert(fake::watchdog && !shared_runtime_cleanup_armed && !fake::dispatches);
+    fake::dispatch_ok = false;
+    fake::queue_startup_on_revert = queued;
+    proc::proc.terminate();
+    assert(fake::watchdog == queued && fake::dispatches == 1 && fake::platform_stops == 1);
+    assert(fake::config_applies == int(!queued));
+    if (queued) {
+      fake::rtsp_pending = false;
+      assert(finalize_shared_runtime_if_idle("startup-aborted"));
+      assert(!fake::watchdog && fake::platform_stops == 1 && fake::config_applies == 1);
+    }
+  }
 
   reset();
   remote_display_topology::topology.identities = 0;

@@ -3602,14 +3602,6 @@ namespace proc {
         _active_client_vdd_identity_token
       );
     }
-#ifdef _WIN32
-    else if (can_finalize_runtime && should_dispatch_revert && !skip_display_revert &&
-             !stream::session::has_capture_runtime_owner()) {
-      // Resume can reserve a display without re-executing the app. With
-      // capture idle, retire its game role but preserve any monitor roles.
-      remote_display_topology::instance().release_all_normal_game_identities();
-    }
-#endif
 #endif
 
     // A draining normal capture or retained Remote Monitor keeps cleanup and
@@ -3729,10 +3721,11 @@ namespace proc {
     }
 
 #ifdef _WIN32
-    if (should_dispatch_revert && !skip_display_revert && !other_streaming_session_active) {
+    if (should_dispatch_revert && !skip_display_revert) {
       // A paused game's display reservation can outlive the last transport.
       // Let the shared finalizer own both the app-end REVERT and config reset.
-      if (can_finalize_runtime && stream::session::finalize_shared_runtime_if_idle("app_exit")) {
+      if (can_finalize_runtime && !stream::session::has_capture_runtime_owner() &&
+          stream::session::finalize_shared_runtime_if_idle("app_exit")) {
         return;
       }
 
@@ -3740,11 +3733,18 @@ namespace proc {
       // The finalizer returns false for both deferred and unarmed cleanup.
       other_streaming_session_active = stream::session::has_shared_runtime_owner();
       if (!other_streaming_session_active && consume_deferred_display_revert()) {
-        const bool reverted = display_helper_integration::revert();
-        if (reverted && rtsp_stream::session_count_no_cleanup() == 0) {
+        (void) display_helper_integration::revert();
+        // A pause may already have released platform scheduling. Even if
+        // REVERT failed, only a new owner needs the retained worker.
+        other_streaming_session_active = stream::session::has_shared_runtime_owner();
+        if (!other_streaming_session_active) {
           BOOST_LOG(debug) << "Display helper: stopping watchdog after app termination.";
           display_helper_integration::stop_watchdog();
         }
+      }
+      if (other_streaming_session_active && can_finalize_runtime) {
+        // A queued startup can also abort without starting the platform.
+        stream::session::arm_shared_runtime_cleanup();
       }
     }
 #endif

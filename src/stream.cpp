@@ -3969,6 +3969,16 @@ namespace stream {
         return false;
       }
 
+#ifdef _WIN32
+      // Resume can reserve a game display without giving proc_t a token.
+      // The app may exit before the last capture drains, so retire those
+      // roles here, preserving Remote Monitors and any replacement app.
+      if (proc::proc.current_app_id() <= 0 && topology.managed_client_identity_count() != 0 &&
+          !has_capture_runtime_owner(context)) {
+        topology.release_all_normal_game_identities();
+      }
+#endif
+
       const bool capture_runtime_owned = has_capture_runtime_owner(context);
 #ifdef _WIN32
       // A paused app intentionally keeps its normal identity for Resume, but
