@@ -37,16 +37,20 @@ def extract_function(text, signature):
 
 production_helper = extract_function(
     SOURCE,
-    "bool existing_virtual_display_supports_refresh(",
+    "std::optional<bool> existing_virtual_display_supports_refresh(",
 )
-helper_takes_client = "ControlClient" in production_helper.split("{", 1)[0]
 presence_start = SOURCE.index("enum class ExistingVirtualDisplayPresence")
 presence = SOURCE[presence_start:SOURCE.index("};", presence_start) + 2]
 presence_query = extract_function(SOURCE, "ExistingVirtualDisplayPresence existing_virtual_display_presence(")
-probe_start = SOURCE.index("auto existing_presence = existing_virtual_display_presence(")
-probe = SOURCE[probe_start:SOURCE.index("const bool requested_refresh_available =", probe_start)]
-plan_start = SOURCE.index("const bool requested_refresh_available =")
-session_plan = SOURCE[plan_start:SOURCE.index(");", SOURCE.index("const auto reclaimed_plan =", plan_start)) + 2]
+session_plan = extract_function(SOURCE, "std::optional<VDISPLAY::policy::reclaimed_display_plan> plan_reclaimed_display(")
+# Exercise both sides of the same per-attempt adapter recovery flag. Stop at
+# the removal decision and at the first driver operation after a failed recheck.
+reuse = SOURCE.index("if (reconciliation == VDISPLAY::catalog_policy::reconciliation::reuse)")
+probe_start = SOURCE.index(";", SOURCE.index("render_adapter_request_provenance_matches(", reuse)) + 1
+probe = SOURCE[probe_start:SOURCE.index("if (reclaimed_plan->action", probe_start)]
+confirmation = SOURCE.index("      if (confirm_virtual_display_persistence(")
+failure = SOURCE.index("\n      if (stop_token.stop_requested())", confirmation)
+persist_failure = SOURCE[failure:SOURCE.index("      closeVDisplayDevice();", failure)]
 
 
 PROGRAM = r'''
@@ -56,6 +60,7 @@ PROGRAM = r'''
 #include <limits>
 #include <optional>
 #include <stop_token>
+#include <string>
 #include <vector>
 #include "src/platform/windows/virtual_display_policy.h"
 
@@ -98,14 +103,19 @@ namespace sunshine_driver {
   };
   struct ControlClient {
     bool query_succeeds = true;
+    int unavailable = 0;
     QueryDisplayStateResult state {};
     ControlResult<QueryDisplayStateResult> query_display_state() {
+      if (unavailable > 0) { --unavailable; return {false, {}}; }
       return {query_succeeds, state};
     }
   };
 }
 
 void log_control_failure(const char *, int, unsigned long) {}
+namespace platf {
+  std::string to_utf8(const std::wstring &) { return {}; }
+}
 
 namespace platf::display_helper {
   struct Coordinator {
@@ -143,25 +153,30 @@ namespace VDISPLAY_SUNSHINE {
   }
 '''
 
-PROGRAM += presence + "\n" + presence_query + "\n" + production_helper
+PROGRAM += "\n".join((presence, presence_query, production_helper, session_plan))
 PROGRAM += r'''
-  std::optional<ExistingVirtualDisplayPresence> probe_session(
-    std::uint64_t display_id, bool &allow_driver_recovery, std::stop_token stop_token = {}
-  ) {
-    constexpr bool replace_existing = true, requested_resolution_only = false;
-''' + probe + r'''
-    return existing_presence;
-  }
-
-  auto reclaim_session(
+  std::optional<VDISPLAY::policy::reclaimed_display_plan> probe_session(
     sunshine_driver::ControlClient &client, std::uint64_t display_id,
     std::uint32_t width, std::uint32_t height, std::uint32_t requested_fps,
-    ExistingVirtualDisplayPresence existing_presence,
-    bool reusable_with_current_provenance = true, bool requested_resolution_only = false
+    bool reusable_with_current_provenance, bool requested_resolution_only,
+    std::stop_token stop_token, bool &allow_driver_recovery
   ) {
     constexpr bool replace_existing = true;
-''' + session_plan + r'''
+''' + probe + r'''
     return reclaimed_plan;
+  }
+
+  std::optional<bool> reaches_driver_recovery(bool allow_driver_recovery, bool reused) {
+    struct Result { bool reused_existing; std::optional<std::wstring> display_name; };
+    const std::optional<Result> result = Result {reused, {}};
+    constexpr int kMaxInitializationAttempts = 3, guid = 0;
+    std::stop_token stop_token;
+    const auto remove_virtual_display_impl = [](int, bool, std::stop_token) {};
+    for (int attempt = 1; attempt <= kMaxInitializationAttempts; ++attempt) {
+''' + persist_failure + r'''
+      return true;
+    }
+    return std::nullopt;
   }
 
   bool invoke(
@@ -171,14 +186,7 @@ PROGRAM += r'''
     std::uint32_t height,
     std::uint32_t refresh
   ) {
-#if HELPER_TAKES_CLIENT
-    return existing_virtual_display_supports_refresh(client, display_id, width, height, refresh);
-#else
-    (void) client;
-    (void) width;
-    (void) height;
-    return existing_virtual_display_supports_refresh(display_id, refresh);
-#endif
+    return existing_virtual_display_supports_refresh(client, display_id, width, height, refresh).value_or(false);
   }
 }
 
@@ -213,7 +221,6 @@ int main() {
          "exact driver descriptor survives empty Full mode list");
 
   coordinator.devices = std::nullopt;
-#if HELPER_TAKES_CLIENT
   client.state.entries[0].display_id = id + 1;
   expect(VDISPLAY_SUNSHINE::invoke(client, id, width, height, refresh), false,
          "wrong driver display ID is rejected");
@@ -247,9 +254,6 @@ int main() {
          "truncated response without a match is bounded and rejected");
   client.state.entry_count = 1;
   client.state.entries[0].display_id = id;
-#else
-  std::cout << "BASELINE: descriptor-field rejection cases await the production ControlClient overload.\n";
-#endif
 
   // A nonempty helper result is a definitive mode list: a driver descriptor
   // match must not override its explicit exclusion.
@@ -274,66 +278,84 @@ int main() {
          "positive helper rate remains supported");
   // DISARM during the five-second REVERT grace leaves the securely reclaimed
   // monitor active. Exercise the full-catalog decision that precedes removal.
-  using presence = VDISPLAY_SUNSHINE::ExistingVirtualDisplayPresence;
   using action = VDISPLAY::policy::reclaimed_display_action;
-  const auto reclaim = [&](presence state, bool provenance = true, bool requested_only = false) {
-    return VDISPLAY_SUNSHINE::reclaim_session(client, id, width, height, refresh, state, provenance, requested_only);
+  bool allow_driver_recovery = true;
+  const auto reclaim = [&](bool provenance = true, bool requested_only = false, std::stop_token stop = {}) {
+    allow_driver_recovery = true;
+    return VDISPLAY_SUNSHINE::probe_session(
+      client, id, width, height, refresh, provenance, requested_only, stop, allow_driver_recovery);
   };
   for (bool empty : {false, true}) {
     auto &misses = empty ? coordinator.empty : coordinator.unavailable;
-    bool allow_driver_recovery = true;
     misses = 1;
-    const auto recovered = VDISPLAY_SUNSHINE::probe_session(id, allow_driver_recovery);
-    expect(recovered == presence::active && reclaim(*recovered).action == action::reuse,
+    expect(reclaim().value().action == action::reuse,
            true, "transient enumeration gap must not depart the active connector");
     misses = 100;
     VDISPLAY_SUNSHINE::waits = 0;
-    expect(!VDISPLAY_SUNSHINE::probe_session(id, allow_driver_recovery) && !allow_driver_recovery,
-           true, "persistent enumeration failure preserves the owned connector and adapter");
+    expect(!reclaim() && !allow_driver_recovery, true, "persistent enumeration failure preserves the connector and adapter");
     expect(VDISPLAY_SUNSHINE::waits == 2, true, "enumeration retry is bounded");
     misses = 0;
   }
-  bool allow_driver_recovery = true;
   std::stop_source stop;
   stop.request_stop();
-  coordinator.unavailable = 1;
-  expect(!VDISPLAY_SUNSHINE::probe_session(id, allow_driver_recovery, stop.get_token()),
-         true, "cancellation stops the probe before the next enumeration");
-  expect(VDISPLAY_SUNSHINE::probe_session(id + 1, allow_driver_recovery) == presence::missing,
-         true, "a peer alone does not establish the requested target");
-  const auto resumed = reclaim(presence::active);
+  expect(!reclaim(true, false, stop.get_token()), true, "cancellation stops the probe");
+  const auto resumed = reclaim().value();
   expect(resumed.action == action::reuse && resumed.preserve_device_identity && resumed.activation_apply_required,
          true, "fast resume keeps the active connector for session APPLY");
-  expect(reclaim(presence::inactive).action == action::reuse, true, "completed restore keeps the inactive connector");
-  expect(reclaim(presence::missing).action == action::recreate, true, "missing full-catalog target is not active");
-  expect(reclaim(presence::active, false).action == action::recreate, true, "active target requires adapter provenance");
-  expect(reclaim(presence::active, true, true).action == action::reuse, true, "requested-only reuse is preserved");
+  expect(!VDISPLAY_SUNSHINE::reaches_driver_recovery(allow_driver_recovery, true),
+         true, "a later persistence gap cannot restart the reclaimed adapter");
+  expect(VDISPLAY_SUNSHINE::reaches_driver_recovery(true, false).has_value(),
+         true, "normal creation retains driver recovery");
+  client.unavailable = 1;
+  expect(reclaim().value().action == action::reuse, true,
+         "a transient driver descriptor failure does not depart the active connector");
+  coordinator.devices->front().m_info = false;
+  expect(reclaim().value().action == action::reuse, true, "completed restore keeps the inactive connector");
+  coordinator.devices->front().m_info = true;
+  coordinator.devices->front().stable_display_id = id + 1;
+  coordinator.unavailable = 2;
+  expect(!reclaim(), true, "one partial observation after failed probes cannot authorize removal");
+  expect(reclaim().value().action == action::recreate, true, "a peer alone does not establish the requested target");
+  coordinator.devices->front().stable_display_id = id;
+  expect(reclaim(false).value().action == action::recreate, true, "active target requires adapter provenance");
+  expect(reclaim(true, true).value().action == action::reuse, true, "requested-only reuse is preserved");
   coordinator.devices->front().m_supported_refresh_rates = {{60, 1}};
-  expect(reclaim(presence::active).action == action::recreate, true, "active target lacks the requested refresh");
+  expect(reclaim().value().action == action::recreate, true, "active target lacks the requested refresh");
   coordinator.devices->front().m_supported_refresh_rates = {{1'000, 1}};
-#if HELPER_TAKES_CLIENT
   // A Windows rate match must not certify a descriptor of a different size:
   // the driver cannot switch the reused target to the new client resolution.
   client.state.entries[0].width = width + 16;
-  expect(reclaim(presence::active).action == action::recreate, true, "active target has the wrong resolution");
+  expect(reclaim().value().action == action::recreate, true, "active target has the wrong resolution");
   expect(VDISPLAY_SUNSHINE::invoke(client, id, width, height, refresh), false,
          "positive helper rate with a different descriptor size is rejected");
   client.state.entries[0].width = width;
   client.state.entries[0].display_id = id + 1;
-  expect(reclaim(presence::active).action == action::recreate, true, "peer descriptor cannot prove active resolution");
+  expect(!reclaim(), true, "peer descriptor cannot prove active resolution or authorize departure");
   client.state.entries[0].display_id = id;
   client.query_succeeds = false;
-  expect(reclaim(presence::active).action == action::recreate, true, "refresh alone cannot prove active resolution");
+  coordinator.unavailable = 1;
+  VDISPLAY_SUNSHINE::waits = 0;
+  expect(!reclaim(), true, "refresh alone cannot prove active resolution or authorize departure");
+  expect(VDISPLAY_SUNSHINE::waits == 2, true, "driver and Windows probes share one retry budget");
   expect(VDISPLAY_SUNSHINE::invoke(client, id, width, height, refresh), true,
          "positive helper rate survives a failed descriptor query");
   client.query_succeeds = true;
-#endif
 
   coordinator.devices = display_device::EnumeratedDeviceList {
     display_device::EnumeratedDevice {.virtual_display = true, .stable_display_id = id}
   };
   expect(VDISPLAY_SUNSHINE::invoke(client, id, width, height, 2'000'000), false,
          "no inferred 2x or 4x driver descriptor mode");
+
+  client.state.entries[0].refresh_rate_millihz = refresh / 2;
+  expect(!reclaim(), true, "missing Windows rates do not authorize departure for a possible multiplier mode");
+  client.state.entries[0].refresh_rate_millihz = refresh;
+  client.state.entries[1] = client.state.entries[0];
+  client.state.entry_count = 2;
+  expect(!reclaim(), true, "duplicate driver identities cannot authorize reuse or departure");
+  client.state.entry_count = sunshine_driver::kMaxDisplayStateEntries + 1;
+  expect(!reclaim(), true, "a truncated driver list cannot establish active resolution");
+  client.state.entry_count = 1;
 
   const auto supported = VDISPLAY_SUNSHINE::invoke(client, id, width, height, refresh);
   const auto matching_provenance = VDISPLAY::policy::reclaimed_display_plan_for_session(
@@ -363,7 +385,6 @@ with tempfile.TemporaryDirectory(prefix="virtual-display-recovery-modes-") as te
         [
             "g++", "-std=c++20", "-Wall", "-Wextra", "-Werror",
             "-Wno-missing-field-initializers",
-            f"-DHELPER_TAKES_CLIENT={int(helper_takes_client)}",
             "-I", str(ROOT), str(cpp), "-o", str(binary),
         ],
         check=True,

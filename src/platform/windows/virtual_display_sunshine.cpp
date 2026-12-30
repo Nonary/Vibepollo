@@ -6817,13 +6817,14 @@ namespace VDISPLAY_SUNSHINE {
       return std::nullopt;
     }
 
-    bool existing_virtual_display_supports_refresh(
+    // A missing observation cannot authorize removal of an active connector.
+    std::optional<bool> existing_virtual_display_supports_refresh(
       sunshine_driver::ControlClient &client,
       const std::uint64_t display_id,
       const std::uint32_t width,
       const std::uint32_t height,
       const std::uint32_t requested_refresh_millihz,
-      const bool require_matching_resolution = false
+      const bool active_full_catalog = false
     ) {
       if (requested_refresh_millihz == 0) {
         return false;
@@ -6834,22 +6835,22 @@ namespace VDISPLAY_SUNSHINE {
       // the session APPLY fail with ERROR_GEN_FAILURE (black stream). Treat a
       // descriptor with a different size as unsupported so it is recreated.
       const auto state = client.query_display_state();
-      bool matching_resolution = false;
-      if (state.ok()) {
-        for (std::uint32_t index = 0;
-             index < state.value.entry_count && index < sunshine_driver::kMaxDisplayStateEntries;
-             ++index) {
+      const sunshine_driver::DisplayStateEntry *descriptor = nullptr;
+      if (state.ok() && state.value.entry_count <= sunshine_driver::kMaxDisplayStateEntries) {
+        for (std::uint32_t index = 0; index < state.value.entry_count; ++index) {
           const auto &entry = state.value.entries[index];
-          if (entry.kind != sunshine_driver::kDisplayStateKindTemporary || entry.display_id != display_id) {
-            continue;
+          if (entry.kind == sunshine_driver::kDisplayStateKindTemporary && entry.display_id == display_id) {
+            if (descriptor) {
+              return std::nullopt;
+            }
+            descriptor = &entry;
           }
-          if (entry.width != width || entry.height != height) {
-            return false;
-          }
-          matching_resolution = true;
         }
       }
-      if (require_matching_resolution && !matching_resolution) {
+      if (active_full_catalog && !descriptor) {
+        return std::nullopt;
+      }
+      if (descriptor && (descriptor->width != width || descriptor->height != height)) {
         return false;
       }
       const auto devices = platf::display_helper::Coordinator::instance().enumerate_devices(
@@ -6889,22 +6890,68 @@ namespace VDISPLAY_SUNSHINE {
       // its rates. After secure reclaim, the driver's live descriptor is an
       // independent positive source for its exact preferred mode. Do not infer
       // multiplier modes or override a nonempty Windows list that rejected it.
+      if (descriptor && descriptor->refresh_rate_millihz == requested_refresh_millihz) {
+        return true;
+      }
       if (!state.ok()) {
         log_control_failure("Sunshine virtual display mode descriptor query", state.status, state.native_error);
-        return false;
       }
-      for (std::uint32_t index = 0;
-           index < state.value.entry_count && index < sunshine_driver::kMaxDisplayStateEntries;
-           ++index) {
-        const auto &entry = state.value.entries[index];
-        if (entry.kind == sunshine_driver::kDisplayStateKindTemporary &&
-            entry.display_id == display_id &&
-            entry.width == width && entry.height == height &&
-            entry.refresh_rate_millihz == requested_refresh_millihz) {
-          return true;
-        }
+      if (active_full_catalog) {
+        return std::nullopt;
       }
       return false;
+    }
+
+    std::optional<VDISPLAY::policy::reclaimed_display_plan> plan_reclaimed_display(
+      sunshine_driver::ControlClient &client,
+      const std::uint64_t display_id,
+      const std::uint32_t width,
+      const std::uint32_t height,
+      const std::uint32_t requested_fps,
+      const bool replace_existing,
+      const bool requested_resolution_only,
+      const bool provenance_matches,
+      std::stop_token stop_token
+    ) {
+      // During REVERT, both Windows enumeration and the driver's descriptor
+      // can be briefly unavailable. Share a single retry budget across them.
+      constexpr int kMaxAttempts = 3;
+      const bool full_session = replace_existing && !requested_resolution_only;
+      int missing_observations = 0;
+      for (int attempt = 1; attempt <= kMaxAttempts; ++attempt) {
+        if (stop_token.stop_requested() ||
+            (attempt > 1 && wait_for_monitor_stop(stop_token, VDISPLAY::policy::readiness_poll_interval))) {
+          return std::nullopt;
+        }
+        const auto presence = existing_virtual_display_presence(display_id);
+        const bool missing = presence == ExistingVirtualDisplayPresence::missing;
+        if (full_session) {
+          if (presence == ExistingVirtualDisplayPresence::unavailable) {
+            continue;
+          }
+          // Only consistent absence across all probes justifies replacement.
+          if (missing && ++missing_observations < kMaxAttempts) {
+            continue;
+          }
+        }
+
+        bool supported = false;
+        if (replace_existing && (!missing || requested_resolution_only) && provenance_matches) {
+          const auto mode = existing_virtual_display_supports_refresh(
+            client, display_id, width, height, requested_fps,
+            full_session && presence == ExistingVirtualDisplayPresence::active
+          );
+          if (!mode.has_value()) {
+            continue;
+          }
+          supported = *mode;
+        }
+        return VDISPLAY::policy::reclaimed_display_plan_for_session(
+          replace_existing, presence == ExistingVirtualDisplayPresence::inactive, supported, provenance_matches
+        );
+      }
+      BOOST_LOG(warning) << "Cannot confirm the reclaimed Sunshine virtual display mode; preserving the owned connector.";
+      return std::nullopt;
     }
 
     bool is_virtual_display_present(
@@ -7160,63 +7207,24 @@ namespace VDISPLAY_SUNSHINE {
                 requested_uuid,
                 "securely reclaimed Sunshine virtual display"
               );
-            auto existing_presence = existing_virtual_display_presence(display_id);
-            if (replace_existing && !requested_resolution_only) {
-              // Windows can briefly publish an incomplete device list during
-              // REVERT. Recheck before departing a securely owned connector.
-              for (int retry = 0; retry < 2 &&
-                   (existing_presence == ExistingVirtualDisplayPresence::unavailable ||
-                    existing_presence == ExistingVirtualDisplayPresence::missing); ++retry) {
-                if (wait_for_monitor_stop(stop_token, VDISPLAY::policy::readiness_poll_interval)) {
-                  return std::nullopt;
-                }
-                existing_presence = existing_virtual_display_presence(display_id);
-              }
-              if (existing_presence == ExistingVirtualDisplayPresence::unavailable) {
-                BOOST_LOG(warning) << "Cannot enumerate displays after reclaim; preserving the owned Sunshine virtual display.";
-                allow_driver_recovery = false;
-                return std::nullopt;
-              }
+            // Once reclaimed, a later enumeration, readiness or persistence
+            // failure must not restart the adapter underneath the owned target.
+            allow_driver_recovery = false;
+            const auto reclaimed_plan = plan_reclaimed_display(
+              client, display_id, width, height, requested_fps, replace_existing,
+              requested_resolution_only, reusable_with_current_provenance, stop_token
+            );
+            if (!reclaimed_plan || stop_token.stop_requested()) {
+              return std::nullopt;
             }
-            // DISARM during REVERT grace leaves the target active. Avoid the
-            // same-connector depart/arrive cycle in either state. For active
-            // full catalogs require positive driver evidence of the resolution
-            // as well as support for the session refresh.
-            const bool requested_refresh_available =
-              replace_existing && (existing_presence != ExistingVirtualDisplayPresence::missing || requested_resolution_only) &&
-              existing_virtual_display_supports_refresh(
-                client, display_id, width, height, requested_fps,
-                existing_presence == ExistingVirtualDisplayPresence::active && !requested_resolution_only
-              );
-            const auto reclaimed_plan =
-              VDISPLAY::policy::reclaimed_display_plan_for_session(
-                replace_existing,
-                existing_presence == ExistingVirtualDisplayPresence::inactive,
-                requested_refresh_available,
-                reusable_with_current_provenance
-              );
-            if (replace_existing &&
-                existing_presence == ExistingVirtualDisplayPresence::inactive &&
-                !requested_refresh_available) {
-              BOOST_LOG(info) << "Inactive Sunshine virtual display does not advertise the requested "
-                              << requested_fps << " mHz refresh; recreating its mode descriptor"
-                              << " (guid=" << requested_uuid.string()
-                              << ", display_id=" << display_id << ").";
-            }
-            if (reclaimed_plan.action == VDISPLAY::policy::reclaimed_display_action::recreate) {
+            if (reclaimed_plan->action == VDISPLAY::policy::reclaimed_display_action::recreate) {
               BOOST_LOG(info)
                 << "Securely releasing the prior owned virtual display before "
                 << (replace_existing ? "replacement" : "render-adapter-safe recreation")
                 << " (guid=" << requested_uuid.string() << ").";
               if (!remove_virtual_display_impl(guid, false, stop_token)) {
-                allow_driver_recovery = false;
                 return std::nullopt;
               }
-              // The removal succeeded, so the next attempt must create the
-              // replacement. Without this a full-session recreate (e.g. a new
-              // client resolution) stopped here and streamed the physical
-              // display instead of the virtual one.
-              allow_driver_recovery = false;
               retry_owned_replacement = true;
               // Removal may reopen the transport. Return to the outer bounded
               // retry so adapter selection is applied again immediately before
@@ -8132,6 +8140,11 @@ namespace VDISPLAY_SUNSHINE {
         if (!result->reused_existing) {
           (void) remove_virtual_display_impl(guid, false, stop_token);
         }
+        return std::nullopt;
+      }
+
+      if (!allow_driver_recovery) {
+        BOOST_LOG(warning) << "Could not confirm virtual display persistence; preserving the display adapter.";
         return std::nullopt;
       }
 

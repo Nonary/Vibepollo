@@ -78,8 +78,11 @@ namespace display_helper::v2 {
     };
 
     bool ensure_initialized() const;
-    void wait_for_display_api_access(const std::function<bool()> &cancelled) const;
     static constexpr std::chrono::milliseconds kDisplayApiAccessWait {3000};
+    bool wait_for_display_api_access(
+      const std::function<bool()> &cancelled,
+      std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + kDisplayApiAccessWait
+    ) const;
     ApplyStatus validate_topology_with_os(const ActiveTopology &topology) const;
 
     std::optional<std::string> find_primary_in_set(const std::set<std::string> &ids) const;

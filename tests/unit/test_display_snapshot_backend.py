@@ -27,11 +27,11 @@ def function(source, signature):
 def program(root):
     v2 = (root / "src/platform/windows/display_helper_v2/win_display_settings.cpp").read_text()
     legacy = (root / "tools/display_settings_helper.cpp").read_text()
-    access_wait = function(v2, "void WinDisplaySettings::wait_for_display_api_access(")
-    access_wait = access_wait.replace("std::chrono::steady_clock::now()", "display_device_->now")
+    access_wait = function(v2, "bool WinDisplaySettings::wait_for_display_api_access(")
     access_wait = access_wait.replace("std::this_thread::sleep_for", "display_device_->sleep_for")
     saver_check = function(v2, "bool nonsecure_screensaver_running(")
     adapters = access_wait + "\n" + "\n".join(function(v2, signature) for signature in [
+        "ApplyStatus WinDisplaySettings::map_apply_result(",
         "void WinDisplaySettings::prepare_apply_desktop(",
         "ApplyStatus WinDisplaySettings::apply(const SingleDisplayConfiguration &config",
         "ApplyStatus WinDisplaySettings::apply_topology(const ActiveTopology &topology,",
@@ -39,6 +39,7 @@ def program(root):
         "bool WinDisplaySettings::apply_snapshot_hdr_states(const Snapshot &snapshot)",
         "bool WinDisplaySettings::apply_snapshot_with_layouts(const Snapshot &snapshot, const codec::layout_rotation_map_t *layout_rotations)",
     ])
+    adapters = adapters.replace("std::chrono::steady_clock::now()", "display_device_->now")
     legacy_adapter = function(legacy, "bool apply_snapshot(const display_device::DisplaySettingsSnapshot &snap, const layout_rotation_map_t *layout_rotations = nullptr)")
     return r'''
 #include <algorithm>
@@ -55,6 +56,7 @@ def program(root):
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 #include "src/platform/windows/display_helper_borrow_gate.h"
 #include "src/platform/windows/display_snapshot_restore.h"
@@ -95,7 +97,7 @@ struct Log { template<class T> Log &operator<<(const T &) { return *this; } };
 #define BOOST_LOG(level) Log{}
 template<class T> std::string format_map_keys(const T &) { return {}; }
 std::string format_topology(const Topology &) { return {}; }
-enum class ApplyStatus { Ok, VerificationFailed, HelperUnavailable, Fatal };
+enum class ApplyStatus { Ok, VerificationFailed, HelperUnavailable, Fatal, Retryable, HdrStateFailed };
 using BOOL = int;
 constexpr BOOL FALSE = 0, TRUE = 1;
 constexpr int SPI_GETSCREENSAVERRUNNING = 1, SPI_GETSCREENSAVESECURE = 2;
@@ -149,6 +151,12 @@ namespace boost {
 }
 namespace display_device {
   enum class QueryType { Active };
+  struct SettingsManagerInterface {
+    enum class ApplyResult {
+      Ok, ApiTemporarilyUnavailable, DevicePrepFailed, PrimaryDevicePrepFailed,
+      DisplayModePrepFailed, HdrStatePrepFailed, PersistenceSaveFailed
+    };
+  };
   namespace win_utils {
     std::optional<std::size_t> getSourceIndex(const auto &, const auto &) { return std::nullopt; }
   }
@@ -169,11 +177,17 @@ struct WinApi {
 namespace display_helper::clone_group {
   void detach_before_apply(Device &device, WinApi &, const std::string &) { device.call("detach"); }
 }
+using ApplyResult = display_device::SettingsManagerInterface::ApplyResult;
 struct SettingsManager {
   std::shared_ptr<Device> device;
+  std::vector<ApplyResult> results {};
 
-  ApplyStatus applySettings(const SingleDisplayConfiguration &) {
-    return device->call("settings") ? ApplyStatus::Ok : ApplyStatus::VerificationFailed;
+  ApplyResult applySettings(const SingleDisplayConfiguration &) {
+    if (!device->call("settings")) return ApplyResult::DevicePrepFailed;
+    if (results.empty()) return ApplyResult::Ok;
+    const auto result = results.front();
+    results.erase(results.begin());
+    return result;
   }
 };
 struct WinDisplaySettings {
@@ -185,10 +199,13 @@ struct WinDisplaySettings {
   std::map<std::string, int> verified_sources_ {}, verified_refreshes_ {};
   std::map<std::string, bool> verified_hdr_states_ {};
   bool ensure_initialized() { return initialized; }
-  ApplyStatus map_apply_result(ApplyStatus status) { return status; }
+  ApplyStatus map_apply_result(ApplyResult) const;
   static constexpr auto kDisplayApiAccessWait = 3000ms;
   void prepare_apply_desktop(const std::function<bool()> &);
-  void wait_for_display_api_access(const std::function<bool()> &) const;
+  bool wait_for_display_api_access(const std::function<bool()> &cancelled) const {
+    return wait_for_display_api_access(cancelled, display_device_->now + kDisplayApiAccessWait);
+  }
+  bool wait_for_display_api_access(const std::function<bool()> &, std::chrono::steady_clock::time_point) const;
   ApplyStatus apply(const SingleDisplayConfiguration &, const std::function<bool()> &);
   ApplyStatus apply_topology(const ActiveTopology &, const std::function<bool()> & = {});
   bool apply_layout_rotations(const layout_rotation_map_t &) { return display_device_->rotate(); }
@@ -331,6 +348,50 @@ int main() {
     assert(adapter.apply(SingleDisplayConfiguration {}, [&] { return device.now >= deadline; }) == ApplyStatus::Fatal);
     assert(device.now == deadline);
     assert(device.calls.empty());
+    ++cases;
+  }
+  for (const bool cancel : {false, true}) {
+    WinDisplaySettings adapter;
+    auto &device = *adapter.display_device_;
+    // The desktop changes hands after the successful initial access check.
+    int probes = 0;
+    device.api_access = [&] { return ++probes != 2; };
+    adapter.settings_manager_->results = {ApplyResult::ApiTemporarilyUnavailable};
+    const auto deadline = device.now + 100ms;
+    const auto status = adapter.apply({}, [&] { return cancel && device.now >= deadline; });
+    assert(status == (cancel ? ApplyStatus::Fatal : ApplyStatus::Ok));
+    assert(device.now == deadline);
+    assert(device.calls == (cancel ? std::vector<std::string>{"detach", "settings"} :
+                                    std::vector<std::string>{"detach", "settings", "settings"}));
+    ++cases;
+  }
+  for (const auto failure : {ApplyResult::ApiTemporarilyUnavailable, ApplyResult::PersistenceSaveFailed}) {
+    WinDisplaySettings adapter;
+    adapter.settings_manager_->results = {failure, failure};
+    assert(adapter.apply({}, {}) == ApplyStatus::Retryable);
+    const auto &calls = adapter.display_device_->calls;
+    assert(std::count(calls.begin(), calls.end(), "settings") ==
+           (failure == ApplyResult::ApiTemporarilyUnavailable ? 2 : 1));
+    ++cases;
+  }
+  for (const bool initially_accessible : {false, true}) {
+    WinDisplaySettings adapter;
+    auto &device = *adapter.display_device_;
+    device.api_access = [first = initially_accessible]() mutable { return std::exchange(first, false); };
+    adapter.settings_manager_->results = {ApplyResult::ApiTemporarilyUnavailable};
+    assert(adapter.apply({}, {}) == ApplyStatus::Retryable);
+    assert(device.now.time_since_epoch() == 3000ms);
+    assert(std::count(device.calls.begin(), device.calls.end(), "settings") == 1);
+    ++cases;
+  }
+  {
+    WinDisplaySettings adapter;
+    auto &device = *adapter.display_device_;
+    // Access briefly returns two seconds into the original three-second wait.
+    device.api_access = [probes = 0]() mutable { return ++probes == 21; };
+    adapter.settings_manager_->results = {ApplyResult::ApiTemporarilyUnavailable};
+    assert(adapter.apply({}, {}) == ApplyStatus::Retryable);
+    assert(device.now.time_since_epoch() == 3000ms);
     ++cases;
   }
   std::cout << cases << " recording-controller adapter cases passed\n";

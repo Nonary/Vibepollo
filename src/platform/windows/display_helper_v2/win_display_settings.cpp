@@ -143,35 +143,41 @@ namespace display_helper::v2 {
     }
   }
 
-  void WinDisplaySettings::wait_for_display_api_access(const std::function<bool()> &cancelled) const {
+  bool WinDisplaySettings::wait_for_display_api_access(
+    const std::function<bool()> &cancelled,
+    const std::chrono::steady_clock::time_point deadline
+  ) const {
     // SetDisplayConfig returns ERROR_ACCESS_DENIED while another desktop (a
     // running screen saver, the lock screen, a UAC prompt) owns input. APPLY
     // then fails as "temporarily unavailable" and the stream captures an
     // inactive display. Dismiss a screen saver and give the desktop a moment.
-    if ((cancelled && cancelled()) || display_device_->isApiAccessAvailable()) {
-      return;
+    if (cancelled && cancelled()) {
+      return false;
+    }
+    if (display_device_->isApiAccessAvailable()) {
+      return true;
     }
     const bool saver = nonsecure_screensaver_running();
     BOOST_LOG(warning) << "Display helper v2: display configuration API is not accessible"
                        << (saver ? " (screen saver is running; dismissing it)." : "; waiting for the input desktop.");
-    const auto deadline = std::chrono::steady_clock::now() + kDisplayApiAccessWait;
     while (std::chrono::steady_clock::now() < deadline) {
       if (cancelled && cancelled()) {
-        return;
+        return false;
       }
       if (nonsecure_screensaver_running()) {
         dismiss_screensaver();
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
       if (cancelled && cancelled()) {
-        return;
+        return false;
       }
       if (display_device_->isApiAccessAvailable()) {
         BOOST_LOG(info) << "Display helper v2: display configuration API is accessible again.";
-        return;
+        return true;
       }
     }
     BOOST_LOG(warning) << "Display helper v2: display configuration API is still not accessible.";
+    return false;
   }
 
   ApplyStatus WinDisplaySettings::apply(const SingleDisplayConfiguration &config, const std::function<bool()> &cancelled) {
@@ -182,7 +188,8 @@ namespace display_helper::v2 {
       return ApplyStatus::HelperUnavailable;
     }
 
-    wait_for_display_api_access(cancelled);
+    const auto access_deadline = std::chrono::steady_clock::now() + kDisplayApiAccessWait;
+    const bool had_access = wait_for_display_api_access(cancelled, access_deadline);
     std::lock_guard lock(settings_mutex_);
     if (cancelled && cancelled()) {
       return ApplyStatus::Fatal;
@@ -190,7 +197,20 @@ namespace display_helper::v2 {
     display_device::DisplayRecoveryBehaviorGuard recovery_guard(display_device::DisplayRecoveryBehavior::Skip);
     try {
       display_helper::clone_group::detach_before_apply(*display_device_, *win_api_, config.m_device_id);
-      const auto status = map_apply_result(settings_manager_->applySettings(config));
+      auto result = settings_manager_->applySettings(config);
+      // Desktop ownership can change between the access probe and SettingsManager.
+      // Retry only its access denial, before mapping persistence failures to the
+      // same Retryable status. Keep the existing topology and clone preparation.
+      if (had_access && result == display_device::SettingsManagerInterface::ApplyResult::ApiTemporarilyUnavailable) {
+        const bool accessible = wait_for_display_api_access(cancelled, access_deadline);
+        if (cancelled && cancelled()) {
+          return ApplyStatus::Fatal;
+        }
+        if (accessible) {
+          result = settings_manager_->applySettings(config);
+        }
+      }
+      const auto status = map_apply_result(result);
       if (status == ApplyStatus::Ok && !config.m_device_id.empty()) {
         // Keep only state verified from the active desktop after a successful
         // full transaction. The recovery lane can use this if the request did
