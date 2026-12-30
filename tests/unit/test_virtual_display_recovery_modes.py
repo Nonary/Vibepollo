@@ -121,12 +121,19 @@ namespace platf::display_helper {
   struct Coordinator {
     std::optional<display_device::EnumeratedDeviceList> devices;
     int unavailable = 0, empty = 0;
+    bool deactivate_after_probe = false;
     static Coordinator &instance() { static Coordinator value; return value; }
     std::optional<display_device::EnumeratedDeviceList> enumerate_devices(
       display_device::DeviceEnumerationDetail
     ) {
       if (unavailable > 0) { --unavailable; return std::nullopt; }
       if (empty > 0) { --empty; return display_device::EnumeratedDeviceList {}; }
+      if (deactivate_after_probe) {
+        deactivate_after_probe = false;
+        auto before_revert = devices;
+        devices->front().m_info = false;
+        return before_revert;
+      }
       return devices;
     }
   };
@@ -186,7 +193,10 @@ PROGRAM += r'''
     std::uint32_t height,
     std::uint32_t refresh
   ) {
-    return existing_virtual_display_supports_refresh(client, display_id, width, height, refresh).value_or(false);
+    // Isolate rate support with dimensions already verified by catalog inspection.
+    return existing_virtual_display_supports_refresh(
+      client, display_id, width, height, refresh, ExistingVirtualDisplayPresence::inactive, true
+    ).value_or(false);
   }
 }
 
@@ -311,7 +321,27 @@ int main() {
          "a transient driver descriptor failure does not depart the active connector");
   coordinator.devices->front().m_info = false;
   expect(reclaim().value().action == action::reuse, true, "completed restore keeps the inactive connector");
+  // REVERT may finish between probes. Losing the active path does not make a
+  // rate list sufficient evidence of the retained descriptor's resolution.
   coordinator.devices->front().m_info = true;
+  coordinator.deactivate_after_probe = true;
+  client.query_succeeds = false;
+  expect(!reclaim(), true, "inactive refresh alone cannot certify full-catalog resolution");
+  expect(coordinator.devices->front().m_info, false, "REVERT deactivated the display during probing");
+  expect(reclaim(true, true).value().action == action::reuse, true,
+         "requested-only catalog already proved resolution before this rate query");
+  coordinator.devices->front().m_supported_refresh_rates.clear();
+  expect(!reclaim() && !allow_driver_recovery, true, "missing inactive evidence cannot authorize removal");
+  expect(!reclaim(true, true), true, "requested-only dimensions alone cannot establish a refresh mismatch");
+  client.query_succeeds = true;
+  client.unavailable = 1;
+  expect(reclaim().value().action == action::reuse, true, "retry inactive descriptor before deciding to remove");
+  coordinator.devices->front().m_info = true;
+  coordinator.devices->front().m_supported_refresh_rates = {{0, 1}, {60, 0}};
+  expect(reclaim().value().action == action::reuse, true, "invalid rates cannot disprove an exact driver mode");
+  coordinator.devices->front().m_supported_refresh_rates.push_back({60, 1});
+  expect(reclaim().value().action == action::recreate, true, "usable rates still establish a mismatch");
+  coordinator.devices->front().m_supported_refresh_rates = {{1'000, 1}};
   coordinator.devices->front().stable_display_id = id + 1;
   coordinator.unavailable = 2;
   expect(!reclaim(), true, "one partial observation after failed probes cannot authorize removal");

@@ -151,7 +151,7 @@ namespace display_helper::v2 {
     // running screen saver, the lock screen, a UAC prompt) owns input. APPLY
     // then fails as "temporarily unavailable" and the stream captures an
     // inactive display. Dismiss a screen saver and give the desktop a moment.
-    if (cancelled && cancelled()) {
+    if ((cancelled && cancelled()) || std::chrono::steady_clock::now() >= deadline) {
       return false;
     }
     if (display_device_->isApiAccessAvailable()) {
@@ -167,9 +167,13 @@ namespace display_helper::v2 {
       if (nonsecure_screensaver_running()) {
         dismiss_screensaver();
       }
-      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      const auto next_poll = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+      std::this_thread::sleep_until(std::min(deadline, next_poll));
       if (cancelled && cancelled()) {
         return false;
+      }
+      if (std::chrono::steady_clock::now() >= deadline) {
+        break;
       }
       if (display_device_->isApiAccessAvailable()) {
         BOOST_LOG(info) << "Display helper v2: display configuration API is accessible again.";
@@ -197,6 +201,9 @@ namespace display_helper::v2 {
     display_device::DisplayRecoveryBehaviorGuard recovery_guard(display_device::DisplayRecoveryBehavior::Skip);
     try {
       display_helper::clone_group::detach_before_apply(*display_device_, *win_api_, config.m_device_id);
+      if (cancelled && cancelled()) {
+        return ApplyStatus::Fatal;
+      }
       auto result = settings_manager_->applySettings(config);
       // Desktop ownership can change between the access probe and SettingsManager.
       // Retry only its access denial, before mapping persistence failures to the
@@ -206,7 +213,7 @@ namespace display_helper::v2 {
         if (cancelled && cancelled()) {
           return ApplyStatus::Fatal;
         }
-        if (accessible) {
+        if (accessible && std::chrono::steady_clock::now() < access_deadline) {
           result = settings_manager_->applySettings(config);
         }
       }

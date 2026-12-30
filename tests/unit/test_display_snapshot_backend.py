@@ -28,7 +28,7 @@ def program(root):
     v2 = (root / "src/platform/windows/display_helper_v2/win_display_settings.cpp").read_text()
     legacy = (root / "tools/display_settings_helper.cpp").read_text()
     access_wait = function(v2, "bool WinDisplaySettings::wait_for_display_api_access(")
-    access_wait = access_wait.replace("std::this_thread::sleep_for", "display_device_->sleep_for")
+    access_wait = access_wait.replace("std::this_thread::sleep_until", "display_device_->sleep_until")
     saver_check = function(v2, "bool nonsecure_screensaver_running(")
     adapters = access_wait + "\n" + "\n".join(function(v2, signature) for signature in [
         "ApplyStatus WinDisplaySettings::map_apply_result(",
@@ -118,11 +118,14 @@ struct Device {
   Topology topology;
   bool ignore_hdr = false;
   std::chrono::steady_clock::time_point now {};
+  std::chrono::milliseconds detach_delay {}, settings_delay {};
   std::function<bool()> api_access = [] { return true; };
   bool isApiAccessAvailable() { return api_access(); }
-  void sleep_for(std::chrono::milliseconds duration) { now += duration; }
+  void sleep_until(std::chrono::steady_clock::time_point until) { now = std::max(now, until); }
   bool call(const std::string &stage) {
     calls.push_back(stage);
+    if (stage == "detach") now += detach_delay;
+    if (stage == "settings") now += settings_delay;
     if (thrown == stage) throw std::runtime_error(stage);
     return failed != stage;
   }
@@ -392,6 +395,41 @@ int main() {
     adapter.settings_manager_->results = {ApplyResult::ApiTemporarilyUnavailable};
     assert(adapter.apply({}, {}) == ApplyStatus::Retryable);
     assert(device.now.time_since_epoch() == 3000ms);
+    ++cases;
+  }
+  for (const auto delay : {2950ms, 3000ms, 3100ms}) {
+    WinDisplaySettings adapter;
+    auto &device = *adapter.display_device_;
+    // SettingsManager itself can consume the remaining access budget. Even
+    // if the next access probe succeeds, a late retry must not start.
+    device.settings_delay = delay;
+    device.api_access = [delay, probes = 0]() mutable { return ++probes != 2 || delay >= 3000ms; };
+    adapter.settings_manager_->results = {ApplyResult::ApiTemporarilyUnavailable};
+    assert(adapter.apply({}, {}) == ApplyStatus::Retryable);
+    assert(device.now.time_since_epoch() == std::max(delay, 3000ms));
+    assert(device.calls == (std::vector<std::string>{"detach", "settings"}));
+    ++cases;
+  }
+  {
+    WinDisplaySettings adapter;
+    auto &device = *adapter.display_device_;
+    // The final access check can itself finish too late to retry.
+    device.api_access = [&, probes = 0]() mutable {
+      if (++probes == 2) device.now += 3001ms;
+      return true;
+    };
+    adapter.settings_manager_->results = {ApplyResult::ApiTemporarilyUnavailable};
+    assert(adapter.apply({}, {}) == ApplyStatus::Retryable);
+    assert(device.calls == (std::vector<std::string>{"detach", "settings"}));
+    ++cases;
+  }
+  {
+    WinDisplaySettings adapter;
+    auto &device = *adapter.display_device_;
+    device.detach_delay = 100ms;
+    const auto deadline = device.now + 100ms;
+    assert(adapter.apply({}, [&] { return device.now >= deadline; }) == ApplyStatus::Fatal);
+    assert(device.calls == std::vector<std::string>{"detach"});
     ++cases;
   }
   std::cout << cases << " recording-controller adapter cases passed\n";

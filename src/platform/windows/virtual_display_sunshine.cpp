@@ -6817,14 +6817,15 @@ namespace VDISPLAY_SUNSHINE {
       return std::nullopt;
     }
 
-    // A missing observation cannot authorize removal of an active connector.
+    // A missing observation cannot authorize removal of a retained connector.
     std::optional<bool> existing_virtual_display_supports_refresh(
       sunshine_driver::ControlClient &client,
       const std::uint64_t display_id,
       const std::uint32_t width,
       const std::uint32_t height,
       const std::uint32_t requested_refresh_millihz,
-      const bool active_full_catalog = false
+      const ExistingVirtualDisplayPresence presence,
+      const bool requested_resolution_only
     ) {
       if (requested_refresh_millihz == 0) {
         return false;
@@ -6847,7 +6848,10 @@ namespace VDISPLAY_SUNSHINE {
           }
         }
       }
-      if (active_full_catalog && !descriptor) {
+      // Only requested-resolution catalogs have already had their dimensions
+      // checked by reconcile_existing. REVERT can deactivate a full-catalog
+      // display between probes without changing its descriptor.
+      if (!requested_resolution_only && !descriptor) {
         return std::nullopt;
       }
       if (descriptor && (descriptor->width != width || descriptor->height != height)) {
@@ -6862,41 +6866,40 @@ namespace VDISPLAY_SUNSHINE {
               !matches_virtual_display_id_identity(device, display_id)) {
             continue;
           }
-          if (device.m_supported_refresh_rates.empty()) {
-            break;
-          }
-          return std::any_of(
-            device.m_supported_refresh_rates.begin(),
-            device.m_supported_refresh_rates.end(),
-            [&](const display_device::Rational &refresh) {
-              if (refresh.m_denominator == 0) {
-                return false;
-              }
-              const auto rounded_millihz =
-                (static_cast<std::uint64_t>(refresh.m_numerator) * 1000ull + refresh.m_denominator / 2ull) /
-                refresh.m_denominator;
-              const auto requested = static_cast<std::uint64_t>(requested_refresh_millihz);
-              return rounded_millihz <= std::numeric_limits<std::uint32_t>::max() &&
-                     VDISPLAY::policy::refresh_matches(
-                       static_cast<std::uint32_t>(rounded_millihz),
-                       static_cast<std::uint32_t>(requested)
-                     );
+          bool has_usable_rate = false;
+          for (const auto &refresh : device.m_supported_refresh_rates) {
+            if (refresh.m_denominator == 0) {
+              continue;
             }
-          );
+            const auto rounded_millihz =
+              (static_cast<std::uint64_t>(refresh.m_numerator) * 1000ull + refresh.m_denominator / 2ull) /
+              refresh.m_denominator;
+            if (rounded_millihz == 0 || rounded_millihz > std::numeric_limits<std::uint32_t>::max()) {
+              continue;
+            }
+            has_usable_rate = true;
+            if (VDISPLAY::policy::refresh_matches(static_cast<std::uint32_t>(rounded_millihz), requested_refresh_millihz)) {
+              return true;
+            }
+          }
+          if (has_usable_rate) {
+            return false;
+          }
+          break;
         }
       }
 
       // An inactive target may have no GDI name, so Windows cannot enumerate
       // its rates. After secure reclaim, the driver's live descriptor is an
       // independent positive source for its exact preferred mode. Do not infer
-      // multiplier modes or override a nonempty Windows list that rejected it.
+      // multiplier modes or override a usable Windows list that rejected it.
       if (descriptor && descriptor->refresh_rate_millihz == requested_refresh_millihz) {
         return true;
       }
       if (!state.ok()) {
         log_control_failure("Sunshine virtual display mode descriptor query", state.status, state.native_error);
       }
-      if (active_full_catalog) {
+      if (!descriptor || presence == ExistingVirtualDisplayPresence::active) {
         return std::nullopt;
       }
       return false;
@@ -6939,7 +6942,7 @@ namespace VDISPLAY_SUNSHINE {
         if (replace_existing && (!missing || requested_resolution_only) && provenance_matches) {
           const auto mode = existing_virtual_display_supports_refresh(
             client, display_id, width, height, requested_fps,
-            full_session && presence == ExistingVirtualDisplayPresence::active
+            presence, requested_resolution_only
           );
           if (!mode.has_value()) {
             continue;
