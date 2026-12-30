@@ -1,8 +1,8 @@
 """Execute Windows app termination and stream finalization with recording collaborators.
 
-The actual capture-owner predicate and finalizer are compiled. Windows IPC,
-app/config state, and topology ownership are controlled boundaries. Coordinator
-role/refcount behavior is separately exercised by test_remote_display_topology.
+The capture-owner predicate, finalizer and v2 heartbeat monitor are compiled.
+The fixture models Windows IPC, app/config state and topology ownership.
+test_remote_display_topology separately covers coordinator roles and reference counts.
 --stream-source and --process-source allow replaying a before-fix negative control.
 """
 import argparse
@@ -20,7 +20,7 @@ args = parser.parse_args()
 
 
 def function(source, signature):
-    tokens = re.findall(r"[A-Za-z_]\w*|::|[^\w\s]", signature)
+    tokens = re.findall(r"\w+|::|[^\w\s]", signature)
     match = re.search(r"\s*".join(re.escape(token) for token in tokens), source)
     if match is None:
         raise ValueError(signature)
@@ -54,6 +54,7 @@ source = (args.stream_source or args.repo / "src/stream.cpp").read_text()
 functions = "\n".join(function(source, signature) for signature in [
     "bool has_capture_runtime_owner(const shared_runtime_finalize_context_t &context)",
     "bool has_shared_runtime_owner(const shared_runtime_finalize_context_t &context)",
+    "void arm_shared_runtime_cleanup(",
     "void start_shared_platform_if_needed()",
     "bool finalize_shared_runtime_if_idle(",
 ])
@@ -63,13 +64,16 @@ terminate = function(process, "void proc_t::terminate(")
 # app ID publication and final cleanup. Process and driver teardown are fakes.
 transition = terminate[terminate.index("_app_metadata.begin_teardown();"):
                        terminate.index("_app_focus.reset();")]
+ownership = function(terminate, "if (!_active_client_uuid.empty() && _active_client_vdd_identity_token != 0)")
 owner_check = terminate.index("const bool other_streaming_session_active =")
-ownership = terminate[owner_check:terminate.index("#ifdef _WIN32", owner_check)]
+ownership += "\n" + terminate[owner_check:terminate.index("#ifdef _WIN32", owner_check)]
 restore = terminate[terminate.index("if (should_dispatch_revert && skip_display_revert)"):
                     terminate.index("_active_client_uuid.clear();")]
 publish = terminate[terminate.index("_app_id = -1;"):terminate.index("_app_metadata.publish(")]
 tail = terminate.split(function(terminate, "if (needs_refresh)"), 1)[1]
 retry = function((args.repo / "src/nvhttp.cpp").read_text(), "void cleanup_virtual_display_if_idle_locked()")
+heartbeat = function((args.repo / "src/platform/windows/display_helper_v2/runtime_support.h").read_text(),
+                     "class HeartbeatMonitor")
 program = r'''
 #include <algorithm>
 #include <array>
@@ -79,6 +83,7 @@ program = r'''
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -117,6 +122,8 @@ namespace proc {
   struct Proc {
     rtsp_pause_e rtsp_pause = rtsp_pause_e::ready;
     int app_id = 1;
+    std::string _active_client_uuid = "game-client";
+    std::uint64_t _active_client_vdd_identity_token = 42;
     int current_app_id() const { return app_id; }
     struct { void begin_teardown() {} } _app_metadata;
     void terminate(bool skip_display_revert = false, bool config_read_gate_held = false);
@@ -138,6 +145,10 @@ namespace remote_display_topology {
   struct Topology {
     unsigned identities = 1;
     bool restore_allowed = true;
+    void release_normal_game_identity(const std::string &uuid, std::uint64_t token) {
+      assert(uuid == "game-client" && token == 42 && identities > 0);
+      --identities;
+    }
     void release_drained_normal_game_identities() {}
     unsigned managed_client_identity_count() const { return identities; }
     bool physical_display_restore_allowed() const { return restore_allowed; }
@@ -202,7 +213,7 @@ namespace stream::session {
   bool shared_runtime_paused_restore_dispatched = false;
   std::optional<std::array<std::uint8_t,16>> shared_runtime_virtual_display_guid_bytes;
   std::atomic_uint64_t g_paused_display_cleanup_generation {};
-  void arm_shared_runtime_cleanup(std::optional<std::array<std::uint8_t,16>> = {}) { shared_runtime_cleanup_armed = true; }
+  void arm_shared_runtime_cleanup(std::optional<std::array<std::uint8_t,16>> = {});
   void clear_deferred_stream_start_actions() {}
   void schedule_paused_display_cleanup(std::chrono::seconds, std::string_view, bool,
                                       std::optional<std::array<std::uint8_t,16>>) { ++fake::removals; }
@@ -225,6 +236,26 @@ namespace nvhttp {
 ''' + retry + r'''
 
 }
+struct IClock {
+  std::chrono::steady_clock::time_point time {};
+  auto now() const { return time; }
+};
+''' + heartbeat + r''';
+
+// Replay the reported 21 s startup after APPLY and 12 minutes of helper time.
+// Model successful IPC at the active watchdog's five-second ping interval.
+int heartbeat_timeout_seconds(bool watchdog_running) {
+  IClock clock;
+  HeartbeatMonitor monitor(clock);
+  monitor.arm();
+  for (int elapsed = 1; elapsed <= 720; ++elapsed) {
+    clock.time += 1s;
+    if (watchdog_running && elapsed >= 21 && (elapsed - 21) % 5 == 0) monitor.record_ping();
+    if (monitor.check_timeout()) return elapsed;
+  }
+  return 0;
+}
+
 void reset() {
   fake::dispatches = fake::removals = fake::platform_starts = fake::platform_stops = 0;
   fake::config_applies = fake::pending_clears = 0;
@@ -239,6 +270,7 @@ void reset() {
   stream::session::shared_runtime_cleanup_armed = true;
   stream::session::shared_runtime_paused_restore_dispatched = false;
   stream::session::shared_runtime_force_display_revert_when_idle = false;
+  stream::session::shared_runtime_virtual_display_guid_bytes.reset();
 }
 int main() {
   using namespace stream::session;
@@ -261,20 +293,32 @@ int main() {
     assert(display_helper_integration::last_retention_policy == display_helper_integration::FinalRestoreDisplayPolicy::Retain);
     display_target::leases().release("paused-restore-test", 1);
   }
+  assert(heartbeat_timeout_seconds(false) == 150);
   for (bool revert_on_disconnect : {true, false}) {
     reset();
     config::video.dd.config_revert_on_disconnect = revert_on_disconnect;
-    assert(!finalize_shared_runtime_if_idle("pause", {}));
+    shared_runtime_finalize_context_t pause {};
+    pause.virtual_display_guid_bytes = GUID {1};
+    assert(!finalize_shared_runtime_if_idle("pause", pause));
+    assert(shared_runtime_virtual_display_guid_bytes == pause.virtual_display_guid_bytes);
     assert(fake::watchdog && fake::platform_stops == 0);
     assert(fake::dispatches == int(revert_on_disconnect));
-    remote_display_topology::topology.identities = 0; // The app releases its normal role.
     proc::proc.terminate();
+    assert(remote_display_topology::topology.identities == 0);
     assert(!fake::watchdog);
     assert(fake::dispatches == int(revert_on_disconnect) + 1);
-    assert(fake::platform_stops == 1 && !shared_platform_started && !shared_runtime_cleanup_armed);
-    assert(fake::config_applies == 1 && fake::pending_clears == 1);
-    assert(!finalize_shared_runtime_if_idle("retry", {}));
+    const bool runtime_released = !shared_platform_started && !shared_runtime_cleanup_armed &&
+      !shared_runtime_virtual_display_guid_bytes && !shared_runtime_paused_restore_dispatched;
+
+    // Launch in the same host process, without /cancel or a cleanup retry.
+    proc::proc = {};
+    remote_display_topology::topology.identities = 1;
     start_shared_platform_if_needed();
+    const int timeout = heartbeat_timeout_seconds(fake::watchdog);
+    if (timeout) std::cerr << "Next stream heartbeat expired " << timeout << " s after APPLY\n";
+    assert(timeout == 0);
+    assert(runtime_released && fake::platform_stops == 1);
+    assert(fake::config_applies == 1 && fake::pending_clears == 1);
     assert(fake::watchdog && fake::platform_starts == 1);
     start_shared_platform_if_needed();
     assert(fake::watchdog && fake::platform_starts == 1);
@@ -286,9 +330,9 @@ int main() {
 
   // A failed helper dispatch must not leave platform scheduling latched.
   reset();
-  remote_display_topology::topology.identities = 0;
   fake::dispatch_ok = false;
   proc::proc.terminate();
+  assert(!finalize_shared_runtime_if_idle("retry", {}));
   assert(fake::dispatches == 1 && fake::platform_stops == 1 && !fake::watchdog);
   start_shared_platform_if_needed();
   assert(fake::watchdog && fake::platform_starts == 1);
@@ -296,23 +340,21 @@ int main() {
   // /cancel owns the subsequent finalization. A replacement skips REVERT,
   // and launch failure under the config read gate cannot apply config here.
   reset();
-  remote_display_topology::topology.identities = 0;
   proc::proc.rtsp_pause = proc::rtsp_pause_e::terminating;
   proc::proc.terminate();
   assert(shared_runtime_cleanup_armed && fake::platform_stops == 0);
   nvhttp::cleanup_virtual_display_if_idle_locked();
   assert(!shared_runtime_cleanup_armed && fake::platform_stops == 1);
   reset();
-  remote_display_topology::topology.identities = 0;
   proc::proc.terminate(true);
   assert(fake::platform_stops == 0 && fake::dispatches == 0 && fake::watchdog);
   reset();
-  remote_display_topology::topology.identities = 0;
   proc::proc.terminate(false, true);
   assert(fake::platform_stops == 0 && fake::config_applies == 0);
 
   // An app without an armed stream still uses the direct REVERT path.
   reset();
+  proc::proc._active_client_vdd_identity_token = 0;
   remote_display_topology::topology.identities = 0;
   shared_runtime_cleanup_armed = shared_platform_started = false;
   proc::proc.terminate();
@@ -366,7 +408,10 @@ int main() {
     reset();
     switch (gate) {
       case 0: config::video.dd.config_revert_on_disconnect = false; break;
-      case 1: remote_display_topology::topology.restore_allowed = false; break;
+      case 1:
+        remote_display_topology::topology.identities = 2;
+        remote_display_topology::topology.restore_allowed = false;
+        break;
       case 2: fake::rtsp_pending = true; break;
       case 3: fake::rtsp_sessions = 1; break;
       case 4: running_sessions = 1; break;
@@ -379,7 +424,6 @@ int main() {
     assert(fake::dispatches == 0 && fake::removals == 0 && fake::platform_stops == 0);
     if (gate != 0) {
       // Keep either a Remote Monitor (1) or the indicated transport (2-8).
-      if (gate != 1) remote_display_topology::topology.identities = 0;
       proc::proc.terminate();
       assert(fake::deferred_revert && shared_runtime_cleanup_armed && fake::watchdog);
       assert(fake::dispatches == 0 && fake::platform_stops == 0 && fake::config_applies == 0);
