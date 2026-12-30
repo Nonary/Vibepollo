@@ -3602,6 +3602,14 @@ namespace proc {
         _active_client_vdd_identity_token
       );
     }
+#ifdef _WIN32
+    else if (can_finalize_runtime && should_dispatch_revert && !skip_display_revert &&
+             !stream::session::has_capture_runtime_owner()) {
+      // Resume can reserve a display without re-executing the app. With
+      // capture idle, retire its game role but preserve any monitor roles.
+      remote_display_topology::instance().release_all_normal_game_identities();
+    }
+#endif
 #endif
 
     // A draining normal capture or retained Remote Monitor keeps cleanup and
@@ -3660,26 +3668,28 @@ namespace proc {
       clear_deferred_display_revert();
       BOOST_LOG(info) << "Skipping display revert during app replacement because the new session owns startup display setup.";
 #endif
-    } else if (should_dispatch_revert && !other_streaming_session_active) {
+    } else if (should_dispatch_revert) {
 #ifdef _WIN32
-      // Dispatch after clearing the app ID so platform teardown sees an ended app.
-      clear_deferred_display_revert();
-#elif defined(__linux__)
-      platf::linux_display::backend().cancel_scheduled_revert();
-      if (config::video.dd.config_revert_delay.count() > 0) {
-        platf::linux_display::backend().schedule_revert(
-          config::video.dd.config_revert_delay,
-          "app-end delay"
-        );
-      } else {
-        (void) display_helper_integration::revert();
-      }
-#endif
-    } else if (should_dispatch_revert && other_streaming_session_active) {
-#ifdef _WIN32
+      // Use one app-owned request for immediate and deferred finalization.
+      // A replacement can cancel it if startup takes ownership in between.
       defer_display_revert();
 #endif
-      BOOST_LOG(info) << "Deferring display revert after app termination because another streaming session is still active.";
+      if (other_streaming_session_active) {
+        BOOST_LOG(info) << "Deferring display revert after app termination because another streaming session is still active.";
+      }
+#ifdef __linux__
+      else {
+        platf::linux_display::backend().cancel_scheduled_revert();
+        if (config::video.dd.config_revert_delay.count() > 0) {
+          platf::linux_display::backend().schedule_revert(
+            config::video.dd.config_revert_delay,
+            "app-end delay"
+          );
+        } else {
+          (void) display_helper_integration::revert();
+        }
+      }
+#endif
     }
 
     _active_client_uuid.clear();
@@ -3722,18 +3732,14 @@ namespace proc {
     if (should_dispatch_revert && !skip_display_revert && !other_streaming_session_active) {
       // A paused game's display reservation can outlive the last transport.
       // Let the shared finalizer own both the app-end REVERT and config reset.
-      stream::session::shared_runtime_finalize_context_t finalize_context {};
-      finalize_context.force_display_revert_when_idle = true;
-      if (can_finalize_runtime && stream::session::finalize_shared_runtime_if_idle("app_exit", finalize_context)) {
+      if (can_finalize_runtime && stream::session::finalize_shared_runtime_if_idle("app_exit")) {
         return;
       }
 
       // A queued startup can reserve the runtime before acquiring lifecycle.
       // The finalizer returns false for both deferred and unarmed cleanup.
       other_streaming_session_active = stream::session::has_shared_runtime_owner();
-      if (other_streaming_session_active) {
-        defer_display_revert();
-      } else {
+      if (!other_streaming_session_active && consume_deferred_display_revert()) {
         const bool reverted = display_helper_integration::revert();
         if (reverted && rtsp_stream::session_count_no_cleanup() == 0) {
           BOOST_LOG(debug) << "Display helper: stopping watchdog after app termination.";

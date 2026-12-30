@@ -64,10 +64,9 @@ terminate = function(process, "void proc_t::terminate(")
 # app ID publication and final cleanup. Process and driver teardown are fakes.
 transition = terminate[terminate.index("_app_metadata.begin_teardown();"):
                        terminate.index("_app_focus.reset();")]
-ownership = function(terminate, "if (!_active_client_uuid.empty() && _active_client_vdd_identity_token != 0)")
+ownership_start = terminate.index("_pipe.reset();") + len("_pipe.reset();")
 owner_check = terminate.index("bool other_streaming_session_active =")
-owner_check = terminate.rindex("\n", 0, owner_check)
-ownership += "\n" + terminate[owner_check:terminate.index("#ifdef _WIN32", owner_check)]
+ownership = terminate[ownership_start:terminate.index("#ifdef _WIN32", owner_check)]
 restore = terminate[terminate.index("if (should_dispatch_revert && skip_display_revert)"):
                     terminate.index("_active_client_uuid.clear();")]
 publish = terminate[terminate.index("_app_id = -1;"):terminate.index("_app_metadata.publish(")]
@@ -147,6 +146,10 @@ namespace remote_display_topology {
     unsigned identities = 1;
     bool restore_allowed = true;
     bool queue_startup_during_drain = false;
+    void release_all_normal_game_identities() {
+      // A retained Remote Monitor keeps its role even on the same identity.
+      identities = restore_allowed ? 0 : 1;
+    }
     void release_normal_game_identity(const std::string &uuid, std::uint64_t token) {
       assert(uuid == "game-client" && token == 42 && identities > 0);
       --identities;
@@ -348,16 +351,44 @@ int main() {
 
   // An RTSP worker can be queued after the first app-exit ownership check.
   // A deferred finalizer must not fall through to standalone app cleanup.
+  for (bool replaced : {false, true}) {
+    reset();
+    config::video.dd.config_revert_on_disconnect = false;
+    remote_display_topology::topology.queue_startup_during_drain = true;
+    proc::proc.terminate();
+    assert(fake::rtsp_pending && shared_runtime_cleanup_armed && fake::watchdog);
+    assert(fake::deferred_revert && fake::dispatches == 0 && fake::config_applies == 0);
+    // A replacement clears the app request in execute(). If it then exits
+    // without requesting a restore, no earlier forced REVERT may survive.
+    if (replaced) proc::clear_deferred_display_revert();
+    fake::rtsp_pending = false;
+    assert(finalize_shared_runtime_if_idle("rtsp_startup_finished", {}));
+    assert(fake::dispatches == int(!replaced) && fake::config_applies == 1 && !fake::watchdog);
+    assert(!fake::deferred_revert && !shared_runtime_cleanup_armed);
+  }
+
+  // Resume can reserve a per-client display after the original launch.
+  // The paused app never received that token through proc_t::execute().
   reset();
-  config::video.dd.config_revert_on_disconnect = false;
-  remote_display_topology::topology.queue_startup_during_drain = true;
+  proc::proc._active_client_vdd_identity_token = 0;
+  assert(!finalize_shared_runtime_if_idle("resumed-game-pause", {}));
   proc::proc.terminate();
-  assert(fake::rtsp_pending && shared_runtime_cleanup_armed && fake::watchdog);
-  assert(fake::deferred_revert && fake::dispatches == 0 && fake::config_applies == 0);
-  fake::rtsp_pending = false;
-  assert(finalize_shared_runtime_if_idle("rtsp_startup_finished", {}));
-  assert(fake::dispatches == 1 && fake::config_applies == 1 && !fake::watchdog);
-  assert(!fake::deferred_revert && !shared_runtime_cleanup_armed);
+  assert(remote_display_topology::topology.identities == 0);
+  assert(!shared_runtime_cleanup_armed && !fake::watchdog && fake::platform_stops == 1);
+  assert(fake::dispatches == 2 && fake::config_applies == 1);
+  start_shared_platform_if_needed();
+  assert(fake::watchdog && fake::platform_starts == 1);
+
+  for (std::string_view owner : {"rtsp-startup", "webrtc", "monitor", "replacement", "launch"}) {
+    reset();
+    proc::proc._active_client_vdd_identity_token = 0;
+    fake::rtsp_pending = owner == "rtsp-startup";
+    fake::webrtc_capture = owner == "webrtc";
+    remote_display_topology::topology.restore_allowed = owner != "monitor";
+    proc::proc.terminate(owner == "replacement", owner == "launch");
+    assert(remote_display_topology::topology.identities == 1);
+    assert(shared_runtime_cleanup_armed && fake::watchdog && !fake::dispatches);
+  }
 
   // A failed helper dispatch must not leave platform scheduling latched.
   reset();
