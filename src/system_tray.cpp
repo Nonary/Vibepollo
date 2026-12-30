@@ -12,10 +12,18 @@
     #include <Windows.h>
     #include <accctrl.h>
     #include <aclapi.h>
+    #include <winreg.h>
     #define TRAY_ICON WEB_DIR "images/apollo.ico"
     #define TRAY_ICON_PLAYING WEB_DIR "images/apollo-playing.ico"
     #define TRAY_ICON_PAUSING WEB_DIR "images/apollo-pausing.ico"
     #define TRAY_ICON_LOCKED WEB_DIR "images/apollo-locked.ico"
+    // Dark-tone variants for the light Windows theme. The shell displays
+    // tray icons as-is and never recolors them, so the white logo would be
+    // invisible against the light Windows 11 taskbar.
+    #define TRAY_ICON_DARK WEB_DIR "images/apollo-dark.ico"
+    #define TRAY_ICON_PLAYING_DARK WEB_DIR "images/apollo-playing-dark.ico"
+    #define TRAY_ICON_PAUSING_DARK WEB_DIR "images/apollo-pausing-dark.ico"
+    #define TRAY_ICON_LOCKED_DARK WEB_DIR "images/apollo-locked-dark.ico"
   #elif defined(__linux__) || defined(linux) || defined(__linux)
     #define TRAY_ICON SUNSHINE_TRAY_PREFIX "-tray"
     #define TRAY_ICON_PLAYING SUNSHINE_TRAY_PREFIX "-playing"
@@ -172,8 +180,18 @@ namespace system_tray {
         {.text = "Quit", .cb = tray_quit_cb},
         {.text = nullptr}
       },
-    .iconPathCount = 4,
-    .allIconPaths = {TRAY_ICON, TRAY_ICON_LOCKED, TRAY_ICON_PLAYING, TRAY_ICON_PAUSING},
+    #ifdef _WIN32
+      // The tray library caches icons by path; pre-warm both tones so a theme
+      // switch never hits a cold icon load on the tray thread.
+      .iconPathCount = 8,
+      .allIconPaths = {
+        TRAY_ICON, TRAY_ICON_DARK, TRAY_ICON_LOCKED, TRAY_ICON_LOCKED_DARK,
+        TRAY_ICON_PLAYING, TRAY_ICON_PLAYING_DARK, TRAY_ICON_PAUSING, TRAY_ICON_PAUSING_DARK,
+      },
+    #else
+      .iconPathCount = 4,
+      .allIconPaths = {TRAY_ICON, TRAY_ICON_LOCKED, TRAY_ICON_PLAYING, TRAY_ICON_PAUSING},
+    #endif
   };
 
   #if defined(__APPLE__) || defined(__MACH__)
@@ -186,6 +204,185 @@ namespace system_tray {
     tray_update(&tray);
   }
   #endif
+
+#ifdef _WIN32
+  // Windows tray icon theme adaptation.
+  //
+  // The shell displays notification-area icons exactly as stored and never
+  // recolors them, so the white logo is barely visible against the light
+  // Windows 11 taskbar. Read the system color mode from the registry -- the
+  // same source the shell itself uses -- and swap in the dark-tone assets
+  // when the taskbar is light.
+  //
+  // Live switching is event-driven through RegNotifyChangeKeyValue: the
+  // kernel signals only when the key actually changed, so an idle tray does
+  // no extra work. The non-blocking wait rides the loop's existing 50ms tick.
+  static bool s_system_light_theme = false;
+  static HKEY s_theme_reg_key = nullptr;
+  static HANDLE s_theme_change_event = nullptr;
+
+  static constexpr char k_theme_reg_key[] =
+      "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
+
+  /**
+   * @brief Reads whether the shell (taskbar, start menu) uses the light color mode.
+   * @return true for the light mode, false for the dark mode; Windows only writes
+   *         the value after the user changed the setting once, and a missing
+   *         value means the system UI defaults to dark.
+   */
+  static bool read_system_light_theme() {
+    HKEY key = nullptr;
+    if(RegOpenKeyExA(HKEY_CURRENT_USER, k_theme_reg_key, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) {
+      return false;
+    }
+
+    auto close_key = util::fail_guard([key]() {
+      RegCloseKey(key);
+    });
+
+    DWORD value = 0;
+    DWORD type = 0;
+    DWORD size = sizeof(value);
+    if(RegQueryValueExA(key, "SystemUsesLightTheme", nullptr, &type, reinterpret_cast<BYTE*>(&value), &size) != ERROR_SUCCESS) {
+      return false;
+    }
+
+    return value != 0;
+  }
+
+  /**
+   * @brief Maps a base tray icon asset to its dark-tone variant when the taskbar is light.
+   * @param base_path The light-tone asset path; unknown paths pass through unchanged.
+   * @return The asset matching the current system color mode.
+   */
+  static const char *resolve_tray_icon(const char *base_path) {
+    if(!s_system_light_theme) {
+      return base_path;
+    }
+
+    if(strcmp(base_path, TRAY_ICON) == 0) {
+      return TRAY_ICON_DARK;
+    }
+    if(strcmp(base_path, TRAY_ICON_LOCKED) == 0) {
+      return TRAY_ICON_LOCKED_DARK;
+    }
+    if(strcmp(base_path, TRAY_ICON_PLAYING) == 0) {
+      return TRAY_ICON_PLAYING_DARK;
+    }
+    if(strcmp(base_path, TRAY_ICON_PAUSING) == 0) {
+      return TRAY_ICON_PAUSING_DARK;
+    }
+
+    return base_path;
+  }
+
+  /**
+   * @brief Maps a possibly dark-tone icon path back to its base state asset.
+   * @param path The currently applied icon path.
+   * @return The base asset for the same state, so a theme switch keeps the state.
+   */
+  static const char *light_variant_of(const char *path) {
+    if(strcmp(path, TRAY_ICON_DARK) == 0) {
+      return TRAY_ICON;
+    }
+    if(strcmp(path, TRAY_ICON_LOCKED_DARK) == 0) {
+      return TRAY_ICON_LOCKED;
+    }
+    if(strcmp(path, TRAY_ICON_PLAYING_DARK) == 0) {
+      return TRAY_ICON_PLAYING;
+    }
+    if(strcmp(path, TRAY_ICON_PAUSING_DARK) == 0) {
+      return TRAY_ICON_PAUSING;
+    }
+
+    return path;
+  }
+
+  static void arm_theme_watch() {
+    if(s_theme_reg_key == nullptr || s_theme_change_event == nullptr) {
+      return;
+    }
+
+    if(RegNotifyChangeKeyValue(s_theme_reg_key, FALSE, REG_NOTIFY_CHANGE_LAST_SET, s_theme_change_event, TRUE) != ERROR_SUCCESS) {
+      BOOST_LOG(warning) << "Failed to arm the tray icon theme watch"sv;
+    }
+  }
+
+  static void cleanup_theme_watch() {
+    if(s_theme_change_event != nullptr) {
+      CloseHandle(s_theme_change_event);
+      s_theme_change_event = nullptr;
+    }
+
+    if(s_theme_reg_key != nullptr) {
+      RegCloseKey(s_theme_reg_key);
+      s_theme_reg_key = nullptr;
+    }
+  }
+
+  static void init_theme_watch() {
+    // Defensive: a re-initialized tray must never leak the previous watch.
+    cleanup_theme_watch();
+
+    if(RegOpenKeyExA(HKEY_CURRENT_USER, k_theme_reg_key, 0, KEY_NOTIFY | KEY_QUERY_VALUE, &s_theme_reg_key) != ERROR_SUCCESS) {
+      s_theme_reg_key = nullptr;
+      BOOST_LOG(warning) << "Tray icon theme watch unavailable; the icon keeps its startup tone"sv;
+      return;
+    }
+
+    s_theme_change_event = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+    if(s_theme_change_event == nullptr) {
+      RegCloseKey(s_theme_reg_key);
+      s_theme_reg_key = nullptr;
+      BOOST_LOG(warning) << "Tray icon theme watch: failed to create the change event"sv;
+      return;
+    }
+
+    arm_theme_watch();
+  }
+
+  /**
+   * @brief Applies a pending system color mode change, if the kernel signaled one.
+   *
+   * Returns immediately when no change is pending; the event is only set when
+   * the registry key changed, so this costs nothing while the theme is stable.
+   */
+  static void handle_theme_change_if_any() {
+    if(s_theme_change_event == nullptr) {
+      return;
+    }
+
+    if(WaitForSingleObject(s_theme_change_event, 0) != WAIT_OBJECT_0) {
+      return;
+    }
+
+    ResetEvent(s_theme_change_event);
+
+    const bool light_theme = read_system_light_theme();
+    if(light_theme != s_system_light_theme) {
+      s_system_light_theme = light_theme;
+      if(tray.icon != nullptr) {
+        tray.icon = resolve_tray_icon(light_variant_of(tray.icon));
+        tray_update(&tray);
+      }
+
+      if(light_theme) {
+        BOOST_LOG(info) << "Switched the tray icon to the dark tone (light taskbar)"sv;
+      } else {
+        BOOST_LOG(info) << "Switched the tray icon to the light tone (dark taskbar)"sv;
+      }
+    }
+
+    arm_theme_watch();
+  }
+#else
+  /**
+   * @brief Identity mapping: only Windows adapts tray icons to the system color mode.
+   */
+  static const char *resolve_tray_icon(const char *path) {
+    return path;
+  }
+#endif
 
 #ifdef _WIN32
   static void clear_pending_quit_messages() {
@@ -230,6 +427,11 @@ namespace system_tray {
 
   static int init_tray() {
   #ifdef _WIN32
+    // Pick the icon tone that matches the current system color mode before
+    // the shell registers the icon.
+    s_system_light_theme = read_system_light_theme();
+    tray.icon = resolve_tray_icon(TRAY_ICON);
+
     // If we're running as SYSTEM, Explorer.exe will not have permission to open our thread handle
     // to monitor for thread termination. If Explorer fails to open our thread, our tray icon
     // will persist forever if we terminate unexpectedly. To avoid this, we will modify our thread
@@ -365,6 +567,9 @@ namespace system_tray {
 
     BOOST_LOG(info) << "System tray created"sv;
     tray_initialized = true;
+  #ifdef _WIN32
+    init_theme_watch();
+  #endif
     return 0;
   }
 
@@ -380,14 +585,23 @@ namespace system_tray {
         break;
       }
 
-      std::unique_lock lock(tray_action_mutex);
-      tray_action_cv.wait_for(lock, 50ms, []() {
-        return tray_worker.stop_requested() || !tray_actions.empty();
-      });
+      bool idle = false;
+      {
+        std::unique_lock lock(tray_action_mutex);
+        idle = !tray_action_cv.wait_for(lock, 50ms, []() {
+          return tray_worker.stop_requested() || !tray_actions.empty();
+        });
+      }
+
+      if (idle) {
+        // Kernel-signaled theme changes only -- no polling, no extra wakeups.
+        handle_theme_change_if_any();
+      }
     }
 
     tray_exit();
     clear_pending_quit_messages();
+    cleanup_theme_watch();
 #else
     while (tray_loop(1) == 0) {
       BOOST_LOG(debug) << "System tray loop"sv;
@@ -475,7 +689,7 @@ namespace system_tray {
 
   void update_tray_playing(std::string app_name) {
     run_on_tray_thread([app_name = std::move(app_name)]() mutable {
-      if (!app_name.empty() && app_name == s_last_playing_app && tray.icon && std::strcmp(tray.icon, TRAY_ICON_PLAYING) == 0) {
+      if (!app_name.empty() && app_name == s_last_playing_app && tray.icon && std::strcmp(tray.icon, resolve_tray_icon(TRAY_ICON_PLAYING)) == 0) {
         return;
       }
 
@@ -483,7 +697,7 @@ namespace system_tray {
       tray.notification_text = nullptr;
       tray.notification_cb = nullptr;
       tray.notification_icon = nullptr;
-      tray.icon = TRAY_ICON_PLAYING;
+      tray.icon = resolve_tray_icon(TRAY_ICON_PLAYING);
 
       char msg[256];
       static char force_close_msg[256];
@@ -501,7 +715,7 @@ namespace system_tray {
       s_tooltip = "Streaming started for " + app_name;
       tray.notification_title = "App launched";
       tray.notification_text = s_notification_text.c_str();
-      tray.notification_icon = TRAY_ICON_PLAYING;
+      tray.notification_icon = resolve_tray_icon(TRAY_ICON_PLAYING);
       tray.tooltip = s_tooltip.c_str();
       tray.menu[2].text = force_close_msg;
       s_last_playing_app = std::move(app_name);
@@ -515,7 +729,7 @@ namespace system_tray {
       tray.notification_icon = nullptr;
       tray.notification_text = nullptr;
       tray.notification_title = nullptr;
-      tray.icon = TRAY_ICON_PAUSING;
+      tray.icon = resolve_tray_icon(TRAY_ICON_PAUSING);
 
       char msg[256];
       snprintf(msg, std::size(msg), "Streaming paused for %s", app_name.c_str());
@@ -527,7 +741,7 @@ namespace system_tray {
       s_notification_text = msg;
       tray.notification_title = "Stream Paused";
       tray.notification_text = s_notification_text.c_str();
-      tray.notification_icon = TRAY_ICON_PAUSING;
+      tray.notification_icon = resolve_tray_icon(TRAY_ICON_PAUSING);
       tray.tooltip = s_notification_text.c_str();
       tray_update(&tray);
     });
@@ -539,7 +753,7 @@ namespace system_tray {
       tray.notification_icon = nullptr;
       tray.notification_text = nullptr;
       tray.notification_title = nullptr;
-      tray.icon = TRAY_ICON;
+      tray.icon = resolve_tray_icon(TRAY_ICON);
 
       char msg[256];
       snprintf(msg, std::size(msg), "Streaming stopped for %s", app_name.c_str());
@@ -549,7 +763,7 @@ namespace system_tray {
       msg[std::size(msg) - 1] = '\0';
   #endif
       s_notification_text = msg;
-      tray.notification_icon = TRAY_ICON;
+      tray.notification_icon = resolve_tray_icon(TRAY_ICON);
       tray.notification_title = "Application Stopped";
       tray.notification_text = s_notification_text.c_str();
       tray.tooltip = PROJECT_NAME;
@@ -566,7 +780,7 @@ namespace system_tray {
       tray.notification_text = nullptr;
       tray.notification_cb = nullptr;
       tray.notification_icon = nullptr;
-      tray.icon = TRAY_ICON;
+      tray.icon = resolve_tray_icon(TRAY_ICON);
 
       char msg[256];
       snprintf(msg, std::size(msg), "Application %s exited too fast with code %d. Click here to terminate the stream.", app_name.c_str(), exit_code);
@@ -576,7 +790,7 @@ namespace system_tray {
       msg[std::size(msg) - 1] = '\0';
   #endif
       s_notification_text = msg;
-      tray.notification_icon = TRAY_ICON;
+      tray.notification_icon = resolve_tray_icon(TRAY_ICON);
       tray.notification_title = "Launch Error";
       tray.notification_text = s_notification_text.c_str();
       tray.notification_cb = []() {
@@ -595,11 +809,11 @@ namespace system_tray {
       tray.notification_text = nullptr;
       tray.notification_cb = nullptr;
       tray.notification_icon = nullptr;
-      tray.icon = TRAY_ICON;
+      tray.icon = resolve_tray_icon(TRAY_ICON);
 
       tray.notification_title = "Incoming Pairing Request";
       tray.notification_text = "Click here to complete the pairing process";
-      tray.notification_icon = TRAY_ICON_LOCKED;
+      tray.notification_icon = resolve_tray_icon(TRAY_ICON_LOCKED);
       tray.tooltip = PROJECT_NAME;
       tray.notification_cb = []() {
         launch_ui("/clients");
@@ -627,7 +841,7 @@ namespace system_tray {
       static std::string s_paired_text;
       s_paired_text = msg;
       tray.notification_text = s_paired_text.c_str();
-      tray.notification_icon = TRAY_ICON;
+      tray.notification_icon = resolve_tray_icon(TRAY_ICON);
       tray.tooltip = PROJECT_NAME;
       tray_update(&tray);
     });
@@ -640,7 +854,7 @@ namespace system_tray {
       tray.notification_text = nullptr;
       tray.notification_cb = nullptr;
       tray.notification_icon = nullptr;
-      tray.icon = TRAY_ICON;
+      tray.icon = resolve_tray_icon(TRAY_ICON);
 
       char msg[256];
       snprintf(msg, std::size(msg), "%s has connected to the session.", client_name.c_str());
@@ -653,7 +867,7 @@ namespace system_tray {
       static std::string s_client_text;
       s_client_text = msg;
       tray.notification_text = s_client_text.c_str();
-      tray.notification_icon = TRAY_ICON;
+      tray.notification_icon = resolve_tray_icon(TRAY_ICON);
       tray.tooltip = PROJECT_NAME;
       tray_update(&tray);
     });
@@ -665,11 +879,11 @@ namespace system_tray {
       tray.notification_text = nullptr;
       tray.notification_cb = nullptr;
       tray.notification_icon = nullptr;
-      tray.icon = TRAY_ICON;
+      tray.icon = resolve_tray_icon(TRAY_ICON);
 
       tray.notification_title = "Gamepad Input Unavailable";
       tray.notification_text = "ViGEm is not installed. Click for setup info";
-      tray.notification_icon = TRAY_ICON;
+      tray.notification_icon = resolve_tray_icon(TRAY_ICON);
       tray.tooltip = PROJECT_NAME;
       tray.notification_cb = []() {
         launch_ui("/");
@@ -816,17 +1030,17 @@ namespace system_tray {
       tray.notification_text = nullptr;
       tray.notification_cb = nullptr;
       tray.notification_icon = nullptr;
-      tray.icon = TRAY_ICON;
+      tray.icon = resolve_tray_icon(TRAY_ICON);
       tray_update(&tray);
 
       static std::string s_notify_title;
       s_notify_title = title_copy;
       s_notification_text = text_copy;
 
-      tray.icon = TRAY_ICON;
+      tray.icon = resolve_tray_icon(TRAY_ICON);
       tray.notification_title = s_notify_title.empty() ? nullptr : s_notify_title.c_str();
       tray.notification_text = s_notification_text.c_str();
-      tray.notification_icon = TRAY_ICON;
+      tray.notification_icon = resolve_tray_icon(TRAY_ICON);
       tray.tooltip = PROJECT_NAME;
       tray.notification_cb = cb;
       tray_update(&tray);
