@@ -30,7 +30,9 @@ def program(root):
     access_wait = function(v2, "void WinDisplaySettings::wait_for_display_api_access(")
     access_wait = access_wait.replace("std::chrono::steady_clock::now()", "display_device_->now")
     access_wait = access_wait.replace("std::this_thread::sleep_for", "display_device_->sleep_for")
+    saver_check = function(v2, "bool nonsecure_screensaver_running(")
     adapters = access_wait + "\n" + "\n".join(function(v2, signature) for signature in [
+        "void WinDisplaySettings::prepare_apply_desktop(",
         "ApplyStatus WinDisplaySettings::apply(const SingleDisplayConfiguration &config",
         "ApplyStatus WinDisplaySettings::apply_topology(const ActiveTopology &topology,",
         "bool WinDisplaySettings::apply_snapshot_settings(const Snapshot &snapshot,",
@@ -94,8 +96,19 @@ struct Log { template<class T> Log &operator<<(const T &) { return *this; } };
 template<class T> std::string format_map_keys(const T &) { return {}; }
 std::string format_topology(const Topology &) { return {}; }
 enum class ApplyStatus { Ok, VerificationFailed, HelperUnavailable, Fatal };
-bool screensaver_running() { return false; }
-void dismiss_screensaver() {}
+using BOOL = int;
+constexpr BOOL FALSE = 0, TRUE = 1;
+constexpr int SPI_GETSCREENSAVERRUNNING = 1, SPI_GETSCREENSAVESECURE = 2;
+bool running = false;
+std::optional<bool> secure;
+int dismissals = 0;
+bool SystemParametersInfoW(int query, int, BOOL *value, int) {
+  if (query == SPI_GETSCREENSAVESECURE && !secure) return false;
+  *value = query == SPI_GETSCREENSAVERRUNNING ? running : *secure;
+  return true;
+}
+''' + saver_check + r'''
+void dismiss_screensaver() { ++dismissals; running = false; }
 struct Device {
   std::vector<std::string> calls;
   std::string failed, thrown;
@@ -174,6 +187,7 @@ struct WinDisplaySettings {
   bool ensure_initialized() { return initialized; }
   ApplyStatus map_apply_result(ApplyStatus status) { return status; }
   static constexpr auto kDisplayApiAccessWait = 3000ms;
+  void prepare_apply_desktop(const std::function<bool()> &);
   void wait_for_display_api_access(const std::function<bool()> &) const;
   ApplyStatus apply(const SingleDisplayConfiguration &, const std::function<bool()> &);
   ApplyStatus apply_topology(const ActiveTopology &, const std::function<bool()> & = {});
@@ -192,6 +206,21 @@ LEGACY
 };
 int main() {
   int cases = 0;
+  for (auto protection : {std::optional<bool>{false}, std::optional<bool>{true}, std::optional<bool>{}}) {
+    WinDisplaySettings adapter;
+    auto &device = *adapter.display_device_;
+    running = true;
+    secure = protection;
+    dismissals = 0;
+    device.api_access = [] { return !running; };
+    adapter.prepare_apply_desktop({});
+    assert(device.now.time_since_epoch() == (protection == false ? 100ms : 0ms));
+    adapter.wait_for_display_api_access({});
+    assert(dismissals == (protection == false ? 1 : 0));
+    assert(device.now.time_since_epoch() == (protection == false ? 100ms : 3000ms));
+    running = false;
+    ++cases;
+  }
   const layout_rotation_map_t rotations {{"A", 90}};
   for (const bool legacy : {false, true}) {
     auto apply = [&](Device &device, const Snapshot &snapshot, bool rotate = true, bool initialized = true) {

@@ -39,6 +39,10 @@ namespace {
 
   class FakeDisplaySettings final : public display_helper::v2::IDisplaySettings {
   public:
+    void prepare_apply_desktop(const std::function<bool()> &cancelled) override {
+      if (on_desktop_access && !cancelled()) on_desktop_access();
+    }
+
     display_helper::v2::ApplyStatus apply(
       const display_device::SingleDisplayConfiguration &config, const std::function<bool()> &cancelled) override {
       if (on_settings_access) on_settings_access();
@@ -227,6 +231,7 @@ namespace {
     int reset_settings_calls = 0;
     bool reset_settings_result = true;
     std::function<void()> reset_settings_callback;
+    std::function<void()> on_desktop_access;
     std::function<void()> on_topology_access;
     std::function<void()> on_settings_access;
     std::optional<display_device::ActiveTopology> cached_settings_topology;
@@ -966,12 +971,33 @@ TEST(DisplayHelperV2ApplyOperation, CancellationAfterRecoveryBoundarySkipsDispla
   EXPECT_EQ(display.apply_calls, 0);
 }
 
+TEST(DisplayHelperV2ApplyOperation, WaitsForDesktopBeforeFirstPreflight) {
+  using namespace display_helper::v2;
+  FakeClock clock;
+  FakeDisplaySettings display;
+  CancellationSource source;
+  ApplyOperation operation(display, clock);
+  ApplyRequest request;
+  request.configuration = display_device::SingleDisplayConfiguration {};
+  request.configuration->m_device_id = "TARGET";
+  request.topology = display_device::ActiveTopology {{"TARGET"}};
+  display.preflight_status = ApplyStatus::Retryable;
+  display.on_desktop_access = [&] {
+    EXPECT_EQ(display.preflight_calls, 0);
+    display.preflight_status = ApplyStatus::Ok;
+  };
+
+  EXPECT_EQ(operation.run(request, source.token()).status, ApplyStatus::Ok);
+  EXPECT_EQ(display.preflight_calls, 1);
+  EXPECT_EQ(display.apply_calls, 1);
+}
+
 TEST(DisplayHelperV2ApplyOperation, SkipsDisplayMutationOnCancellationOrDeadlineDuringAccessWait) {
   using namespace std::chrono_literals;
   using namespace display_helper::v2;
 
-  enum class Stage { Topology, Settings, SettingsOnlyRepair };
-  for (const auto stage : {Stage::Topology, Stage::Settings, Stage::SettingsOnlyRepair}) {
+  enum class Stage { Desktop, Topology, Settings, SettingsOnlyRepair };
+  for (const auto stage : {Stage::Desktop, Stage::Topology, Stage::Settings, Stage::SettingsOnlyRepair}) {
     for (const bool expire_deadline : {false, true}) {
       SCOPED_TRACE(::testing::Message() << "stage=" << static_cast<int>(stage) << ", expire_deadline=" << expire_deadline);
       FakeClock clock;
@@ -985,7 +1011,8 @@ TEST(DisplayHelperV2ApplyOperation, SkipsDisplayMutationOnCancellationOrDeadline
       request.settings_only_repair = stage == Stage::SettingsOnlyRepair;
       request.deadline = clock.now() + 100ms;
 
-      auto &on_access = stage == Stage::Topology ? display.on_topology_access : display.on_settings_access;
+      auto &on_access = stage == Stage::Desktop ? display.on_desktop_access :
+                        stage == Stage::Topology ? display.on_topology_access : display.on_settings_access;
       on_access = [&] {
         if (expire_deadline) {
           clock.advance(100ms);
@@ -997,6 +1024,7 @@ TEST(DisplayHelperV2ApplyOperation, SkipsDisplayMutationOnCancellationOrDeadline
       const auto outcome = operation.run(request, source.token());
 
       EXPECT_EQ(outcome.status, ApplyStatus::Fatal);
+      if (stage == Stage::Desktop) EXPECT_EQ(display.preflight_calls, 0);
       EXPECT_EQ(display.apply_topology_calls, stage == Stage::Settings ? 1 : 0);
       EXPECT_EQ(display.apply_calls, 0);
     }

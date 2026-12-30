@@ -17,6 +17,9 @@ namespace display_helper::v2 {
   public:
     virtual ~IDisplaySettings() = default;
 
+    /// Allow the input desktop to return before preflight queries display paths.
+    virtual void prepare_apply_desktop(const std::function<bool()> &) {}
+
     /// Apply one complete SettingsManager transaction. Ordinary APPLY callers
     /// may set their supplied base topology once immediately before this call;
     /// the backend must still receive the original device-preparation request.

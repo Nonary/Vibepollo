@@ -29,9 +29,11 @@
 
 namespace display_helper::v2 {
   namespace {
-    bool screensaver_running() {
+    bool nonsecure_screensaver_running() {
       BOOL running = FALSE;
-      return SystemParametersInfoW(SPI_GETSCREENSAVERRUNNING, 0, &running, 0) && running;
+      BOOL secure = TRUE;
+      return SystemParametersInfoW(SPI_GETSCREENSAVERRUNNING, 0, &running, 0) && running &&
+             SystemParametersInfoW(SPI_GETSCREENSAVESECURE, 0, &secure, 0) && !secure;
     }
 
     BOOL CALLBACK close_screensaver_window(HWND window, LPARAM) {
@@ -44,8 +46,7 @@ namespace display_helper::v2 {
     // Asks a running (non-secure) screen saver to exit. Windows runs it on its
     // own "Screen-saver" desktop; everything there belongs to the screen saver.
     // The class-name fallback covers savers built on scrnsave.lib that run on
-    // the default desktop. A secure saver hands off to the lock screen, which
-    // this cannot and must not bypass.
+    // the default desktop. Only call after confirming a non-secure saver.
     void dismiss_screensaver() {
       if (HDESK desktop = OpenDesktopW(L"Screen-saver", 0, FALSE, DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS)) {
         EnumDesktopWindows(desktop, close_screensaver_window, 0);
@@ -133,6 +134,15 @@ namespace display_helper::v2 {
       return oss.str();
     }
   }  // namespace
+
+  void WinDisplaySettings::prepare_apply_desktop(const std::function<bool()> &cancelled) {
+    // Avoid an extra wait on a locked desktop. The mutation paths retain
+    // their own access check if desktop ownership changes after preflight.
+    if (nonsecure_screensaver_running() && ensure_initialized()) {
+      wait_for_display_api_access(cancelled);
+    }
+  }
+
   void WinDisplaySettings::wait_for_display_api_access(const std::function<bool()> &cancelled) const {
     // SetDisplayConfig returns ERROR_ACCESS_DENIED while another desktop (a
     // running screen saver, the lock screen, a UAC prompt) owns input. APPLY
@@ -141,7 +151,7 @@ namespace display_helper::v2 {
     if ((cancelled && cancelled()) || display_device_->isApiAccessAvailable()) {
       return;
     }
-    const bool saver = screensaver_running();
+    const bool saver = nonsecure_screensaver_running();
     BOOST_LOG(warning) << "Display helper v2: display configuration API is not accessible"
                        << (saver ? " (screen saver is running; dismissing it)." : "; waiting for the input desktop.");
     const auto deadline = std::chrono::steady_clock::now() + kDisplayApiAccessWait;
@@ -149,7 +159,7 @@ namespace display_helper::v2 {
       if (cancelled && cancelled()) {
         return;
       }
-      if (screensaver_running()) {
+      if (nonsecure_screensaver_running()) {
         dismiss_screensaver();
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(100));

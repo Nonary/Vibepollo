@@ -22,6 +22,7 @@
 namespace display_helper::v2 {
   class WinDisplaySettings final : public IDisplaySettings {
   public:
+    void prepare_apply_desktop(const std::function<bool()> &cancelled) override;
     ApplyStatus apply(const SingleDisplayConfiguration &config, const std::function<bool()> &cancelled) override;
     ApplyStatus reactivate_virtual_target(
       const SingleDisplayConfiguration &config,

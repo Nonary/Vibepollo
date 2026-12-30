@@ -6774,6 +6774,7 @@ namespace VDISPLAY_SUNSHINE {
     constexpr auto VIRTUAL_DISPLAY_STABILITY_RECHECK_DELAY = std::chrono::milliseconds(125);
 
     enum class ExistingVirtualDisplayPresence {
+      unavailable,
       missing,
       inactive,
       active,
@@ -6783,8 +6784,8 @@ namespace VDISPLAY_SUNSHINE {
       const auto devices = platf::display_helper::Coordinator::instance().enumerate_devices(
         display_device::DeviceEnumerationDetail::Minimal
       );
-      if (!devices) {
-        return ExistingVirtualDisplayPresence::missing;
+      if (!devices || devices->empty()) {
+        return ExistingVirtualDisplayPresence::unavailable;
       }
 
       for (const auto &device : *devices) {
@@ -7159,7 +7160,24 @@ namespace VDISPLAY_SUNSHINE {
                 requested_uuid,
                 "securely reclaimed Sunshine virtual display"
               );
-            const auto existing_presence = existing_virtual_display_presence(display_id);
+            auto existing_presence = existing_virtual_display_presence(display_id);
+            if (replace_existing && !requested_resolution_only) {
+              // Windows can briefly publish an incomplete device list during
+              // REVERT. Recheck before departing a securely owned connector.
+              for (int retry = 0; retry < 2 &&
+                   (existing_presence == ExistingVirtualDisplayPresence::unavailable ||
+                    existing_presence == ExistingVirtualDisplayPresence::missing); ++retry) {
+                if (wait_for_monitor_stop(stop_token, VDISPLAY::policy::readiness_poll_interval)) {
+                  return std::nullopt;
+                }
+                existing_presence = existing_virtual_display_presence(display_id);
+              }
+              if (existing_presence == ExistingVirtualDisplayPresence::unavailable) {
+                BOOST_LOG(warning) << "Cannot enumerate displays after reclaim; preserving the owned Sunshine virtual display.";
+                allow_driver_recovery = false;
+                return std::nullopt;
+              }
+            }
             // DISARM during REVERT grace leaves the target active. Avoid the
             // same-connector depart/arrive cycle in either state. For active
             // full catalogs require positive driver evidence of the resolution

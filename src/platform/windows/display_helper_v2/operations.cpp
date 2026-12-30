@@ -371,6 +371,16 @@ namespace display_helper::v2 {
       }
     }
 
+    // A screen saver can deny QueryDisplayConfig or SDC_VALIDATE before
+    // either the topology or SettingsManager mutation is reached.
+    if (!request.settings_only_repair) {
+      display_.prepare_apply_desktop(cancelled);
+      if (cancelled()) {
+        outcome.status = ApplyStatus::Fatal;
+        return outcome;
+      }
+    }
+
     if (request.reactivation_only) {
       // The verified live transaction already owns the durable restore lease.
       // Do not snapshot, reset SettingsManager, toggle unrelated HDR, or replay
