@@ -3927,6 +3927,11 @@ namespace stream {
       arm_shared_runtime_cleanup();
       shared_runtime_paused_restore_dispatched = false;
       if (shared_platform_started) {
+#ifdef _WIN32
+        // The helper watchdog can stop independently of platform scheduling.
+        // Reuse a running worker or restart it for the incoming stream.
+        display_helper_integration::start_watchdog();
+#endif
         return;
       }
 

@@ -3411,6 +3411,12 @@ namespace proc {
     }
 
     _app_metadata.begin_teardown();
+#ifdef _WIN32
+    // Explicit RTSP teardown (/cancel or replacement) owns its finalization.
+    // A failed launch holding the config read gate cannot run the finalizer,
+    // which applies configuration under the write gate.
+    const bool can_finalize_runtime = rtsp_pause != rtsp_pause_e::terminating && !config_read_gate_held;
+#endif
     rtsp_pause = rtsp_pause_e::terminating;
 
     // Stop launch-time focus work before tearing down the application.
@@ -3656,12 +3662,8 @@ namespace proc {
 #endif
     } else if (should_dispatch_revert && !other_streaming_session_active) {
 #ifdef _WIN32
+      // Dispatch after clearing the app ID so platform teardown sees an ended app.
       clear_deferred_display_revert();
-      const bool reverted = display_helper_integration::revert();
-      if (reverted && rtsp_stream::session_count_no_cleanup() == 0) {
-        BOOST_LOG(debug) << "Display helper: stopping watchdog after app termination.";
-        display_helper_integration::stop_watchdog();
-      }
 #elif defined(__linux__)
       platf::linux_display::backend().cancel_scheduled_revert();
       if (config::video.dd.config_revert_delay.count() > 0) {
@@ -3715,6 +3717,25 @@ namespace proc {
           task_pool.pushDelayed(std::move(retry), delay);
         });
     }
+
+#ifdef _WIN32
+    if (should_dispatch_revert && !skip_display_revert && !other_streaming_session_active) {
+      // A paused game's display reservation can outlive the last transport.
+      // Let the shared finalizer own both the app-end REVERT and config reset.
+      stream::session::shared_runtime_finalize_context_t finalize_context {};
+      finalize_context.force_display_revert_when_idle = true;
+      if (can_finalize_runtime && stream::session::finalize_shared_runtime_if_idle("app_exit", finalize_context)) {
+        return;
+      }
+
+      // Standalone app launches may never have armed a stream runtime.
+      const bool reverted = display_helper_integration::revert();
+      if (reverted && rtsp_stream::session_count_no_cleanup() == 0) {
+        BOOST_LOG(debug) << "Display helper: stopping watchdog after app termination.";
+        display_helper_integration::stop_watchdog();
+      }
+    }
+#endif
 
     // Clear any per-app runtime config overrides now that the app is terminating.
     // If we can safely hot-apply immediately, restore global config now; otherwise defer.

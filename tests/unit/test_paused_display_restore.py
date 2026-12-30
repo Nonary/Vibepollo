@@ -1,9 +1,9 @@
-"""Execute the production Windows finalizer with recording platform collaborators.
+"""Execute Windows app termination and stream finalization with recording collaborators.
 
 The actual capture-owner predicate and finalizer are compiled. Windows IPC,
 app/config state, and topology ownership are controlled boundaries. Coordinator
 role/refcount behavior is separately exercised by test_remote_display_topology.
---stream-source permits a before-fix negative control without changing files.
+--stream-source and --process-source allow replaying a before-fix negative control.
 """
 import argparse
 from pathlib import Path
@@ -14,6 +14,7 @@ import tempfile
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[2])
 parser.add_argument("--stream-source", type=Path)
+parser.add_argument("--process-source", type=Path)
 parser.add_argument("--compiler", default="g++")
 args = parser.parse_args()
 
@@ -52,9 +53,22 @@ def function(source, signature):
 source = (args.stream_source or args.repo / "src/stream.cpp").read_text()
 functions = "\n".join(function(source, signature) for signature in [
     "bool has_capture_runtime_owner(const shared_runtime_finalize_context_t &context)",
+    "bool has_shared_runtime_owner(const shared_runtime_finalize_context_t &context)",
     "void start_shared_platform_if_needed()",
     "bool finalize_shared_runtime_if_idle(",
 ])
+process = (args.process_source or args.repo / "src/process.cpp").read_text()
+terminate = function(process, "void proc_t::terminate(")
+# Keep the production pause transition, ownership check, REVERT decision,
+# app ID publication and final cleanup. Process and driver teardown are fakes.
+transition = terminate[terminate.index("_app_metadata.begin_teardown();"):
+                       terminate.index("_app_focus.reset();")]
+owner_check = terminate.index("const bool other_streaming_session_active =")
+ownership = terminate[owner_check:terminate.index("#ifdef _WIN32", owner_check)]
+restore = terminate[terminate.index("if (should_dispatch_revert && skip_display_revert)"):
+                    terminate.index("_active_client_uuid.clear();")]
+publish = terminate[terminate.index("_app_id = -1;"):terminate.index("_app_metadata.publish(")]
+tail = terminate.split(function(terminate, "if (needs_refresh)"), 1)[1]
 retry = function((args.repo / "src/nvhttp.cpp").read_text(), "void cleanup_virtual_display_if_idle_locked()")
 program = r'''
 #include <algorithm>
@@ -68,6 +82,7 @@ program = r'''
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 #include "src/display_target_lease.h"
 // Load the actual admission guard before selecting the fixture platform.
@@ -84,6 +99,7 @@ struct Uuid { std::uint8_t b8[16] {}; };
 namespace fake {
   int dispatches = 0, removals = 0, platform_starts = 0, platform_stops = 0;
   int config_applies = 0, pending_clears = 0;
+  bool watchdog = true, deferred_revert = false;
   bool dispatch_ok = true, rtsp_pending = false, webrtc_active = false, webrtc_capture = false;
   unsigned rtsp_sessions = 0, webrtc_teardown = 0;
 }
@@ -94,11 +110,20 @@ namespace config {
   void clear_runtime_config_overrides() {}
   void apply_config_now() { ++fake::config_applies; }
   void maybe_apply_deferred() {}
+  void mark_deferred_reload() {}
 }
 namespace proc {
   enum class rtsp_pause_e {ready,deferred,terminating};
-  struct Proc { rtsp_pause_e rtsp_pause = rtsp_pause_e::ready; int app_id = 1; int current_app_id() const { return app_id; } } proc;
-  bool consume_deferred_display_revert() { return false; }
+  struct Proc {
+    rtsp_pause_e rtsp_pause = rtsp_pause_e::ready;
+    int app_id = 1;
+    int current_app_id() const { return app_id; }
+    struct { void begin_teardown() {} } _app_metadata;
+    void terminate(bool skip_display_revert = false, bool config_read_gate_held = false);
+  } proc;
+  void defer_display_revert() { fake::deferred_revert = true; }
+  void clear_deferred_display_revert() { fake::deferred_revert = false; }
+  bool consume_deferred_display_revert() { return std::exchange(fake::deferred_revert, false); }
 }
 namespace rtsp_stream {
   bool has_pending_launch_or_startup() { return fake::rtsp_pending; }
@@ -134,7 +159,9 @@ namespace display_helper_integration {
   unsigned cleanup_cancellations = 0;
   void cancel_final_restore_display_removal() { ++cleanup_cancellations; }
   void clear_pending_apply() { ++fake::pending_clears; }
-  bool revert(bool, bool = false, bool = false, void * = nullptr,
+  void start_watchdog() { fake::watchdog = true; }
+  void stop_watchdog() { fake::watchdog = false; }
+  bool revert(bool = true, bool = false, bool = false, void * = nullptr,
               RevertOwnershipPolicy policy = RevertOwnershipPolicy::AllOwnersMustRelease,
               FinalRestoreDisplayPolicy retention = FinalRestoreDisplayPolicy::Retain) {
     last_retention_policy = retention;
@@ -146,8 +173,14 @@ namespace display_helper_integration {
 }
 namespace nvhttp { void reconcile_remote_monitor_owners() {} }
 namespace platf {
-  void streaming_will_start() { ++fake::platform_starts; }
-  void streaming_will_stop() { ++fake::platform_stops; }
+  void streaming_will_start() {
+    ++fake::platform_starts;
+    display_helper_integration::start_watchdog();
+  }
+  void streaming_will_stop() {
+    ++fake::platform_stops;
+    if (proc::proc.current_app_id() <= 0) display_helper_integration::stop_watchdog();
+  }
   void rtss_set_sync_limiter_override(std::optional<int>) {}
   namespace virtual_display_cleanup {
     enum class revert_order_t { remove_before_restore };
@@ -174,7 +207,15 @@ namespace stream::session {
   void schedule_paused_display_cleanup(std::chrono::seconds, std::string_view, bool,
                                       std::optional<std::array<std::uint8_t,16>>) { ++fake::removals; }
   bool finalize_shared_runtime_if_idle(std::string_view, const shared_runtime_finalize_context_t & = {});
+  bool has_capture_runtime_owner(const shared_runtime_finalize_context_t & = {});
+  bool has_shared_runtime_owner(const shared_runtime_finalize_context_t & = {});
 ''' + functions + r'''
+}
+namespace proc {
+  void Proc::terminate(bool skip_display_revert, bool config_read_gate_held) {
+    const bool has_run = app_id > 0, should_dispatch_revert = has_run;
+    auto &_app_id = app_id;
+''' + transition + ownership + restore + publish + tail + r'''
 }
 namespace nvhttp {
   bool has_stream_session_activity_or_display_cleanup() {
@@ -187,6 +228,8 @@ namespace nvhttp {
 void reset() {
   fake::dispatches = fake::removals = fake::platform_starts = fake::platform_stops = 0;
   fake::config_applies = fake::pending_clears = 0;
+  fake::watchdog = true;
+  fake::deferred_revert = false;
   fake::dispatch_ok = true; fake::rtsp_pending = fake::webrtc_active = fake::webrtc_capture = false;
   fake::rtsp_sessions = fake::webrtc_teardown = 0;
   remote_display_topology::topology = {};
@@ -218,6 +261,63 @@ int main() {
     assert(display_helper_integration::last_retention_policy == display_helper_integration::FinalRestoreDisplayPolicy::Retain);
     display_target::leases().release("paused-restore-test", 1);
   }
+  for (bool revert_on_disconnect : {true, false}) {
+    reset();
+    config::video.dd.config_revert_on_disconnect = revert_on_disconnect;
+    assert(!finalize_shared_runtime_if_idle("pause", {}));
+    assert(fake::watchdog && fake::platform_stops == 0);
+    assert(fake::dispatches == int(revert_on_disconnect));
+    remote_display_topology::topology.identities = 0; // The app releases its normal role.
+    proc::proc.terminate();
+    assert(!fake::watchdog);
+    assert(fake::dispatches == int(revert_on_disconnect) + 1);
+    assert(fake::platform_stops == 1 && !shared_platform_started && !shared_runtime_cleanup_armed);
+    assert(fake::config_applies == 1 && fake::pending_clears == 1);
+    assert(!finalize_shared_runtime_if_idle("retry", {}));
+    start_shared_platform_if_needed();
+    assert(fake::watchdog && fake::platform_starts == 1);
+    start_shared_platform_if_needed();
+    assert(fake::watchdog && fake::platform_starts == 1);
+  }
+  reset();
+  fake::watchdog = false;
+  start_shared_platform_if_needed();
+  assert(fake::watchdog && fake::platform_starts == 0);
+
+  // A failed helper dispatch must not leave platform scheduling latched.
+  reset();
+  remote_display_topology::topology.identities = 0;
+  fake::dispatch_ok = false;
+  proc::proc.terminate();
+  assert(fake::dispatches == 1 && fake::platform_stops == 1 && !fake::watchdog);
+  start_shared_platform_if_needed();
+  assert(fake::watchdog && fake::platform_starts == 1);
+
+  // /cancel owns the subsequent finalization. A replacement skips REVERT,
+  // and launch failure under the config read gate cannot apply config here.
+  reset();
+  remote_display_topology::topology.identities = 0;
+  proc::proc.rtsp_pause = proc::rtsp_pause_e::terminating;
+  proc::proc.terminate();
+  assert(shared_runtime_cleanup_armed && fake::platform_stops == 0);
+  nvhttp::cleanup_virtual_display_if_idle_locked();
+  assert(!shared_runtime_cleanup_armed && fake::platform_stops == 1);
+  reset();
+  remote_display_topology::topology.identities = 0;
+  proc::proc.terminate(true);
+  assert(fake::platform_stops == 0 && fake::dispatches == 0 && fake::watchdog);
+  reset();
+  remote_display_topology::topology.identities = 0;
+  proc::proc.terminate(false, true);
+  assert(fake::platform_stops == 0 && fake::config_applies == 0);
+
+  // An app without an armed stream still uses the direct REVERT path.
+  reset();
+  remote_display_topology::topology.identities = 0;
+  shared_runtime_cleanup_armed = shared_platform_started = false;
+  proc::proc.terminate();
+  assert(fake::dispatches == 1 && fake::config_applies == 1 && !fake::watchdog);
+
   reset();
   remote_display_topology::topology.identities = 0;
   proc::proc.rtsp_pause = proc::rtsp_pause_e::deferred;
@@ -277,6 +377,13 @@ int main() {
     }
     assert(!finalize_shared_runtime_if_idle("blocked", {}));
     assert(fake::dispatches == 0 && fake::removals == 0 && fake::platform_stops == 0);
+    if (gate != 0) {
+      // Keep either a Remote Monitor (1) or the indicated transport (2-8).
+      if (gate != 1) remote_display_topology::topology.identities = 0;
+      proc::proc.terminate();
+      assert(fake::deferred_revert && shared_runtime_cleanup_armed && fake::watchdog);
+      assert(fake::dispatches == 0 && fake::platform_stops == 0 && fake::config_applies == 0);
+    }
   }
   // The ending transport may exclude its own teardown reservation, while any
   // other tearing-down owner must still block physical restoration.
