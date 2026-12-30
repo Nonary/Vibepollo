@@ -6854,9 +6854,13 @@ namespace VDISPLAY_SUNSHINE {
       if (!requested_resolution_only && !descriptor) {
         return std::nullopt;
       }
+      if (descriptor && (descriptor->width == 0 || descriptor->height == 0)) {
+        return std::nullopt;
+      }
       if (descriptor && (descriptor->width != width || descriptor->height != height)) {
         return false;
       }
+      bool inactive_without_rates = false;
       const auto devices = platf::display_helper::Coordinator::instance().enumerate_devices(
         display_device::DeviceEnumerationDetail::Full
       );
@@ -6885,6 +6889,8 @@ namespace VDISPLAY_SUNSHINE {
           if (has_usable_rate) {
             return false;
           }
+          inactive_without_rates = presence == ExistingVirtualDisplayPresence::inactive &&
+                                   !device.m_info && device.m_supported_refresh_rates.empty();
           break;
         }
       }
@@ -6899,7 +6905,10 @@ namespace VDISPLAY_SUNSHINE {
       if (!state.ok()) {
         log_control_failure("Sunshine virtual display mode descriptor query", state.status, state.native_error);
       }
-      if (!descriptor || presence == ExistingVirtualDisplayPresence::active) {
+      // Only fall back to replacing an inactive target when both probes
+      // saw it inactive without GDI rates. A lost Full observation during
+      // REVERT cannot rule out a supported multiple of the preferred rate.
+      if (!inactive_without_rates || !descriptor || descriptor->refresh_rate_millihz == 0) {
         return std::nullopt;
       }
       return false;

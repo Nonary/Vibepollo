@@ -113,6 +113,23 @@ TEST(VirtualDisplayCatalogPolicy, SamePolicyReclaimPreservesMonitorAndCurrentMod
   EXPECT_EQ(reclaims, 1); EXPECT_EQ(removals, 0);
 }
 
+TEST(VirtualDisplayCatalogPolicy, IncompleteDimensionsAfterReclaimDoNotAuthorizeRemoval) {
+  for (const bool missing_width : {false, true}) {
+    Transport transport;
+    transport.display(true);
+    vdd::ControlClient client {transport};
+    int removals = 0;
+    const auto result = policy::reconcile_existing(client, 325, 2420, 1668, true, true,
+      [&] {
+        transport.display(true, missing_width ? 0 : 2420, missing_width ? 1668 : 0);
+        return policy::ownership::owned;
+      },
+      [&] { ++removals; return true; });
+    EXPECT_EQ(result, policy::reconciliation::failed);
+    EXPECT_EQ(removals, 0);
+  }
+}
+
 TEST(VirtualDisplayCatalogPolicy, ChangedPolicyRequiresBoundaryAndSecureOwnershipBeforeRemoval) {
   for (int control = 0; control < 4; ++control) {
     Transport transport; transport.display(false);

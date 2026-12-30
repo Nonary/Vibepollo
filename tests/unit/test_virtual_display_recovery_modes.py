@@ -120,12 +120,16 @@ namespace platf {
 namespace platf::display_helper {
   struct Coordinator {
     std::optional<display_device::EnumeratedDeviceList> devices;
-    int unavailable = 0, empty = 0;
+    int unavailable = 0, empty = 0, full_unavailable = 0;
     bool deactivate_after_probe = false;
     static Coordinator &instance() { static Coordinator value; return value; }
     std::optional<display_device::EnumeratedDeviceList> enumerate_devices(
-      display_device::DeviceEnumerationDetail
+      display_device::DeviceEnumerationDetail detail
     ) {
+      if (detail == display_device::DeviceEnumerationDetail::Full && full_unavailable > 0) {
+        --full_unavailable;
+        return std::nullopt;
+      }
       if (unavailable > 0) { --unavailable; return std::nullopt; }
       if (empty > 0) { --empty; return display_device::EnumeratedDeviceList {}; }
       if (deactivate_after_probe) {
@@ -379,7 +383,34 @@ int main() {
 
   client.state.entries[0].refresh_rate_millihz = refresh / 2;
   expect(!reclaim(), true, "missing Windows rates do not authorize departure for a possible multiplier mode");
+  // A successful Minimal probe can be followed by a failed Full probe as
+  // REVERT finishes. The descriptor alone cannot exclude a multiplier.
+  coordinator.devices->front().m_info = false;
+  coordinator.devices->front().m_supported_refresh_rates = {{1'000, 1}};
+  coordinator.full_unavailable = 1;
+  expect(reclaim().value().action == action::reuse, true,
+         "retry a lost Full observation before replacing an inactive multiplier mode");
+  for (const bool requested_only : {false, true}) {
+    coordinator.full_unavailable = 3;
+    expect(!reclaim(true, requested_only) && !allow_driver_recovery, true,
+           "unavailable Full enumeration cannot prove an inactive mode mismatch");
+  }
+  coordinator.full_unavailable = 0;
+  coordinator.devices->front().m_supported_refresh_rates = {{60, 1}};
+  expect(reclaim().value().action == action::recreate, true,
+         "confirmed inactive refresh mismatch still allows replacement");
+  coordinator.devices->front().m_supported_refresh_rates = {{0, 1}, {60, 0}};
+  expect(!reclaim(), true, "invalid rates cannot prove an inactive refresh mismatch");
+  coordinator.devices->front().m_supported_refresh_rates.clear();
+  expect(reclaim().value().action == action::recreate, true,
+         "a consistently inactive target without GDI rates still uses the preferred mode");
+  client.state.entries[0].refresh_rate_millihz = 0;
+  expect(!reclaim(), true, "a missing preferred refresh cannot prove an inactive mismatch");
+  coordinator.devices->front().m_info = true;
   client.state.entries[0].refresh_rate_millihz = refresh;
+  client.state.entries[0].width = 0;
+  expect(!reclaim(), true, "an incomplete descriptor cannot prove a resolution mismatch");
+  client.state.entries[0].width = width;
   client.state.entries[1] = client.state.entries[0];
   client.state.entry_count = 2;
   expect(!reclaim(), true, "duplicate driver identities cannot authorize reuse or departure");

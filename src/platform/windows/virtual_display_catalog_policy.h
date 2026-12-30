@@ -68,6 +68,9 @@ namespace VDISPLAY::catalog_policy {
     }
     if (!found) return inspection::absent;
     const bool actual = (found->flags & requested_resolution_state_flag) != 0;
+    // A partial observation of the private catalog cannot establish a size
+    // change and authorize removing the retained connector during REVERT.
+    if (actual && requested_only && (!found->width || !found->height)) return inspection::unknown;
     return actual == requested_only && (!actual || (found->width == width && found->height == height)) ?
       inspection::matches : inspection::replace_owned;
   }
