@@ -34,7 +34,9 @@ PrivateMounts=yes
 ProtectSystem=strict
 ProtectHome=tmpfs
 BindReadOnlyPaths=/run/user
-ProtectProc=invisible
+# SDDM discovery and revalidation inspect /proc/PID as the greeter UID.
+# hidepid filtering can hide KWin when it runs with file capabilities.
+ProtectProc=default
 ProtectClock=yes
 ProtectControlGroups=yes
 ProtectHostname=yes
