@@ -1633,15 +1633,11 @@ namespace nvhttp {
         }
         probe.capture_source = video::capture_source_e::exact_output;
         probe.capture_output = device.m_display_name;
-        const auto open = [&] {
-          const auto attempt_deadline = std::min(device_deadline, std::chrono::steady_clock::now() + std::chrono::seconds(1));
-          return video::probe_capture(probe, attempt_deadline);
-        };
-        auto result = open();
+        auto result = video::probe_capture(probe, device_deadline);
         // The first launch can precede any successful discovery probe.
         if (!select_output && result == video::capture_probe_result_e::encoder_unavailable &&
             !video::probe_encoders_until(device_deadline)) {
-          result = open();
+          result = video::probe_capture(probe, device_deadline);
         }
         if (result == video::capture_probe_result_e::ready &&
             display_device::active_display_name_for_device_id(device.m_device_id) == probe.capture_output) {

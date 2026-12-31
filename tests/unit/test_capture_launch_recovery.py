@@ -330,6 +330,7 @@ using Time = std::chrono::steady_clock::time_point;
 Time fake_now = Time{} + 1h;
 Time last_create_deadline {};
 std::chrono::milliseconds create_delay {};
+std::chrono::milliseconds physical_frame_delay {};
 bool physical_active = false, physical_ready = true, encoder_selected = true;
 bool fail_first_physical = false, lose_recovered_output = false;
 bool other_driver_active = false, locked = false;
@@ -434,6 +435,11 @@ capture_probe_result_e probe_capture(const config_t &config, std::optional<Time>
  if (!encoder_selected) return capture_probe_result_e::encoder_unavailable;
  if (config.capture_output == "physical" && config.capture_source == capture_source_e::exact_output) {
   calls.push_back("physical-capture");
+  if (fake_now + physical_frame_delay >= deadline.value()) {
+   fake_now = *deadline;
+   return capture_probe_result_e::capture_failed;
+  }
+  fake_now += physical_frame_delay;
   if (fail_first_physical && std::count(calls.begin(), calls.end(), "physical-capture") == 1)
    return capture_probe_result_e::capture_failed;
   return physical_ready ? capture_probe_result_e::ready : capture_probe_result_e::capture_failed;
@@ -668,7 +674,13 @@ int main() {
  const auto scan_start = fake_now;
  assert(probe_physical_capture({}) == "physical-id");
  assert(fake_now < scan_start + 2s);
- slow_monitors = physical_active = false;
+ slow_monitors = false;
+ const auto stalled_start = fake_now;
+ physical_frame_delay = 2500ms;
+ assert(!probe_physical_capture({}));
+ assert(fake_now == stalled_start + 2s);
+ physical_frame_delay = 0ms;
+ physical_active = false;
 
  // Exercise the RTSP recovery path, with controlled time and independent
  // physical/virtual readiness. The same startup deadline reaches creation.
@@ -722,6 +734,14 @@ int main() {
  };
  run_rtsp(true, 4s, 500ms, true, false, true); // Ready at 4.5 seconds.
  run_rtsp(true, 5s, 0ms, true, true, false); // Setup used the shared budget.
+ // A lone WGC monitor can publish after one second within its two-second
+ // share. Count preflight time against setup and verify the final open too.
+ const auto slow_start = fake_now;
+ physical_frame_delay = 1250ms;
+ run_rtsp(true, 3750ms, 0ms, true, true, false);
+ assert(fake_now == slow_start + 5s + physical_frame_delay);
+ assert(std::count(calls.begin(), calls.end(), "physical-capture") == 2);
+ physical_frame_delay = 0ms;
  run_rtsp(true, 4s, 2s, true, true, true); // Recovery cannot start a new budget.
  creation_ok = false;
  run_rtsp(true, 1s, 100ms, true, true, true); // Early recovery failure switches immediately.
