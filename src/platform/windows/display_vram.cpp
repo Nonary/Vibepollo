@@ -699,13 +699,8 @@ namespace platf::dxgi {
       bool truehdr_should_convert = false;
       bool truehdr_native_hdr_bypass = false;
       if (truehdr_active && truehdr_output_hdr) {
-        const RECT capture_rect {
-          display->offset_x,
-          display->offset_y,
-          display->offset_x + display->width,
-          display->offset_y + display->height
-        };
-        truehdr_frame_state = rtx_hdr_runtime.update_for_frame(capture_rect);
+        // Foreground window bounds are in desktop coordinates.
+        truehdr_frame_state = rtx_hdr_runtime.update_for_frame(display->captured_output_desc.DesktopCoordinates);
         encode_input_sdr_white_nits = platf::rtx_hdr::sdr_brightness_to_white_nits(truehdr_frame_state.sdr_brightness);
         truehdr_should_convert = truehdr_frame_state.enabled;
         if (truehdr_should_convert && update_truehdr_native_hdr_detector(img_ctx.encoder_texture.get(), img.format)) {
