@@ -875,6 +875,16 @@ namespace display_helper::v2 {
       });
   }
 
+  bool StateMachine::restore_pending_or_queued() const {
+    return restore_pending() || std::any_of(
+      deferred_mutation_commands_.begin(),
+      deferred_mutation_commands_.end(),
+      [this](const DeferredMutationCommand &command) {
+        const auto *revert = std::get_if<RevertCommand>(&command);
+        return revert && !is_stale_connection(revert->connection_epoch);
+      });
+  }
+
   void StateMachine::drain_deferred_mutation_commands() {
     while (!mutation_worker_active() && !staged_state_reset_pending_ && !deferred_mutation_commands_.empty()) {
       auto command = std::move(deferred_mutation_commands_.front());
@@ -1019,6 +1029,10 @@ namespace display_helper::v2 {
 
   void StateMachine::set_verification_result_callback(std::function<void(bool, std::uint64_t, std::uint64_t)> callback) {
     verification_result_callback_ = std::move(callback);
+  }
+
+  void StateMachine::set_disarm_result_callback(std::function<void(std::uint64_t, std::uint64_t)> callback) {
+    disarm_result_callback_ = std::move(callback);
   }
 
   void StateMachine::set_snapshot_result_callback(std::function<void(bool, std::uint64_t, std::uint64_t)> callback) {
@@ -1235,6 +1249,7 @@ namespace display_helper::v2 {
 
     // A new APPLY supersedes any pending restore via IPC instead of forcing a
     // helper restart (72b0d996). Cancel in-flight work and disarm the scheduler.
+    preserve_reconnect_baseline_ = false;
     recovery_lease_before_apply_ = recovery_armed_ || display_changes_pending_recovery_;
     system_.cancel_operations();
     scheduler_.disarm();
@@ -1470,6 +1485,11 @@ namespace display_helper::v2 {
       BOOST_LOG(info) << "DISARM command ignored because an unconfirmed restore attempt is still pending.";
       return;
     }
+    // Remember the baseline before queueing DISARM. It replaces a deferred
+    // REVERT even when RESET or a refresh kept us out of Recovery entirely.
+    if (command.request_id != 0 && restore_pending_or_queued()) {
+      preserve_reconnect_baseline_ = true;
+    }
     // Like APPLY, a later DISARM supersedes a previously requested explicit
     // recovery even if the command must wait behind an active mutation.
     explicit_recovery_required_ = false;
@@ -1492,7 +1512,6 @@ namespace display_helper::v2 {
     expected_topology_.reset();
 
     BOOST_LOG(info) << "Display helper: received Disarm command, resetting state";
-
     system_.cancel_operations();
     if (unconfirmed_cancelled_mutation_) {
       BOOST_LOG(warning) << "Display helper: keeping recovery guard after DISARM because a cancelled APPLY may have changed the desktop.";
@@ -1510,6 +1529,11 @@ namespace display_helper::v2 {
     reset_apply_verification_state();
 
     transition(State::Waiting, ApplyAction::Disarm);
+    // Cancellation is cooperative. Only the drained command can authorize
+    // host-side driver mutations, even when the prior worker was in grace.
+    if (command.request_id != 0 && disarm_result_callback_) {
+      disarm_result_callback_(command.connection_epoch, command.request_id);
+    }
   }
 
   void StateMachine::handle_export_golden(const ExportGoldenCommand &command) {
@@ -1540,7 +1564,8 @@ namespace display_helper::v2 {
     }
     // Never overwrite the restore baseline while a restore is being worked on
     // (72b0d996): the snapshot would capture the un-restored state.
-    if (restore_pending() || apply_in_flight()) {
+    if (restore_pending_or_queued() || apply_in_flight() || unconfirmed_cancelled_mutation_ ||
+        (preserve_reconnect_baseline_ && snapshots_.tier_exists(SnapshotTier::Current))) {
       BOOST_LOG(info) << "Skipping current session snapshot refresh while display state is changing.";
       send_snapshot_result(false, command.connection_epoch, command.request_id);
       return;
@@ -2313,6 +2338,7 @@ namespace display_helper::v2 {
       deferred_recovery_display_event_.reset();
       recovery_baseline_present_devices_.reset();
       unconfirmed_cancelled_mutation_ = false;
+      preserve_reconnect_baseline_ = false;
       scheduler_.disarm();
       restore_state_.reset_request_progress();
       system_.disarm_heartbeat();

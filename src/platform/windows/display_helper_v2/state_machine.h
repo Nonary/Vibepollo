@@ -344,6 +344,7 @@ namespace display_helper::v2 {
     void set_state_observer(StateObserver observer);
     void set_apply_result_callback(std::function<void(ApplyStatus, std::uint64_t, std::uint64_t)> callback);
     void set_verification_result_callback(std::function<void(bool, std::uint64_t, std::uint64_t)> callback);
+    void set_disarm_result_callback(std::function<void(std::uint64_t, std::uint64_t)> callback);
     void set_snapshot_result_callback(std::function<void(bool, std::uint64_t, std::uint64_t)> callback);
     void set_refresh_rate_result_callback(std::function<void(bool, std::uint64_t, std::uint64_t)> callback);
     void set_recovery_status_result_callback(
@@ -462,6 +463,7 @@ namespace display_helper::v2 {
     /// Returns whether the mutation fence already holds a newer session start.
     /// Autonomous recovery must not coalesce that APPLY away.
     bool has_deferred_apply_intent() const;
+    bool restore_pending_or_queued() const;
     void drain_deferred_mutation_commands();
     void begin_staged_state_reset();
     void retain_recovery_after_display_mutation(const ApplyCompleted &completed);
@@ -558,6 +560,9 @@ namespace display_helper::v2 {
     // session APPLY and must not finish that transaction a second time.
     std::optional<ApplyCommand> active_reactivation_;
     bool unconfirmed_cancelled_mutation_ = false;
+    // DISARM can drain REVERT during grace, while the old stream layout
+    // is still active. Keep the physical baseline for the replacement APPLY.
+    bool preserve_reconnect_baseline_ = false;
     bool staged_state_reset_pending_ = false;
     // Recovery normally exits the helper after a confirmed restore. If RESET
     // was queued behind that recovery, retain the helper until the ordered
@@ -576,6 +581,7 @@ namespace display_helper::v2 {
     StateObserver observer_;
     std::function<void(ApplyStatus, std::uint64_t, std::uint64_t)> apply_result_callback_;
     std::function<void(bool, std::uint64_t, std::uint64_t)> verification_result_callback_;
+    std::function<void(std::uint64_t, std::uint64_t)> disarm_result_callback_;
     std::function<void(bool, std::uint64_t, std::uint64_t)> snapshot_result_callback_;
     std::function<void(bool, std::uint64_t, std::uint64_t)> refresh_rate_result_callback_;
     std::function<void(std::uint64_t, RecoveryStatus, std::uint64_t, bool, std::uint64_t)> recovery_status_result_callback_;

@@ -1577,21 +1577,7 @@ namespace nvhttp {
       });
     }
 
-    std::function<void()> make_stream_start_restore_disarm(
-      std::function<bool()> cancelled,
-      const std::chrono::steady_clock::time_point deadline
-    ) {
-      // Preflight, VDD admission and pre-APPLY share one attempt. A failed
-      // preflight must neither fall through to legacy helper termination nor
-      // gain a fresh reconnect budget at the next display boundary.
-      return [cancelled = std::move(cancelled), deadline, attempted = false]() mutable {
-        if (attempted) {
-          return;
-        }
-        attempted = true;
-        (void) display_helper_integration::disarm_pending_restore(cancelled, deadline, true);
-      };
-    }
+    using display_helper_integration::make_stream_start_restore_disarm;
 
     void prepare_virtual_display_for_session(
       const std::shared_ptr<rtsp_stream::launch_session_t> &launch_session,
@@ -7106,12 +7092,8 @@ namespace nvhttp {
     }
 #ifdef _WIN32
     const bool retained_recovery_pending = retained_resume_recovery_rearm.pending();
-    const bool session_admitted = retained_resume_recovery_rearm.admit_and_commit([&] {
-      return rtsp_stream::launch_session_raise(launch_session);
-    });
-#else
-    const bool session_admitted = rtsp_stream::launch_session_raise(launch_session);
 #endif
+    const bool session_admitted = rtsp_stream::launch_session_raise(launch_session);
     if (!session_admitted) {
       tree.put("root.resume", 0);
       tree.put("root.<xmlattr>.status_code", 409);
@@ -7127,7 +7109,21 @@ namespace nvhttp {
       // finishes through pending RTSP publication and this recovery handoff.
       // An idle finalizer therefore cannot cancel the replacement worker in
       // between admission and publication.
-      BOOST_LOG(info) << "Rearmed retained normal virtual-display recovery after RTSP Resume admission.";
+      const bool rearmed = retained_resume_recovery_rearm.admit_and_commit([&] {
+        // A capture-ready owner can join without preparation or APPLY while
+        // the paused game's REVERT is still in grace. Drain it before the
+        // monitor can mistake a restore for loss of the retained display.
+        if (allow_display_changes &&
+            retained_resume_recovery_rearm.path() == VDISPLAY::policy::retained_resume_reuse_path_e::capture_ready_output) {
+          request_audio_hold.before(disarm_startup_restore);
+        }
+        return !display_helper_integration::restore_in_progress(display_startup_cancelled, display_startup_deadline);
+      });
+      if (rearmed) {
+        BOOST_LOG(info) << "Rearmed retained normal virtual-display recovery after RTSP Resume admission.";
+      } else {
+        BOOST_LOG(warning) << "Skipping retained virtual-display recovery because helper quiescence was not confirmed.";
+      }
     }
 #endif
 #if defined(_WIN32) || defined(__linux__)
