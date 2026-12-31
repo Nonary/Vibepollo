@@ -74,6 +74,9 @@ namespace vhf_gamepad {
 // The USB/IP slot as the flush sees it.
 struct usb_slot {
     bool active = true;
+    bool ready = true;
+    std::uint64_t rumble_owner = 1;
+    std::shared_ptr<controller_speaker_pcm::producer_epoch> rumble_epoch = std::make_shared<controller_speaker_pcm::producer_epoch>(1);
     std::uint16_t client_index = 0;
     feedback_queue_t feedback_queue;
     vhf_gamepad::rumble_rgb_t last_output {};

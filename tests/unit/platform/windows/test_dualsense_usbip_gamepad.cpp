@@ -16,6 +16,7 @@
 #include <thread>
 #include <moonlight-common-c/src/ControllerHaptics.h>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 namespace config {
@@ -150,7 +151,7 @@ namespace {
   }
 
   platf::feedback_queue_t queue(std::uint32_t capacity = 32) {
-    return std::make_shared<platf::feedback_queue_t::element_type>(std::make_shared<safe::mail_raw_t>(), capacity);
+    return std::make_shared<platf::feedback_queue_t::element_type>(std::make_shared<safe::mail_raw_t>(), capacity, false);
   }
 
   std::array<std::uint8_t, 960> samples(std::uint8_t value) {
@@ -174,6 +175,44 @@ namespace {
     report.motor_left = left;
     report.motor_right = right;
     return report;
+  }
+
+  void fill_actuator_queue(unsigned slot, unsigned blocks) {
+    // Inject all frames in one fake transport callback so there is no idle gap.
+    fake_transport::current[slot]->pcm(std::vector<std::uint8_t>(blocks * samples(0).size(), 42));
+  }
+
+  void import_controller(platf::dualsense_usbip::session &session, unsigned slot) {
+    std::vector<std::uint8_t> request(40);
+    request[0] = 1;
+    request[1] = 0x11;
+    request[2] = 0x80;
+    request[3] = 3;
+    const auto bus = platf::dualsense_usbip::session::bus_id(slot);
+    std::copy(bus.begin(), bus.end(), request.begin() + 8);
+    ASSERT_TRUE(session.feed(request));
+    ASSERT_TRUE(session.imported());
+    session.take_output();
+  }
+
+  void submit_hid_output(platf::dualsense_usbip::session &session, unsigned slot, bool set_report,
+                         const lvg::driver::ds5_output_report &report) {
+    std::vector<std::uint8_t> request(48 + sizeof(report));
+    request[3] = 1;  // USB/IP submit
+    request[9] = 1;  // Device id: bus 1, device slot + 1
+    request[11] = slot + 1;
+    request[19] = set_report ? 0 : 3;  // Control or HID interrupt OUT
+    request[27] = sizeof(report);
+    std::fill_n(request.begin() + 28, 8, 0xff);  // No isochronous packet descriptors.
+    if (set_report) {
+      const std::array<std::uint8_t, 8> setup {0x21, 9, report.report_id, 2, 3, 0, sizeof(report), 0};
+      std::copy(setup.begin(), setup.end(), request.begin() + 40);
+    }
+    std::memcpy(request.data() + 48, &report, sizeof(report));
+    ASSERT_TRUE(session.feed(request));
+    const auto response = session.take_output();
+    ASSERT_EQ(response.size(), 48u);
+    EXPECT_TRUE(std::all_of(response.begin() + 20, response.begin() + 24, [](auto byte) { return byte == 0; }));
   }
 
   class DualSenseUsbipGamepadTests: public testing::Test {
@@ -434,6 +473,243 @@ TEST_F(DualSenseUsbipGamepadTests, StalledFeedbackQueueDropsOnlyThisControllersO
   EXPECT_EQ(messages[2].data.haptics.samples, samples(52));
 }
 
+TEST_F(DualSenseUsbipGamepadTests, RumbleStartAndStopUseProtectedQueueCapacity) {
+  platf::usbip_gamepad_t backend;
+  auto feedback = queue(3);
+  ASSERT_EQ(backend.alloc({6, 2}, arrival(), feedback), 0);
+  ASSERT_EQ(backend.alloc({7, 3}, arrival(), feedback), 0);
+
+  const auto older_pcm = samples(51);
+  const auto newer_pcm = samples(52);
+  std::vector<std::uint8_t> pcm(older_pcm.begin(), older_pcm.end());
+  pcm.insert(pcm.end(), newer_pcm.begin(), newer_pcm.end());
+  for (const auto &report : {rumble_report(100, 50), rumble_report(0, 0)}) {
+    SCOPED_TRACE(report.motor_left);
+    feedback->raise(platf::gamepad_feedback_msg_t::make_rgb_led(9, 1, 2, 3));
+    fake_transport::current[6]->pcm(pcm);
+    fake_transport::current[7]->hid(report);
+
+    const auto messages = drain(feedback);
+    ASSERT_EQ(messages.size(), 3u);
+    EXPECT_EQ(messages[0].type, platf::gamepad_feedback_e::set_rgb_led);
+    EXPECT_EQ(messages[0].id, 9);
+    ASSERT_EQ(messages[1].type, platf::gamepad_feedback_e::haptics_pcm);
+    EXPECT_EQ(messages[1].id, 2);
+    EXPECT_EQ(messages[1].data.haptics.samples, newer_pcm);
+    ASSERT_EQ(messages[2].type, platf::gamepad_feedback_e::rumble);
+    EXPECT_EQ(messages[2].id, 3);
+    EXPECT_EQ(messages[2].data.rumble.lowfreq, report.motor_left << 8);
+    EXPECT_EQ(messages[2].data.rumble.highfreq, report.motor_right << 8);
+  }
+}
+
+TEST_F(DualSenseUsbipGamepadTests, RetiringSaturatedControllerDiscardsItsPendingMotorStart) {
+  constexpr auto capacity = platf::GAMEPAD_FEEDBACK_QUEUE_CAPACITY;
+  for (const bool with_led : {false, true}) {
+    SCOPED_TRACE(with_led);
+    platf::usbip_gamepad_t backend;
+    auto feedback = queue(capacity);
+    ASSERT_EQ(backend.alloc({7, 3}, arrival(), feedback), 0);
+    if (with_led) {
+      feedback->raise(platf::gamepad_feedback_msg_t::make_rgb_led(9, 1, 2, 3));
+    }
+    fill_actuator_queue(7, capacity - with_led);
+    fake_transport::current[7]->hid(rumble_report(100, 50));
+    backend.update(7, {});
+    backend.free(7, false);
+    ASSERT_EQ(backend.alloc({7, 3}, arrival(), feedback), 0);
+
+    const auto queued = drain(feedback);
+    EXPECT_EQ(queued.size(), with_led ? 1u : 0u);
+    if (with_led) {
+      ASSERT_FALSE(queued.empty());
+      EXPECT_EQ(queued.front().type, platf::gamepad_feedback_e::set_rgb_led);
+      EXPECT_EQ(queued.front().id, 9);
+    }
+    fake_transport::current[7]->hid(rumble_report(75, 25));
+    const auto fresh = drain(feedback);
+    ASSERT_EQ(fresh.size(), 1u);
+    ASSERT_EQ(fresh.front().type, platf::gamepad_feedback_e::rumble);
+    EXPECT_EQ(fresh.front().id, 3);
+    EXPECT_EQ(fresh.front().data.rumble.lowfreq, 75 << 8);
+    EXPECT_EQ(fresh.front().data.rumble.highfreq, 25 << 8);
+  }
+}
+
+TEST_F(DualSenseUsbipGamepadTests, PoppedMotorStartCannotReachReusedBinding) {
+  constexpr auto capacity = platf::GAMEPAD_FEEDBACK_QUEUE_CAPACITY;
+  for (const bool with_led : {false, true}) {
+    SCOPED_TRACE(with_led);
+    platf::usbip_gamepad_t backend;
+    auto feedback = queue(capacity);
+    ASSERT_EQ(backend.alloc({7, 3}, arrival(), feedback), 0);
+    if (with_led) {
+      feedback->raise(platf::gamepad_feedback_msg_t::make_rgb_led(9, 1, 2, 3));
+    }
+    fill_actuator_queue(7, capacity - with_led);
+    fake_transport::current[7]->hid(rumble_report(100, 50));
+    backend.update(7, {});
+
+    std::optional<platf::gamepad_feedback_msg_t> held;
+    std::optional<platf::gamepad_feedback_msg_t> led;
+    while (auto message = feedback->try_pop()) {
+      if (message->type == platf::gamepad_feedback_e::rumble) held = std::move(*message);
+      if (message->type == platf::gamepad_feedback_e::set_rgb_led) led = std::move(*message);
+    }
+    ASSERT_TRUE(held);
+    EXPECT_EQ(held->id, 3);
+    EXPECT_EQ(held->data.rumble.lowfreq, 100 << 8);
+    backend.free(7, false);
+    ASSERT_EQ(backend.alloc({7, 3}, arrival(), feedback), 0);
+
+    std::vector<platf::gamepad_feedback_msg_t> sent;
+    const auto admit = [&](const auto &message) {
+      return platf::enqueue_gamepad_feedback_if_current(message, [&] {
+        sent.push_back(message);
+        return 0;
+      });
+    };
+    EXPECT_EQ(admit(*held), 0);
+    EXPECT_TRUE(sent.empty());
+    if (with_led) {
+      ASSERT_TRUE(led);
+      EXPECT_EQ(admit(*led), 0);
+      ASSERT_EQ(sent.size(), 1u);
+      EXPECT_EQ(sent.back().id, 9);
+    }
+    const auto unrelated = platf::gamepad_feedback_msg_t::make_rumble(3, 55, 66);
+    EXPECT_EQ(admit(unrelated), 0);
+    EXPECT_EQ(sent.back().data.rumble.lowfreq, 55);
+    fake_transport::current[7]->hid(rumble_report(75, 25));
+    const auto fresh = feedback->try_pop();
+    ASSERT_TRUE(fresh);
+    ASSERT_EQ(fresh->type, platf::gamepad_feedback_e::rumble);
+    EXPECT_EQ(admit(*fresh), 0);
+    EXPECT_EQ(sent.back().data.rumble.lowfreq, 75 << 8);
+    EXPECT_EQ(sent.back().data.rumble.highfreq, 25 << 8);
+  }
+}
+
+TEST_F(DualSenseUsbipGamepadTests, FailedEnumerationCannotDisplaceActuatorPcm) {
+  constexpr auto capacity = platf::GAMEPAD_FEEDBACK_QUEUE_CAPACITY;
+  for (const bool drain_during_wait : {true, false}) {
+    SCOPED_TRACE(drain_during_wait);
+    platf::usbip_gamepad_t backend;
+    auto feedback = queue(capacity);
+    ASSERT_EQ(backend.alloc({6, 2}, arrival(), feedback), 0);
+    fill_actuator_queue(6, capacity);
+
+    std::vector<platf::gamepad_feedback_msg_t> queued;
+    fake_transport::enumeration_succeeds[7] = false;
+    fake_transport::before_ready[7] = [&] {
+      platf::dualsense_usbip::session session(7, fake_transport::current[7]->handlers);
+      ASSERT_NO_FATAL_FAILURE(import_controller(session, 7));
+      ASSERT_NO_FATAL_FAILURE(submit_hid_output(session, 7, true, rumble_report(100, 50)));
+      if (drain_during_wait) {
+        queued = drain(feedback);
+      }
+    };
+    ASSERT_EQ(backend.alloc({7, 3}, arrival(), feedback), -1);
+    if (!drain_during_wait) {
+      queued = drain(feedback);
+    }
+    ASSERT_EQ(queued.size(), capacity);
+    EXPECT_TRUE(std::all_of(queued.begin(), queued.end(), [](const auto &message) {
+      return message.type == platf::gamepad_feedback_e::haptics_pcm && message.id == 2 &&
+             message.data.haptics.samples == samples(42);
+    }));
+    EXPECT_TRUE(drain(feedback).empty());
+  }
+}
+
+TEST_F(DualSenseUsbipGamepadTests, SuccessfulEnumerationFlushesPendingRumbleThroughFullQueue) {
+  constexpr auto capacity = platf::GAMEPAD_FEEDBACK_QUEUE_CAPACITY;
+  platf::usbip_gamepad_t backend;
+  auto feedback = queue(capacity);
+  ASSERT_EQ(backend.alloc({6, 2}, arrival(), feedback), 0);
+  fill_actuator_queue(6, capacity);
+  fake_transport::before_ready[7] = [&] {
+    fake_transport::current[7]->hid(rumble_report(100, 50));
+    // The fake wait runs synchronously, with no consumer draining the queue.
+    const auto &pending = feedback->unsafe();
+    ASSERT_EQ(pending.size(), capacity);
+    EXPECT_TRUE(std::all_of(pending.begin(), pending.end(), [](const auto &message) {
+      return message.type == platf::gamepad_feedback_e::haptics_pcm && message.id == 2;
+    }));
+  };
+  ASSERT_EQ(backend.alloc({7, 3}, arrival(), feedback), 0);
+  const auto queued = drain(feedback);
+  ASSERT_EQ(queued.size(), capacity);
+  EXPECT_TRUE(std::all_of(queued.begin(), queued.end() - 1, [](const auto &message) {
+    return message.type == platf::gamepad_feedback_e::haptics_pcm && message.id == 2;
+  }));
+  const auto &rumble = queued.back();
+  ASSERT_EQ(rumble.type, platf::gamepad_feedback_e::rumble);
+  EXPECT_EQ(rumble.id, 3);
+  EXPECT_EQ(rumble.data.rumble.lowfreq, 100 << 8);
+  EXPECT_EQ(rumble.data.rumble.highfreq, 50 << 8);
+}
+
+TEST_F(DualSenseUsbipGamepadTests, SpareCapacityAllowsMotorOutputDuringEnumeration) {
+  platf::usbip_gamepad_t backend;
+  auto feedback = queue(1);
+  fake_transport::before_ready[7] = [&] {
+    fake_transport::current[7]->hid(rumble_report(100, 50));
+    const auto message = feedback->try_pop();
+    ASSERT_TRUE(message);
+    ASSERT_EQ(message->type, platf::gamepad_feedback_e::rumble);
+    EXPECT_EQ(message->id, 3);
+    EXPECT_EQ(message->data.rumble.lowfreq, 100 << 8);
+    EXPECT_EQ(message->data.rumble.highfreq, 50 << 8);
+  };
+  ASSERT_EQ(backend.alloc({7, 3}, arrival(), feedback), 0);
+  EXPECT_TRUE(drain(feedback).empty());
+}
+
+TEST_F(DualSenseUsbipGamepadTests, ChangedMotorPulsePrecedesLightbarAcrossOneDequeue) {
+  constexpr auto capacity = platf::GAMEPAD_FEEDBACK_QUEUE_CAPACITY;
+  for (const bool set_report : {false, true}) {
+    for (const unsigned pcm_blocks : {0u, capacity - 2}) {
+      SCOPED_TRACE(set_report);
+      SCOPED_TRACE(pcm_blocks);
+      platf::usbip_gamepad_t backend;
+      auto feedback = queue(capacity);
+      ASSERT_EQ(backend.alloc({6, 2}, arrival(), feedback), 0);
+      ASSERT_EQ(backend.alloc({7, 3}, arrival(), feedback), 0);
+      platf::dualsense_usbip::session session(7, fake_transport::current[7]->handlers);
+      ASSERT_NO_FATAL_FAILURE(import_controller(session, 7));
+
+      auto start = rumble_report();
+      start.valid_flag1 = lvg::driver::k_ds5_flag1_lightbar;
+      start.lightbar_red = 17;
+      ASSERT_NO_FATAL_FAILURE(submit_hid_output(session, 7, set_report, start));
+      fill_actuator_queue(6, pcm_blocks);
+      const auto left = set_report ? 120 : 100;
+      ASSERT_NO_FATAL_FAILURE(submit_hid_output(session, 7, set_report, rumble_report(left, 50)));
+      const auto first = feedback->try_pop();
+      ASSERT_TRUE(first);
+      EXPECT_EQ(first->type, platf::gamepad_feedback_e::rumble);
+      if (first->type == platf::gamepad_feedback_e::rumble) {
+        EXPECT_EQ(first->id, 3);
+        EXPECT_EQ(first->data.rumble.lowfreq, left << 8);
+        EXPECT_EQ(first->data.rumble.highfreq, 50 << 8);
+      }
+
+      lvg::driver::ds5_output_report stop {};
+      stop.report_id = 2;
+      ASSERT_NO_FATAL_FAILURE(submit_hid_output(session, 7, set_report, stop));
+      const auto queued = drain(feedback);
+      EXPECT_EQ(queued.size(), pcm_blocks + 2);
+      ASSERT_FALSE(queued.empty());
+      EXPECT_EQ(queued.front().type, platf::gamepad_feedback_e::set_rgb_led);
+      ASSERT_EQ(queued.back().type, platf::gamepad_feedback_e::rumble);
+      EXPECT_EQ(queued.back().id, 3);
+      EXPECT_EQ(queued.back().data.rumble.lowfreq, 0);
+      EXPECT_EQ(queued.back().data.rumble.highfreq, 0);
+    }
+  }
+}
+
 TEST_F(DualSenseUsbipGamepadTests, OutputWaitsForQueueCapacityAndKeepsItsLatestState) {
   platf::usbip_gamepad_t backend;
   auto feedback = queue(1);
@@ -496,12 +772,28 @@ TEST_F(DualSenseUsbipGamepadTests, RumbleStopReplacesPendingOutputAndSurvivesReb
   backend.update(0, {});
   EXPECT_TRUE(drain(feedback).empty());
 
+  endpoint->hid(rumble_report(100, 50));
+  endpoint->hid(stop);
   backend.free(0);
+  const auto released = drain(feedback);
+  ASSERT_EQ(released.size(), 1u);
+  ASSERT_EQ(released[0].type, platf::gamepad_feedback_e::rumble);
+  EXPECT_EQ(released[0].id, 3);
+  EXPECT_EQ(released[0].data.rumble.lowfreq, 0);
+  EXPECT_EQ(released[0].data.rumble.highfreq, 0);
+  unsigned stop_sends = 0;
+  EXPECT_EQ(platf::enqueue_gamepad_feedback_if_current(released[0], [&] {
+    ++stop_sends;
+    return 0;
+  }), 0);
+  EXPECT_EQ(stop_sends, 1u);
+
   auto resumed = queue();
   ASSERT_EQ(backend.alloc({0, 4}, metadata, resumed), 0);
   messages = drain(resumed);
   ASSERT_FALSE(messages.empty());
   EXPECT_EQ(messages[0].type, platf::gamepad_feedback_e::rumble);
+  EXPECT_EQ(messages[0].id, 4);
   EXPECT_EQ(messages[0].data.rumble.lowfreq, 0);
   EXPECT_EQ(messages[0].data.rumble.highfreq, 0);
   endpoint->hid(rumble_report(70, 80));
@@ -569,8 +861,18 @@ TEST_F(DualSenseUsbipGamepadTests, PausePreservesAudioEndpointAndResumeRebindsFe
   persistent_arrival.persist_after_disconnect = true;
   ASSERT_EQ(backend.alloc({0, 0}, persistent_arrival, old_feedback), 0);
   auto endpoint = fake_transport::current[0];
+  endpoint->hid(rumble_report(85, 42));
+  const auto held = old_feedback->try_pop();
+  ASSERT_TRUE(held);
+  ASSERT_EQ(held->type, platf::gamepad_feedback_e::rumble);
   endpoint->pcm(samples(1));
   backend.free(0);
+  unsigned motor_sends = 0;
+  EXPECT_EQ(platf::enqueue_gamepad_feedback_if_current(*held, [&] {
+    ++motor_sends;
+    return 0;
+  }), 0);
+  EXPECT_EQ(motor_sends, 0u);
   EXPECT_TRUE(endpoint->connected);
   EXPECT_EQ(endpoint->destroyed.load(), 0u);
   EXPECT_FALSE(sessions::has_ready_controller());
@@ -586,6 +888,11 @@ TEST_F(DualSenseUsbipGamepadTests, PausePreservesAudioEndpointAndResumeRebindsFe
   ASSERT_FALSE(replay.empty());
   EXPECT_EQ(replay[0].id, 3);
   EXPECT_EQ(replay[0].data.rumble.lowfreq, 90u << 8);
+  EXPECT_EQ(platf::enqueue_gamepad_feedback_if_current(replay[0], [&] {
+    ++motor_sends;
+    return 0;
+  }), 0);
+  EXPECT_EQ(motor_sends, 1u);
   endpoint->pcm(samples(3));
   auto messages = drain(resumed_feedback);
   ASSERT_EQ(messages.size(), 1);

@@ -137,7 +137,7 @@ namespace platf {
       gamepad_feedback_msg_t msg;
       msg.type = gamepad_feedback_e::rumble;
       msg.id = id;
-      msg.data.rumble = {lowfreq, highfreq};
+      msg.data.rumble = {lowfreq, highfreq, 0};
       return msg;
     }
 
@@ -210,6 +210,8 @@ namespace platf {
     bool from_vigem {false};
     // Invalidated on detach/rebind/reset, including messages already popped.
     std::weak_ptr<controller_speaker_pcm::producer_epoch> speaker_epoch;
+    // The final sender checks this binding before admitting USB/IP motor starts.
+    std::weak_ptr<controller_speaker_pcm::producer_epoch> rumble_epoch;
 
     union {
       controller_speaker_pcm::block speaker;
@@ -221,6 +223,7 @@ namespace platf {
       struct {
         std::uint16_t lowfreq;
         std::uint16_t highfreq;
+        std::uint64_t usbip_owner;  ///< Host-only origin for composite DualSense teardown.
       } rumble;
 
       struct {
@@ -260,6 +263,15 @@ namespace platf {
       } steam_settings;
     } data;
   };
+
+  template<class Enqueue>
+  int enqueue_gamepad_feedback_if_current(const gamepad_feedback_msg_t &msg, Enqueue enqueue_packet) {
+    if (msg.type == gamepad_feedback_e::rumble && msg.data.rumble.usbip_owner &&
+        (msg.data.rumble.lowfreq || msg.data.rumble.highfreq)) {
+      return controller_speaker_pcm::enqueue_if_current(msg.rumble_epoch, 1, enqueue_packet);
+    }
+    return enqueue_packet();
+  }
 
   using feedback_queue_t = safe::mail_raw_t::queue_t<gamepad_feedback_msg_t>;
 
