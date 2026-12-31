@@ -163,11 +163,7 @@ namespace display_helper::v2 {
 
   class DebouncedTrigger {
   public:
-    struct Ticket {
-      std::uint64_t generation = 0;
-      std::uint64_t connection_epoch = 0;
-      DisplayEvent event = DisplayEvent::DisplayChange;
-    };
+    using Ticket = DisplayEventMessage;
 
     explicit DebouncedTrigger(std::chrono::milliseconds delay)
       : delay_(delay) {}
@@ -183,10 +179,14 @@ namespace display_helper::v2 {
       // Preserve a device-identity signal if a generic WM_DISPLAYCHANGE or
       // power notification lands later in the same owner's quiet-window burst.
       // A retired owner must not suppress a newer owner's generic evidence.
-      const bool preserve_existing_device_event = pending_ &&
-                                                  ticket_.generation == generation &&
-                                                  ticket_.connection_epoch == connection_epoch &&
-                                                  is_device_identity_event(ticket_.event) &&
+      const bool same_owner = pending_ && ticket_.generation == generation &&
+                              ticket_.connection_epoch == connection_epoch;
+      ticket_.power_resume = event == DisplayEvent::PowerResume || (same_owner && ticket_.power_resume);
+      ticket_.device_arrival = event == DisplayEvent::DeviceArrival || (same_owner && ticket_.device_arrival);
+      const bool replug = ticket_.event == DisplayEvent::DeviceRemoval && event == DisplayEvent::DeviceArrival;
+      ticket_.device_replug = same_owner && (replug || (ticket_.device_replug && event != DisplayEvent::DeviceRemoval));
+      ticket_.topology_change = event == DisplayEvent::DisplayChange || (same_owner && ticket_.topology_change);
+      const bool preserve_existing_device_event = same_owner && is_device_identity_event(ticket_.event) &&
                                                   !is_device_identity_event(event);
       if (!preserve_existing_device_event) {
         ticket_.event = event;

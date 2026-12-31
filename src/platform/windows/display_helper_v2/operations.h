@@ -5,6 +5,7 @@
 #include "src/platform/windows/display_helper_v2/runtime_support.h"
 #include "src/platform/windows/display_helper_v2/snapshot.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <functional>
@@ -97,6 +98,8 @@ namespace display_helper::v2 {
     /// never treats a failed backend reset as a clean session.
     bool staged_state_reset_attempted = false;
     bool staged_state_reset_succeeded = false;
+    /// Last topology known to be active even though settings did not confirm.
+    ActiveTopology activated_topology;
   };
 
   /**
@@ -105,6 +108,16 @@ namespace display_helper::v2 {
    */
   class RestoreState {
   public:
+    enum class CurrentAttempt { NotFailed, Failed, Retried };
+
+    struct SessionFallback {
+      SnapshotTier tier;
+      Snapshot snapshot;
+      CurrentAttempt current_attempt = CurrentAttempt::NotFailed;
+      std::set<std::string> absent_current_devices;
+      codec::layout_rotation_map_t layout_rotations;
+    };
+
     std::atomic<bool> always_restore_from_golden {false};
     std::atomic<bool> prefer_golden_if_current_missing {true};
     std::atomic<bool> restore_on_disconnect {true};
@@ -116,9 +129,6 @@ namespace display_helper::v2 {
     /// SNAPSHOT_CURRENT from later stream-start probes must not cancel or
     /// overwrite that restore baseline (72b0d996).
     std::atomic<bool> restore_attempted_unconfirmed {false};
-
-    /// Consecutive confirmed session fallbacks while golden remains pending.
-    std::atomic<std::size_t> golden_pending_session_fallbacks {0};
 
     /// Guard: a recent session-first restore suppresses passive golden fallback.
     /// Explicit golden-first recovery keeps its authoritative baseline pending.
@@ -134,14 +144,48 @@ namespace display_helper::v2 {
       return exclusions_;
     }
 
+    // A confirmed fallback leaves a usable session topology while golden is
+    // unavailable. Subsequent polls can preserve local mode changes there.
+    std::optional<SessionFallback> pending_session_fallback() const {
+      std::lock_guard<std::mutex> lock(mutex_);
+      return pending_session_fallback_;
+    }
+
+    void set_pending_session_fallback(std::optional<SessionFallback> fallback) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      pending_session_fallback_ = std::move(fallback);
+    }
+
+    bool record_physical_observation(
+      const std::set<std::string> &present, bool without_physical_desktop, const std::set<std::string> &missing_current
+    ) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!pending_session_fallback_) {
+        return false;
+      }
+      const auto required = codec::topology_device_set(pending_session_fallback_->snapshot.m_topology);
+      if (without_physical_desktop || std::any_of(required.begin(), required.end(), [&](const auto &id) {
+            return !present.contains(codec::normalize_device_id(id));
+          })) {
+        pending_session_fallback_.reset();
+        return true;
+      }
+      if (pending_session_fallback_->tier == SnapshotTier::Previous &&
+          pending_session_fallback_->current_attempt != CurrentAttempt::NotFailed) {
+        pending_session_fallback_->absent_current_devices.insert(missing_current.begin(), missing_current.end());
+      }
+      return false;
+    }
+
     void reset_request_progress() {
       restore_attempted_unconfirmed.store(false, std::memory_order_release);
-      golden_pending_session_fallbacks.store(0, std::memory_order_release);
+      set_pending_session_fallback(std::nullopt);
     }
 
   private:
     mutable std::mutex mutex_;
     std::vector<std::string> exclusions_;
+    std::optional<SessionFallback> pending_session_fallback_;
   };
 
   class ApplyPolicy {
@@ -220,13 +264,20 @@ namespace display_helper::v2 {
     RecoveryOutcome run(const CancellationToken &token);
 
   private:
-    std::optional<codec::ParsedSnapshot> load_filtered(SnapshotTier tier, const char *label);
+    std::optional<codec::ParsedSnapshot> load_filtered(SnapshotTier tier, const char *label, const EnumeratedDeviceList *observation = nullptr);
     std::optional<Snapshot> live_desktop_to_preserve(const Snapshot &baseline);
-    bool read_stable_snapshot(Snapshot &out, std::chrono::milliseconds deadline, std::chrono::milliseconds interval, const CancellationToken &token);
+    enum class FallbackDesktop { Intact, Lost, Unavailable };
+    FallbackDesktop observe_fallback_desktop(const Snapshot &live, const ActiveTopology &fallback);
+    std::optional<EnumeratedDeviceList> observe_no_physical_desktop(const ActiveTopology &live);
+    std::optional<codec::ParsedSnapshot> load_retry_current(RestoreState::SessionFallback &fallback);
+    bool read_stable_snapshot(
+      Snapshot &out, std::chrono::milliseconds deadline, std::chrono::milliseconds interval,
+      const CancellationToken &token, bool protect_fallback = false);
     bool quiet_period(std::chrono::milliseconds duration, std::chrono::milliseconds interval, const CancellationToken &token);
     bool wait_with_cancel(std::chrono::milliseconds duration, const CancellationToken &token);
     bool confirm_matches(const codec::ParsedSnapshot &loaded, const char *label, const CancellationToken &token);
-    bool apply_and_confirm(const codec::ParsedSnapshot &loaded, const char *label, const CancellationToken &token);
+    bool apply_and_confirm(
+      const codec::ParsedSnapshot &loaded, const char *label, const CancellationToken &token, bool *settings_attempted = nullptr);
     bool should_skip_golden(const Snapshot &golden);
     bool golden_restore_is_pending();
     std::set<std::string> known_present_devices();

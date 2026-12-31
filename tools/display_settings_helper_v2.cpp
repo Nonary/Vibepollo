@@ -896,11 +896,7 @@ int run_v2_helper(int argc, char *argv[]) {
       display_event = debouncer.take_if_due(clock.now());
     }
     if (display_event) {
-      queue.push(display_helper::v2::DisplayEventMessage {
-        .event = display_event->event,
-        .generation = display_event->generation,
-        .connection_epoch = display_event->connection_epoch,
-      });
+      queue.push(*display_event);
     }
 
     state_machine.handle_tick();

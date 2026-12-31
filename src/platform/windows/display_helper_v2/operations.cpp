@@ -2,6 +2,7 @@
 #include "src/platform/windows/display_helper_v2/topology_policy.h"
 
 #include <algorithm>
+#include <iterator>
 #include <sstream>
 
 #include <boost/algorithm/string/predicate.hpp>
@@ -25,6 +26,53 @@ namespace display_helper::v2 {
       }
       const auto restored = display.capture_topology();
       return !restored.empty() && display.is_topology_same(topology, restored);
+    }
+
+    bool matches_confirmed_fallback(const RestoreState::SessionFallback &fallback, Snapshot live, const Snapshot &current) {
+      // Windows may already have activated some of Current's returning groups.
+      // Project out only verified additions to the intact fallback.
+      if (!fallback.absent_current_devices.empty()) {
+        const auto &original = fallback.snapshot.m_topology;
+        const auto groups = codec::canonical_topology(live.m_topology);
+        if (!std::ranges::includes(groups, original)) {
+          return false;
+        }
+        // Previous can include groups that Current will deactivate.
+        ActiveTopology additions;
+        std::ranges::set_difference(groups, original, std::back_inserter(additions));
+        if (!std::ranges::includes(codec::canonical_topology(current.m_topology), additions)) {
+          return false;
+        }
+        for (const auto &id : codec::topology_device_set(additions)) {
+          if (!fallback.absent_current_devices.contains(codec::normalize_device_id(id))) {
+            return false;
+          }
+          live.m_modes.erase(id);
+        }
+        live.m_topology = original;
+      }
+      return codec::recovery_snapshot_matches(live, fallback.snapshot);
+    }
+
+    bool replays_fallback_mode(const Snapshot &previous, const Snapshot &current, const Snapshot &live) {
+      const auto groups = codec::canonical_topology(current.m_topology);
+      if (!std::ranges::includes(previous.m_topology, groups)) {
+        return false;
+      }
+      if (groups == previous.m_topology && topology::equal_display_modes(current.m_modes, previous.m_modes)) {
+        return true;
+      }
+      // Dropping a group or changing refresh can still replay the saved
+      // resolution over a local edit on a retained display.
+      for (const auto &[id, mode] : current.m_modes) {
+        const auto saved = previous.m_modes.find(id);
+        const auto actual = live.m_modes.find(id);
+        if (saved != previous.m_modes.end() && saved->second.m_resolution == mode.m_resolution &&
+            (actual == live.m_modes.end() || actual->second.m_resolution != mode.m_resolution)) {
+          return true;
+        }
+      }
+      return false;
     }
 
     const char *tier_to_string(SnapshotTier tier) {
@@ -740,12 +788,14 @@ namespace display_helper::v2 {
       .count();
   }
 
-  std::optional<codec::ParsedSnapshot> RecoveryOperation::load_filtered(SnapshotTier tier, const char *label) {
+  std::optional<codec::ParsedSnapshot> RecoveryOperation::load_filtered(
+    SnapshotTier tier, const char *label, const EnumeratedDeviceList *observation
+  ) {
     auto loaded = storage_.load_with_metadata(tier);
     if (!loaded) {
       return std::nullopt;
     }
-    const auto devices = display_.enumerate(display_device::DeviceEnumerationDetail::Minimal);
+    const auto &devices = observation ? *observation : display_.enumerate(display_device::DeviceEnumerationDetail::Minimal);
     return codec::filter_loaded_snapshot(std::move(*loaded), devices, state_.exclusions(), label ? label : tier_to_string(tier));
   }
 
@@ -753,7 +803,8 @@ namespace display_helper::v2 {
     Snapshot &out,
     std::chrono::milliseconds deadline,
     std::chrono::milliseconds interval,
-    const CancellationToken &token) {
+    const CancellationToken &token,
+    bool protect_fallback) {
     const auto t0 = clock_.now();
     bool have_last = false;
     Snapshot last;
@@ -762,9 +813,15 @@ namespace display_helper::v2 {
         return false;
       }
       auto cur = display_.capture_snapshot();
-      // Heuristic: treat completely empty topology+modes as transient
-      const bool emptyish = cur.m_topology.empty() && cur.m_modes.empty();
-      if (have_last && !emptyish && topology::equal_snapshot(cur, last)) {
+      // Fallback protection needs both topology and modes to compare before
+      // and after activation. Other callers retain the legacy stability test.
+      const bool readable = protect_fallback ?
+                              !cur.m_topology.empty() && !cur.m_modes.empty() :
+                              !cur.m_topology.empty() || !cur.m_modes.empty();
+      if (have_last && readable &&
+          (protect_fallback ?
+             codec::equal_snapshots_strict(cur, last) && topology::equal_origins(cur.m_origins, last.m_origins) :
+             topology::equal_snapshot(cur, last))) {
         out = std::move(cur);
         return true;
       }
@@ -862,7 +919,9 @@ namespace display_helper::v2 {
     return ok;
   }
 
-  bool RecoveryOperation::apply_and_confirm(const codec::ParsedSnapshot &loaded, const char *label, const CancellationToken &token) {
+  bool RecoveryOperation::apply_and_confirm(
+    const codec::ParsedSnapshot &loaded, const char *label, const CancellationToken &token, bool *settings_attempted
+  ) {
     const auto &base = loaded.snapshot;
     const auto &layouts = loaded.layout_rotations;
     const bool require_layout_match = loaded.has_layout_data;
@@ -894,6 +953,9 @@ namespace display_helper::v2 {
       // has cancelled this transaction.
       if (token.is_cancelled()) {
         return false;
+      }
+      if (settings_attempted) {
+        *settings_attempted = true;
       }
       if (!display_.apply_snapshot_settings(base)) {
         BOOST_LOG(warning) << "Restore (" << label << "): post-topology settings stage failed.";
@@ -969,6 +1031,9 @@ namespace display_helper::v2 {
       });
       if (!any_non_default) {
         return true;
+      }
+      if (settings_attempted) {
+        *settings_attempted = true;
       }
       if (!display_.reassert_layout_rotations(layouts)) {
         BOOST_LOG(warning) << "Restore (" << label << "): rotation reassert failed; checking final state.";
@@ -1168,6 +1233,116 @@ namespace display_helper::v2 {
     return live;
   }
 
+  RecoveryOperation::FallbackDesktop RecoveryOperation::observe_fallback_desktop(
+    const Snapshot &live,
+    const ActiveTopology &fallback
+  ) {
+    if (live.m_topology.empty() || live.m_modes.empty()) {
+      return FallbackDesktop::Unavailable;
+    }
+    const auto live_topology = codec::canonical_topology(live.m_topology);
+    if (live_topology == fallback) {
+      return FallbackDesktop::Intact;
+    }
+    if (!std::includes(live_topology.begin(), live_topology.end(), fallback.begin(), fallback.end())) {
+      return FallbackDesktop::Lost;
+    }
+    const auto devices = display_.try_enumerate(display_device::DeviceEnumerationDetail::Minimal);
+    if (!devices) {
+      return FallbackDesktop::Unavailable;
+    }
+    const auto live_ids = codec::topology_device_set(live_topology);
+    std::set<std::string> active_physical;
+    bool stale_virtual = false;
+    for (const auto &device : *devices) {
+      if (!codec::is_active_display_device(device)) {
+        continue;
+      }
+      if (codec::is_virtual_display_device(device)) {
+        // Enumeration can outlive the virtual path. Only a captured
+        // extension with a mode justifies replacing the physical desktop.
+        if (live_ids.contains(device.m_device_id) && live.m_modes.contains(device.m_device_id)) {
+          return FallbackDesktop::Lost;
+        }
+        stale_virtual = true;
+        continue;
+      }
+      if (!live.m_modes.contains(device.m_device_id)) {
+        return FallbackDesktop::Unavailable;
+      }
+      active_physical.insert(device.m_device_id);
+    }
+    return !stale_virtual && active_physical == live_ids ?
+             FallbackDesktop::Intact : FallbackDesktop::Unavailable;
+  }
+
+  std::optional<EnumeratedDeviceList> RecoveryOperation::observe_no_physical_desktop(const ActiveTopology &live) {
+    auto devices = display_.try_enumerate(display_device::DeviceEnumerationDetail::Minimal);
+    if (!devices) {
+      return std::nullopt;
+    }
+
+    std::set<std::string> active_virtual;
+    for (const auto &device : *devices) {
+      if (!codec::is_active_display_device(device)) {
+        continue;
+      }
+      if (!codec::is_virtual_display_device(device) || device.m_device_id.empty()) {
+        return std::nullopt;
+      }
+      active_virtual.insert(codec::normalize_device_id(device.m_device_id));
+    }
+
+    // Inconsistent topology and enumeration cannot prove the desktop was lost.
+    for (const auto &id : codec::topology_device_set(live)) {
+      if (!active_virtual.contains(codec::normalize_device_id(id))) {
+        return std::nullopt;
+      }
+    }
+    return devices;
+  }
+
+  std::optional<codec::ParsedSnapshot> RecoveryOperation::load_retry_current(RestoreState::SessionFallback &fallback) {
+    auto current = storage_.load_with_metadata(SnapshotTier::Current);
+    if (!current || current->snapshot.m_modes.empty()) {
+      return std::nullopt;
+    }
+    const auto devices = display_.try_enumerate(display_device::DeviceEnumerationDetail::Minimal);
+    if (!devices) {
+      return std::nullopt;
+    }
+
+    const auto exclusions = state_.exclusions();
+    std::set<std::string> present;
+    for (const auto &device : *devices) {
+      present.insert(codec::normalize_device_id(device.m_device_id.empty() ? device.m_display_name : device.m_device_id));
+    }
+    bool returned = false;
+    bool recorded_absence = false;
+    for (const auto &id : codec::topology_device_set(current->snapshot.m_topology)) {
+      const auto normalized = codec::normalize_device_id(id);
+      if (normalized.empty() || std::any_of(exclusions.begin(), exclusions.end(), [&](const auto &excluded) {
+            return codec::normalize_device_id(excluded) == normalized;
+          })) {
+        continue;
+      }
+      if (present.contains(normalized)) {
+        returned |= fallback.absent_current_devices.contains(normalized);
+      } else {
+        recorded_absence |= fallback.absent_current_devices.insert(normalized).second;
+      }
+    }
+    if (recorded_absence) {
+      state_.set_pending_session_fallback(fallback);
+    }
+    // The first retry only needs an untouched fallback. Further retries
+    // require a checked absence followed by the return of a Current output.
+    if (fallback.current_attempt == RestoreState::CurrentAttempt::Retried && !returned) {
+      return std::nullopt;
+    }
+    return codec::filter_loaded_snapshot(std::move(*current), *devices, exclusions, "current");
+  }
+
   RecoveryOutcome RecoveryOperation::run(const CancellationToken &token) {
     RecoveryOutcome outcome;
     if (token.is_cancelled()) {
@@ -1182,11 +1357,50 @@ namespace display_helper::v2 {
 
     const bool golden_first = state_.always_restore_from_golden.load(std::memory_order_acquire);
     if (!golden_first) {
-      state_.golden_pending_session_fallbacks.store(0, std::memory_order_release);
+      state_.set_pending_session_fallback(std::nullopt);
     }
 
     std::optional<Snapshot> restored;
     bool preserved_live_desktop = false;
+    auto restored_session_tier = SnapshotTier::Current;
+    codec::layout_rotation_map_t restored_layouts;
+    std::optional<RestoreState::SessionFallback> preserved_fallback;
+    using CurrentAttempt = RestoreState::CurrentAttempt;
+    auto current_attempt = CurrentAttempt::NotFailed;
+    Snapshot live_fallback;
+    std::optional<EnumeratedDeviceList> repair_observation;
+
+    // Golden or a newly usable Current can be refused without changing a
+    // confirmed fallback. Keep it only if no settings were attempted and
+    // stable readback agrees across the activation attempt.
+    auto apply_with_fallback_guard = [&](const codec::ParsedSnapshot &loaded, const char *label,
+                                         std::optional<RestoreState::SessionFallback> &fallback) {
+      Snapshot before;
+      const bool have_before = fallback &&
+        read_stable_snapshot(before, std::chrono::milliseconds(2000), std::chrono::milliseconds(150), token, true);
+      if (token.is_cancelled()) {
+        return false;
+      }
+      state_.set_pending_session_fallback(std::nullopt);
+      bool settings_attempted = false;
+      if (apply_and_confirm(loaded, label, token, &settings_attempted)) {
+        return true;
+      }
+      if (settings_attempted) {
+        outcome.activated_topology = loaded.snapshot.m_topology;
+      }
+      Snapshot after;
+      if (have_before && !settings_attempted && !token.is_cancelled() &&
+          observe_fallback_desktop(before, fallback->snapshot.m_topology) != FallbackDesktop::Lost &&
+          read_stable_snapshot(after, std::chrono::milliseconds(2000), std::chrono::milliseconds(150), token, true) &&
+          codec::equal_snapshots_strict(before, after) &&
+          topology::equal_origins(before.m_origins, after.m_origins) && !token.is_cancelled()) {
+        state_.set_pending_session_fallback(fallback);
+      } else {
+        fallback.reset();
+      }
+      return false;
+    };
 
     auto try_golden = [&]() -> bool {
       if (token.is_cancelled()) {
@@ -1203,7 +1417,12 @@ namespace display_helper::v2 {
         golden_health_.note_issue("invalid_topology");
         return false;
       }
-      if (apply_and_confirm(*golden, "golden", token)) {
+      if (golden->snapshot.m_modes.empty()) {
+        golden_health_.note_issue("restore_not_confirmed");
+        return false;
+      }
+      auto fallback = state_.pending_session_fallback();
+      if (apply_with_fallback_guard(*golden, "golden", fallback)) {
         if (token.is_cancelled()) {
           return false;
         }
@@ -1231,7 +1450,10 @@ namespace display_helper::v2 {
 
     auto try_session = [&](SnapshotTier tier, const char *label, bool &attempted) -> bool {
       attempted = false;
-      auto loaded = load_filtered(tier, label);
+      const bool retry_current = preserved_fallback && preserved_fallback->current_attempt != CurrentAttempt::NotFailed;
+      auto loaded = retry_current ?
+                      load_retry_current(*preserved_fallback) :
+                      load_filtered(tier, label, repair_observation ? &*repair_observation : nullptr);
       if (!loaded) {
         BOOST_LOG(info) << label << " snapshot not available.";
         return false;
@@ -1240,6 +1462,32 @@ namespace display_helper::v2 {
       if (!display_.topology_is_valid(loaded->snapshot.m_topology)) {
         BOOST_LOG(info) << label << " snapshot rejected due to invalid topology.";
         return false;
+      }
+      if ((preserved_fallback || repair_observation) && loaded->snapshot.m_modes.empty()) {
+        return false;
+      }
+      if (preserved_fallback) {
+        const auto &previous = preserved_fallback->snapshot;
+        const auto &current = loaded->snapshot;
+        const auto &layouts = preserved_fallback->layout_rotations;
+        const bool replay = !retry_current && replays_fallback_mode(previous, current, live_fallback);
+        const bool untouched = matches_confirmed_fallback(*preserved_fallback, std::move(live_fallback), current) &&
+                               (layouts.empty() || display_.current_layout_matches(layouts));
+        if (!untouched && (retry_current || replay)) {
+          return false;
+        }
+        if (retry_current) {
+          // Compare in the request direction. An omitted field in Current
+          // does not request a change to the confirmed Previous desktop.
+          if (codec::recovery_snapshot_matches(previous, current) &&
+              (!loaded->has_layout_data || std::ranges::includes(layouts, loaded->layout_rotations))) {
+            return false;
+          }
+          current_attempt = CurrentAttempt::Retried;
+        }
+        if (untouched) {
+          preserved_fallback.reset();
+        }
       }
       bool preserve_live = false;
       if (auto live = live_desktop_to_preserve(loaded->snapshot)) {
@@ -1250,11 +1498,16 @@ namespace display_helper::v2 {
       }
       // Confirm the live desktop through the normal stable-read/quiet-period
       // gate. If it drifts, retry without applying a captured live topology.
-      if (preserve_live ? confirm_matches(*loaded, label, token) : apply_and_confirm(*loaded, label, token)) {
+      if (preserve_live ? confirm_matches(*loaded, label, token) :
+                          apply_with_fallback_guard(*loaded, label, preserved_fallback)) {
         if (token.is_cancelled()) {
           return false;
         }
         preserved_live_desktop = preserve_live;
+        restored_session_tier = tier;
+        if (loaded->has_layout_data) {
+          restored_layouts = std::move(loaded->layout_rotations);
+        }
         outcome.staged_state_reset_attempted = true;
         outcome.staged_state_reset_succeeded = display_.reset_staged_apply_state();
         if (!outcome.staged_state_reset_succeeded) {
@@ -1264,21 +1517,34 @@ namespace display_helper::v2 {
         restored = loaded->snapshot;
         return true;
       }
+      if (tier == SnapshotTier::Current && current_attempt != CurrentAttempt::Retried &&
+          !loaded->snapshot.m_modes.empty() && !preserve_live) {
+        current_attempt = CurrentAttempt::Failed;
+      }
       return false;
     };
 
     bool tried_golden_before_previous = false;
     auto try_session_snapshots = [&]() -> bool {
+      if (preserved_fallback && preserved_fallback->tier == SnapshotTier::Current) {
+        return false;
+      }
       bool attempted_current = false;
       if (try_session(SnapshotTier::Current, "current", attempted_current)) {
         // Confirmed on screen; skip only the tier housekeeping when a
         // supersession arrived after try_session's own cancellation check.
         if (!preserved_live_desktop && !token.is_cancelled()) {
-          (void) storage_.promote_current_to_previous();
+          const bool promoted = storage_.promote_current_to_previous();
+          if (golden_first && promoted && !storage_.exists(SnapshotTier::Current)) {
+            restored_session_tier = SnapshotTier::Previous;
+          }
         }
         return true;
       }
 
+      if (preserved_fallback) {
+        return false;
+      }
       const bool current_snapshot_unavailable = !attempted_current;
       const bool prefer_golden_before_previous =
         state_.prefer_golden_if_current_missing.load(std::memory_order_acquire) && current_snapshot_unavailable;
@@ -1306,28 +1572,80 @@ namespace display_helper::v2 {
       // Prefer golden snapshot, fallback to session snapshots
       BOOST_LOG(info) << "Restore: using golden-first strategy (always_restore_from_golden=true)";
       if (try_golden()) {
-        state_.golden_pending_session_fallbacks.store(0, std::memory_order_release);
         outcome.success = true;
         outcome.snapshot = restored;
         return outcome;
       }
       // Golden failed. Session snapshots can keep the machine usable, but they
       // cannot complete a request whose configured authoritative baseline is
-      // still pending.
+      // still pending. An intact confirmed fallback can keep its live modes.
+      // A lost topology or a failed golden mutation can need fallback again.
+      if (token.is_cancelled()) {
+        return outcome;
+      }
+      const auto fallback = state_.pending_session_fallback();
+      if (fallback && golden_restore_is_pending()) {
+        auto live = display_.capture_snapshot();
+        auto observation = observe_fallback_desktop(live, fallback->snapshot.m_topology);
+        const auto recheck = [&] {
+          if (wait_with_cancel(std::chrono::milliseconds(150), token)) {
+            live = display_.capture_snapshot();
+            observation = observe_fallback_desktop(live, fallback->snapshot.m_topology);
+          }
+        };
+        if (observation == FallbackDesktop::Unavailable) {
+          recheck();
+        }
+        if (observation == FallbackDesktop::Lost) {
+          // Windows can omit an unidentified path from both topology and
+          // modes. Recheck a strict subset once, even after an unreadable
+          // sample. A replacement or virtual extension still needs repair.
+          const auto visible = codec::topology_device_set(live.m_topology);
+          const auto required = codec::topology_device_set(fallback->snapshot.m_topology);
+          if (!visible.empty() && visible.size() < required.size() &&
+              std::includes(required.begin(), required.end(), visible.begin(), visible.end())) {
+            recheck();
+          }
+        }
+        if (token.is_cancelled()) {
+          return outcome;
+        }
+        if (observation == FallbackDesktop::Unavailable) {
+          if (live.m_topology.empty() || live.m_modes.empty()) {
+            repair_observation = observe_no_physical_desktop(live.m_topology);
+          }
+          if (!repair_observation) {
+            return outcome;
+          }
+        }
+        if (observation == FallbackDesktop::Intact) {
+          preserved_fallback = fallback;
+          live_fallback = std::move(live);
+        }
+      }
+      if (!preserved_fallback) {
+        state_.set_pending_session_fallback(std::nullopt);
+      }
+
       if (!try_session_snapshots()) {
-        state_.golden_pending_session_fallbacks.store(0, std::memory_order_release);
         return outcome;
       }
 
       if (golden_restore_is_pending()) {
-        const auto fallback_count = state_.golden_pending_session_fallbacks.fetch_add(1, std::memory_order_acq_rel) + 1;
-        BOOST_LOG(info) << "Restore: session fallback applied while golden snapshot remains pending; continuing polling (attempt "
-                        << fallback_count << ").";
+        restored->m_topology = codec::canonical_topology(std::move(restored->m_topology));
+        state_.set_pending_session_fallback(RestoreState::SessionFallback {
+          restored_session_tier,
+          std::move(*restored),
+          current_attempt,
+          {},
+          std::move(restored_layouts),
+        });
+        BOOST_LOG(info) << "Restore: session fallback confirmed while golden snapshot remains pending.";
         return outcome;
       }
 
       golden_health_.register_unresolved("session fallback accepted");
-      state_.golden_pending_session_fallbacks.store(0, std::memory_order_release);
+      state_.set_pending_session_fallback(std::nullopt);
       outcome.success = true;
       outcome.snapshot = restored;
       return outcome;
@@ -1338,17 +1656,14 @@ namespace display_helper::v2 {
       if (tried_golden_before_previous) {
         golden_health_.register_unresolved("session fallback accepted");
       }
-      state_.golden_pending_session_fallbacks.store(0, std::memory_order_release);
       outcome.success = true;
       outcome.snapshot = restored;
       return outcome;
     }
     if (tried_golden_before_previous) {
-      state_.golden_pending_session_fallbacks.store(0, std::memory_order_release);
       return outcome;
     }
     const bool restored_golden = try_golden();
-    state_.golden_pending_session_fallbacks.store(0, std::memory_order_release);
     outcome.success = restored_golden;
     outcome.snapshot = restored;
     return outcome;
