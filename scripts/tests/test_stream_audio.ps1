@@ -35,6 +35,15 @@ Assert-Step $stop 7000 ''
 if (Update-SteamAudioState $state '' 9001 -ReadPending) { throw 'Restored before retry' }
 Assert-Step '' 9651 'Restore'
 
+# The reader returns only the final event if a quick reconnect and its
+# terminal restore both arrive during one poll interval.
+Assert-Step $start 10000 'Start'
+Assert-Step $stop 10650 ''
+Assert-Step $retained 12600 ''
+Assert-Step '' 13250 ''
+Assert-Step '' 14599 ''
+Assert-Step '' 14600 'Restore'
+
 # A live file can grow between reads. Never replay a completed session.
 $stream = [IO.MemoryStream]::new()
 $reader = [IO.StreamReader]::new($stream)
@@ -56,6 +65,16 @@ try {
     if ((Read-SteamAudioEvent $reader $endpoint $cursor) -ne 'Start') { throw 'Missed append' }
 } finally {
     $reader.Dispose()
+}
+
+function Assert-RotationRetry([string]$Failure) {
+    $next = $cursor.Clone()
+    try {
+        [void](Read-SteamAudioLog $directory $started $endpoint $next)
+        throw $Failure
+    } catch [IO.IOException] {
+        if ($_.Exception.Message -ne 'Log rotated') { throw }
+    }
 }
 
 $directory = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
@@ -85,16 +104,26 @@ try {
                 [IO.File]::WriteAllText($path, ('x' * 512) + "`n")
             }
         }
-        $next = $cursor.Clone()
-        try {
-            [void](Read-SteamAudioLog $directory $started $endpoint $next)
-            throw 'Accepted a stale part list'
-        } catch [IO.IOException] {
-            if ($_.Exception.Message -ne 'Log rotated') { throw }
-        }
+        Assert-RotationRetry 'Accepted a stale part list'
     }
     if ((Read-SteamAudioLog $directory $started $endpoint $cursor) -ne 'Start') { throw 'Missed raced rotation' }
     if (Read-SteamAudioLog $directory $started $endpoint $cursor) { throw 'Replayed raced rotation' }
+
+    # A reconnect may already be in the next part while the old handle is
+    # still open. Pause between renaming it and creating the replacement.
+    [IO.File]::AppendAllText($path, "$stop`n")
+    & {
+        function Read-SteamAudioEvent($Reader, $Endpoint, $Cursor) {
+            [void]$Reader.ReadToEnd()
+            [IO.File]::Move($path, "$path.3")
+            return 'Restore'
+        }
+        Assert-RotationRetry 'Missed rotation during read'
+    }
+    Assert-RotationRetry 'Treated the gap between files as an idle log'
+    [IO.File]::WriteAllText($path, "$start`n")
+    if ((Read-SteamAudioLog $directory $started $endpoint $cursor) -ne 'Start') { throw 'Missed reconnect after gap' }
+    if (Read-SteamAudioLog $directory $started $endpoint $cursor) { throw 'Replayed reconnect after gap' }
 } finally {
     [IO.Directory]::Delete($directory, $true)
 }

@@ -31,7 +31,13 @@ function Read-SteamAudioLog([string]$Directory, [datetime]$HostStartedUtc, [stri
     $log = Get-ChildItem -LiteralPath $Directory -Filter 'sunshine-*.log' -File |
         Where-Object { $_.Extension -eq '.log' -and $_.CreationTimeUtc -ge $HostStartedUtc } |
         Sort-Object CreationTimeUtc -Descending | Select-Object -First 1
-    if (!$log) { return }
+    if (!$log) {
+        # The host renames the active file before creating its replacement.
+        if ($Cursor.Path -and (Test-Path -LiteralPath "$($Cursor.Path).$($Cursor.Part)")) {
+            throw [IO.IOException]::new('Log rotated')
+        }
+        return
+    }
     if ($Cursor.Path -ne $log.FullName) {
         $Cursor.Clear()
         $Cursor.Path = $log.FullName
@@ -60,17 +66,19 @@ function Read-SteamAudioLog([string]$Directory, [datetime]$HostStartedUtc, [stri
         $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
         $stream = [IO.File]::Open($file.FullName, 'Open', 'Read', $share)
         try {
-            # A rotation between listing the parts and opening the active file
-            # can replace it with one already longer than the previous offset.
-            # Check after opening so later renames leave this handle on the old part.
-            if ($stream.Length -lt $Cursor.Offset -or
-                ($active -and (Test-Path -LiteralPath "$($log.FullName).$($Cursor.Part)"))) {
+            if ($stream.Length -lt $Cursor.Offset) {
                 throw [IO.IOException]::new('Log rotated')
             }
             $stream.Position = $Cursor.Offset
             $reader = [IO.StreamReader]::new($stream)
             try {
                 $eventName = Read-SteamAudioEvent $reader $Endpoint $Cursor
+                # A rotation since enumeration can leave us reading either the
+                # old handle or a longer replacement at the wrong offset. Retry
+                # with the original cursor before acting on either result.
+                if ($active -and (Test-Path -LiteralPath "$($log.FullName).$($Cursor.Part)")) {
+                    throw [IO.IOException]::new('Log rotated')
+                }
                 if ($eventName) { $latest = $eventName }
                 $Cursor.Offset = $stream.Position
             } finally { $reader.Dispose() }
@@ -92,7 +100,9 @@ function Update-SteamAudioState([hashtable]$State, [string]$EventName, [long]$No
         }
     }
     if (!$State.Active) { return }
-    if ($EventName -eq 'Restore' -and $null -eq $State.RestoreAt) {
+    # The cursor emits each event once. A new restore can follow a reconnect
+    # in the same batch, so count the delay from the latest terminal event.
+    if ($EventName -eq 'Restore') {
         $State.RestoreAt = $NowMs + 2000
     }
     # A raced read can hide a reconnect just as the restore delay expires.
