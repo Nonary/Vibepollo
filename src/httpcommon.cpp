@@ -210,7 +210,8 @@ namespace http {
   net::net_e origin_web_ui_allowed;
 
   namespace {
-    std::atomic_bool pending_pairing_bootstrap {false};
+    enum class bootstrap_phase_e { initializing, awaiting_tls, ready };
+    std::atomic<bootstrap_phase_e> bootstrap_phase {bootstrap_phase_e::ready};
 
     bool pairing_state_committed(statefile::pairing_initialization_e result) {
       return result == statefile::pairing_initialization_e::initialized ||
@@ -370,24 +371,23 @@ namespace http {
     // Use the same state selection and no-replace publication on the first
     // attempt as on retries. Finish before either listener can start, or let
     // NVHTTP resume the pending work while the configuration UI stays up.
+    bootstrap_phase = bootstrap_phase_e::initializing;
     if (!finish_pairing_bootstrap()) {
-      pending_pairing_bootstrap.store(true, std::memory_order_release);
       BOOST_LOG(error) << "Persistent pairing initialization is pending; NVHTTP will retry."sv;
     }
     return 0;
   }
 
   bool pairing_bootstrap_pending() {
-    return pending_pairing_bootstrap.load(std::memory_order_acquire);
+    return bootstrap_phase != bootstrap_phase_e::ready;
   }
 
   bool finish_pairing_bootstrap() {
     static std::optional<bootstrap_files_t> pending;
     try {
-      // Returned TLS material marks an existing profile. Let NVHTTP load its
-      // authoritative snapshot and keep confirmed recovery available through
-      // the Web UI if the snapshot is missing.
-      if (!configured_tls_material_present()) {
+      // Once we see existing TLS material, a gap between restore operations
+      // must not turn the next retry into an automatic first installation.
+      if (bootstrap_phase == bootstrap_phase_e::initializing && !configured_tls_material_present()) {
         discard_bootstrap_files(pending);
         const auto result = statefile::initialize_pairing_state(configured_tls_material_present);
         if (pairing_state_committed(result)) {
@@ -395,7 +395,10 @@ namespace http {
         } else if (result != statefile::pairing_initialization_e::tls_present) {
           return false;
         }
-      } else if (!fs::exists(fs::symlink_status(config::nvhttp.cert))) {
+      }
+
+      bootstrap_phase = bootstrap_phase_e::awaiting_tls;
+      if (!fs::exists(fs::symlink_status(config::nvhttp.cert))) {
         if (!pending) recover_bootstrap_files(pending);
         if (!pending || !publish_bootstrap_credentials(pending)) return false;
       }
@@ -407,7 +410,7 @@ namespace http {
         return false;
       }
       discard_bootstrap_files(pending);
-      pending_pairing_bootstrap.store(false, std::memory_order_release);
+      bootstrap_phase = bootstrap_phase_e::ready;
       return true;
     } catch (const std::exception &err) {
       BOOST_LOG(error) << "Persistent TLS credentials unavailable: "sv << err.what();

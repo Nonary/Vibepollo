@@ -749,7 +749,10 @@ namespace statefile {
     // The selector restored/validated the canonical file while the caller
     // holds state_mutex(). Re-read those bytes to preserve Apollo JSON types.
     const auto loaded = load_json(sunshine_state_path(), tree);
-    if (loaded == json_load_result_e::loaded && tree.contains("root") && tree["root"] == "") {
+    // Only the selector can conclude that both snapshots are absent. A file
+    // lost during readback is a failed selection, even if a retry may recover it.
+    if (loaded != json_load_result_e::loaded) return json_load_result_e::failed;
+    if (tree.contains("root") && tree["root"] == "") {
       tree["root"] = nlohmann::json::object();  // Historical empty ptree bootstrap.
     }
     return loaded;
@@ -766,13 +769,25 @@ namespace statefile {
       if (const auto root = tree.find("root"); root != tree.end() && root->contains("uniqueid")) {
         return pairing_initialization_e::already_initialized;
       }
-      if (!nvhttp::state_policy::initialize_pairing_snapshot(tree, uuid_util::uuid_t::generate().string())) {
+      auto candidate = tree;
+      if (!nvhttp::state_policy::initialize_pairing_snapshot(candidate, uuid_util::uuid_t::generate().string())) {
         return pairing_initialization_e::selection_failed;
       }
       if (tls_material_present && tls_material_present()) {
         return pairing_initialization_e::tls_present;
       }
-      write_sunshine_state_atomic(tree);
+      // A restore outside this process does not take state_mutex(). Discard
+      // the candidate if either snapshot changed the selection during setup.
+      nlohmann::json current;
+      const auto current_status = load_primary_state(current);
+      if (tls_material_present && tls_material_present()) {
+        return pairing_initialization_e::tls_present;
+      }
+      if (current_status != status || current != tree) {
+        BOOST_LOG(warning) << "Pairing state changed during initialization. Keeping the current profile.";
+        return pairing_initialization_e::selection_failed;
+      }
+      write_sunshine_state_atomic(candidate);
       return pairing_initialization_e::initialized;
     } catch (const std::exception &e) {
       BOOST_LOG(error) << "Couldn't initialize durable Vibepollo pairing state: " << e.what();

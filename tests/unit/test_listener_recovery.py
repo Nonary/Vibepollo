@@ -90,20 +90,28 @@ namespace nvhttp::state_policy {
 namespace statefile {
   @STATE_DECL@
   enum class json_load_result_e { missing, loaded, failed };
-  enum class Storage { writable, write_denied, selection_denied };
+  enum class Storage { writable, write_denied, selection_denied, missing_on_readback };
   Storage storage = Storage::writable;
   std::string identity;
   unsigned writes = 0;
+  unsigned selections = 0;
+  std::function<void()> on_selection;
   bool secure_private_directory(const std::string &) { return true; }
   std::mutex &state_mutex() {
     static std::mutex mutex;
     if (before_lock) before_lock();
     return mutex;
   }
-  auto load_primary_state(nlohmann::json &tree) {
-    tree = nlohmann::json::object();
+  namespace pt { struct ptree {}; }
+  auto load_primary_state(pt::ptree &) {
+    ++selections;
+    if (on_selection) on_selection();
     if (storage == Storage::selection_denied) return json_load_result_e::failed;
-    if (identity.empty()) return json_load_result_e::missing;
+    return identity.empty() ? json_load_result_e::missing : json_load_result_e::loaded;
+  }
+  std::string sunshine_state_path() { return "state.json"; }
+  auto load_json(const std::string &, nlohmann::json &tree) {
+    if (storage == Storage::missing_on_readback) return json_load_result_e::missing;
     tree["root"]["uniqueid"] = identity;
     return json_load_result_e::loaded;
   }
@@ -337,6 +345,44 @@ int main(int argc, char **argv) {
     assert(http::init() == 0 && !http::pairing_bootstrap_pending());
     assert(identity.empty() && writes == 0 && http::generated == 0);
     assert(read(config::nvhttp.cert) == "restored" && read(config::nvhttp.pkey) == "restored");
+    return 0;
+  }
+  if (test == "IdentityRestoredBeforeCommit") {
+    const auto restore = [] {
+      statefile::identity = "restored-host";
+      return false;  // TLS files have not arrived yet.
+    };
+    assert(initialize_pairing_state(restore) == pairing_initialization_e::selection_failed);
+    assert(initialize_pairing_state() == pairing_initialization_e::already_initialized);
+    assert(identity == "restored-host" && writes == 0);
+    return 0;
+  }
+  if (test == "MissingAfterSelection") {
+    identity = "restored-host";
+    storage = Storage::missing_on_readback;
+    assert(!nvhttp::load_state() && !nvhttp::pairing_initialization_available());
+    assert(initialize_pairing_state() == pairing_initialization_e::selection_failed);
+    assert(identity == "restored-host" && writes == 0);
+    storage = Storage::writable;
+    assert(nvhttp::load_state());
+    return 0;
+  }
+  if (test == "TlsRestoredBeforeCommit") {
+    on_selection = [] { if (selections == 2) write_pair("restored"); };
+    assert(http::init() == 0 && !http::pairing_bootstrap_pending());
+    assert(identity.empty() && writes == 0 && http::generated == 0);
+    return 0;
+  }
+  if (test == "TlsDisappearsBetweenRetries") {
+    std::ofstream(config::nvhttp.pkey) << "existing";
+    assert(http::init() == 0 && http::pairing_bootstrap_pending());
+    // A restore moves the old key aside before installing the matching pair.
+    std::filesystem::remove(config::nvhttp.pkey);
+    assert(!http::finish_pairing_bootstrap());
+    assert(identity.empty() && writes == 0 && http::generated == 0);
+    write_pair("restored");
+    assert(http::finish_pairing_bootstrap() && !http::pairing_bootstrap_pending());
+    assert(identity.empty() && !nvhttp::load_state() && nvhttp::pairing_initialization_available());
     return 0;
   }
   if (test == "ExistingTlsNoIdentity") {
@@ -583,7 +629,8 @@ int main(int argc, char **argv) {
 
 TLS_CASES = (
     "FreshInstallBindConflict", "ConfirmedRecoveryDuringBackoff", "RecoveryRechecksSelection",
-    "RestartAfterKeyPublication",
+    "RestartAfterKeyPublication", "IdentityRestoredBeforeCommit", "TlsDisappearsBetweenRetries",
+    "MissingAfterSelection", "TlsRestoredBeforeCommit",
     "FirstTlsWriteFailure", "RestoreDuringFirstSelection", "ExistingTlsNoIdentity", "IncompleteTlsOnEntry",
     "ExistingTlsOnEntry", "HealthyWithoutTemp", "NoTempAfterRecovery", "TemporaryWhilePending", "ShutdownBeforeRecovery",
     "DelayedWrite", "SelectionRetry", "BackupReturnsWithTls", "PrimaryAndTlsReturn", "OnlyTlsReturns",
@@ -609,7 +656,7 @@ def make_program(read_source, group):
                 .replace("@SELECTION@", section(nvhttp, "      const auto primary = statefile::load_primary_state(tree);", "      if (!parsed->collapsed.empty())"))
                 .replace("@STATE_WAIT@", section(nvhttp, "      std::chrono::seconds retry_delay = 15s;", "\n    } else {", nvhttp.index("  void start() {")))
                 .replace("@STATE_DECL@", section(read_source("state_storage.h"), "  enum class pairing_initialization_e", "\n  /**"))
-                .replace("@STATE_INIT@", section(read_source("state_storage.cpp"), "  pairing_initialization_e initialize_pairing_state(", "  bool load_json_for_update("))
+                .replace("@STATE_INIT@", section(read_source("state_storage.cpp"), "  json_load_result_e load_primary_state(nlohmann::json &tree)", "  bool load_json_for_update("))
                 .replace("@HTTP_PRIVATE@", section(http, "  namespace {\n", "\n#ifdef _WIN32", http.index("namespace http {")))
                 .replace("@HTTP_INIT@", section(http, "\n\n", "\n  }", http.index("    switch (user_creds_state")))
                 .replace("@HTTP_FINISH@", section(http, "  bool pairing_bootstrap_pending", "  void refresh_origin_acl"))
