@@ -68,6 +68,7 @@ namespace {
     LogLevel = 5,
     ApplyResult = 6,
     Disarm = 7,
+    DisarmResult = 21,
     SnapshotCurrent = 8,
     VerificationResult = 9,
     RefreshRate = 10,
@@ -835,6 +836,11 @@ int run_v2_helper(int argc, char *argv[]) {
     append_u64_le(payload, request_id);
     response_pipe.send_for_epoch(origin_epoch, MsgType::VerificationResult, payload);
   });
+  state_machine.set_disarm_result_callback([&response_pipe](std::uint64_t origin_epoch, std::uint64_t request_id) {
+    std::vector<std::uint8_t> payload {1u};
+    append_u64_le(payload, request_id);
+    response_pipe.send_for_epoch(origin_epoch, MsgType::DisarmResult, payload);
+  });
   state_machine.set_snapshot_result_callback([&response_pipe](bool success, std::uint64_t origin_epoch, std::uint64_t request_id) {
     if (request_id == 0) {
       // SNAPSHOT_CURRENT has historically been dispatch-only. Only the
@@ -1086,6 +1092,7 @@ int run_v2_helper(int argc, char *argv[]) {
             .generation = cancellation.current_generation(),
             .connection_epoch = epoch,
             .force = !payload.empty() && payload.front() != 0,
+            .request_id = payload.size() == 9 ? read_u64_le(payload, 1).value_or(0) : 0,
           });
           break;
         case MsgType::ExportGolden: {

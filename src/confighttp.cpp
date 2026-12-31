@@ -2349,23 +2349,33 @@ namespace confighttp {
    */
 
   /**
-   * @brief Close the currently running application.
+   * @brief Queue a close for the application running when the request is accepted.
    * @param response The HTTP response object.
    * @param request The HTTP request object.
+   * @param worker_pool The worker that can wait for application cleanup.
    *
    * @api_examples{/api/apps/close| POST| null}
    */
-  void closeApp(resp_https_t response, req_https_t request) {
-    if (!validateContentType(response, request, "application/json") || !authenticate(response, request)) {
+  void closeApp(resp_https_t response, req_https_t request, thread_pool_util::ThreadPool &worker_pool) {
+    if (!authenticate(response, request) || !validateContentType(response, request, "application/json")) {
       return;
     }
 
+    const auto instance = proc::proc.current_app_instance();
     print_req(request);
-
-    proc::proc.terminate();
-    nlohmann::json output_tree;
-    output_tree["status"] = true;
-    send_response(response, output_tree);
+    worker_pool.push([response, request, instance] {
+      try {
+        nlohmann::json output_tree;
+        output_tree["status"] = proc::proc.terminate_if_current(instance);
+        send_response(response, output_tree);
+      } catch (const std::exception &e) {
+        BOOST_LOG(error) << "Close application failed: " << e.what();
+        bad_request(response, request, "Internal server error");
+      } catch (...) {
+        BOOST_LOG(error) << "Close application failed with an unknown exception";
+        bad_request(response, request, "Internal server error");
+      }
+    });
   }
 
   /**
@@ -3761,10 +3771,11 @@ namespace confighttp {
     // blocking every Web UI request while stream teardown waits after resume.
     // The RTSP and control loops own cleanup; report their current snapshots.
     const int active = rtsp_stream::session_count_no_cleanup() + static_cast<int>(webrtc_stream::active_session_count());
-    const bool app_running = proc::proc.current_app_id() > 0;
+    const auto app = proc::proc.current_app_metadata();
+    const bool app_running = app && app->id > 0;
     output_tree["activeSessions"] = active;
     output_tree["appRunning"] = app_running;
-    output_tree["appName"] = app_running ? proc::proc.get_last_run_app_name() : "";
+    output_tree["appName"] = app_running ? app->name : "";
     output_tree["paused"] = app_running && active == 0;
     output_tree["lastEncoderProbeFailed"] = video::last_encoder_probe_failed();
     output_tree["status"] = true;
@@ -6434,6 +6445,8 @@ namespace confighttp {
     blocking_route_pool.start(1);
     thread_pool_util::ThreadPool metadata_route_pool;
     metadata_route_pool.start(1);
+    thread_pool_util::ThreadPool close_route_pool;
+    close_route_pool.start(1);
     clear_token_route_catalog();
     auto register_api_route = [&](const char *pattern, const char *method, const auto &handler, bool stream_start = false) {
       server.resource[pattern][method] = [method, handler, stream_start](resp_https_t response, req_https_t request) {
@@ -6505,7 +6518,9 @@ namespace confighttp {
     register_api_route("^/api/apps/reorder$", "POST", reorderApps);
     register_api_route("^/api/apps/delete$", "POST", deleteApp);
     register_blocking_api_route("^/api/apps/launch$", "POST", launchApp, nullptr, true);
-    register_api_route("^/api/apps/close$", "POST", closeApp);
+    register_api_route("^/api/apps/close$", "POST", [&close_route_pool](auto response, auto request) {
+      closeApp(std::move(response), std::move(request), close_route_pool);
+    });
     register_api_route("^/api/apps/system/(desktop|monitor|input)/restore$", "POST", restoreSystemApp);
 #if defined(_WIN32) || defined(__linux__)
     register_api_route("^/api/apps/rtx_hdr/live$", "POST", updateAppRtxHdrLive);
@@ -6561,7 +6576,6 @@ namespace confighttp {
     register_api_route("^/api/clients/update$", "POST", updateClient);
     register_api_route("^/api/clients/unpair$", "POST", unpair);
     register_api_route("^/api/clients/disconnect$", "POST", disconnectClient);
-    register_api_route("^/api/apps/close$", "POST", closeApp);
     register_api_route("^/api/session/status$", "GET", getSessionStatus);
     register_api_route("^/api/host/stats$", "GET", getHostStats);
     register_api_route("^/api/host/info$", "GET", getHostInfo);
@@ -6677,8 +6691,10 @@ namespace confighttp {
     tcp.join();
     blocking_route_pool.stop();
     metadata_route_pool.stop();
+    close_route_pool.stop();
     blocking_route_pool.join();
     metadata_route_pool.join();
+    close_route_pool.join();
     webrtc_stream::shutdown_all_sessions();
     // util::jthread (cleanup_thread) auto-joins on destruction, no need for joinable/join
   }

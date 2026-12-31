@@ -71,8 +71,11 @@ FIXED.update(f'usr/lib/systemd/system/{name}' for name in UNITS)
 FIXED.update(f'usr/share/applications/io.github.Nonary.vibepollo{suffix}.desktop'
              for suffix in ('', '.kwin', '.terminal'))
 FIXED.add('usr/share/icons/hicolor/scalable/apps/apollo.svg')
-# Optional downloader remains compatible with older rollback packages.
-OPTIONAL_FIXED = {'usr/libexec/vibeshine/vibepollo-truehdr-runtime'}
+# These helpers can be absent from older rollback packages.
+OPTIONAL_FIXED = {
+    'usr/libexec/vibeshine/vibepollo-session-audio-query',
+    'usr/libexec/vibeshine/vibepollo-truehdr-runtime',
+}
 OPTIONAL = {f'usr/share/icons/hicolor/scalable/status/apollo-{state}.svg'
             for state in ('locked', 'pausing', 'playing', 'tray')}
 FIXED.update(f'usr/lib/systemd/user/{unit}.service.d/{dropin}.conf'

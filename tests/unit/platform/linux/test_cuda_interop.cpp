@@ -210,6 +210,19 @@ namespace {
     }
   }
 
+  TEST_F(CudaFrameCopy, RejectsEmptyChromaBeforeSubmittingCopies) {
+    const auto chroma = converted(1, 1, 2);
+    CUdeviceptr target {};
+    std::size_t pitch {};
+    ASSERT_EQ(cuda::allocate_yuv420(functions, &target, &pitch, 2, 2, 1), CUDA_SUCCESS);
+    for (const auto &[width, height] : {std::pair {1, 2}, std::pair {2, 1}}) {
+      copies = 0;
+      failing_copy = 1;
+      EXPECT_EQ(cuda::copy_plane(functions, array(chroma), target, pitch, width, height, 2, 1, 1, stream), invalid_value);
+      EXPECT_EQ(copies, 0);
+    }
+  }
+
   TEST_F(CudaFrameCopy, StopsAtTheFirstFailedCopy) {
     const auto chroma = converted(159, 89, 2);
     CUdeviceptr surface_pointer {};

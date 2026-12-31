@@ -381,7 +381,11 @@ namespace egl {
     // Y - shader, UV - shader, Cursor - shader
     gl::program_t program[3];
     gl::buffer_t color_matrix;
+    GLint chroma_scale_location;
 
+    // Visible dimensions for targets that store partial chroma samples.
+    int chroma_target_width = 0;
+    int chroma_target_height = 0;
     int out_width;
     int out_height;
     int in_width;

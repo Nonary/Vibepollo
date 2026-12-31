@@ -404,29 +404,22 @@ namespace VDISPLAY::policy {
     return false;
   }
 
-  // Replacing an active display still requires a fresh descriptor. A retained
-  // inactive display can instead be reactivated in place when its descriptor
-  // already advertises the requested mode, avoiding a same-connector PnP
-  // depart/arrive cycle after REVERT. Adapter provenance always wins.
+  // A fast reconnect can reclaim an owned target before REVERT deactivates
+  // it. Keep a compatible descriptor and let session APPLY establish the
+  // topology and mode in either state. Non-replacement joins keep their
+  // existing policy, including the render-adapter provenance check.
   constexpr reclaimed_display_plan reclaimed_display_plan_for_session(
     const bool replace_existing,
     const bool inactive,
     const bool requested_mode_available,
     const bool render_adapter_provenance_matches
   ) noexcept {
-    const bool can_resurrect =
-      replace_existing && inactive && requested_mode_available;
-    const auto action =
-      ((replace_existing && !can_resurrect) ||
-       !render_adapter_provenance_matches) ?
-        reclaimed_display_action::recreate :
-        reclaimed_display_action::reuse;
+    const bool reuse = render_adapter_provenance_matches &&
+                       (!replace_existing || requested_mode_available);
     return {
-      .action = action,
-      .preserve_device_identity = action == reclaimed_display_action::reuse,
-      // A retained inactive target is intentionally not activated by the
-      // driver operation. The session helper must apply its topology/mode.
-      .activation_apply_required = inactive && action == reclaimed_display_action::reuse,
+      .action = reuse ? reclaimed_display_action::reuse : reclaimed_display_action::recreate,
+      .preserve_device_identity = reuse,
+      .activation_apply_required = reuse && (replace_existing || inactive),
     };
   }
 

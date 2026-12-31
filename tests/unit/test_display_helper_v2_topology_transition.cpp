@@ -2,7 +2,7 @@
  * @file tests/unit/test_display_helper_v2_topology_transition.cpp
  * @brief Focused regression tests for post-activation topology readiness.
  */
-#ifdef _WIN32
+#if defined(_WIN32) || defined(SUNSHINE_TEST_PORTABLE_WINDOWS_TYPES)
 
 #include "../tests_common.h"
 
@@ -173,4 +173,44 @@ TEST(DisplayHelperV2TopologyTransition, CancellationAtMutationBoundaryStopsBefor
   EXPECT_EQ(display.apply_topology_calls, 0);
 }
 
-#endif  // _WIN32
+TEST(DisplayHelperV2TopologyTransition, RepeatedFailuresBackOffStackResetsUntilTopologyIsReady) {
+  FakeClock clock;
+  FakeDisplaySettings display;
+  TopologyTransition transition(display, clock);
+  CancellationSource cancellation;
+  const auto restore = [&] {
+    return transition.run({{"PHYSICAL"}}, cancellation.token()).status;
+  };
+
+  // Each failed transition polls for 5s before a possible stack reset.
+  // A successful reset call alone is not evidence that the output is ready.
+  EXPECT_EQ(restore(), ApplyStatus::Retryable);
+  EXPECT_EQ(display.recover_calls, 1);
+  int resets = 1;
+  // Reset opportunities are 10.5s apart (two 5s polls and a 500ms settle).
+  // The first eligible retry at 15s, 30s, 60s and the 60s cap must advance.
+  for (const int attempts_until_reset : {2, 3, 6, 6}) {
+    for (int attempt = 1; attempt < attempts_until_reset; ++attempt) {
+      EXPECT_EQ(restore(), ApplyStatus::Retryable);
+      EXPECT_EQ(display.recover_calls, resets);
+    }
+    EXPECT_EQ(restore(), ApplyStatus::Retryable);
+    ++resets;
+    EXPECT_EQ(display.recover_calls, resets);
+  }
+
+  display.topology_after_apply = {{"PHYSICAL"}};
+  display.devices = {make_active_device("PHYSICAL")};
+  EXPECT_EQ(restore(), ApplyStatus::Ok);
+  EXPECT_EQ(display.recover_calls, resets);
+  display.devices.clear();
+  EXPECT_EQ(restore(), ApplyStatus::Retryable);
+  EXPECT_EQ(display.recover_calls, resets + 1);
+  // The next delay must also restart at 15s after success.
+  EXPECT_EQ(restore(), ApplyStatus::Retryable);
+  EXPECT_EQ(display.recover_calls, resets + 1);
+  EXPECT_EQ(restore(), ApplyStatus::Retryable);
+  EXPECT_EQ(display.recover_calls, resets + 2);
+}
+
+#endif  // _WIN32 || SUNSHINE_TEST_PORTABLE_WINDOWS_TYPES

@@ -548,7 +548,19 @@ namespace cuda {
         CUarray plane;
         CU_CHECK(cdf->cuGraphicsSubResourceGetMappedArray(&plane, resources[i], 0, 0), "Couldn't get mapped plane array");
 
-        CU_CHECK(copy_plane(*cdf, plane, (CUdeviceptr) frame->data[i], frame->linesize[i], frame->width, frame->height, fmt_desc->comp[i].step, i ? fmt_desc->log2_chroma_w : 0, i ? fmt_desc->log2_chroma_h : 0, stream.get()), "Couldn't copy texture to CUDA frame");
+        CU_CHECK(copy_plane(
+                   *cdf,
+                   plane,
+                   reinterpret_cast<CUdeviceptr>(frame->data[i]),
+                   frame->linesize[i],
+                   frame->width,
+                   frame->height,
+                   fmt_desc->comp[i].step,
+                   i ? fmt_desc->log2_chroma_w : 0,
+                   i ? fmt_desc->log2_chroma_h : 0,
+                   stream.get()
+                 ),
+                 "Couldn't copy texture to CUDA frame");
       }
 
       // Unmap the textures to allow modification from GL again

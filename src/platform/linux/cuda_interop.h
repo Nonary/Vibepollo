@@ -66,6 +66,10 @@ namespace cuda {
   inline CUresult copy_plane(CudaFunctions &functions, CUarray source, CUdeviceptr target, std::size_t pitch, int width, int height, std::size_t step, int log2_w, int log2_h, CUstream stream) {
     const int columns = width >> log2_w;
     const int rows = height >> log2_h;
+    // A one-pixel axis leaves no converted chroma texel to repeat.
+    if (columns <= 0 || rows <= 0) {
+      return static_cast<CUresult>(1);  // CUDA_ERROR_INVALID_VALUE in the driver API
+    }
     const bool partial_column = columns << log2_w != width;
     const bool partial_row = rows << log2_h != height;
 

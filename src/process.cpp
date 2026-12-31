@@ -1088,6 +1088,7 @@ namespace proc {
       _lossless_last_exe_path(std::move(other._lossless_last_exe_path))
 #endif
   {
+    _app_metadata.take_from(other._app_metadata);
 #ifdef _WIN32
     _lossless_stop_requested.store(other._lossless_stop_requested.load(std::memory_order_acquire), std::memory_order_release);
     _deferred_launch = other._deferred_launch.load(std::memory_order_acquire);
@@ -1103,6 +1104,7 @@ namespace proc {
       stop_lossless_scaling_support();
 #endif
       catalog::move_state(catalog_state(), other.catalog_state());
+      _app_metadata.take_from(other._app_metadata);
       rtsp_pause = std::exchange(other.rtsp_pause, rtsp_pause_e::unstreamed);
       _app_launch_time = other._app_launch_time;
       _active_client_uuid = std::move(other._active_client_uuid);
@@ -1410,6 +1412,7 @@ namespace proc {
     _app_id = input_only_app_id;
     _app_name = "Remote Input";
     _app.uuid = REMOTE_INPUT_UUID;
+    publish_app_instance();
     _app.terminate_on_pause = true;
     allow_client_commands = false;
     placebo = true;
@@ -1468,6 +1471,8 @@ namespace proc {
     rtsp_pause = initial_rtsp_pause_state();
     _app = app;
     _app_id = util::from_view(app.id);
+    _app_name = app.name;
+    publish_app_instance();
     audio::app_started();
 #ifdef _WIN32
     platf::dualsense_usbip_gamepad::set_application_active(true);
@@ -1475,7 +1480,6 @@ namespace proc {
     // restore deferred by the previous app must not fire at this session's end.
     clear_deferred_display_revert();
 #endif
-    _app_name = app.name;
     _launch_session = launch_session;
     _active_client_uuid = launch_session ? launch_session->client_uuid : std::string();
     _active_client_vdd_identity_token = launch_session ? launch_session->normal_vdd_identity_token : 0;
@@ -3361,6 +3365,31 @@ namespace proc {
 #endif
   }
 
+  void proc_t::publish_app_instance() {
+    static std::atomic_uint64_t next_instance {1};
+    _app_metadata.publish(std::make_shared<const app_metadata_t>(_app_id.load(), _app_name, _app.uuid),
+                          next_instance.fetch_add(1, std::memory_order_relaxed));
+  }
+
+  std::shared_ptr<const app_metadata_t> proc_t::current_app_metadata() const {
+    return _app_metadata.load();
+  }
+
+  std::uint64_t proc_t::current_app_instance() const {
+    return _app_metadata.current_instance();
+  }
+
+  bool proc_t::terminate_if_current(std::uint64_t instance) {
+    host_stream_control::activity_guard_t activity;
+    if (!activity) return false;
+    std::lock_guard lock {nvhttp::stream_lifecycle_mutex()};
+    if (current_app_instance() != instance) return false;
+    if (instance != 0) {
+      terminate(false, true, false, true);
+    }
+    return true;
+  }
+
   void proc_t::terminate(
     bool immediate,
     bool needs_refresh,
@@ -3381,6 +3410,13 @@ namespace proc {
         std::unique_lock<std::mutex> {nvhttp::stream_lifecycle_mutex()};
     }
 
+    _app_metadata.begin_teardown();
+#ifdef _WIN32
+    // Explicit RTSP teardown (/cancel or replacement) owns its finalization.
+    // A failed launch holding the config read gate cannot run the finalizer,
+    // which applies configuration under the write gate.
+    const bool can_finalize_runtime = rtsp_pause != rtsp_pause_e::terminating && !config_read_gate_held;
+#endif
     rtsp_pause = rtsp_pause_e::terminating;
 
     // Stop launch-time focus work before tearing down the application.
@@ -3570,7 +3606,7 @@ namespace proc {
 
     // A draining normal capture or retained Remote Monitor keeps cleanup and
     // REVERT pending until the final capture reference has been released.
-    const bool other_streaming_session_active =
+    bool other_streaming_session_active =
       stream::session::has_shared_runtime_owner();
 
 #ifdef _WIN32
@@ -3624,36 +3660,35 @@ namespace proc {
       clear_deferred_display_revert();
       BOOST_LOG(info) << "Skipping display revert during app replacement because the new session owns startup display setup.";
 #endif
-    } else if (should_dispatch_revert && !other_streaming_session_active) {
+    } else if (should_dispatch_revert) {
 #ifdef _WIN32
-      clear_deferred_display_revert();
-      const bool reverted = display_helper_integration::revert();
-      if (reverted && rtsp_stream::session_count_no_cleanup() == 0) {
-        BOOST_LOG(debug) << "Display helper: stopping watchdog after app termination.";
-        display_helper_integration::stop_watchdog();
-      }
-#elif defined(__linux__)
-      platf::linux_display::backend().cancel_scheduled_revert();
-      if (config::video.dd.config_revert_delay.count() > 0) {
-        platf::linux_display::backend().schedule_revert(
-          config::video.dd.config_revert_delay,
-          "app-end delay"
-        );
-      } else {
-        (void) display_helper_integration::revert();
-      }
-#endif
-    } else if (should_dispatch_revert && other_streaming_session_active) {
-#ifdef _WIN32
+      // Use one app-owned request for immediate and deferred finalization.
+      // A replacement can cancel it if startup takes ownership in between.
       defer_display_revert();
 #endif
-      BOOST_LOG(info) << "Deferring display revert after app termination because another streaming session is still active.";
+      if (other_streaming_session_active) {
+        BOOST_LOG(info) << "Deferring display revert after app termination because another streaming session is still active.";
+      }
+#ifdef __linux__
+      else {
+        platf::linux_display::backend().cancel_scheduled_revert();
+        if (config::video.dd.config_revert_delay.count() > 0) {
+          platf::linux_display::backend().schedule_revert(
+            config::video.dd.config_revert_delay,
+            "app-end delay"
+          );
+        } else {
+          (void) display_helper_integration::revert();
+        }
+      }
+#endif
     }
 
     _active_client_uuid.clear();
     _active_client_vdd_identity_token = 0;
     _app_launch_time = {};
     _app_id = -1;
+    _app_metadata.publish(nullptr, 0);
 #ifdef _WIN32
     // A suspended application owns its limiter independently of RTSP/WebRTC.
     // Drop that lifetime under the stream lifecycle gate before restoring config;
@@ -3684,6 +3719,41 @@ namespace proc {
           task_pool.pushDelayed(std::move(retry), delay);
         });
     }
+
+#ifdef _WIN32
+    if (should_dispatch_revert && !skip_display_revert) {
+      // A paused game's display reservation can outlive the last transport.
+      // Let the shared finalizer own both the app-end REVERT and config reset.
+      if (can_finalize_runtime && !stream::session::has_capture_runtime_owner() &&
+          stream::session::finalize_shared_runtime_if_idle("app_exit")) {
+        return;
+      }
+
+      // A queued startup can reserve the runtime before acquiring lifecycle.
+      // The finalizer returns false for both deferred and unarmed cleanup.
+      other_streaming_session_active = stream::session::has_shared_runtime_owner();
+      bool app_restore_dispatched = false;
+      if (!other_streaming_session_active && consume_deferred_display_revert()) {
+        app_restore_dispatched = display_helper_integration::revert();
+        // A pause may already have released platform scheduling. Even if
+        // REVERT failed, only a new owner needs the retained worker.
+        other_streaming_session_active = stream::session::has_shared_runtime_owner();
+        if (!other_streaming_session_active) {
+          BOOST_LOG(debug) << "Display helper: stopping watchdog after app termination.";
+          display_helper_integration::stop_watchdog();
+        } else if (!app_restore_dispatched) {
+          // A queued startup prevented retirement of the Resume generation.
+          // Keep the app request cancellable until the next idle boundary.
+          defer_display_revert();
+        }
+      }
+      if (other_streaming_session_active && can_finalize_runtime) {
+        // If startup aborts, finish watchdog and config cleanup without
+        // disturbing a restore the helper has already accepted.
+        stream::session::arm_shared_runtime_cleanup(std::nullopt, app_restore_dispatched);
+      }
+    }
+#endif
 
     // Clear any per-app runtime config overrides now that the app is terminating.
     // If we can safely hot-apply immediately, restore global config now; otherwise defer.
@@ -3779,11 +3849,13 @@ namespace proc {
   }
 
   std::string proc_t::get_last_run_app_name() {
-    return _app_name;
+    auto app = current_app_metadata();
+    return app ? app->name : std::string {};
   }
 
   std::string proc_t::get_running_app_uuid() {
-    return _app.uuid;
+    auto app = current_app_metadata();
+    return app ? app->uuid : std::string {};
   }
 
   bp::environment proc_t::get_env() {
