@@ -79,6 +79,11 @@ namespace audio {
         ctx.restore_sink = true;
         return true;
       });
+      // A cancelled claim also returns success. Only announce a route that
+      // was actually claimed and accepted by the audio backend.
+      if (result == 0 && ctx.restore_sink) {
+        log("Assigned audio sink: " + request);
+      }
       const bool monitor = result == platf::audio_control_t::host_monitor_available;
       if (monitor && allow_host_monitor) {
         claim();

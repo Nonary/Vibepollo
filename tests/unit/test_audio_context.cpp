@@ -172,7 +172,7 @@ namespace {
     std::function<void()> observe_factory;
     audio::context_manager_t manager;
 
-    explicit fixture_t(bool retain = true):
+    explicit fixture_t(bool retain = true, std::function<void(std::string_view)> log = {}):
         manager {{
           [this]() -> std::unique_ptr<platf::audio_control_t> {
             if (observe_factory) {
@@ -189,7 +189,7 @@ namespace {
           [] {
             return std::string {};
           },
-          {},
+          std::move(log),
           retain,
         }} {}
 
@@ -682,6 +682,34 @@ namespace {
       capture.release();
       hold.reset();
       require(f.os.writes == 0 && f.os.pinned == 1 && f.os.read()[0] == L"user", "capture-only operation routed/restored defaults");
+    }
+  }
+
+  void assigned_sink_log() {
+    std::vector<std::string> assigned;
+    fixture_t f(true, [&](std::string_view message) {
+      if (message.starts_with("Assigned audio sink: ")) {
+        assigned.emplace_back(message);
+      }
+    });
+    {
+      capture_t capture(f);
+      f.os.format_failure = true;
+      require(capture.assign() != 0, "failed assignment was accepted");
+      f.os.format_failure = false;
+    }
+    {
+      capture_t capture(f);
+      int checks = 0;
+      // Allow initial discovery, then cancel when the backend tries to claim the route.
+      f.manager.assign(*capture.ref.get(), "stream", false, [&] {
+        return ++checks > 1;
+      });
+      require(f.os.writes == 0 && assigned.empty(), "failed or cancelled route was announced");
+      require(capture.assign() == 0, "stream assignment failed");
+      capture_t peer(f);
+      peer.assign("next");
+      require(assigned == std::vector<std::string> {"Assigned audio sink: stream"}, "expected only the claimed route");
     }
   }
 
@@ -1532,6 +1560,7 @@ int main(int argc, char **argv) {
     {"roles.scheduler_failure", scheduler_failure},
     {"context.aborted_launch", aborted_launch},
     {"context.failures_capture_only", failures_and_capture_only},
+    {"context.assigned_sink_log", assigned_sink_log},
     {"context.partial_assignment", partial_assignment},
     {"context.pause_resume", [] {
        pause_resume(false, true);

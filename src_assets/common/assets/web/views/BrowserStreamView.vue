@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 
+import TouchGamepad from '@/components/session/TouchGamepad.vue';
 import { apiGet, apiPost } from '@/api/client';
 import {
   AppButton,
@@ -209,6 +210,8 @@ let videoFrameCallbackHandle: number | undefined;
 let videoRenderOverloadedSince: number | null = null;
 let videoLatencyResetAt: number | null = null;
 let videoPlaybackStream: MediaStream | null = null;
+const touchSupported = navigator.maxTouchPoints > 0;
+const touchPad = ref<InstanceType<typeof TouchGamepad>>();
 let gamepadCapture: BrowserGamepadCapture | null = null;
 let autoFullscreenAttempt = 0;
 let preserveAutoFullscreenDuringRestart = false;
@@ -386,7 +389,13 @@ const fullscreenExitControlLabel = computed(() =>
     : t('ui.browser_stream.exit_fullscreen'),
 );
 
-const showFullscreenSwipeExit = computed(() => fullscreenActive.value && isTouchSafariBrowser());
+const showFullscreenSwipeExit = computed(
+  () => fullscreenActive.value && isTouchSafariBrowser() && !touchPad.value?.swipeLocked,
+);
+watch(showFullscreenSwipeExit, (visible) => {
+  // Locking mid-gesture requires a fresh pointerdown after unlocking.
+  if (!visible) finishFullscreenExitSwipe();
+});
 
 const showInstallWebAppAction = computed(() => isTouchSafariBrowser() && !standaloneWebApp.value);
 
@@ -1322,7 +1331,7 @@ function sendKey(event: KeyboardEvent, type: 'key_down' | 'key_up'): void {
 }
 
 function startFullscreenExitSwipe(event: PointerEvent): void {
-  if (event.pointerType !== 'touch' || !fullscreenActive.value) return;
+  if (event.pointerType !== 'touch' || !showFullscreenSwipeExit.value) return;
   event.preventDefault();
   event.stopPropagation();
   fullscreenExitSwipe = {
@@ -1338,6 +1347,7 @@ function startFullscreenExitSwipe(event: PointerEvent): void {
 }
 
 function updateFullscreenExitSwipe(event: PointerEvent): void {
+  if (!showFullscreenSwipeExit.value) return finishFullscreenExitSwipe();
   const swipe = fullscreenExitSwipe;
   if (!swipe || swipe.pointerId !== event.pointerId) return;
   event.preventDefault();
@@ -1386,17 +1396,20 @@ function stopGamepadCapture(): void {
 }
 
 function syncGamepadCapture(): void {
-  if (inputReady.value && windowFocused.value) {
-    if (!gamepadCapture) {
-      gamepadCapture = attachBrowserGamepadCapture((payload) => browserSession.sendInput(payload), {
-        // A hidden page must release controller state and wait for a fresh
-        // connect/state handshake when it becomes visible again.
-        enabled: () => inputReady.value && document.visibilityState === 'visible',
-      });
-    }
+  if (!isConnected.value || inputChannelState.value !== 'open') {
+    stopGamepadCapture();
     return;
   }
-  stopGamepadCapture();
+  const paused = !inputReady.value || !windowFocused.value;
+  if (gamepadCapture) {
+    // Keep rejected disconnects with this channel through temporary pauses.
+    gamepadCapture.setPaused(paused);
+  } else if (!paused) {
+    gamepadCapture = attachBrowserGamepadCapture((payload) => browserSession.sendInput(payload), {
+      touch: touchSupported ? () => touchPad.value?.read() ?? null : undefined,
+      enabled: () => inputReady.value && document.visibilityState === 'visible',
+    });
+  }
 }
 
 function onWindowBlur(): void {
@@ -1404,7 +1417,7 @@ function onWindowBlur(): void {
   cancelFullscreenExitHold();
   finishFullscreenExitSwipe();
   releaseForwardedInput();
-  stopGamepadCapture();
+  gamepadCapture?.setPaused(true);
 }
 
 function onWindowFocus(): void {
@@ -1413,16 +1426,8 @@ function onWindowFocus(): void {
 }
 
 function onVisibilityChange(): void {
-  if (document.visibilityState !== 'visible') {
-    windowFocused.value = false;
-    cancelFullscreenExitHold();
-    finishFullscreenExitSwipe();
-    releaseForwardedInput();
-    stopGamepadCapture();
-  } else {
-    windowFocused.value = true;
-    syncGamepadCapture();
-  }
+  if (document.visibilityState === 'visible') onWindowFocus();
+  else onWindowBlur();
 }
 
 function requestAutoFullscreen(): void {
@@ -1470,7 +1475,7 @@ function toggleStreamCollapsed(): void {
     // input and stop the gamepad poller while the surface is unavailable, but
     // leave the media elements and WebRTC session mounted and running.
     releaseForwardedInput();
-    stopGamepadCapture();
+    gamepadCapture?.setPaused(true);
     if (document.activeElement === streamSurface.value) streamSurface.value?.blur();
   }
   streamCollapsed.value = collapsed;
@@ -1513,8 +1518,11 @@ async function enterFullscreen(): Promise<void> {
     surface.focus();
     return;
   }
-  if (video && (await requestElementFullscreen(video))) return;
-  if (video && enterNativeVideoFullscreen(video)) return;
+  // Video-only fullscreen hides sibling controls, including the touchscreen exit button.
+  if (!touchSupported && video) {
+    if (await requestElementFullscreen(video)) return;
+    if (enterNativeVideoFullscreen(video)) return;
+  }
 
   enterPseudoFullscreen();
   surface.focus();
@@ -1912,6 +1920,8 @@ onBeforeUnmount(() => {
         v-show="!streamCollapsed"
         :class="{
           'stream-surface--interactive': inputReady,
+          'vp-playing': touchPad?.active,
+          'vp-narrow': touchPad?.compact,
           'stream-surface--pseudo-fullscreen': pseudoFullscreen,
           'stream-surface--touch-exit': showFullscreenSwipeExit,
         }"
@@ -1930,6 +1940,7 @@ onBeforeUnmount(() => {
       >
         <video ref="videoEl" autoplay muted playsinline disablepictureinpicture />
         <audio ref="audioEl" autoplay hidden />
+        <TouchGamepad v-if="touchSupported && inputReady" ref="touchPad" />
         <div
           v-if="showPerformanceOverlay && isConnected"
           class="stream-performance-overlay"
@@ -2579,7 +2590,8 @@ onBeforeUnmount(() => {
   position: fixed;
   z-index: 10000;
   width: 100lvw;
-  height: 100lvh;
+  height: 100dvh;
+  box-sizing: border-box;
   inset: 0;
 }
 
@@ -2660,6 +2672,28 @@ onBeforeUnmount(() => {
   cursor: default;
   touch-action: none;
   backdrop-filter: blur(10px);
+}
+
+.stream-surface.vp-playing .stream-surface__exit-fullscreen {
+  top: max(9px, env(safe-area-inset-top));
+  bottom: auto;
+  right: max(10px, env(safe-area-inset-right));
+}
+.stream-surface.vp-playing .stream-surface__exit-fullscreen label {
+  display: none;
+}
+.stream-surface.vp-playing.vp-narrow .stream-surface__exit-swipe {
+  left: max(10px, env(safe-area-inset-left));
+  transform: none;
+  max-width: 40%;
+  font-size: 10px;
+}
+.stream-surface.vp-narrow .stream-surface__exit-fullscreen label {
+  display: none;
+}
+.stream-surface.vp-narrow:not(.vp-playing) .stream-surface__exit-swipe {
+  left: 60%;
+  max-width: 39%;
 }
 
 .stream-surface__exit-swipe span {

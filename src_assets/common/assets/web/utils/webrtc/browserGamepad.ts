@@ -1,19 +1,25 @@
 import type { GamepadFeedbackMessage, InputMessage } from '@/types/webrtc';
+import type { TouchSnapshot } from './touchGamepad';
 
 /**
  * Browser gamepad capture for the v2 stream surface.
  *
- * Keyboard, pointer, and touch capture deliberately stay in BrowserStreamView.
- * This helper owns only the Gamepad API polling and hot-plug listeners so that
- * adding controller support cannot install a second set of pointer listeners.
+ * The view and touch overlay own DOM input. Poll both sources here so the
+ * host receives a single controller inventory and physical slots take priority.
  */
 
 export interface BrowserGamepadCapture {
   release: () => void;
+  setPaused: (paused: boolean) => void;
   stop: () => void;
 }
 
+// Browser ids are strings. Reserve null for touch so a physical controller
+// with the same display name can never inherit the virtual slot's metadata.
+type Controller = Gamepad | (TouchSnapshot & { index: number; id: null });
+
 interface GamepadCaptureOptions {
+  touch?: () => TouchSnapshot | null;
   enabled?: () => boolean;
 }
 
@@ -30,11 +36,13 @@ interface GamepadSnapshot {
 }
 
 interface GamepadMeta {
+  id: string | null;
   buttonMap: Map<number, number>;
   supportedButtons: number;
   capabilities: number;
   type: number;
   connected: boolean;
+  disconnectPending?: boolean;
   needsResync: boolean;
   lastStateSentAt?: number;
   lastGyro?: GamepadVector;
@@ -106,7 +114,7 @@ const STANDARD_BUTTON_MAP = new Map<number, number>([
   [17, GAMEPAD_BUTTONS.miscButton],
 ]);
 
-const activeGamepads = new Map<number, Gamepad>();
+const activeGamepads = new Map<number, Controller>();
 const motionRequestState = new Map<number, { gyro: boolean; accel: boolean }>();
 
 function browserGamepadApi(): (() => (Gamepad | null)[]) | null {
@@ -135,7 +143,8 @@ function gamepadConnected(gamepad: Gamepad): boolean {
   return typeof gamepad.connected === 'boolean' ? gamepad.connected : true;
 }
 
-function resolveGamepadType(gamepad: Gamepad): number {
+function resolveGamepadType(gamepad: Controller): number {
+  if (gamepad.id === null) return GAMEPAD_TYPE.xbox;
   const id = (gamepad.id || '').toLowerCase();
   if (id.includes('nintendo') || id.includes('switch') || id.includes('joy-con')) {
     return GAMEPAD_TYPE.nintendo;
@@ -154,7 +163,7 @@ function resolveGamepadType(gamepad: Gamepad): number {
   return GAMEPAD_TYPE.unknown;
 }
 
-function resolveButtonMap(gamepad: Gamepad, type: number): Map<number, number> {
+function resolveButtonMap(gamepad: Controller, type: number): Map<number, number> {
   const map = new Map(STANDARD_BUTTON_MAP);
   // Standard Gamepad mapping has no touchpad bit. Use the extra button only
   // when the browser exposes one, and advertise motion only when data exists.
@@ -182,7 +191,7 @@ function toUint8(value: number): number {
   return Math.round(Math.min(1, Math.max(0, value)) * 255);
 }
 
-function readButtons(gamepad: Gamepad, buttonMap: Map<number, number>): number {
+function readButtons(gamepad: Controller, buttonMap: Map<number, number>): number {
   let mask = 0;
   buttonMap.forEach((bit, index) => {
     if (gamepad.buttons[index]?.pressed) mask |= bit;
@@ -190,7 +199,7 @@ function readButtons(gamepad: Gamepad, buttonMap: Map<number, number>): number {
   return mask;
 }
 
-function readState(gamepad: Gamepad, buttonMap: Map<number, number>): GamepadSnapshot {
+function readState(gamepad: Controller, buttonMap: Map<number, number>): GamepadSnapshot {
   const axes = gamepad.axes || [];
   return {
     buttons: readButtons(gamepad, buttonMap),
@@ -211,7 +220,7 @@ function readVector(value: unknown): GamepadVector | undefined {
   return vector.every(Number.isFinite) ? vector : undefined;
 }
 
-function readMotion(gamepad: Gamepad): { gyro?: GamepadVector; accel?: GamepadVector } {
+function readMotion(gamepad: Controller): { gyro?: GamepadVector; accel?: GamepadVector } {
   // The standard browser Gamepad API does not expose motion. Support browser
   // extensions that provide it, but never claim motion from controller type.
   const candidate = gamepad as Gamepad & {
@@ -236,7 +245,7 @@ function vectorChanged(previous: GamepadVector | undefined, next: GamepadVector)
   );
 }
 
-function ensureMeta(gamepad: Gamepad, metadata: Map<number, GamepadMeta>): GamepadMeta {
+function ensureMeta(gamepad: Controller, metadata: Map<number, GamepadMeta>): GamepadMeta {
   const existing = metadata.get(gamepad.index);
   if (existing) return existing;
   const type = resolveGamepadType(gamepad);
@@ -254,6 +263,7 @@ function ensureMeta(gamepad: Gamepad, metadata: Map<number, GamepadMeta>): Gamep
     capabilities |= GAMEPAD_CAPS.touchpad;
   }
   const meta: GamepadMeta = {
+    id: gamepad.id,
     buttonMap,
     supportedButtons,
     capabilities,
@@ -316,14 +326,16 @@ export function attachBrowserGamepadCapture(
   options: GamepadCaptureOptions = {},
 ): BrowserGamepadCapture | null {
   const read = browserGamepadApi();
-  if (!read || typeof window === 'undefined') return null;
+  if ((!read && !options.touch) || typeof window === 'undefined') return null;
   const enabled = options.enabled ?? (() => true);
   const states = new Map<number, GamepadSnapshot>();
   const metadata = new Map<number, GamepadMeta>();
   let rafId: number | undefined;
+  let retryId: number | undefined;
+  let paused = false;
   let stopped = false;
 
-  const sendConnect = (pad: Gamepad, meta: GamepadMeta): boolean =>
+  const sendConnect = (pad: Controller, meta: GamepadMeta): boolean =>
     sent(send, {
       type: 'gamepad_connect',
       id: pad.index,
@@ -401,91 +413,116 @@ export function attachBrowserGamepadCapture(
 
   const poll = (): void => {
     rafId = undefined;
+    retryId = undefined;
     if (stopped) return;
-    const pads = getGamepads();
-    const seen = new Set<number>();
-    let activeMask = 0;
-    if (enabled()) {
-      const connectedPads: Array<{ index: number; pad: Gamepad }> = [];
-      for (const [position, pad] of pads.entries()) {
+    const connectedPads = new Map<number, Controller>();
+    let touchIndex: number | undefined;
+    if (!paused && enabled()) {
+      for (const [position, pad] of getGamepads().entries()) {
         if (!pad || !gamepadConnected(pad)) continue;
         const index = Number.isFinite(pad.index) ? pad.index : position;
         if (index < 0 || index >= MAX_GAMEPADS) continue;
-        seen.add(index);
-        activeMask |= 1 << index;
-        connectedPads.push({ index, pad });
+        connectedPads.set(index, pad);
       }
-      for (const { index, pad } of connectedPads) {
-        activeGamepads.set(index, pad);
-        const meta = ensureMeta(pad, metadata);
-        if (!meta.connected && sendConnect(pad, meta)) {
-          meta.connected = true;
-          meta.needsResync = true;
+
+      const touch = options.touch?.();
+      if (touch) {
+        touchIndex = 0;
+        while (connectedPads.has(touchIndex)) touchIndex++;
+        if (touchIndex < MAX_GAMEPADS) {
+          connectedPads.set(touchIndex, { ...touch, index: touchIndex, id: null });
+        } else {
+          // A later unplug must not replay old taps made with no slot available.
+          touch.discardTaps();
         }
-        if (!meta.connected) continue;
-        const snapshot = readState(pad, meta.buttonMap);
-        const previous = states.get(index);
-        const changed =
-          !previous ||
-          previous.buttons !== snapshot.buttons ||
-          previous.lt !== snapshot.lt ||
-          previous.rt !== snapshot.rt ||
-          previous.lsX !== snapshot.lsX ||
-          previous.lsY !== snapshot.lsY ||
-          previous.rsX !== snapshot.rsX ||
-          previous.rsY !== snapshot.rsY;
-        const timestamp = now();
-        if (
-          changed ||
-          meta.needsResync ||
-          timestamp - (meta.lastStateSentAt ?? 0) >= GAMEPAD_STATE_HEARTBEAT_MS
-        ) {
-          const didSend = sent(send, {
-            type: 'gamepad_state',
-            id: index,
-            activeMask,
-            buttons: snapshot.buttons,
-            gamepadType: meta.type,
-            capabilities: meta.capabilities,
-            supportedButtons: meta.supportedButtons,
-            lt: snapshot.lt,
-            rt: snapshot.rt,
-            lsX: snapshot.lsX,
-            lsY: snapshot.lsY,
-            rsX: snapshot.rsX,
-            rsY: snapshot.rsY,
-            ts: timestamp,
-          });
-          if (didSend) {
-            states.set(index, snapshot);
-            meta.connected = true;
-            meta.needsResync = false;
-            meta.lastStateSentAt = timestamp;
-          }
-        }
-        const motion = readMotion(pad);
-        if (motion.gyro || motion.accel) maybeMotion(index, meta, motion, timestamp);
       }
     }
 
+    let activeMask = 0;
+    for (const index of connectedPads.keys()) activeMask |= 1 << index;
+
+    // Retire old owners before announcing replacements. If a disconnect
+    // fails, neither reuse its slot nor send touch on two slots at once.
     for (const [index, meta] of metadata) {
-      if (seen.has(index)) continue;
-      if (meta.connected) sendDisconnect(index, activeMask);
+      if (!meta.disconnectPending && connectedPads.get(index)?.id === meta.id) continue;
+      if (meta.connected && !sendDisconnect(index, activeMask & ~(1 << index))) {
+        // Another pad's mask may already have removed this slot on the host.
+        // Finish the disconnect even if the same controller returns next poll.
+        meta.disconnectPending = true;
+        connectedPads.delete(index);
+        if (meta.id === null && touchIndex !== undefined) connectedPads.delete(touchIndex);
+        continue;
+      }
       metadata.delete(index);
       states.delete(index);
       activeGamepads.delete(index);
       motionRequestState.delete(index);
     }
-    if (enabled()) {
-      for (let index = 0; index < MAX_GAMEPADS; index += 1) {
-        if (!seen.has(index)) activeGamepads.delete(index);
+
+    for (const [index, pad] of connectedPads) {
+      activeGamepads.set(index, pad);
+      const meta = ensureMeta(pad, metadata);
+      if (!meta.connected && sendConnect(pad, meta)) {
+        meta.connected = true;
+        meta.needsResync = true;
       }
+      if (!meta.connected) continue;
+      const snapshot = readState(pad, meta.buttonMap);
+      const previous = states.get(index);
+      const changed =
+        !previous ||
+        previous.buttons !== snapshot.buttons ||
+        previous.lt !== snapshot.lt ||
+        previous.rt !== snapshot.rt ||
+        previous.lsX !== snapshot.lsX ||
+        previous.lsY !== snapshot.lsY ||
+        previous.rsX !== snapshot.rsX ||
+        previous.rsY !== snapshot.rsY;
+      const timestamp = now();
+      if (
+        (pad.id === null && pad.onSent) ||
+        changed ||
+        meta.needsResync ||
+        timestamp - (meta.lastStateSentAt ?? 0) >= GAMEPAD_STATE_HEARTBEAT_MS
+      ) {
+        const didSend = sent(send, {
+          type: 'gamepad_state',
+          id: index,
+          activeMask,
+          buttons: snapshot.buttons,
+          gamepadType: meta.type,
+          capabilities: meta.capabilities,
+          supportedButtons: meta.supportedButtons,
+          lt: snapshot.lt,
+          rt: snapshot.rt,
+          lsX: snapshot.lsX,
+          lsY: snapshot.lsY,
+          rsX: snapshot.rsX,
+          rsY: snapshot.rsY,
+          ts: timestamp,
+        });
+        if (didSend) {
+          if (pad.id === null) pad.onSent?.();
+          states.set(index, snapshot);
+          meta.connected = true;
+          meta.needsResync = false;
+          meta.lastStateSentAt = timestamp;
+        }
+      }
+      const motion = readMotion(pad);
+      if (motion.gyro || motion.accel) maybeMotion(index, meta, motion, timestamp);
     }
-    rafId = window.requestAnimationFrame(poll);
+    if (!paused) {
+      rafId = window.requestAnimationFrame(poll);
+    } else if (metadata.size) {
+      // Background tabs can suspend animation frames. Retry only rejected
+      // disconnects until the channel drains, capture resumes or the session ends.
+      retryId = window.setTimeout(poll, 100);
+    }
   };
 
   const onGamepadChange = (): void => {
-    if (!rafId && !stopped) rafId = window.requestAnimationFrame(poll);
+    if (rafId === undefined && !paused && !stopped) rafId = window.requestAnimationFrame(poll);
   };
   const release = (): void => {
     let activeMask = 0;
@@ -500,19 +537,32 @@ export function attachBrowserGamepadCapture(
       }
     });
   };
+  const cancelPoll = (): void => {
+    if (rafId !== undefined) window.cancelAnimationFrame(rafId);
+    if (retryId !== undefined) window.clearTimeout(retryId);
+    rafId = undefined;
+    retryId = undefined;
+  };
+  const setPaused = (value: boolean): void => {
+    if (stopped || paused === value) return;
+    paused = value;
+    cancelPoll();
+    if (paused) {
+      release();
+      poll();
+    } else {
+      rafId = window.requestAnimationFrame(poll);
+    }
+  };
   const stop = (): void => {
     if (stopped) return;
     stopped = true;
-    if (rafId !== undefined) window.cancelAnimationFrame(rafId);
-    rafId = undefined;
+    cancelPoll();
     window.removeEventListener('gamepadconnected', onGamepadChange);
     window.removeEventListener('gamepaddisconnected', onGamepadChange);
-    let activeMask = 0;
-    metadata.forEach((_meta, index) => {
-      if (index >= 0 && index < MAX_GAMEPADS) activeMask |= 1 << index;
-    });
+    // Every disconnect carries the full inventory. No slots survive stop().
     metadata.forEach((meta, index) => {
-      if (meta.connected) sendDisconnect(index, activeMask & ~(1 << index));
+      if (meta.connected) sendDisconnect(index, 0);
     });
     metadata.clear();
     states.clear();
@@ -523,5 +573,5 @@ export function attachBrowserGamepadCapture(
   window.addEventListener('gamepadconnected', onGamepadChange);
   window.addEventListener('gamepaddisconnected', onGamepadChange);
   rafId = window.requestAnimationFrame(poll);
-  return { release, stop };
+  return { release, setPaused, stop };
 }
