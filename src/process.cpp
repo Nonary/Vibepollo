@@ -3732,23 +3732,25 @@ namespace proc {
       // A queued startup can reserve the runtime before acquiring lifecycle.
       // The finalizer returns false for both deferred and unarmed cleanup.
       other_streaming_session_active = stream::session::has_shared_runtime_owner();
+      bool app_restore_dispatched = false;
       if (!other_streaming_session_active && consume_deferred_display_revert()) {
-        const bool reverted = display_helper_integration::revert();
+        app_restore_dispatched = display_helper_integration::revert();
         // A pause may already have released platform scheduling. Even if
         // REVERT failed, only a new owner needs the retained worker.
         other_streaming_session_active = stream::session::has_shared_runtime_owner();
         if (!other_streaming_session_active) {
           BOOST_LOG(debug) << "Display helper: stopping watchdog after app termination.";
           display_helper_integration::stop_watchdog();
-        } else if (!reverted) {
+        } else if (!app_restore_dispatched) {
           // A queued startup prevented retirement of the Resume generation.
           // Keep the app request cancellable until the next idle boundary.
           defer_display_revert();
         }
       }
       if (other_streaming_session_active && can_finalize_runtime) {
-        // A queued startup can also abort without starting the platform.
-        stream::session::arm_shared_runtime_cleanup();
+        // If startup aborts, finish watchdog and config cleanup without
+        // disturbing a restore the helper has already accepted.
+        stream::session::arm_shared_runtime_cleanup(std::nullopt, app_restore_dispatched);
       }
     }
 #endif

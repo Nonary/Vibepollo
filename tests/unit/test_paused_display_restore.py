@@ -58,6 +58,13 @@ functions = "\n".join(function(source, signature) for signature in [
     "void start_shared_platform_if_needed()",
     "bool finalize_shared_runtime_if_idle(",
 ])
+# Use the production defaults for new launches, retaining the old declaration
+# for --stream-source replays against the original base.
+arm_declaration = "void arm_shared_runtime_cleanup(std::optional<std::array<std::uint8_t,16>> = {});"
+if "shared_runtime_app_restore_dispatched" in functions:
+    header = (args.repo / "src/stream.h").read_text()
+    start = header.index("void arm_shared_runtime_cleanup(")
+    arm_declaration = header[start:header.index(";", start) + 1]
 process = (args.process_source or args.repo / "src/process.cpp").read_text()
 terminate = function(process, "void proc_t::terminate(")
 # Keep the production pause transition, ownership check, REVERT decision,
@@ -226,11 +233,12 @@ namespace stream::session {
   };
   std::atomic_uint running_sessions {}, teardown_sessions {};
   bool shared_platform_started = true, shared_runtime_cleanup_armed = true;
+  bool shared_runtime_app_restore_dispatched = false;
   bool shared_runtime_force_display_revert_when_idle = false;
   bool shared_runtime_paused_restore_dispatched = false;
   std::optional<std::array<std::uint8_t,16>> shared_runtime_virtual_display_guid_bytes;
   std::atomic_uint64_t g_paused_display_cleanup_generation {};
-  void arm_shared_runtime_cleanup(std::optional<std::array<std::uint8_t,16>> = {});
+  ''' + arm_declaration + r'''
   void clear_deferred_stream_start_actions() {}
   void schedule_paused_display_cleanup(std::chrono::seconds, std::string_view, bool,
                                       std::optional<std::array<std::uint8_t,16>>) { ++fake::removals; }
@@ -286,6 +294,7 @@ void reset() {
   stream::session::running_sessions = stream::session::teardown_sessions = 0;
   stream::session::shared_platform_started = true;
   stream::session::shared_runtime_cleanup_armed = true;
+  stream::session::shared_runtime_app_restore_dispatched = false;
   stream::session::shared_runtime_paused_restore_dispatched = false;
   stream::session::shared_runtime_force_display_revert_when_idle = false;
   stream::session::shared_runtime_virtual_display_guid_bytes.reset();
@@ -489,25 +498,49 @@ int main() {
   proc::proc.terminate();
   assert(fake::dispatches == 1 && fake::config_applies == 1 && !fake::watchdog);
 
-  // A startup queued during a successful app-end REVERT may abort. Neither
-  // direct cleanup nor the shared finalizer should retry that dispatch.
-  for (bool rearmed : {false, true}) {
+  // A queued startup may abort while the helper is restoring the desktop.
+  // Neither retry the successful app REVERT nor remove its display early.
+  for (bool revert_on_disconnect : {true, false}) {
+    for (bool rearmed : {false, true}) {
+      reset();
+      proc::proc._active_client_vdd_identity_token = 0;
+      remote_display_topology::topology.identities = 0;
+      config::video.dd.config_revert_on_disconnect = revert_on_disconnect;
+      assert(finalize_shared_runtime_if_idle("pause"));
+      const int expected_dispatches = fake::dispatches + 1;
+      const int prior_removals = fake::removals;
+      if (rearmed) arm_shared_runtime_cleanup();
+      fake::queue_startup_on_revert = true;
+      proc::proc.terminate();
+      assert(fake::rtsp_pending && fake::dispatches == expected_dispatches && !fake::deferred_revert);
+      assert(!finalize_shared_runtime_if_idle("startup-pending"));
+      fake::rtsp_pending = false;
+      finalize_shared_runtime_if_idle("startup-aborted");
+      assert(fake::dispatches == expected_dispatches && fake::removals == prior_removals);
+      assert(!shared_runtime_cleanup_armed && !fake::watchdog);
+      assert(fake::config_applies == 1 && fake::platform_stops == 1);
+      proc::proc = {};
+      start_shared_platform_if_needed();
+      assert(fake::watchdog && heartbeat_timeout_seconds(fake::watchdog) == 0);
+    }
+  }
+
+  // A new launch or an explicit restore request supersedes the prior dispatch.
+  for (std::string_view next : {"launch", "stream", "app", "forced"}) {
     reset();
-    proc::proc._active_client_vdd_identity_token = 0;
-    remote_display_topology::topology.identities = 0;
-    config::video.dd.config_revert_on_disconnect = false;
-    assert(finalize_shared_runtime_if_idle("pause"));
-    if (rearmed) arm_shared_runtime_cleanup();
+    shared_runtime_cleanup_armed = shared_platform_started = false;
     fake::queue_startup_on_revert = true;
     proc::proc.terminate();
-    assert(fake::rtsp_pending && fake::dispatches == 1 && !fake::deferred_revert);
+    assert(fake::rtsp_pending && fake::dispatches == 1);
     fake::rtsp_pending = false;
-    finalize_shared_runtime_if_idle("startup-aborted");
-    assert(fake::dispatches == 1 && !shared_runtime_cleanup_armed && !fake::watchdog);
-    assert(fake::config_applies == 1 && fake::platform_stops == 1);
-    proc::proc = {};
-    start_shared_platform_if_needed();
-    assert(fake::watchdog && heartbeat_timeout_seconds(fake::watchdog) == 0);
+    config::video.dd.config_revert_on_disconnect = next == "launch" || next == "stream";
+    if (next == "launch") arm_shared_runtime_cleanup(GUID {1});
+    if (next == "stream") start_shared_platform_if_needed();
+    if (next == "app") proc::defer_display_revert();
+    shared_runtime_finalize_context_t context {};
+    context.force_display_revert_when_idle = next == "forced";
+    assert(finalize_shared_runtime_if_idle("next-disconnect", context));
+    assert(fake::dispatches == 2 && !fake::watchdog && !fake::deferred_revert);
   }
 
   // Resume can apply a new display generation before admission. If helper

@@ -3830,6 +3830,7 @@ namespace stream {
     std::atomic_uint cleanup_reservations;
     bool shared_platform_started;
     bool shared_runtime_cleanup_armed;
+    bool shared_runtime_app_restore_dispatched;
     bool shared_runtime_force_display_revert_when_idle;
     bool shared_runtime_paused_restore_dispatched;
     std::optional<std::array<std::uint8_t, 16>> shared_runtime_virtual_display_guid_bytes;
@@ -3869,9 +3870,11 @@ namespace stream {
     }
 
     void arm_shared_runtime_cleanup(
-      const std::optional<std::array<std::uint8_t, 16>> virtual_display_guid_bytes
+      const std::optional<std::array<std::uint8_t, 16>> virtual_display_guid_bytes,
+      const bool app_restore_dispatched
     ) {
       shared_runtime_cleanup_armed = true;
+      shared_runtime_app_restore_dispatched = app_restore_dispatched;
       if (virtual_display_guid_bytes &&
           std::any_of(
             virtual_display_guid_bytes->begin(),
@@ -3957,7 +3960,9 @@ namespace stream {
         return false;
       }
 
-      arm_shared_runtime_cleanup(context.virtual_display_guid_bytes);
+      // Preserve a direct app-end restore across idle retries. A new launch
+      // or platform start arms its own cleanup with the default value.
+      arm_shared_runtime_cleanup(context.virtual_display_guid_bytes, shared_runtime_app_restore_dispatched);
       shared_runtime_force_display_revert_when_idle =
         shared_runtime_force_display_revert_when_idle ||
         context.force_display_revert_when_idle;
@@ -4064,7 +4069,11 @@ namespace stream {
                       << (is_paused ? "paused" : "ended")
                       << " stream (reason=" << reason << ").";
 
-      if (delay_virtual_display_cleanup_due_to_pause) {
+      if (shared_runtime_app_restore_dispatched && !is_paused && !deferred_app_revert &&
+          !shared_runtime_force_display_revert_when_idle) {
+        // REVERT is asynchronous. Leave the virtual display with the helper.
+        BOOST_LOG(debug) << "Display restore: app-end restore already dispatched.";
+      } else if (delay_virtual_display_cleanup_due_to_pause) {
         BOOST_LOG(info) << "Display cleanup: shared stream runtime paused with revert-on-disconnect disabled; "
                         << "scheduling virtual display removal without display restore in " << paused_timeout_secs << "s.";
         schedule_paused_display_cleanup(
@@ -4170,6 +4179,7 @@ namespace stream {
         config::maybe_apply_deferred();
       }
       shared_runtime_cleanup_armed = false;
+      shared_runtime_app_restore_dispatched = false;
       shared_runtime_paused_restore_dispatched = false;
       shared_runtime_force_display_revert_when_idle = false;
       shared_runtime_virtual_display_guid_bytes.reset();
