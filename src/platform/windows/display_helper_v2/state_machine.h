@@ -463,6 +463,7 @@ namespace display_helper::v2 {
     /// Returns whether the mutation fence already holds a newer session start.
     /// Autonomous recovery must not coalesce that APPLY away.
     bool has_deferred_apply_intent() const;
+    bool restore_pending_or_queued() const;
     void drain_deferred_mutation_commands();
     void begin_staged_state_reset();
     void retain_recovery_after_display_mutation(const ApplyCompleted &completed);

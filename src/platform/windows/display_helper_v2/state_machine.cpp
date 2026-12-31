@@ -875,6 +875,16 @@ namespace display_helper::v2 {
       });
   }
 
+  bool StateMachine::restore_pending_or_queued() const {
+    return restore_pending() || std::any_of(
+      deferred_mutation_commands_.begin(),
+      deferred_mutation_commands_.end(),
+      [this](const DeferredMutationCommand &command) {
+        const auto *revert = std::get_if<RevertCommand>(&command);
+        return revert && !is_stale_connection(revert->connection_epoch);
+      });
+  }
+
   void StateMachine::drain_deferred_mutation_commands() {
     while (!mutation_worker_active() && !staged_state_reset_pending_ && !deferred_mutation_commands_.empty()) {
       auto command = std::move(deferred_mutation_commands_.front());
@@ -1475,6 +1485,11 @@ namespace display_helper::v2 {
       BOOST_LOG(info) << "DISARM command ignored because an unconfirmed restore attempt is still pending.";
       return;
     }
+    // Remember the baseline before queueing DISARM. It replaces a deferred
+    // REVERT even when RESET or a refresh kept us out of Recovery entirely.
+    if (command.request_id != 0 && restore_pending_or_queued()) {
+      preserve_reconnect_baseline_ = true;
+    }
     // Like APPLY, a later DISARM supersedes a previously requested explicit
     // recovery even if the command must wait behind an active mutation.
     explicit_recovery_required_ = false;
@@ -1497,10 +1512,6 @@ namespace display_helper::v2 {
     expected_topology_.reset();
 
     BOOST_LOG(info) << "Display helper: received Disarm command, resetting state";
-    if (command.request_id != 0 && restore_pending()) {
-      preserve_reconnect_baseline_ = true;
-    }
-
     system_.cancel_operations();
     if (unconfirmed_cancelled_mutation_) {
       BOOST_LOG(warning) << "Display helper: keeping recovery guard after DISARM because a cancelled APPLY may have changed the desktop.";
@@ -1553,7 +1564,7 @@ namespace display_helper::v2 {
     }
     // Never overwrite the restore baseline while a restore is being worked on
     // (72b0d996): the snapshot would capture the un-restored state.
-    if (restore_pending() || apply_in_flight() || unconfirmed_cancelled_mutation_ ||
+    if (restore_pending_or_queued() || apply_in_flight() || unconfirmed_cancelled_mutation_ ||
         (preserve_reconnect_baseline_ && snapshots_.tier_exists(SnapshotTier::Current))) {
       BOOST_LOG(info) << "Skipping current session snapshot refresh while display state is changing.";
       send_snapshot_result(false, command.connection_epoch, command.request_id);

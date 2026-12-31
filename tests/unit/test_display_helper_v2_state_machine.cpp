@@ -4346,6 +4346,45 @@ TEST(DisplayHelperV2StateMachine, StreamDisarmAcknowledgesOnlyAfterTheRevertWork
   }
 }
 
+TEST(DisplayHelperV2StateMachine, StreamDisarmPreservesBaselineWhenRevertIsQueuedBehindReset) {
+  using namespace display_helper::v2;
+  StateMachineHarness harness;
+  harness.seed_current_snapshot("physical");
+  harness.add_active_device("stream");
+  harness.display_settings.snapshot = make_snapshot("stream");
+  harness.state_machine.handle_message(ResetCommand {harness.cancellation.current_generation()});
+  ASSERT_TRUE(harness.dispatcher.reset_completion);
+  harness.state_machine.handle_message(RevertCommand {harness.cancellation.current_generation()});
+  EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 0);
+
+  // WebRTC can ask for a snapshot before sending DISARM.
+  harness.state_machine.handle_message(SnapshotCurrentCommand {});
+  EXPECT_EQ(harness.snapshot_result, false);
+  harness.snapshot_result.reset();
+
+  int replies = 0;
+  harness.state_machine.set_disarm_result_callback([&](std::uint64_t, std::uint64_t id) {
+    EXPECT_EQ(id, 42u);
+    ++replies;
+  });
+  harness.state_machine.handle_message(DisarmCommand {
+    .generation = harness.cancellation.current_generation(),
+    .force = true,
+    .request_id = 42,
+  });
+  EXPECT_EQ(replies, 0);
+  harness.dispatcher.reset_completion(true);
+  harness.drain_messages();
+  EXPECT_EQ(replies, 1);
+  EXPECT_EQ(harness.dispatcher.recovery_dispatch_count, 0);
+
+  harness.state_machine.handle_message(SnapshotCurrentCommand {});
+  EXPECT_EQ(harness.snapshot_result, false);
+  const auto baseline = harness.storage.load(SnapshotTier::Current);
+  ASSERT_TRUE(baseline);
+  EXPECT_EQ(baseline->m_modes.count("physical"), 1u);
+}
+
 TEST(DisplayHelperV2StateMachine, ForcedDisarmSupersedesUnconfirmedRecoveryForStreamStart) {
   StateMachineHarness harness;
   harness.seed_current_snapshot();

@@ -2,7 +2,7 @@
  * @file tests/unit/test_display_helper_v2_topology_transition.cpp
  * @brief Focused regression tests for post-activation topology readiness.
  */
-#ifdef _WIN32
+#if defined(_WIN32) || defined(SUNSHINE_TEST_PORTABLE_WINDOWS_TYPES)
 
 #include "../tests_common.h"
 
@@ -206,6 +206,11 @@ TEST(DisplayHelperV2TopologyTransition, RepeatedFailuresBackOffStackResetsUntilT
   display.devices.clear();
   EXPECT_EQ(restore(), ApplyStatus::Retryable);
   EXPECT_EQ(display.recover_calls, resets + 1);
+  // The next delay must also restart at 15s after success.
+  EXPECT_EQ(restore(), ApplyStatus::Retryable);
+  EXPECT_EQ(display.recover_calls, resets + 1);
+  EXPECT_EQ(restore(), ApplyStatus::Retryable);
+  EXPECT_EQ(display.recover_calls, resets + 2);
 }
 
-#endif  // _WIN32
+#endif  // _WIN32 || SUNSHINE_TEST_PORTABLE_WINDOWS_TYPES
