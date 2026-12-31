@@ -2586,6 +2586,15 @@ namespace stream {
         break;
       }
 
+      // Acquire before touching channel_data. A late packet from a retired
+      // session must be dropped even if a peer keeps this worker running.
+      std::unique_lock<std::mutex> send_guard;
+      if (packet->pyrowave_progress) {
+        send_guard = packet->pyrowave_progress->begin_send();
+        if (!send_guard) {
+          continue;
+        }
+      }
       frame_network_latency_logger.first_point_now();
 
       auto session = (session_t *) packet->channel_data;
@@ -4426,7 +4435,21 @@ namespace stream {
       auto hung_stage = std::make_shared<std::atomic<const char *>>("video thread");
       audio::join_rtsp_capture(
         session.audio_context_guard, session.videoThread, session.audioThread,
-        [&] { session.controlEnd.view(); },
+        [&] {
+          session.controlEnd.view();
+          if (session.video.progress) {
+            hung_stage->store("PyroWave video sender");
+            session.video.progress->close_sender();
+#ifdef _WIN32
+            // The last reference joins the shared workers. Keep that wait
+            // inside the deadline, with QoS released before socket closure.
+            hung_stage->store("broadcast threads");
+            session.audio.qos.reset();
+            session.video.qos.reset();
+            session.broadcast_ref.release();
+#endif
+          }
+        },
         [&session, hung_stage]() -> std::shared_ptr<void> {
           // The join scope becomes the sole owner. Disarm before audio release
           // and lifecycle cleanup, even if the session itself remains referenced.

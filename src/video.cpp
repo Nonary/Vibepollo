@@ -3919,7 +3919,7 @@ namespace video {
           }
         }
 
-        KITTY_WHILE_LOOP(auto capture_ctx = std::begin(capture_ctxs), capture_ctx != std::end(capture_ctxs), {
+        for (auto capture_ctx = capture_ctxs.begin(); capture_ctx != capture_ctxs.end();) {
           if (!capture_ctx->images->running()) {
             capture_ctx = capture_ctxs.erase(capture_ctx);
 
@@ -3946,7 +3946,7 @@ namespace video {
           }
 
           ++capture_ctx;
-        })
+        }
 
         if (refresh_needed) {
           disp->request_refresh();
@@ -7261,6 +7261,7 @@ namespace video {
       packet->pyrowave_critical_bytes = critical_bytes;
       packet->pyrowave_detail_fec_percentage = detail_fec.percentage;
       packet->pyrowave_frame_wire_budget = detail_fec.frame_wire_budget;
+      packet->pyrowave_progress = config.pyrowave_progress;
       packet->frame_timestamp = frame_timestamp;
       packet->host_processing_timestamp = host_processing_timestamp;
       packet->packet_enqueue_timestamp = std::chrono::steady_clock::now();

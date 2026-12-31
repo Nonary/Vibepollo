@@ -384,6 +384,7 @@ namespace video {
     std::size_t pyrowave_critical_bytes = 0;
     int pyrowave_detail_fec_percentage = 0;
     std::size_t pyrowave_frame_wire_budget = 0;
+    std::shared_ptr<pyrowave::progress_t> pyrowave_progress;
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
     // Raw capture/QPC-derived timestamp before pacing adjustments.
     std::optional<std::chrono::steady_clock::time_point> capture_timestamp;

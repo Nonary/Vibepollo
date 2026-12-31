@@ -76,6 +76,7 @@ program = r'''
 #include <thread>
 #include <cstdio>
 #include "src/control_peer_timeout.h"
+#include "src/pyrowave_progress.h"
 using namespace std::literals;
 struct logger_t { template<class T> logger_t &operator<<(const T &) { return *this; } };
 #define BOOST_LOG(level) logger_t {}
@@ -161,6 +162,12 @@ struct session_t {
   std::atomic<session::state_e> state {session::state_e::RUNNING};
   std::atomic<stop_reason_e> stop_reason {stop_reason_e::none};
   std::chrono::steady_clock::time_point pingTimeout {};
+  std::uint32_t launch_session_id = 0;
+  struct { std::shared_ptr<pyrowave::progress_t> progress; } video;
+  struct {
+    std::atomic<std::uint64_t> frames_sent {0}, video_send_failures {0};
+    std::atomic<std::int64_t> last_frame_index {0};
+  } stats;
   std::atomic_bool client_disconnected {false};
   remote_session::role_e remote_role = remote_session::role_e::game;
   std::string device_uuid;
@@ -346,6 +353,10 @@ int main() {
   // A large ENet retry window never replaces the independent ping deadline.
   const auto deadline = second.pingTimeout;
   first.pingTimeout = third.pingTimeout = deadline + 100s;
+  // If both deadlines expire on the same poll, retain the transport reason.
+  second.video.progress = std::make_shared<pyrowave::progress_t>(0);
+  second.stats.frames_sent = 1;
+  stream::reap_sessions(&server, deadline - 30s + 1ns);
   stream::reap_sessions(&server, deadline);
   assert(second.state == stream::session::state_e::RUNNING);
   assert(p2.connected && !second.controlEnd.value);

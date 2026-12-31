@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 
 namespace pyrowave {
   // The shutdown event does not wake the image queue. Preserve the full idle
@@ -46,6 +47,22 @@ namespace pyrowave {
     // The video thread publishes only static labels. The control owner samples
     // successful sends independently of the encoder, audio and client pings.
     std::atomic<const char *> stage {"starting capture"};
+
+    // A queued packet can outlive the session whose raw channel pointer it
+    // carries. Only the broadcast worker and teardown take this per-session
+    // lock. Capture, encoding and the control loop must never wait on a send.
+    [[nodiscard]] std::unique_lock<std::mutex> begin_send() {
+      std::unique_lock lock {send_mutex};
+      if (sender_closed) {
+        return {};
+      }
+      return lock;
+    }
+
+    void close_sender() {
+      std::lock_guard lock {send_mutex};
+      sender_closed = true;
+    }
 
     // Windows capture reports idle timeouts too. Zero leaves other backends
     // (which may sleep indefinitely on a static desktop) unmonitored.
@@ -94,6 +111,8 @@ namespace pyrowave {
       }
     };
 
+    std::mutex send_mutex;
+    bool sender_closed = false;
     std::atomic<std::uint64_t> capture_callbacks {0};
     counter_t capture;
     counter_t sent;
