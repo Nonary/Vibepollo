@@ -7094,6 +7094,8 @@ namespace video {
    * reference frame invalidation need no action, and a bitrate change only moves the
    * per-frame byte budget. When no new capture arrives within the minimum-FPS
    * interval (by default a fifth of the stream rate), the last image is encoded again.
+   * An input-only session sends one dummy frame, and another only when the client
+   * requests an IDR frame, so it leaves the GPU idle.
    *
    * @return true when the capture side is reinitializing and the session should
    *         continue with the new display; false when the stream is over or the
@@ -7169,6 +7171,10 @@ namespace video {
 #ifdef SUNSHINE_ENABLE_NV_TRUEHDR
     rtx_hdr_metadata_refresh_state_t metadata_refresh;
 #endif
+    if (config.input_only) {
+      BOOST_LOG(info) << "Input only session, video will not be captured."sv;
+    }
+    bool input_only_frame_sent = false;
     while (true) {
       raise_touch_port_if_geometry_changed(touch_port_event, disp.get(), config);
       // Capture can change before the first encoded packet too.
@@ -7188,14 +7194,25 @@ namespace video {
         config.bitrate = std::max(0, config.client_requested_bitrate - audio_control_reserve_kbps);
         encoder->set_bitrate(config.bitrate);
       }
-      if (idr_events->peek()) idr_events->pop();
+      if (idr_events->peek()) {
+        idr_events->pop();
+        // No later frame repairs a dummy frame that was lost or came before the decoder was ready.
+        input_only_frame_sent = false;
+      }
       if (invalidate_ref_frames_events->peek()) invalidate_ref_frames_events->pop();
 
+      if (config.input_only && input_only_frame_sent) {
+        std::this_thread::sleep_for(300ms);
+        continue;
+      }
 
       std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
       std::optional<std::chrono::steady_clock::time_point> host_processing_timestamp;
       frame_qualification_t qualification;
-      if (auto img = images->pop(max_frametime)) {
+      if (config.input_only) {
+        // Keep the dummy image: the synthetic source delivers black frames at the full stream rate.
+        frame_timestamp = host_processing_timestamp = std::chrono::steady_clock::now();
+      } else if (auto img = images->pop(max_frametime)) {
         if (!is_placeholder_capture_image(*img)) {
           qualification = matching_qualification(config.capture_qualification, img->capture_qualification, img->capture_route);
           frame_timestamp = img->frame_timestamp;
@@ -7215,6 +7232,10 @@ namespace video {
         return false;
       }
       if (result > 0) {
+        // Only the capture wait paces retries, and input-only sessions skip it.
+        if (config.input_only) {
+          std::this_thread::sleep_for(max_frametime);
+        }
         continue;
       }
 
@@ -7243,6 +7264,7 @@ namespace video {
         return pending->channel_data == channel_data;
       });
       if (qualification && has_payload) qualification.encoded();
+      input_only_frame_sent = true;
 
       // While streaming check to see if the mouse is present and enable Mouse Keys to force the cursor to appear
       // This is useful for KVM switch scenarios where mouse may disappear during streaming
