@@ -695,6 +695,13 @@ namespace stream {
     control_server_t control_server;
   };
 
+  // Each queued audio packet keeps its channel alive, never the session.
+  // A separate lock lets audio continue while the video sender is stalled.
+  struct audio_channel_t {
+    std::mutex mutex;
+    session_t *session = nullptr;
+  };
+
   enum class stop_reason_e {
     none,
     abrupt,
@@ -794,6 +801,7 @@ namespace stream {
       util::buffer_t<uint8_t *> shards_p;
 
       audio_fec_packet_t fec_packet;
+      std::shared_ptr<audio_channel_t> channel;
       std::unique_ptr<platf::deinit_t> qos;
     } audio;
 
@@ -3551,7 +3559,12 @@ namespace stream {
       }
 
       TUPLE_2D_REF(channel_data, packet_data, *packet);
-      auto session = (session_t *) channel_data;
+      auto channel = static_cast<audio_channel_t *>(channel_data.get());
+      if (!channel) {
+        continue;
+      }
+      std::lock_guard send_guard {channel->mutex};
+      auto session = channel->session;
       if (!session) {
         continue;
       }
@@ -3911,12 +3924,14 @@ namespace stream {
     auto address = session->audio.peer.address();
     session->audio.qos = platf::enable_socket_qos(ref->audio_sock.native_handle(), address, session->audio.peer.port(), platf::qos_data_type_e::audio, session->config.audioQosType != 0);
 
+    session->audio.channel = std::make_shared<audio_channel_t>();
+    session->audio.channel->session = session;
     BOOST_LOG(debug) << "Start capturing Audio"sv;
 #ifdef __linux__
     // The session broker defers bounded audio cleanup until after the join watchdog.
-    audio::capture(session->mail, session->config.audio, session, !session->audio_disabled, &session->audio_context_guard);
+    audio::capture(session->mail, session->config.audio, session->audio.channel, !session->audio_disabled, &session->audio_context_guard);
 #else
-    audio::capture(session->mail, session->config.audio, session, !session->audio_disabled);
+    audio::capture(session->mail, session->config.audio, session->audio.channel, !session->audio_disabled);
 #endif
   }
 
@@ -4437,6 +4452,13 @@ namespace stream {
         session.audio_context_guard, session.videoThread, session.audioThread,
         [&] {
           session.controlEnd.view();
+          // The audio producer has joined, but another client can keep the
+          // broadcast worker alive with packets from this session still queued.
+          if (session.audio.channel) {
+            hung_stage->store("audio sender");
+            std::lock_guard lock {session.audio.channel->mutex};
+            session.audio.channel->session = nullptr;
+          }
           if (session.video.progress) {
             hung_stage->store("PyroWave video sender");
             session.video.progress->close_sender();

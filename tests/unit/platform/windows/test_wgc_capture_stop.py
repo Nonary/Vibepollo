@@ -69,15 +69,18 @@ send_start=stream.index('      std::unique_lock<std::mutex> send_guard;',stream.
 send_guard=stream[send_start:stream.index('      frame_network_latency_logger.first_point_now();',send_start)]
 assert 'packet->channel_data' not in stream[stream.index('  void videoBroadcastThread('):send_start]
 assert 'packet->pyrowave_progress = config.pyrowave_progress;' in video
+audio_start=stream.index('      TUPLE_2D_REF(channel_data, packet_data, *packet);',stream.index('  void audioBroadcastThread('))
+audio_guard=stream[audio_start:stream.index('      auto sequenceNumber =',audio_start)]
 def extract_cpp_function(source,signature):
     start=source.index(signature);brace=source.index('{',start);depth=1;end=brace+1
     while depth:
         depth+=(source[end]=='{')-(source[end]=='}');end+=1
     return source[start:end]
-audio_header=read('src/audio_context.h');audio_source=read('src/audio_context.cpp')
-join_release=extract_cpp_function(audio_header,'template<class Join>\n  void join_capture_and_release(')
+audio_channel=extract_cpp_function(stream,'struct audio_channel_t {')+';'
+audio_init=stream[stream.index('    session->audio.channel ='):stream.index('    BOOST_LOG(debug) << "Start capturing Audio"')]
+audio_source=read('src/audio_context.cpp')
 rtsp_join=extract_cpp_function(audio_source,'void join_rtsp_capture(')
-audio_join='namespace audio {\n  enum class join_stage_e { video, audio, control };\n'+join_release+'\n'+rtsp_join+'\n}\n'
+audio_join='namespace audio {\n  '+rtsp_join+'\n}\n'
 code=r'''
 #include <algorithm>
 #include <array>
@@ -96,7 +99,7 @@ code=r'''
 #include "src/jthread.h"
 #include "src/pyrowave_progress.h"
 #include <utility>
-#include "src/thread_safe.h"
+#include "src/audio.h"
 #include "src/single_flight.h"
 #include "src/sync.h"
 using namespace std::literals;
@@ -159,7 +162,7 @@ struct IPC {
  _initialized=true;
  }
 };
-namespace platf {enum class capture_e{ok,error,reinit,interrupted};struct display_t{virtual ~display_t()=default;};namespace dxgi {
+namespace platf {struct display_t{virtual ~display_t()=default;};namespace dxgi {
 struct display_base_t:display_t{virtual void request_capture_stop() noexcept {}};
 struct display_wgc_ipc_vram_t:display_base_t{std::shared_ptr<IPC> _ipc_session;void request_capture_stop() noexcept override;capture_e before_frame(bool cursor_visible=true);};
 struct display_wgc_ipc_ram_t:display_base_t{std::shared_ptr<IPC> _ipc_session;void request_capture_stop() noexcept override;capture_e before_frame(bool cursor_visible=true);};
@@ -178,13 +181,15 @@ safe::shared_t<broadcast_t> broadcast(
   [](broadcast_t&){return 0;},
   [](broadcast_t&){if(blocked=="broadcast"){diagnostic_entered=true;hang();}}
 );
+struct session_t;
+// AUDIO_CHANNEL
 struct session_t{std::thread videoThread,audioThread;safe::signal_t controlEnd;std::shared_ptr<void> audio_context_guard=std::make_shared<int>(1);
   decltype(broadcast)::ptr_t broadcast_ref = broadcast.ref();
   struct {
     std::shared_ptr<pyrowave::progress_t> progress = std::make_shared<pyrowave::progress_t>(20);
     std::unique_ptr<int> qos;
   } video;
-  struct { std::unique_ptr<int> qos; } audio;
+  struct { std::unique_ptr<int> qos; std::shared_ptr<audio_channel_t> channel; } audio;
 // DEADLINE
 };
 // AUDIO_JOIN
@@ -198,6 +203,18 @@ bool send_packet(std::shared_ptr<pyrowave::progress_t> progress){
   for(auto packet=&frame;packet;packet=nullptr){
 // SEND_GUARD
     if(blocked=="sender"){diagnostic_entered=true;hang();}
+    return true;
+  }
+  return false;
+}
+void start_audio(session_t *session){
+// AUDIO_INIT
+}
+bool send_audio(audio::packet_t frame){
+  for(auto packet=&frame;packet;packet=nullptr){
+// AUDIO_GUARD
+    (void)packet_data;
+    if(blocked=="audio_sender"){diagnostic_entered=true;hang();}
     return true;
   }
   return false;
@@ -225,6 +242,16 @@ void check_join_completion(){
   session_t session;
   session_t peer;
   auto pending=session.video.progress;
+  start_audio(&session);
+  start_audio(&peer);
+  safe::queue_t<audio::packet_t> packets;
+  for(int i=0;i<2;++i)packets.raise(session.audio.channel,audio::buffer_t{1});
+  packets.raise(peer.audio.channel,audio::buffer_t{1});
+  {
+    auto video_send=pending->begin_send();
+    check(send_audio(std::move(*packets.pop())),"live audio packet was dropped");
+  }
+  check(!send_audio({nullptr,{}}),"non-RTSP audio packet entered sender");
   check(send_packet(pending),"live packet was dropped");
   session.videoThread=std::thread([]{});
   session.controlEnd.raise(true);
@@ -235,6 +262,9 @@ void check_join_completion(){
   check(admission.try_submit(run,[&]{join_session(session);}),"cleanup admission");
   check(traps==0,"join watchdog must not cover final audio release");
   check(!session.broadcast_ref && peer.broadcast_ref,"join must release only the departing broadcast reference");
+  session.audio.channel.reset();
+  check(!send_audio(std::move(*packets.pop())),"pending audio packet accessed a retired session");
+  check(send_audio(std::move(*packets.pop())),"cleanup blocked another audio sender");
   check(!send_packet(pending),"pending packet accessed a retired session");
   check(send_packet(peer.video.progress) && send_packet(nullptr),"cleanup blocked another sender");
   check(admission.try_submit(run,[]{}),"resume still busy after cleanup");
@@ -246,10 +276,14 @@ int main(int argc,char**argv){
   session_t s;
   std::this_thread::sleep_for(300ms); // No deadline during live streaming.
   if(traps!=0)return 2;
-  if(blocked=="sender"){
+  if(blocked=="sender" || blocked=="audio_sender"){
    // An unrelated session holds the broadcast open past this join.
    auto peer=broadcast.ref();
-   std::thread sender(send_packet,s.video.progress);
+   start_audio(&s);
+   std::thread sender([&]{
+    if(blocked=="audio_sender")send_audio({s.audio.channel,{}});
+    else send_packet(s.video.progress);
+   });
    while(!diagnostic_entered)std::this_thread::yield();
    s.videoThread=std::thread([]{});
    s.controlEnd.raise(true);
@@ -283,8 +317,9 @@ int main(int argc,char**argv){
  std::cout<<"14 production WGC stop/handshake/ownership/admission scenarios, failures="<<failures<<"\n";return failures?1:0;
 }
 '''
+code=code.replace('// AUDIO_CHANNEL', audio_channel).replace('// AUDIO_INIT', audio_init)
 code=code.replace('// DEADLINE', '\n'.join(re.findall(r'^    std::shared_ptr<join_deadline_t> join_deadline[^\n]+',stream,re.M)))
-code=code.replace('// SEND_GUARD', send_guard)
+code=code.replace('// SEND_GUARD', send_guard).replace('// AUDIO_GUARD', audio_guard)
 budgets='\n'.join(re.findall(r'^    constexpr auto kHelperHandle(?:WaitTimeout|ProgressInterval) = [^\n]+',ipc,re.M))
 if len(budgets.splitlines())!=2:raise RuntimeError('Missing production WGC helper wait budgets')
 for name,value in [('METHODS','\n'.join(methods)),('PRE',pre),('CONNECT',connect),('SEND',send),('WAIT',wait),('FORWARD','\n'.join(forward)),('SNAPSHOTS','\n'.join(snapshots)),('WATCH',watch),('END',end),('JOIN',join),('BUDGETS',budgets),('AUDIO_JOIN',audio_join)]:code=code.replace('// '+name+'\n',value+'\n')
@@ -294,7 +329,7 @@ with tempfile.TemporaryDirectory(prefix='wgc-stop-replay-') as temp:
     subprocess.run([str(exe)],check=True,timeout=8)
     subprocess.run([str(exe),'detach'],check=True,timeout=3)
     print('PASS successful join with blocked Windows backstop detach')
-    for blocked in ('logger','flush','trap','worker','sender','broadcast'):
+    for blocked in ('logger','flush','trap','worker','sender','audio_sender','broadcast'):
         result=subprocess.run([str(exe),blocked],timeout=3)
         if result.returncode!=73:raise AssertionError(f'Failed to bound video join with blocked {blocked}: {result.returncode}')
         print(f'PASS video join with blocked {blocked}')
