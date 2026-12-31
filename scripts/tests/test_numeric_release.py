@@ -57,6 +57,25 @@ class NumericReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "No feat or fix"):
             release.next_version("2.0.6", ["docs: update", "chore: tidy"])
 
+    def test_nightly_counts_backlog_squash_fix_once(self):
+        messages = (
+            "Fix #468: Windows: GPU metrics missing on AMD (#477)\n"
+            "Fix #469: Missing squash suffix\n"
+            "Fix: uppercase is not conventional\n"
+            "docs: Explain Fix #470: samples (#478)\n"
+            "chore: update maintenance metadata\n"
+        )
+        for channel, branch in (("nightly", "canary"), ("prerelease", "canary"),
+                                ("stable", "master")):
+            with self.subTest(channel=channel):
+                with patch.object(release, "run", side_effect=self.fake_git(messages)):
+                    result = release.resolve(RELEASES, REFS, SOURCE, branch, channel)
+                if channel == "nightly":
+                    self.assertEqual(result["should_release"], "true")
+                    self.assertEqual(result["tag"], "2.0.7")
+                else:
+                    self.assertEqual(result["should_release"], "false")
+
     def test_patch_and_windows_numeric_limits_fail_closed(self):
         self.assertEqual(release.next_version("2.0.653", ["fix: patch"]), "2.0.654")
         for base, messages in (("2.0.654", ["fix: overflow"]),

@@ -13,11 +13,66 @@ function Get-SteamAudioEvent([string]$Line, [string]$Endpoint) {
     }
 }
 
-function Read-SteamAudioEvent([IO.StreamReader]$Reader, [string]$Endpoint) {
+function Read-SteamAudioEvent([IO.StreamReader]$Reader, [string]$Endpoint, [hashtable]$Cursor) {
+    # ReadLine treats a temporary EOF as a line ending, even in the middle of a message.
+    $text = $Reader.ReadToEnd()
+    if (!$text) { return }
+    $lines = @(($Cursor.Partial + $text) -split '\r?\n')
+    $Cursor.Partial = $lines[-1]
+    for ($i = $lines.Count - 2; $i -ge 0; $i--) {
+        $eventName = Get-SteamAudioEvent $lines[$i] $Endpoint
+        if ($eventName) { return $eventName }
+    }
+}
+
+function Read-SteamAudioLog([string]$Directory, [datetime]$HostStartedUtc, [string]$Endpoint, [hashtable]$Cursor) {
+    # A previous host may have crashed after selecting Steam. Never replay its log.
+    $log = Get-ChildItem -LiteralPath $Directory -Filter 'sunshine-*.log' -File |
+        Where-Object { $_.Extension -eq '.log' -and $_.CreationTimeUtc -ge $HostStartedUtc } |
+        Sort-Object CreationTimeUtc -Descending | Select-Object -First 1
+    if (!$log) { return }
+    if ($Cursor.Path -ne $log.FullName) {
+        $Cursor.Clear()
+        $Cursor.Path = $log.FullName
+        $Cursor.Part = 1
+        $Cursor.Offset = 0
+    }
+
+    # The host renames the active file to .log.1, .log.2, etc. It can rotate
+    # mid-message. Finish the old part before consuming the new active file.
+    $parts = @(Get-ChildItem -LiteralPath $Directory -Filter "$($log.Name).*" -File |
+        Where-Object { $_.Extension -match '^\.\d+$' } |
+        Sort-Object { [int]$_.Extension.Substring(1) })
     $latest = $null
-    while (!$Reader.EndOfStream) {
-        $eventName = Get-SteamAudioEvent ($Reader.ReadLine()) $Endpoint
-        if ($eventName) { $latest = $eventName }
+    foreach ($file in ($parts + $log)) {
+        $active = $file.FullName -eq $log.FullName
+        if (!$active) {
+            $part = [int]$file.Extension.Substring(1)
+            if ($part -lt $Cursor.Part) { continue }
+            if ($part -gt $Cursor.Part) {
+                # Older parts have already expired.
+                $Cursor.Part = $part
+                $Cursor.Offset = 0
+                $Cursor.Partial = ''
+            }
+        }
+        $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+        $stream = [IO.File]::Open($file.FullName, 'Open', 'Read', $share)
+        try {
+            # Rotation raced directory enumeration. Retry with the new part list.
+            if ($stream.Length -lt $Cursor.Offset) { throw [IO.IOException]::new('Log rotated') }
+            $stream.Position = $Cursor.Offset
+            $reader = [IO.StreamReader]::new($stream)
+            try {
+                $eventName = Read-SteamAudioEvent $reader $Endpoint $Cursor
+                if ($eventName) { $latest = $eventName }
+                $Cursor.Offset = $stream.Position
+            } finally { $reader.Dispose() }
+        } finally { $stream.Dispose() }
+        if (!$active) {
+            $Cursor.Part++
+            $Cursor.Offset = 0
+        }
     }
     return $latest
 }
@@ -60,39 +115,30 @@ function Watch-SteamAudio {
 
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $state = @{ Active = $false; RestoreAt = $null }
-    $reader = $null
-    $path = $null
+    $cursor = @{}
     $lastHost = 0
     try {
         while ($true) {
             $process = Get-Process -Name sunshine -ErrorAction SilentlyContinue |
                 Where-Object SessionId -eq $session | Select-Object -First 1
             $eventName = $null
-            if ($lastHost -and $lastHost -ne $process.Id) {
-                $eventName = 'Restore'
-                if ($reader) { $reader.Dispose(); $reader = $null }
+            if ($lastHost -ne [int]$process.Id) {
+                if ($lastHost) { $eventName = 'Restore' }
+                $cursor.Clear()
+                $lastHost = [int]$process.Id
+                $started = $process.StartTime
+                if ($process -and !$started) {
+                    $started = (Get-CimInstance Win32_Process -Filter "ProcessId=$lastHost").CreationDate
+                }
             }
-            $lastHost = [int]$process.Id
-            if ($process -and (Test-Path -LiteralPath $LogDirectory -PathType Container)) {
-                $log = Get-ChildItem -LiteralPath $LogDirectory -Filter 'sunshine-*.log' -File |
-                    Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
-                if ($log) {
-                    try {
-                        # Directory metadata may lag the open file during capture.
-                        if (!$reader -or $path -ne $log.FullName -or $created -ne $log.CreationTimeUtc -or
-                            $reader.BaseStream.Length -lt $reader.BaseStream.Position) {
-                            if ($reader) { $reader.Dispose(); $reader = $null }
-                            $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
-                            $reader = [IO.StreamReader]::new([IO.File]::Open($log.FullName, 'Open', 'Read', $share))
-                            $path = $log.FullName
-                            $created = $log.CreationTimeUtc
-                        }
-                        $latest = Read-SteamAudioEvent $reader $endpoint
-                        if ($latest) { $eventName = $latest }
-                    } catch [IO.IOException] {
-                        # Rotation may replace the file between enumeration and open.
-                        if ($reader) { $reader.Dispose(); $reader = $null }
-                    }
+            if ($process -and $started -and (Test-Path -LiteralPath $LogDirectory -PathType Container)) {
+                try {
+                    $next = $cursor.Clone()
+                    $latest = Read-SteamAudioLog $LogDirectory $started.ToUniversalTime() $endpoint $next
+                    $cursor = $next
+                    if ($latest) { $eventName = $latest }
+                } catch [IO.IOException] {
+                    # A file may disappear during rotation. Retry from the last complete read.
                 }
             }
             $action = Update-SteamAudioState $state $eventName $clock.ElapsedMilliseconds
@@ -100,7 +146,6 @@ function Watch-SteamAudio {
             Start-Sleep -Milliseconds 650
         }
     } finally {
-        if ($reader) { $reader.Dispose() }
         if ($state.Active) { & $helper Restore }
         $mutex.ReleaseMutex()
         $mutex.Dispose()

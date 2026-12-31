@@ -542,6 +542,11 @@ namespace {
       return reset_staged_apply_state_result;
     }
 
+    bool recover_display_stack() override {
+      ++stack_reset_calls;
+      return false;
+    }
+
     bool apply_layout_rotations(const codec::layout_rotation_map_t &layout_rotations) override {
       restore_stage_order.push_back("rotation");
       rotation_apply_calls.push_back(layout_rotations);
@@ -586,6 +591,7 @@ namespace {
     int apply_calls = 0;
     int hdr_apply_calls = 0;
     int topology_calls = 0;
+    int stack_reset_calls = 0;
     int enumerate_calls = 0;
     int reset_staged_apply_state_calls = 0;
     int current_layout_matches_calls = 0;
@@ -1603,6 +1609,33 @@ TEST(DisplayHelperV2RecoveryEngine, CancelledRotationSuppressesFinalHdrAndSucces
     EXPECT_EQ(harness.display.reset_staged_apply_state_calls, 0);
     EXPECT_TRUE(harness.storage.exists(display_helper::v2::SnapshotTier::Current));
   }
+}
+
+TEST(DisplayHelperV2RecoveryEngine, ConfirmedBaselineClearsBackoffWithoutApplyingTopology) {
+  RecoveryHarness harness;
+  harness.add_device("physical");
+  const auto baseline = make_snapshot({{"physical"}});
+  ASSERT_TRUE(harness.storage.save(display_helper::v2::SnapshotTier::Current, baseline));
+  harness.display.current = make_snapshot({{"stream"}});
+  harness.display.topology_result = display_helper::v2::ApplyStatus::VerificationFailed;
+  const auto restore = [&] { return harness.recovery.run(harness.cancellation.token()).success; };
+
+  // Each run tries the snapshot twice. Failed stack resets must back off
+  // across both the second attempt and subsequent recovery runs.
+  for (int run = 1; run <= 3; ++run) {
+    EXPECT_FALSE(restore());
+    EXPECT_EQ(harness.display.stack_reset_calls, run);
+  }
+  const int topology_calls = harness.display.topology_calls;
+  harness.display.current = baseline;
+  ASSERT_TRUE(restore());
+  EXPECT_EQ(harness.display.topology_calls, topology_calls);
+
+  // The successful fast path promoted Current to Previous. A fresh failure
+  // there can reset immediately, inside the old 60-second delay.
+  harness.display.current = make_snapshot({{"stream"}});
+  EXPECT_FALSE(restore());
+  EXPECT_EQ(harness.display.stack_reset_calls, 4);
 }
 
 TEST(DisplayHelperV2RecoveryEngine, TopologyFailureNeverReachesColorRestore) {

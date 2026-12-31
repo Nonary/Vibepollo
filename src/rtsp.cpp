@@ -1684,6 +1684,18 @@ namespace rtsp_stream {
       return sessions;
     }
 
+    std::vector<std::weak_ptr<stream::session_t>>
+      get_running_session_refs(std::string_view uuid) {
+      std::vector<std::weak_ptr<stream::session_t>> sessions;
+      auto lg = _session_state.lock();
+      for (const auto &session : _session_state->sessions) {
+        if (stream::session::state(*session) == stream::session::state_e::RUNNING && stream::session::uuid(*session) == uuid) {
+          sessions.emplace_back(session);
+        }
+      }
+      return sessions;
+    }
+
   private:
     using pending_launches_t = launch_registry_t<launch_session_t>;
 
@@ -2058,6 +2070,10 @@ namespace rtsp_stream {
 
   std::vector<std::shared_ptr<stream::session_t>> get_sessions_snapshot() {
     return server.get_sessions_snapshot();
+  }
+
+  std::vector<std::weak_ptr<stream::session_t>> get_running_session_refs(std::string_view uuid) {
+    return server.get_running_session_refs(uuid);
   }
 
   void terminate_sessions(bool preserve_pending_launch) {

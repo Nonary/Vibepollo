@@ -130,8 +130,8 @@ namespace display_helper_integration {
   void shutdown_orphan_recovery_monitor();
 
   // Attempt to cancel any pending restore/revert requests on a running helper.
-  // Returns true if a DISARM command was sent successfully. Stream admission
-  // may opt into one bounded reconnect; background recovery stays cache-only.
+  // Stream admission can reconnect once and waits for the running v2 helper
+  // to drain its mutation worker. Background recovery stays cache-only.
   bool disarm_pending_restore(
     std::function<bool()> cancellation_predicate = {},
     std::chrono::steady_clock::time_point operation_deadline =
@@ -139,9 +139,15 @@ namespace display_helper_integration {
     bool reconnect_for_stream_start = false
   );
 
-  // Reports the host's outstanding restore guard. Successful DISARM dispatch
-  // retires that guard without acknowledging helper worker completion. Shutdown
-  // fences mutation; interrupted liveness probes retain a known restore.
+  // Pass the returned operation by reference through preflight, virtual
+  // display admission and pre-APPLY so they share one reconnect attempt.
+  std::function<void()> make_stream_start_restore_disarm(
+    std::function<bool()> cancelled,
+    std::chrono::steady_clock::time_point deadline
+  );
+
+  // A missing v2 completion keeps the restore guard set. Legacy DISARM is
+  // dispatch-only. Interrupted liveness probes retain a known restore.
   bool restore_in_progress(
     std::function<bool()> cancellation_predicate = {},
     std::chrono::steady_clock::time_point operation_deadline =

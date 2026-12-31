@@ -2,7 +2,9 @@
 
 ## Play from a touchscreen
 
-Start a browser stream with input forwarding enabled. Tap **Gamepad** at the bottom left, then choose Xbox, Mobile or iPad / Tablet. The choice is saved in this browser when local storage is available. The lock disables the player’s swipe-to-exit gesture while the controller is shown. The exit button and operating system gestures remain available.
+Start a browser stream with input forwarding enabled. Tap **Gamepad** at the bottom left, then tap the layout name to choose Xbox, Mobile or iPad / Tablet. The choice is saved in this browser when local storage is available. Tap outside the controls to interact with the desktop.
+
+Each time you show the gamepad, it locks the player’s swipe-to-exit gesture. In fullscreen on touch Safari, tap the lock to allow swiping down from the exit hint. The exit button and operating system gestures remain available.
 
 For example, hold the left stick to move and tap A with another finger. Release both, switch layouts, and verify that no input stays active. An attached physical controller keeps its slot. Touch controls take the first available slot.
 
@@ -35,9 +37,9 @@ Remove only the old StreamAudio.ps1 pairs from preparation and pause/resume comm
 .\WatchSteamAudio.ps1
 ~~~
 
-For a custom installation, pass -LogDirectory followed by the path to the host's log directory. The watcher requires one present Steam Streaming Speakers endpoint, readable information-level logs and the standard FxSound installation. It runs only in the current interactive session. It reads local logs and never sends them anywhere.
+For a custom installation, pass `-LogDirectory` followed by the path to the host's log directory. The watcher requires one present Steam Streaming Speakers endpoint, readable information-level `sunshine-*.log` files and the standard FxSound installation. It runs only in the current interactive session and ignores logs created before the current host process started. It reads local logs and never sends them anywhere.
 
-3. Start a browser desktop stream or Moonlight session. Verify that Steam receives the audio and that the repeated default changes stop. End the application completely. The watcher waits two seconds after the host releases the audio device before restoring FxSound if it was running. A retained app can keep audio until it ends. Reconnection cancels a pending restore.
+3. Start a browser desktop stream or Moonlight session. Verify that Steam receives the audio and that the repeated default changes stop. End the application completely. When the host logs that it is restoring audio or the host exits, the watcher waits two seconds before restarting FxSound if it was running. A retained app can keep audio until it ends. Reconnection cancels a pending restore.
 4. Optionally add a shortcut in the current user's Startup folder that runs powershell.exe with -NoProfile -File followed by the quoted full path to WatchSteamAudio.ps1. Do not run both the watcher and the old command pairs. Keep the system's normal execution policy in place.
 
 Stop with Ctrl+C. To revert, remove any startup shortcut and restore your original audio settings. After a crash, run the following in the same Windows session to restore FxSound if the helper recorded it as previously running.

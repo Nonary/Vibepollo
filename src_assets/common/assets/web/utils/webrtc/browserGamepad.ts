@@ -32,6 +32,7 @@ interface GamepadSnapshot {
 }
 
 interface GamepadMeta {
+  id: string;
   buttonMap: Map<number, number>;
   supportedButtons: number;
   capabilities: number;
@@ -256,6 +257,7 @@ function ensureMeta(gamepad: Controller, metadata: Map<number, GamepadMeta>): Ga
     capabilities |= GAMEPAD_CAPS.touchpad;
   }
   const meta: GamepadMeta = {
+    id: gamepad.id,
     buttonMap,
     supportedButtons,
     capabilities,
@@ -430,9 +432,11 @@ export function attachBrowserGamepadCapture(
       }
       for (const { index, pad } of connectedPads) {
         // A newly attached physical pad can take the previous touch slot.
-        const previousPad = activeGamepads.get(index);
+        const previousPad = metadata.get(index);
         if (previousPad && previousPad.id !== pad.id) {
-          sendDisconnect(index, activeMask & ~(1 << index));
+          // The host ignores duplicate arrivals. Retry a rejected disconnect
+          // before announcing a different controller in this slot.
+          if (previousPad.connected && !sendDisconnect(index, activeMask & ~(1 << index))) continue;
           metadata.delete(index);
           states.delete(index);
           motionRequestState.delete(index);
@@ -491,7 +495,7 @@ export function attachBrowserGamepadCapture(
 
     for (const [index, meta] of metadata) {
       if (seen.has(index)) continue;
-      if (meta.connected) sendDisconnect(index, activeMask);
+      if (meta.connected && !sendDisconnect(index, activeMask)) continue;
       metadata.delete(index);
       states.delete(index);
       activeGamepads.delete(index);
@@ -528,12 +532,9 @@ export function attachBrowserGamepadCapture(
     rafId = undefined;
     window.removeEventListener('gamepadconnected', onGamepadChange);
     window.removeEventListener('gamepaddisconnected', onGamepadChange);
-    let activeMask = 0;
-    metadata.forEach((_meta, index) => {
-      if (index >= 0 && index < MAX_GAMEPADS) activeMask |= 1 << index;
-    });
+    // Every disconnect carries the full inventory. No slots survive stop().
     metadata.forEach((meta, index) => {
-      if (meta.connected) sendDisconnect(index, activeMask & ~(1 << index));
+      if (meta.connected) sendDisconnect(index, 0);
     });
     metadata.clear();
     states.clear();

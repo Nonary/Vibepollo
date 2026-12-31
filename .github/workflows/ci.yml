@@ -23,14 +23,11 @@ on:
         default: false
   push:
     branches:
-      - '**'
-    tags:
-      - '*'
-  pull_request:
-    branches:
       - main
       - master
       - canary
+    tags:
+      - '*'
 
 concurrency:
   group: "${{ github.workflow }}-${{ github.ref }}"

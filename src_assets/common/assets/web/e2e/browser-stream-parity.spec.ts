@@ -821,9 +821,12 @@ async function pointerMessages(page: Page) {
   );
 }
 
-async function startTouchStream(page: Page) {
+async function startTouchStream(page: Page, physical = true) {
   await installBrowserStreamFixtures(page);
   await page.goto('/v2/stream');
+  if (!physical) {
+    await page.evaluate(() => Object.defineProperty(navigator, 'getGamepads', { value: undefined }));
+  }
   await page.getByRole('checkbox', { name: 'Auto Fullscreen' }).uncheck();
   await page.getByRole('button', { name: 'Start browser stream', exact: true }).click();
   await expect(page.getByText('Connected', { exact: true })).toBeVisible();
@@ -1016,6 +1019,85 @@ test('touch controller stays hidden on desktop', async ({ page }) => {
 
 test.describe('touch controller', () => {
   test.use({ hasTouch: true });
+
+  test('keeps tablet controls and both exit paths available after surface fullscreen fails', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1180, height: 820 });
+    await installBrowserStreamFixtures(page, { rejectFullscreen: true });
+    await page.addInitScript(() => {
+      Object.defineProperties(navigator, {
+        vendor: { value: 'Apple Computer, Inc.' },
+        platform: { value: 'MacIntel' },
+        maxTouchPoints: { value: 5 },
+      });
+    });
+    await page.goto('/v2/stream');
+    // A video-only WebKit fallback would succeed but hide all the player controls.
+    await page.evaluate(() => {
+      Object.defineProperty(HTMLVideoElement.prototype, 'webkitEnterFullscreen', {
+        value: () => {},
+      });
+    });
+    const key = (name: string) => page.locator(`#vp-pad [data-k="${name}"]`);
+    const fullscreen = page.locator('.stream-surface--pseudo-fullscreen');
+    const swipe = page.locator('.stream-surface__exit-swipe');
+    await expect(key('toggle')).toHaveCount(0);
+    await page.getByRole('button', { name: 'Start browser stream', exact: true }).tap();
+    await expect(fullscreen).toBeVisible();
+    await expect(swipe).toBeVisible();
+    await key('toggle').tap();
+    await expect(swipe).toBeHidden();
+    await key('mode').tap();
+    await key('iPad').tap();
+    expect(await page.evaluate(() => localStorage.getItem('vp.pad.profile'))).toBe('iPad');
+
+    const session = await page.context().newCDPSession(page);
+    const stick = (await key('LS').boundingBox())!;
+    const a = (await key('0').boundingBox())!;
+    const left = { id: 1, x: stick.x + stick.width * 0.8, y: stick.y + stick.height / 2 };
+    const right = { id: 2, x: a.x + a.width / 2, y: a.y + a.height / 2 };
+    const state = () =>
+      page.evaluate(() =>
+        (window as any).__browserStreamInputs.findLast(
+          (input: Record<string, unknown>) => input.type === 'gamepad_state' && input.id === 1,
+        ),
+      );
+    await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [left] });
+    await session.send('Input.dispatchTouchEvent', {
+      type: 'touchStart',
+      touchPoints: [left, right],
+    });
+    await expect.poll(state).toMatchObject({ buttons: 4096, activeMask: 3 });
+    await expect.poll(async () => (await state()).lsX).toBeGreaterThan(30000);
+    await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await expect.poll(state).toMatchObject({ buttons: 0, lsX: 0 });
+    expect(await pointerMessages(page)).toEqual([]);
+    await page.touchscreen.tap(590, 410);
+    expect((await pointerMessages(page)).map((input) => input.type)).toEqual([
+      'mouse_down',
+      'mouse_up',
+    ]);
+    await page.getByRole('button', { name: 'Exit fullscreen' }).tap();
+    await expect(fullscreen).toHaveCount(0);
+
+    await page.getByRole('button', { name: 'Fullscreen', exact: true }).tap();
+    await key('lock').tap();
+    await expect(swipe).toBeVisible();
+    const hint = (await swipe.boundingBox())!;
+    const from = { x: hint.x + hint.width / 2, y: hint.y + hint.height / 2 };
+    await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [from] });
+    await session.send('Input.dispatchTouchEvent', {
+      type: 'touchMove',
+      touchPoints: [{ ...from, y: from.y + 160 }],
+    });
+    await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await expect(fullscreen).toHaveCount(0);
+    await key('toggle').tap();
+    await key('toggle').tap();
+    await expect(key('lock')).toHaveAttribute('aria-pressed', 'true');
+  });
+
   for (const physical of [true, false]) {
     test(
       physical ? 'shares the stream with a physical controller' : 'works without Gamepad API',
@@ -1023,11 +1105,7 @@ test.describe('touch controller', () => {
         await page.setViewportSize(
           physical ? { width: 1180, height: 820 } : { width: 390, height: 844 },
         );
-        await startTouchStream(page);
-        if (!physical)
-          await page.evaluate(() =>
-            Object.defineProperty(navigator, 'getGamepads', { value: undefined }),
-          );
+        await startTouchStream(page, physical);
         const pad = page.locator('#vp-pad');
         const key = (name: string) => pad.locator(`[data-k="${name}"]`);
         await expect(key('toggle')).toHaveAccessibleName('Show gamepad');
@@ -1051,6 +1129,17 @@ test.describe('touch controller', () => {
             physical ? 1 : 0,
           );
 
+        await key('6').evaluate((button) => {
+          // A synthetic pointer has no native capture. Lose it before the first poll.
+          Object.defineProperty(button, 'setPointerCapture', {
+            configurable: true,
+            value: () => {},
+          });
+          for (const type of ['pointerdown', 'lostpointercapture']) {
+            button.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: 7, button: 0 }));
+          }
+          Reflect.deleteProperty(button, 'setPointerCapture');
+        });
         await key('1').evaluate((button) => {
           for (const type of ['keydown', 'keyup'])
             button.dispatchEvent(new KeyboardEvent(type, { bubbles: true, key: 'Enter' }));
@@ -1068,6 +1157,13 @@ test.describe('touch controller', () => {
           )
           .toBe(true);
         await expect.poll(state).toMatchObject({ buttons: 0 });
+        expect(
+          await page.evaluate(() =>
+            (window as any).__browserStreamInputs.some(
+              (input: Record<string, unknown>) => input.type === 'gamepad_state' && input.lt === 255,
+            ),
+          ),
+        ).toBe(false);
         await key('LS').scrollIntoViewIfNeeded();
         const stick = (await key('LS').boundingBox())!;
         await page.mouse.move(stick.x + stick.width * 0.8, stick.y + stick.height * 0.5);

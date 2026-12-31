@@ -149,11 +149,15 @@ const layout = computed(() => {
 });
 function measure() {
   if (!box.value || !rail.value) return;
-  reset();
-  width.value = box.value.clientWidth;
-  height.value = box.value.clientHeight;
-  base.value =
+  const w = box.value.clientWidth;
+  const h = box.value.clientHeight;
+  const bottom =
     rail.value.offsetHeight + Math.max(9, parseFloat(getComputedStyle(rail.value).bottom) || 9) + 5;
+  if (w === width.value && h === height.value && bottom === base.value) return;
+  reset();
+  width.value = w;
+  height.value = h;
+  base.value = bottom;
 }
 let observer: ResizeObserver;
 onMounted(() => {
@@ -177,6 +181,7 @@ onBeforeUnmount(() => {
   reset();
 });
 watch(active, () => {
+  locked.value = true;
   menu.value = false;
   reset();
 });
@@ -245,8 +250,8 @@ function release(id: string | number, cancelled = false) {
   } else setButton(key, false);
 }
 function releaseKeys() {
-  release(' ');
-  release('Enter');
+  release(' ', true);
+  release('Enter', true);
 }
 function reset() {
   pending.clear();
@@ -266,7 +271,7 @@ function closeMenu() {
     @pointermove.stop="move"
     @pointerup.stop="release($event.pointerId)"
     @pointercancel.stop="release($event.pointerId, true)"
-    @lostpointercapture.stop="release($event.pointerId)"
+    @lostpointercapture.stop="release($event.pointerId, true)"
     @keydown.stop="press"
     @keydown.esc="closeMenu"
     @keyup.stop="release($event.key)"
@@ -422,7 +427,8 @@ button:active {
 .modes button {
   position: relative;
   border-radius: 14px;
-  height: clamp(34px, var(--u), 46px);
+  /* The measured rail height determines --u. Keep it independent of --u. */
+  height: 44px;
   min-width: 40px;
   padding: 0 10px;
   font: 650 13px system-ui;

@@ -1519,8 +1519,11 @@ async function enterFullscreen(): Promise<void> {
     surface.focus();
     return;
   }
-  if (video && (await requestElementFullscreen(video))) return;
-  if (video && enterNativeVideoFullscreen(video)) return;
+  // Video-only fullscreen hides sibling controls, including the touchscreen exit button.
+  if (!touchSupported && video) {
+    if (await requestElementFullscreen(video)) return;
+    if (enterNativeVideoFullscreen(video)) return;
+  }
 
   enterPseudoFullscreen();
   surface.focus();
@@ -2676,7 +2679,7 @@ onBeforeUnmount(() => {
 .stream-surface.vp-playing .stream-surface__exit-fullscreen {
   top: max(9px, env(safe-area-inset-top));
   bottom: auto;
-  right: 10px;
+  right: max(10px, env(safe-area-inset-right));
 }
 .stream-surface.vp-playing .stream-surface__exit-fullscreen label {
   display: none;
@@ -2690,7 +2693,9 @@ onBeforeUnmount(() => {
   touch-action: none;
 }
 .stream-surface.vp-playing.vp-narrow .stream-surface__exit-swipe {
-  max-width: 30%;
+  left: max(10px, env(safe-area-inset-left));
+  transform: none;
+  max-width: 40%;
   font-size: 10px;
 }
 .stream-surface.vp-narrow .stream-surface__exit-fullscreen label {

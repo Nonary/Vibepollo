@@ -1022,6 +1022,38 @@ dualsense_haptics_gain = 1.5
         <td>Description</td>
         <td colspan="2">
             The name of the audio sink used for audio loopback.
+            <br>
+            On Linux the session broker preserves the configured PipeWire output
+            across a stream, even if HDMI is temporarily unavailable. A newer
+            selection takes priority. If you use automatic selection or the
+            preferred device is absent, WirePlumber chooses the active output.
+            With default history disabled, that can be a newly connected
+            controller. The broker keeps your policy so the preferred device
+            can take over when it returns.
+            PipeWire sessions need <code>pw-metadata</code> on the host.
+            If the broker cannot read the configured preference, it retries
+            setup before changing the output. With host playback enabled,
+            a stream can use the current host monitor without rerouting
+            while the preference service is unavailable.
+            Native PulseAudio exposes only the active
+            output. If you explicitly request automatic routing with `@NONE@`,
+            or a device disappears and the active output changes, the broker
+            leaves that output in place. It cannot distinguish automatic fallback
+            from a selection you made during the stream.
+            After an unacknowledged request, the broker checks for the change
+            for a limited time. If the old output stays selected throughout
+            those checks, a later switch to the requested device is treated
+            as a new selection. Routing and virtual device cleanup are best
+            effort when the audio service stops responding. During a short
+            shutdown the session helper can restore fallback history and your
+            configured output over one PipeWire connection. It checks for a
+            new selection before each change. If shutdown
+            leaves too little time to restore both WirePlumber history and
+            your preferred output, the broker prioritizes the preference.
+            Until that device returns, a streaming headset can stay active.
+            A command that
+            exceeds its deadline may still take effect. The broker does not
+            repeat an unconfirmed change.
             @tip{To find the name of the audio sink follow these instructions.
             <br>
             <br>
