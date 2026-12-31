@@ -326,7 +326,8 @@ namespace {
   bool helper_process_running(
     const std::function<bool()> &cancellation_predicate = {},
     const std::chrono::steady_clock::time_point operation_deadline =
-      std::chrono::steady_clock::time_point::max()) {
+      std::chrono::steady_clock::time_point::max(),
+    bool *legacy_engine = nullptr) {
     std::unique_lock<std::mutex> lg(helper_mutex(), std::defer_lock);
     while (!lg.try_lock()) {
       if ((cancellation_predicate && cancellation_predicate()) ||
@@ -347,6 +348,9 @@ namespace {
       return false;
     }
     if (HANDLE h = helper_proc().get_process_handle()) {
+      if (legacy_engine) {
+        *legacy_engine = g_running_helper_legacy.value_or(false);
+      }
       return WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
     }
     return false;
@@ -1457,9 +1461,11 @@ namespace {
       return false;
     }
 
+    bool legacy_engine = false;
     const bool helper_running = helper_process_running(
       cancellation_predicate,
-      operation_deadline
+      operation_deadline,
+      &legacy_engine
     );
     if (shutdown_requested() ||
         cancellation_requested(cancellation_predicate) ||
@@ -1503,23 +1509,30 @@ namespace {
              cancellation_requested(cancellation_predicate) ||
              operation_deadline_expired(operation_deadline);
     };
-    auto disarm_deadline = operation_deadline;
-    bool ok = platf::display_helper_client::send_disarm_restore_fast(
-      static_cast<int>(kDisarmRestoreBudget.count()),
-      operation_deadline
+    using platf::display_helper_client::DisarmStatus;
+    // A v2 REVERT may be sleeping in grace or already inside Windows. Its
+    // forced DISARM must drain the worker before VDD admission. Use the
+    // running engine even on a fresh pipe with no previous APPLY reply.
+    const bool wait_for_completion = restore_expected && !legacy_engine;
+    auto disarm_deadline = std::min(
+      operation_deadline,
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(1500)
     );
-    if (!ok && reconnect_for_stream_start && restore_expected && !operation_cancelled()) {
+    const auto dispatch = [&] {
+      return platf::display_helper_client::send_disarm_restore_fast(
+        static_cast<int>(kDisarmRestoreBudget.count()), disarm_deadline,
+        wait_for_completion, operation_cancelled);
+    };
+    auto status = dispatch();
+    if (status == DisarmStatus::SendFailed && reconnect_for_stream_start && restore_expected && !operation_cancelled()) {
       BOOST_LOG(info) << "Display helper: reconnecting restore IPC before virtual display startup.";
       const auto reconnect_deadline = std::min(
-        operation_deadline,
+        disarm_deadline,
         std::chrono::steady_clock::now() + kStreamStartDisarmReconnectBudget
       );
       disarm_deadline = reconnect_deadline;
       if (platf::display_helper_client::reset_connection_cancellable(operation_cancelled, reconnect_deadline) && platf::display_helper_client::send_ping_cancellable(static_cast<int>(kStreamStartDisarmReconnectBudget.count()), operation_cancelled, reconnect_deadline) && !operation_cancelled() && !operation_deadline_expired(reconnect_deadline)) {
-        ok = platf::display_helper_client::send_disarm_restore_fast(
-          static_cast<int>(kDisarmRestoreBudget.count()),
-          reconnect_deadline
-        );
+        status = dispatch();
       }
     }
 
@@ -1527,11 +1540,15 @@ namespace {
       return false;
     }
 
-    if (ok) {
-      g_last_disarm_success_us.store(now_us, std::memory_order_relaxed);
+    if (status == DisarmStatus::Unconfirmed) {
+      BOOST_LOG(warning) << "Display helper: DISARM completion unconfirmed, retaining restore guard.";
+      return false;
+    }
+    if (status == DisarmStatus::Success) {
+      g_last_disarm_success_us.store(now_steady_us(), std::memory_order_relaxed);
       g_disarm_generation_sent.store(restore_generation, std::memory_order_relaxed);
       g_restore_expected.store(false, std::memory_order_relaxed);
-      BOOST_LOG(info) << "Display helper: DISARM dispatched (fast).";
+      BOOST_LOG(info) << "Display helper: DISARM " << (wait_for_completion ? "completed." : "dispatched (fast).");
       return true;
     }
 
@@ -2407,6 +2424,13 @@ namespace display_helper_integration {
             ) :
             platf::display_helper_client::send_revert();
         BOOST_LOG(info) << "Display helper: REVERT dispatch result=" << (ok ? "true" : "false");
+        // This REVERT also owns the mutation worker, even without a cleanup
+        // ticket. A subsequent session must drain it before driver mutation.
+        if (ok) {
+          g_restore_generation.fetch_add(1, std::memory_order_acq_rel);
+          g_last_revert_us.store(now_steady_us(), std::memory_order_relaxed);
+          g_restore_expected.store(true, std::memory_order_release);
+        }
         clear_active_session();
         return ok;
       }

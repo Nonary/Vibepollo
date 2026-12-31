@@ -219,6 +219,7 @@ namespace display_helper::v2 {
     /// restore. Non-forced DISARM remains available for speculative probes
     /// that must not strand a partially applied recovery.
     bool force = false;
+    std::uint64_t request_id = 0;
   };
 
   struct ExportGoldenCommand {

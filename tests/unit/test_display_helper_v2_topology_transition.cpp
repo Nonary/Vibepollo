@@ -173,4 +173,39 @@ TEST(DisplayHelperV2TopologyTransition, CancellationAtMutationBoundaryStopsBefor
   EXPECT_EQ(display.apply_topology_calls, 0);
 }
 
+TEST(DisplayHelperV2TopologyTransition, RepeatedFailuresBackOffStackResetsUntilTopologyIsReady) {
+  using namespace std::chrono_literals;
+  FakeClock clock;
+  FakeDisplaySettings display;
+  TopologyTransition transition(display, clock);
+  CancellationSource cancellation;
+  const auto restore = [&] {
+    return transition.run({{"PHYSICAL"}}, cancellation.token()).status;
+  };
+
+  // Each failed transition polls for 5s before a possible stack reset.
+  // A successful reset call alone is not evidence that the output is ready.
+  EXPECT_EQ(restore(), ApplyStatus::Retryable);
+  EXPECT_EQ(display.recover_calls, 1);
+  int resets = 1;
+  for (const auto cooldown : {15s, 30s, 60s, 60s}) {
+    EXPECT_EQ(restore(), ApplyStatus::Retryable);
+    EXPECT_EQ(display.recover_calls, resets);
+    // Two 5s polls and a 500ms settle per failed transition, including
+    // the remaining poll and settle after the previous stack reset.
+    clock.sleep_for(cooldown - 15s);
+    EXPECT_EQ(restore(), ApplyStatus::Retryable);
+    ++resets;
+    EXPECT_EQ(display.recover_calls, resets);
+  }
+
+  display.topology_after_apply = {{"PHYSICAL"}};
+  display.devices = {make_active_device("PHYSICAL")};
+  EXPECT_EQ(restore(), ApplyStatus::Ok);
+  EXPECT_EQ(display.recover_calls, resets);
+  display.devices.clear();
+  EXPECT_EQ(restore(), ApplyStatus::Retryable);
+  EXPECT_EQ(display.recover_calls, resets + 1);
+}
+
 #endif  // _WIN32

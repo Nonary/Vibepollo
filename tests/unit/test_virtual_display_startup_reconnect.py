@@ -232,7 +232,10 @@ long long now_steady_us() { return std::chrono::duration_cast<std::chrono::micro
 bool shutdown_requested() { return shutting_down; }
 bool cancellation_requested(const std::function<bool()> &cancelled) { return cancelled && cancelled(); }
 bool operation_deadline_expired(Time deadline) { return fake_now >= deadline; }
-bool helper_process_running(const std::function<bool()> &, Time deadline) {
+bool legacy_helper = false;
+int drain_delay = 0;
+bool helper_process_running(const std::function<bool()> &, Time deadline, bool *legacy = nullptr) {
+  if (legacy) *legacy = legacy_helper;
   advance(probe_delay);
   if (++helper_probe_calls == interrupt_on_probe) {
     helper_live = interrupted_probe_live;
@@ -270,6 +273,16 @@ namespace platf::display_helper_client {
     const int remaining = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - fake_now).count());
     advance(std::max(0, std::min({timeout, fast_delay, remaining})));
     return (fast_calls == 1 ? first_send_ok : second_send_ok) && (accept_late_send || fake_now < deadline);
+  }
+  enum class DisarmStatus { SendFailed, Unconfirmed, Success };
+  DisarmStatus send_disarm_restore_fast(int timeout, Time deadline, bool wait_for_completion,
+                                        const std::function<bool()> &cancelled) {
+    if (!send_disarm_restore_fast(timeout, deadline)) return DisarmStatus::SendFailed;
+    if (!wait_for_completion) return DisarmStatus::Success;
+    require(!legacy_helper && g_restore_expected, "unexpected acknowledgement request");
+    const auto drained = fake_now + std::chrono::milliseconds(drain_delay);
+    fake_now = std::min(drained, deadline);
+    return cancelled() || fake_now < drained ? DisarmStatus::Unconfirmed : DisarmStatus::Success;
   }
   bool reset_connection_cancellable(const std::function<bool()> &cancelled, Time deadline) {
     ++reset_calls; reconnect_limit = deadline;
@@ -323,6 +336,7 @@ bool first_launch_tv_off(Time deadline) {
   return request_virtual_display && admit(deadline, [=] { return fake_now >= deadline; });
 }
 void reset() {
+  legacy_helper = false; drain_delay = 0;
   fake_now = Time{} + 100s; g_restore_expected = true; g_restore_generation = 1;
   g_last_revert_us = 0; g_last_disarm_attempt_us = 0; g_last_disarm_success_us = 0;
   g_disarm_generation_sent = 0; g_last_apply_generation = 0; fast_calls = reset_calls = ping_calls = killed = 0;
@@ -339,6 +353,20 @@ int main() {
     require(fast_calls == 2 && reset_calls == 1 && ping_calls == 1 && !g_restore_expected && killed == 0,
             "successful reconnect did not dispatch exactly one retry and clear restore guard");
   }
+  reset(); first_send_ok = true; drain_delay = 325;
+  const auto started = fake_now;
+  require(admit(started + 2s, [] { return false; }) && fake_now >= started + 325ms && !g_restore_expected,
+          "pipe write admitted a reconnect while REVERT was still mutating the display");
+  reset(); first_send_ok = true; drain_delay = 3000;
+  const auto stalled = fake_now;
+  require(!admit(stalled + 5s, [] { return false; }) && fake_now <= stalled + 1500ms &&
+          g_restore_expected && reset_calls == 0 && killed == 0,
+          "unacknowledged DISARM admitted mutation, restarted IPC, or exceeded its budget");
+  reset(); drain_delay = 900;
+  require(!admit(fake_now + 2s, [] { return false; }) && g_restore_expected && reset_calls == 1,
+          "reconnected DISARM renewed its deadline while waiting for the worker");
+  reset(); legacy_helper = true; first_send_ok = true; drain_delay = 3000;
+  require(admit(fake_now + 2s, [] { return false; }), "legacy helper required a v2 reply");
   reset(); ping_ok = false; g_last_revert_us = now_steady_us();
   require(!admit(fake_now + 2s, [] { return false; }) && g_restore_expected && killed == 0,
           "failed admission erased guard or killed a restoring helper");

@@ -134,7 +134,8 @@ namespace platf::display_helper_client {
     ExportGolden = 4,  ///< Export current OS settings as golden snapshot
     LogLevel = 5,  ///< Update helper log level (payload: [u8 min_log_level]); v2 engine only.
     ApplyResult = 6,  ///< Helper acknowledgement for APPLY (payload: [u8 success][optional message...]).
-    Disarm = 7,  ///< Cancel any pending restore/watchdog actions on the helper.
+    Disarm = 7,  ///< Cancel pending restore/watchdog actions. Optional [u8 force][u64 request id].
+    DisarmResult = 21,  ///< v2 worker drained [u8 success][u64 request id].
     SnapshotCurrent = 8,  ///< Save current session snapshot (rotate current->previous) without applying config.
     VerificationResult = 9,  ///< Helper acknowledgement for verification completion (payload: [u8 success]); v2 engine only.
     RefreshRate = 10,  ///< Change only one display's refresh rate.
@@ -222,6 +223,7 @@ namespace platf::display_helper_client {
              type == static_cast<uint8_t>(MsgType::VerificationResult) ||
              type == static_cast<uint8_t>(MsgType::RefreshRateResult) ||
              type == static_cast<uint8_t>(MsgType::SnapshotResult) ||
+             type == static_cast<uint8_t>(MsgType::DisarmResult) ||
              type == static_cast<uint8_t>(MsgType::RecoveryStatusResult) ||
              type == static_cast<uint8_t>(MsgType::BorrowAcquireResult) ||
              type == static_cast<uint8_t>(MsgType::BorrowReleaseResult);
@@ -617,7 +619,8 @@ namespace platf::display_helper_client {
       return std::nullopt;
     }
 
-    std::optional<bool> wait_for_snapshot_result_locked(
+    std::optional<bool> wait_for_auxiliary_result_locked(
+      MsgType result_type,
       const SessionPtr &session,
       int timeout_ms,
       std::uint64_t expected_request_id,
@@ -632,6 +635,7 @@ namespace platf::display_helper_client {
         return std::nullopt;
       }
 
+      const char *label = result_type == MsgType::DisarmResult ? "DISARM" : "SNAPSHOT_CURRENT";
       const auto deadline = steady_clock::now() + milliseconds(timeout_ms);
       std::array<uint8_t, 65536> buffer {};
       while (steady_clock::now() < deadline) {
@@ -640,7 +644,7 @@ namespace platf::display_helper_client {
         }
         if (auto buffered = take_buffered_response(
               session,
-              MsgType::SnapshotResult,
+              result_type,
               [expected_request_id](std::span<const uint8_t> bytes) {
                 const auto response_id = response_request_id(bytes);
                 return bytes.size() >= 2 && response_id && *response_id == expected_request_id;
@@ -668,12 +672,12 @@ namespace platf::display_helper_client {
           return std::nullopt;
         }
         if (result != platf::dxgi::PipeResult::Success || bytes_read == 0) {
-          BOOST_LOG(error) << "Display helper IPC: failed waiting for SNAPSHOT_CURRENT result";
+          BOOST_LOG(error) << "Display helper IPC: failed waiting for " << label << " result";
           return std::nullopt;
         }
 
         const auto msg_type = buffer[0];
-        if (msg_type == static_cast<uint8_t>(MsgType::SnapshotResult)) {
+        if (msg_type == static_cast<uint8_t>(result_type)) {
           const std::span<const uint8_t> frame(buffer.data(), bytes_read);
           const auto response_id = response_request_id(frame);
           if (bytes_read >= 2 && response_id && *response_id == expected_request_id) {
@@ -682,7 +686,7 @@ namespace platf::display_helper_client {
           if (response_id) {
             buffer_response(session, frame);
           } else {
-            BOOST_LOG(debug) << "Display helper IPC: ignoring uncorrelated legacy SNAPSHOT_CURRENT result.";
+            BOOST_LOG(debug) << "Display helper IPC: ignoring uncorrelated legacy " << label << " result.";
           }
           continue;
         }
@@ -695,10 +699,10 @@ namespace platf::display_helper_client {
         }
 
         BOOST_LOG(debug) << "Display helper IPC: ignoring unexpected message type=" << static_cast<int>(msg_type)
-                         << " while awaiting SNAPSHOT_CURRENT result";
+                         << " while awaiting " << label << " result";
       }
 
-      BOOST_LOG(error) << "Display helper IPC: timed out waiting for SNAPSHOT_CURRENT result";
+      BOOST_LOG(error) << "Display helper IPC: timed out waiting for " << label << " result";
       return std::nullopt;
     }
 
@@ -1986,27 +1990,51 @@ namespace platf::display_helper_client {
     return send_serialized(session, MsgType::Disarm, payload, std::nullopt, wait_generation);
   }
 
-  bool send_disarm_restore_fast(
+  DisarmStatus send_disarm_restore_fast(
     int timeout_ms,
-    const std::chrono::steady_clock::time_point operation_deadline) {
-    BOOST_LOG(debug) << "Display helper IPC: DISARM (fast) request queued (timeout_ms=" << timeout_ms << ")";
-    if (timeout_ms <= 0) {
-      return false;
-    }
+    const std::chrono::steady_clock::time_point operation_deadline,
+    const bool wait_for_completion,
+    const std::function<bool()> &cancellation_predicate) {
     const auto deadline = std::min(
       std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms),
       operation_deadline
     );
-    const auto wait_generation = cancel_or_begin_apply_wait_within(deadline);
-    if (!wait_generation) {
-      return false;
+    const auto generation = cancel_or_begin_apply_wait_within(deadline, cancellation_predicate);
+    if (!generation) {
+      return DisarmStatus::SendFailed;
     }
     const auto session = cached_connected_session_within(deadline);
-    // Stream-start DISARM is authoritative. A prior restore may already have
-    // changed topology and become unconfirmed, but it must not continue racing
-    // the next session's virtual-display initialization.
+    if (!session) {
+      return DisarmStatus::SendFailed;
+    }
+    const auto cancelled = [&] {
+      return (cancellation_predicate && cancellation_predicate()) ||
+             !session_is_current(session) ||
+             apply_wait_generation().load(std::memory_order_acquire) != *generation;
+    };
     std::vector<uint8_t> payload {1u};
-    return send_serialized_within(session, MsgType::Disarm, payload, deadline, *wait_generation);
+    std::uint64_t request_id = 0;
+    if (wait_for_completion) {
+      request_id = next_auxiliary_request_id().fetch_add(1, std::memory_order_relaxed);
+      append_u64_le(payload, request_id);
+    }
+    if (!send_serialized_within(session, MsgType::Disarm, payload, deadline, *generation,
+                                timeout_ms, nullptr, false, cancelled)) {
+      return DisarmStatus::SendFailed;
+    }
+    if (!wait_for_completion) {
+      return DisarmStatus::Success;
+    }
+
+    // Other readers buffer tagged replies. Dispatch cancellation promptly
+    // even when a status observer still owns the response reader.
+    std::unique_lock<std::timed_mutex> reader;
+    if (!lock_response_reader_until(session, reader, operation_deadline, cancelled)) {
+      return DisarmStatus::Unconfirmed;
+    }
+    const auto result = wait_for_auxiliary_result_locked(
+      MsgType::DisarmResult, session, remaining_timeout_ms(operation_deadline), request_id, cancelled);
+    return result.value_or(false) && !cancelled() ? DisarmStatus::Success : DisarmStatus::Unconfirmed;
   }
 
   bool send_snapshot_current(const std::string &json_payload) {
@@ -2068,7 +2096,8 @@ namespace platf::display_helper_client {
     if (!send_serialized(session, MsgType::SnapshotCurrent, payload, std::nullopt, wait_generation)) {
       return false;
     }
-    if (auto result = wait_for_snapshot_result_locked(
+    if (auto result = wait_for_auxiliary_result_locked(
+          MsgType::SnapshotResult,
           session,
           remaining_timeout_ms(deadline),
           request_id,
@@ -2180,7 +2209,8 @@ namespace platf::display_helper_client {
 
     const int remaining = remaining_timeout_ms(stage_deadline);
     if (remaining > 0) {
-      if (auto result = wait_for_snapshot_result_locked(
+      if (auto result = wait_for_auxiliary_result_locked(
+            MsgType::SnapshotResult,
             session,
             remaining,
             *request_id,

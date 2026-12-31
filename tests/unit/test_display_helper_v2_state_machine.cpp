@@ -4309,6 +4309,43 @@ TEST(DisplayHelperV2StateMachine, DisarmDoesNotInterruptUnconfirmedRecovery) {
   EXPECT_EQ(harness.task_manager.deleted, 0);
 }
 
+TEST(DisplayHelperV2StateMachine, StreamDisarmAcknowledgesOnlyAfterTheRevertWorkerDrains) {
+  for (const bool mutated : {false, true}) {
+    StateMachineHarness harness;
+    harness.seed_current_snapshot();
+    harness.state_machine.handle_message(display_helper::v2::RevertCommand {harness.cancellation.current_generation()});
+    ASSERT_TRUE(harness.dispatcher.recovery_completion);
+    harness.restore_state.restore_attempted_unconfirmed.store(mutated);
+    int replies = 0;
+    harness.state_machine.set_disarm_result_callback([&](std::uint64_t epoch, std::uint64_t id) {
+      EXPECT_EQ(epoch, 3u);
+      EXPECT_EQ(id, 42u);
+      EXPECT_EQ(harness.state_machine.state(), display_helper::v2::State::Waiting);
+      ++replies;
+    });
+    harness.state_machine.handle_message(display_helper::v2::DisarmCommand {
+      .generation = harness.cancellation.current_generation(),
+      .connection_epoch = 3,
+      .force = true,
+      .request_id = 42,
+    });
+    EXPECT_EQ(replies, 0);
+    display_helper::v2::RecoveryOutcome cancelled;
+    cancelled.display_may_have_changed = mutated;
+    harness.dispatcher.recovery_completion(cancelled);
+    harness.drain_messages();
+    EXPECT_EQ(replies, 1);
+    EXPECT_EQ(harness.state_machine.recovery_armed(), mutated);
+    harness.add_active_device("stream");
+    harness.display_settings.snapshot = make_snapshot("stream");
+    harness.state_machine.handle_message(display_helper::v2::SnapshotCurrentCommand {});
+    EXPECT_EQ(harness.snapshot_result, false);
+    const auto baseline = harness.storage.load(display_helper::v2::SnapshotTier::Current);
+    ASSERT_TRUE(baseline);
+    EXPECT_EQ(baseline->m_modes.count("seed"), 1u);
+  }
+}
+
 TEST(DisplayHelperV2StateMachine, ForcedDisarmSupersedesUnconfirmedRecoveryForStreamStart) {
   StateMachineHarness harness;
   harness.seed_current_snapshot();
