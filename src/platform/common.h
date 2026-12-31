@@ -1160,6 +1160,11 @@ namespace platf {
   bool process_group_running(std::uintptr_t native_handle);
 
   input_t input();
+
+#ifdef _WIN32
+  bool initialized_keyboard_assume_us_layout(const input_t &input);
+#endif
+
   /**
    * @brief Get the current mouse position on screen
    * @param input The input_t instance to use.

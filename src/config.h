@@ -351,6 +351,7 @@ namespace config {
     bool controller;
 
     bool always_send_scancodes;
+    bool keyboard_assume_us_layout;
 
     bool high_resolution_scrolling;
     bool native_pen_touch;
@@ -556,6 +557,7 @@ namespace config {
   std::unordered_map<std::string, std::string> parse_config(const std::string_view &file_content);
 #ifdef _WIN32
   bool vulkan_hdr_layer_preference(std::string_view file_content);
+  bool keyboard_assume_us_layout_preference(std::string_view file_content);
 #endif
 
   /**

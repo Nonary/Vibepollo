@@ -7,8 +7,16 @@
 // standard includes
 #include <array>
 #include <cstdint>
+#include <limits>
 
 namespace platf {
+  // Only these layout-dependent VKs need the opt-in US positional mapping.
+  constexpr bool is_layout_dependent_vk(std::uint8_t vk) noexcept {
+    return (vk >= '0' && vk <= '9') || (vk >= 'A' && vk <= 'Z') ||
+           (vk >= 0xba && vk <= 0xc0) ||  // OEM punctuation
+           (vk >= 0xdb && vk <= 0xde) || vk == 0xe2;  // OEM brackets, backslash, quote and ISO key
+  }
+
   // Virtual Key to Scan Code mapping for the US English layout (00000409).
   // GameStream uses this as the canonical key layout for scancode conversion.
   constexpr std::array<std::uint8_t, std::numeric_limits<std::uint8_t>::max() + 1> VK_TO_SCANCODE_MAP {

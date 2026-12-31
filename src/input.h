@@ -38,6 +38,10 @@ namespace input {
 
   [[nodiscard]] std::unique_ptr<platf::deinit_t> init();
 
+#ifdef _WIN32
+  bool initialized_keyboard_assume_us_layout();
+#endif
+
   bool probe_gamepads();
 
   std::shared_ptr<input_t> alloc(safe::mail_t mail, guide_button_config_t guide_button, bool persist_gamepads = false);

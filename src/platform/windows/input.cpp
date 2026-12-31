@@ -15,6 +15,7 @@
 #include <cmath>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 // lib includes
@@ -516,10 +517,12 @@ namespace platf {
     vhf_gamepad_t *vhf;
     usbip_gamepad_t *usbip;
     bool vhf_keyboard_mouse {false};
+    bool keyboard_assume_us_layout {false};
     std::uint8_t vhf_held_buttons {0};
     // Pin a key's physical usage (or its Win32 fallback) from press to release,
     // even if the active keyboard layout changes while it is held.
     vhf_keyboard_mouse::keyboard_routes vhf_key_routes {};
+    std::unordered_map<std::uint16_t, KEYBDINPUT> win32_held_keys;
 
     // Slots are allocated one at a time, so both backends can own gamepads simultaneously.
     std::array<gamepad_backend_e, MAX_GAMEPADS> gamepad_backend {};
@@ -575,6 +578,8 @@ namespace platf {
   input_t input() {
     input_t result {new input_raw_t {}};
     auto &raw = *(input_raw_t *) result.get();
+    // Keep the mapping policy stable across key presses and releases.
+    raw.keyboard_assume_us_layout = config::input.keyboard_assume_us_layout;
 
     // Probe the VHF driver first: whether it is available decides how loudly a missing
     // ViGEmBus should be reported.
@@ -796,53 +801,14 @@ namespace platf {
     return route != 0 && route != vhf_keyboard_mouse::win32_fallback;
   }
 
-  void keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags) {
-    auto *raw = (input_raw_t *) input.get();
-    const bool vhf_active = use_vhf_keyboard_mouse(raw);
-    const bool first_press = !release && raw->vhf_key_routes.keys[modcode] == 0;
-    if (vhf_active) {
-      const auto route = raw->vhf_key_routes.keys[modcode];
-      if (route == vhf_keyboard_mouse::suppressed_fallback) {
-        if (release) raw->vhf_key_routes.keys[modcode] = 0;
-        return;
-      }
-      std::uint16_t usage = 0;
-      if (!release && route == 0) {
-        const auto consumer = vhf_keyboard_mouse::consumer_usage(modcode);
-        if (consumer && raw->vhf->keyboard_mouse_consumer_supported()) {
-          usage = vhf_keyboard_mouse::consumer_route | consumer;
-        } else {
-          usage = (flags & SS_KBE_FLAG_NON_NORMALIZED) ?
-                    vhf_keyboard_mouse::scan_usage(static_cast<std::uint16_t>(MapVirtualKeyW(modcode, MAPVK_VK_TO_VSC_EX))) :
-                    vhf_keyboard_mouse::key_usage(modcode);
-        }
-      }
-      const auto transition = raw->vhf_key_routes.update(modcode, release, usage);
-      if (transition.route != 0 && transition.route != vhf_keyboard_mouse::win32_fallback) {
-        if (transition.emit) {
-          if (transition.route & vhf_keyboard_mouse::consumer_route) {
-            raw->vhf->keyboard_mouse_consumer(transition.route & 0xff, !release);
-          } else {
-            raw->vhf->keyboard_mouse_key(transition.route, !release);
-          }
-        }
-        return;
-      }
-    }
-    else {
-      // Held VHF keys have been released by child removal. Suppress their
-      // remaining repeats and key-up packets rather than replaying them via
-      // SendInput. A key originally routed to SendInput still needs its up.
-      if (vhf_keyboard_mouse::consume_removed_key(raw->vhf_key_routes, modcode, release)) return;
-    }
-    INPUT i {};
-    i.type = INPUT_KEYBOARD;
-    auto &ki = i.ki;
+  bool initialized_keyboard_assume_us_layout(const input_t &input) {
+    return static_cast<const input_raw_t *>(input.get())->keyboard_assume_us_layout;
+  }
 
-    // If the client did not normalize this VK code to a US English layout, we can't accurately convert it to a scancode.
-    // If we're set to always send scancodes, we will use the current keyboard layout to convert to a scancode. This will
-    // assume the client and host have the same keyboard layout, but it's probably better than always using US English.
-    if (!(flags & SS_KBE_FLAG_NON_NORMALIZED)) {
+  static KEYBDINPUT win32_keyboard_encoding(std::uint16_t modcode, bool use_us_positions) {
+    KEYBDINPUT ki {};
+    // Layout-specific VKs need the current layout if scancodes are forced.
+    if (use_us_positions) {
       // Mask off the extended key byte
       ki.wScan = VK_TO_SCANCODE_MAP[modcode & 0xFF];
     } else if (config::input.always_send_scancodes && modcode != VK_LWIN && modcode != VK_RWIN && modcode != VK_PAUSE) {
@@ -881,19 +847,76 @@ namespace platf {
       default:
         break;
     }
+    return ki;
+  }
 
-    if (release) {
-      ki.dwFlags |= KEYEVENTF_KEYUP;
+  void keyboard_update(input_t &input, uint16_t modcode, bool release, uint8_t flags) {
+    auto *raw = (input_raw_t *) input.get();
+    const bool use_us_positions = !(flags & SS_KBE_FLAG_NON_NORMALIZED) ||
+                                  (raw->keyboard_assume_us_layout && is_layout_dependent_vk(static_cast<std::uint8_t>(modcode)));
+    const bool vhf_active = use_vhf_keyboard_mouse(raw);
+    const bool first_press = !release && raw->vhf_key_routes.keys[modcode] == 0;
+    if (vhf_active) {
+      const auto route = raw->vhf_key_routes.keys[modcode];
+      if (route == vhf_keyboard_mouse::suppressed_fallback) {
+        if (release) raw->vhf_key_routes.keys[modcode] = 0;
+        return;
+      }
+      std::uint16_t usage = 0;
+      if (!release && route == 0) {
+        const auto consumer = vhf_keyboard_mouse::consumer_usage(modcode);
+        if (consumer && raw->vhf->keyboard_mouse_consumer_supported()) {
+          usage = vhf_keyboard_mouse::consumer_route | consumer;
+        } else {
+          usage = use_us_positions ?
+                    vhf_keyboard_mouse::key_usage(modcode) :
+                    vhf_keyboard_mouse::scan_usage(static_cast<std::uint16_t>(MapVirtualKeyW(modcode, MAPVK_VK_TO_VSC_EX)));
+        }
+      }
+      const auto transition = raw->vhf_key_routes.update(modcode, release, usage);
+      if (transition.route != 0 && transition.route != vhf_keyboard_mouse::win32_fallback) {
+        if (transition.emit) {
+          if (transition.route & vhf_keyboard_mouse::consumer_route) {
+            raw->vhf->keyboard_mouse_consumer(transition.route & 0xff, !release);
+          } else {
+            raw->vhf->keyboard_mouse_key(transition.route, !release);
+          }
+        }
+        return;
+      }
     }
+    else {
+      // Held VHF keys have been released by child removal. Suppress their
+      // remaining repeats and key-up packets rather than replaying them via
+      // SendInput. A key originally routed to SendInput still needs its up.
+      if (vhf_keyboard_mouse::consume_removed_key(raw->vhf_key_routes, modcode, release)) return;
+    }
+    const auto inject = [&] {
+      INPUT i {};
+      i.type = INPUT_KEYBOARD;
+      // A reload can change the encoding for new keys. Repeat and release
+      // events must keep the VK or scan and flags used on the original press.
+      auto &held_keys = raw->win32_held_keys;
+      const auto held = held_keys.find(modcode);
+      if (held != held_keys.end()) {
+        i.ki = held->second;
+        if (release) held_keys.erase(held);
+      } else {
+        i.ki = win32_keyboard_encoding(modcode, use_us_positions);
+        if (!release) held_keys.emplace(modcode, i.ki);
+      }
+      if (release) i.ki.dwFlags |= KEYEVENTF_KEYUP;
+      send_input(i);
+    };
 
     // An already-injected fallback key must still be released during teardown.
     // Pin a suppressed first press until its matching release arrives.
     if (vhf_active && !release) {
-      if (!raw->vhf->keyboard_mouse_fallback([&] { send_input(i); }) && first_press) {
+      if (!raw->vhf->keyboard_mouse_fallback(inject) && first_press) {
         raw->vhf_key_routes.keys[modcode] = vhf_keyboard_mouse::suppressed_fallback;
       }
     } else {
-      send_input(i);
+      inject();
     }
   }
 

@@ -2336,6 +2336,12 @@ namespace input {
     return std::make_unique<deinit_t>();
   }
 
+#ifdef _WIN32
+  bool initialized_keyboard_assume_us_layout() {
+    return platf::initialized_keyboard_assume_us_layout(platf_input);
+  }
+#endif
+
   bool probe_gamepads() {
     auto input = static_cast<platf::input_t *>(platf_input.get());
     const auto gamepads = platf::supported_gamepads(input);

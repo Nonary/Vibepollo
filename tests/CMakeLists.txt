@@ -2147,8 +2147,12 @@ if(Python3_Interpreter_FOUND AND SUNSHINE_TEST_GXX)
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/input/test_vhf_keyboard_mouse_policy.py")
     add_test(NAME regression_vhf_keyboard_mouse_integration
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/input/test_vhf_keyboard_mouse_integration.py")
+    add_test(NAME regression_keyboard_layout_config
+        COMMAND "${CMAKE_COMMAND}" -E env
+            "CPLUS_INCLUDE_PATH=$<TARGET_PROPERTY:nlohmann_json::nlohmann_json,INTERFACE_INCLUDE_DIRECTORIES>"
+            "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/input/test_keyboard_layout_config.py")
     set_tests_properties(regression_back_home_worker regression_vhf_keyboard_mouse_policy
-        regression_vhf_keyboard_mouse_integration PROPERTIES LABELS "component" TIMEOUT 120)
+        regression_vhf_keyboard_mouse_integration regression_keyboard_layout_config PROPERTIES LABELS "component" TIMEOUT 120)
     add_test(NAME regression_windows_absolute_mouse
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/input/test_windows_absolute_mouse.py")
     add_test(NAME regression_windows_mouse_keys
