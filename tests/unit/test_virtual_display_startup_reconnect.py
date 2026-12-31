@@ -147,7 +147,60 @@ def admission(preflight=False):
               [[maybe_unused]] audio::display_change_hold_t request_audio_hold {{[] {{ return std::shared_ptr<void>{{}}; }}}};
               {body}
             }}\n'''
+    # A capture-ready owner can skip both preparation and pre-APPLY. Run
+    # the actual RTSP handoff with the same staged recovery action.
+    handoff_start = nvhttp.index('#ifdef _WIN32\n    const bool retained_recovery_pending')
+    handoff_end = nvhttp.index('#endif', nvhttp.index('if (retained_recovery_pending)', handoff_start))
+    handoff = nvhttp[handoff_start:handoff_end + len('#endif')]
+    ordered_wrappers += r'''
+#include "src/platform/windows/virtual_display_policy.h"
+namespace rtsp_stream { bool launch_session_raise(bool accepted) { return accepted; } }
+namespace proc { struct { void retain_app_stream_audio_override(int, int) {} } proc; }
+void retained_resume(bool launch_session, bool owner, [[maybe_unused]] bool allow_display_changes, int &workers) {
+  struct Tree { void put(const char *, int) {} void put(const char *, const char *) {} } tree;
+  bool runtime_overrides_reapplied = false;
+  int current_appid = 1;
+  std::optional<int> running_app;
+  VDISPLAY::policy::retained_resume_recovery_rearm_t retained_resume_recovery_rearm;
+  if (VDISPLAY::policy::should_rearm_retained_game_output_recovery(true, true, !owner, true, 41, "owner")) {
+    retained_resume_recovery_rearm.stage(VDISPLAY::policy::retained_resume_reuse_path_e::capture_ready_output,
+                                         [&] {
+                                           require(!g_restore_expected, "worker started before REVERT drained");
+                                           ++workers;
+                                         });
+  }
+  audio::display_change_hold_t request_audio_hold {[] { return std::shared_ptr<void>{}; }};
+  const auto display_startup_deadline = fake_now + 2s;
+  const auto display_startup_cancelled = production_startup_cancelled_1(display_startup_deadline);
+  const auto disarm_startup_restore = make_stream_start_restore_disarm(display_startup_cancelled, display_startup_deadline);
+#define _WIN32
+''' + handoff + r'''
+#undef _WIN32
+}
+''' if preflight else ''
     ordered_tests = r'''
+  {
+    int workers = 0;
+    reset(); first_send_ok = true; drain_delay = 325;
+    retained_resume(false, true, true, workers);
+    retained_resume(true, false, true, workers);
+    require(!workers && !fast_calls, "rejected or secondary resume disturbed the paused restore");
+    const auto start = fake_now;
+    retained_resume(true, true, true, workers);
+    require(workers == 1 && fast_calls == 1 && !g_restore_expected && fake_now >= start + 325ms,
+            "capture-ready owner rearmed recovery without draining REVERT");
+    reset(); first_send_ok = true; drain_delay = 3000;
+    retained_resume(true, true, true, workers);
+    require(workers == 1 && fast_calls == 1 && g_restore_expected && !killed,
+            "unconfirmed restore allowed a retained-display recovery worker");
+    reset(); g_restore_expected = false;
+    retained_resume(true, true, false, workers);
+    require(workers == 2 && !fast_calls, "disabled disconnect restoration changed a retained join");
+    reset(); g_restore_expected = false; drain_delay = 325;
+    retained_resume(true, true, true, workers);
+    require(workers == 3 && fast_calls == 2 && reset_calls == 1 && !g_restore_expected,
+            "capture-ready owner missed helper-initiated recovery on a stale pipe");
+  }
   // Execute the real synchronous .before statement, then production admission,
   // then the real pre-APPLY statement, sharing the request's one operation.
   for (int route : {0, 1}) {
@@ -1053,5 +1106,5 @@ with tempfile.TemporaryDirectory(prefix='virtual-display-startup-') as temporary
             continue
         source, binary = directory / f'{name}.cpp', directory / name
         source.write_text(factory())
-        subprocess.run([args.compiler, '-std=c++20', '-Wall', '-Wextra', '-Werror', '-pthread', str(source), '-o', str(binary)], check=True)
+        subprocess.run([args.compiler, '-std=c++20', '-Wall', '-Wextra', '-Werror', '-pthread', '-I', str(root), str(source), '-o', str(binary)], check=True)
         subprocess.run([str(binary)], check=True)
