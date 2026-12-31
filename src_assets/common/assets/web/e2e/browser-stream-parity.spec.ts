@@ -1084,6 +1084,15 @@ test.describe('touch controller', () => {
     await page.getByRole('button', { name: 'Fullscreen', exact: true }).tap();
     await key('lock').tap();
     await expect(swipe).toBeVisible();
+    // Another finger can toggle the lock while the swipe finger is stationary.
+    const pointer = { pointerType: 'touch', pointerId: 77, clientX: 40, clientY: 20 };
+    await swipe.dispatchEvent('pointerdown', pointer);
+    await key('lock').tap();
+    await expect(swipe).toBeHidden();
+    await key('lock').tap();
+    await swipe.dispatchEvent('pointermove', { ...pointer, clientY: 180 });
+    await expect(fullscreen).toBeVisible();
+
     const hint = (await swipe.boundingBox())!;
     const from = { x: hint.x + hint.width / 2, y: hint.y + hint.height / 2 };
     await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [from] });

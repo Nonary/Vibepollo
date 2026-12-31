@@ -1,11 +1,11 @@
 import type { GamepadFeedbackMessage, InputMessage } from '@/types/webrtc';
+import type { TouchSnapshot } from './touchGamepad';
 
 /**
  * Browser gamepad capture for the v2 stream surface.
  *
- * Keyboard, pointer, and touch capture deliberately stay in BrowserStreamView.
- * This helper owns only the Gamepad API polling and hot-plug listeners so that
- * adding controller support cannot install a second set of pointer listeners.
+ * The view and touch overlay own DOM input. Poll both sources here so the
+ * host receives a single controller inventory and physical slots take priority.
  */
 
 export interface BrowserGamepadCapture {
@@ -13,11 +13,12 @@ export interface BrowserGamepadCapture {
   stop: () => void;
 }
 
-type Controller = Pick<Gamepad, 'id' | 'index' | 'connected' | 'buttons' | 'axes'> & {
-  consumeTaps?: () => void;
-};
+// Browser ids are strings. Reserve null for touch so a physical controller
+// with the same display name can never inherit the virtual slot's metadata.
+type Controller = Gamepad | (TouchSnapshot & { index: number; id: null });
+
 interface GamepadCaptureOptions {
-  touch?: () => Omit<Controller, 'index'> | null;
+  touch?: () => TouchSnapshot | null;
   enabled?: () => boolean;
 }
 
@@ -34,12 +35,13 @@ interface GamepadSnapshot {
 }
 
 interface GamepadMeta {
-  id: string;
+  id: string | null;
   buttonMap: Map<number, number>;
   supportedButtons: number;
   capabilities: number;
   type: number;
   connected: boolean;
+  disconnectPending?: boolean;
   needsResync: boolean;
   lastStateSentAt?: number;
   lastGyro?: GamepadVector;
@@ -136,11 +138,12 @@ function getGamepads(): (Gamepad | null)[] {
   }
 }
 
-function gamepadConnected(gamepad: Controller): boolean {
+function gamepadConnected(gamepad: Gamepad): boolean {
   return typeof gamepad.connected === 'boolean' ? gamepad.connected : true;
 }
 
 function resolveGamepadType(gamepad: Controller): number {
+  if (gamepad.id === null) return GAMEPAD_TYPE.xbox;
   const id = (gamepad.id || '').toLowerCase();
   if (id.includes('nintendo') || id.includes('switch') || id.includes('joy-con')) {
     return GAMEPAD_TYPE.nintendo;
@@ -408,110 +411,102 @@ export function attachBrowserGamepadCapture(
   const poll = (): void => {
     rafId = undefined;
     if (stopped) return;
-    const pads = getGamepads();
-    const seen = new Set<number>();
-    let activeMask = 0;
+    const connectedPads = new Map<number, Controller>();
+    let touchIndex: number | undefined;
     if (enabled()) {
-      const connectedPads: Array<{ index: number; pad: Controller }> = [];
-      for (const [position, pad] of pads.entries()) {
+      for (const [position, pad] of getGamepads().entries()) {
         if (!pad || !gamepadConnected(pad)) continue;
         const index = Number.isFinite(pad.index) ? pad.index : position;
         if (index < 0 || index >= MAX_GAMEPADS) continue;
-        seen.add(index);
-        activeMask |= 1 << index;
-        connectedPads.push({ index, pad });
+        connectedPads.set(index, pad);
       }
 
       const touch = options.touch?.();
       if (touch) {
-        let index = 0;
-        while (seen.has(index)) index++;
-        if (index < MAX_GAMEPADS) {
-          seen.add(index);
-          activeMask |= 1 << index;
-          connectedPads.push({ index, pad: { ...touch, index } });
+        touchIndex = 0;
+        while (connectedPads.has(touchIndex)) touchIndex++;
+        if (touchIndex < MAX_GAMEPADS) {
+          connectedPads.set(touchIndex, { ...touch, index: touchIndex, id: null });
         } else {
           // A later unplug must not replay old taps made with no slot available.
-          touch.consumeTaps?.();
+          touch.discardTaps();
         }
-      }
-      for (const { index, pad } of connectedPads) {
-        // A newly attached physical pad can take the previous touch slot.
-        const previousPad = metadata.get(index);
-        if (previousPad && previousPad.id !== pad.id) {
-          // The host ignores duplicate arrivals. Retry a rejected disconnect
-          // before announcing a different controller in this slot.
-          if (previousPad.connected && !sendDisconnect(index, activeMask & ~(1 << index))) continue;
-          metadata.delete(index);
-          states.delete(index);
-          motionRequestState.delete(index);
-        }
-        activeGamepads.set(index, pad);
-        const meta = ensureMeta(pad, metadata);
-        if (!meta.connected && sendConnect(pad, meta)) {
-          meta.connected = true;
-          meta.needsResync = true;
-        }
-        if (!meta.connected) continue;
-        const snapshot = readState(pad, meta.buttonMap);
-        const previous = states.get(index);
-        const changed =
-          !previous ||
-          previous.buttons !== snapshot.buttons ||
-          previous.lt !== snapshot.lt ||
-          previous.rt !== snapshot.rt ||
-          previous.lsX !== snapshot.lsX ||
-          previous.lsY !== snapshot.lsY ||
-          previous.rsX !== snapshot.rsX ||
-          previous.rsY !== snapshot.rsY;
-        const timestamp = now();
-        if (
-          pad.consumeTaps ||
-          changed ||
-          meta.needsResync ||
-          timestamp - (meta.lastStateSentAt ?? 0) >= GAMEPAD_STATE_HEARTBEAT_MS
-        ) {
-          const didSend = sent(send, {
-            type: 'gamepad_state',
-            id: index,
-            activeMask,
-            buttons: snapshot.buttons,
-            gamepadType: meta.type,
-            capabilities: meta.capabilities,
-            supportedButtons: meta.supportedButtons,
-            lt: snapshot.lt,
-            rt: snapshot.rt,
-            lsX: snapshot.lsX,
-            lsY: snapshot.lsY,
-            rsX: snapshot.rsX,
-            rsY: snapshot.rsY,
-            ts: timestamp,
-          });
-          if (didSend) {
-            pad.consumeTaps?.();
-            states.set(index, snapshot);
-            meta.connected = true;
-            meta.needsResync = false;
-            meta.lastStateSentAt = timestamp;
-          }
-        }
-        const motion = readMotion(pad);
-        if (motion.gyro || motion.accel) maybeMotion(index, meta, motion, timestamp);
       }
     }
 
+    let activeMask = 0;
+    for (const index of connectedPads.keys()) activeMask |= 1 << index;
+
+    // Retire old owners before announcing replacements. If a disconnect
+    // fails, neither reuse its slot nor send touch on two slots at once.
     for (const [index, meta] of metadata) {
-      if (seen.has(index)) continue;
-      if (meta.connected && !sendDisconnect(index, activeMask)) continue;
+      if (!meta.disconnectPending && connectedPads.get(index)?.id === meta.id) continue;
+      if (meta.connected && !sendDisconnect(index, activeMask & ~(1 << index))) {
+        // Another pad's mask may already have removed this slot on the host.
+        // Finish the disconnect even if the same controller returns next poll.
+        meta.disconnectPending = true;
+        connectedPads.delete(index);
+        if (meta.id === null && touchIndex !== undefined) connectedPads.delete(touchIndex);
+        continue;
+      }
       metadata.delete(index);
       states.delete(index);
       activeGamepads.delete(index);
       motionRequestState.delete(index);
     }
-    if (enabled()) {
-      for (let index = 0; index < MAX_GAMEPADS; index += 1) {
-        if (!seen.has(index)) activeGamepads.delete(index);
+
+    for (const [index, pad] of connectedPads) {
+      activeGamepads.set(index, pad);
+      const meta = ensureMeta(pad, metadata);
+      if (!meta.connected && sendConnect(pad, meta)) {
+        meta.connected = true;
+        meta.needsResync = true;
       }
+      if (!meta.connected) continue;
+      const snapshot = readState(pad, meta.buttonMap);
+      const previous = states.get(index);
+      const changed =
+        !previous ||
+        previous.buttons !== snapshot.buttons ||
+        previous.lt !== snapshot.lt ||
+        previous.rt !== snapshot.rt ||
+        previous.lsX !== snapshot.lsX ||
+        previous.lsY !== snapshot.lsY ||
+        previous.rsX !== snapshot.rsX ||
+        previous.rsY !== snapshot.rsY;
+      const timestamp = now();
+      if (
+        (pad.id === null && pad.onSent) ||
+        changed ||
+        meta.needsResync ||
+        timestamp - (meta.lastStateSentAt ?? 0) >= GAMEPAD_STATE_HEARTBEAT_MS
+      ) {
+        const didSend = sent(send, {
+          type: 'gamepad_state',
+          id: index,
+          activeMask,
+          buttons: snapshot.buttons,
+          gamepadType: meta.type,
+          capabilities: meta.capabilities,
+          supportedButtons: meta.supportedButtons,
+          lt: snapshot.lt,
+          rt: snapshot.rt,
+          lsX: snapshot.lsX,
+          lsY: snapshot.lsY,
+          rsX: snapshot.rsX,
+          rsY: snapshot.rsY,
+          ts: timestamp,
+        });
+        if (didSend) {
+          if (pad.id === null) pad.onSent?.();
+          states.set(index, snapshot);
+          meta.connected = true;
+          meta.needsResync = false;
+          meta.lastStateSentAt = timestamp;
+        }
+      }
+      const motion = readMotion(pad);
+      if (motion.gyro || motion.accel) maybeMotion(index, meta, motion, timestamp);
     }
     rafId = window.requestAnimationFrame(poll);
   };

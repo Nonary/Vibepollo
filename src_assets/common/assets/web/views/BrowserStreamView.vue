@@ -389,7 +389,13 @@ const fullscreenExitControlLabel = computed(() =>
     : t('ui.browser_stream.exit_fullscreen'),
 );
 
-const showFullscreenSwipeExit = computed(() => fullscreenActive.value && isTouchSafariBrowser());
+const showFullscreenSwipeExit = computed(
+  () => fullscreenActive.value && isTouchSafariBrowser() && !touchPad.value?.swipeLocked,
+);
+watch(showFullscreenSwipeExit, (visible) => {
+  // Locking mid-gesture requires a fresh pointerdown after unlocking.
+  if (!visible) finishFullscreenExitSwipe();
+});
 
 const showInstallWebAppAction = computed(() => isTouchSafariBrowser() && !standaloneWebApp.value);
 
@@ -1325,8 +1331,7 @@ function sendKey(event: KeyboardEvent, type: 'key_down' | 'key_up'): void {
 }
 
 function startFullscreenExitSwipe(event: PointerEvent): void {
-  if (touchPad.value?.swipeLocked) return;
-  if (event.pointerType !== 'touch' || !fullscreenActive.value) return;
+  if (event.pointerType !== 'touch' || !showFullscreenSwipeExit.value) return;
   event.preventDefault();
   event.stopPropagation();
   fullscreenExitSwipe = {
@@ -1342,7 +1347,7 @@ function startFullscreenExitSwipe(event: PointerEvent): void {
 }
 
 function updateFullscreenExitSwipe(event: PointerEvent): void {
-  if (touchPad.value?.swipeLocked) return finishFullscreenExitSwipe();
+  if (!showFullscreenSwipeExit.value) return finishFullscreenExitSwipe();
   const swipe = fullscreenExitSwipe;
   if (!swipe || swipe.pointerId !== event.pointerId) return;
   event.preventDefault();
@@ -1922,7 +1927,6 @@ onBeforeUnmount(() => {
         :class="{
           'stream-surface--interactive': inputReady,
           'vp-playing': touchPad?.active,
-          'vp-locked': touchPad?.swipeLocked,
           'vp-narrow': touchPad?.compact,
           'stream-surface--pseudo-fullscreen': pseudoFullscreen,
           'stream-surface--touch-exit': showFullscreenSwipeExit,
@@ -2683,14 +2687,6 @@ onBeforeUnmount(() => {
 }
 .stream-surface.vp-playing .stream-surface__exit-fullscreen label {
   display: none;
-}
-.stream-surface.vp-locked .stream-surface__exit-swipe {
-  display: none !important;
-  pointer-events: none;
-}
-.stream-surface.vp-locked {
-  overscroll-behavior: none;
-  touch-action: none;
 }
 .stream-surface.vp-playing.vp-narrow .stream-surface__exit-swipe {
   left: max(10px, env(safe-area-inset-left));

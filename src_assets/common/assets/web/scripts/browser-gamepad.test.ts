@@ -1,26 +1,67 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { attachBrowserGamepadCapture } from '../utils/webrtc/browserGamepad.ts';
+import { TouchGamepadState } from '../utils/webrtc/touchGamepad.ts';
 
-test('touch shares physical slots, retries taps and disconnects, and releases all slots', () => {
+test('adjacent taps submit a release between presses, including after a rejected release', () => {
+  const pad = new TouchGamepadState();
+  const tap = () => {
+    pad.press(0);
+    pad.release(0, false);
+  };
+  const poll = () => {
+    const snapshot = pad.read();
+    snapshot.onSent?.();
+    return snapshot.buttons[0].pressed;
+  };
+  tap();
+  assert.equal(poll(), true);
+  tap();
+  assert.equal(pad.read().buttons[0].pressed, false);
+  assert.deepEqual([poll(), poll(), poll()], [false, true, false]);
+
+  tap();
+  tap();
+  pad.press(0);
+  pad.release(0, true);
+  assert.deepEqual([poll(), poll(), poll(), poll()], [true, false, true, false]);
+});
+
+test('cancellation only clears its own press and reset drops held and pending inputs', () => {
+  const pad = new TouchGamepadState();
+  pad.axes[0] = 1;
+  pad.press(6);
+  pad.press(0);
+  pad.release(0, true);
+  const first = pad.read();
+  assert.equal(first.buttons[0].pressed, false);
+  assert.equal(first.buttons[6].value, 1);
+  first.onSent?.();
+  pad.release(6, true);
+  assert.equal(pad.read().buttons[6].value, 0);
+  pad.press(7);
+  pad.release(7, false);
+  pad.press(1);
+  pad.reset();
+  assert.deepEqual(pad.read().axes, [0, 0, 0, 0]);
+  assert.ok(pad.read().buttons.every((button) => !button.pressed));
+});
+
+function setupCapture(context: TestContext) {
   const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
   const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
   let poll!: () => void;
-  const physical = { id: 'DualSense', index: 0, connected: true, buttons: [], axes: [] };
-  let pendingTap = true;
-  const touch = {
-    id: 'Xbox Touch',
-    connected: true,
-    axes: [1, 0, 0, -1],
-    buttons: Array.from({ length: 17 }, (_, i) => ({
-      pressed: false,
-      touched: false,
-      value: i === 6 ? 1 : 0,
-    })),
+  const physical = { id: 'DualSense', index: 0, connected: true, buttons: [], axes: [0] };
+  const touch = new TouchGamepadState();
+  touch.axes[0] = 1;
+  touch.axes[3] = -1;
+  touch.press(6);
+  const tap = () => {
+    touch.press(0);
+    touch.release(0, false);
   };
   const messages: Record<string, unknown>[] = [];
-  let shown = true;
-  let writable = true;
+  const options = { shown: true, writable: true, rejectDisconnect: false };
   Object.defineProperty(globalThis, 'window', {
     configurable: true,
     value: Object.assign(new EventTarget(), {
@@ -35,98 +76,13 @@ test('touch shares physical slots, retries taps and disconnects, and releases al
   Object.defineProperty(globalThis, 'navigator', { configurable: true, value: browser });
   const capture = attachBrowserGamepadCapture(
     (input) => {
-      if (writable) messages.push(input);
-      return writable;
+      if (options.rejectDisconnect && input.type === 'gamepad_disconnect') return false;
+      if (options.writable) messages.push(input);
+      return options.writable;
     },
-    {
-      touch: () => {
-        if (!shown) return null;
-        if (!pendingTap) return touch;
-        const buttons = touch.buttons.slice();
-        buttons[0] = { pressed: true, touched: true, value: 1 };
-        return { ...touch, buttons, consumeTaps: () => (pendingTap = false) };
-      },
-    },
+    { touch: () => (options.shown ? touch.read() : null) },
   );
-  try {
-    assert.ok(capture);
-    writable = false;
-    poll();
-    assert.equal(pendingTap, true);
-    writable = true;
-    poll();
-    assert.equal(pendingTap, false);
-    const first = messages.at(-1)!;
-    assert.equal(first.id, 0);
-    assert.equal(first.activeMask, 1);
-    assert.equal(first.buttons, 4096);
-    assert.equal(first.lt, 255);
-    assert.equal(first.lsX, 32767);
-    assert.equal(first.rsY, 32767);
-
-    poll();
-    pendingTap = true;
-    writable = false;
-    poll();
-    assert.equal(pendingTap, true);
-    writable = true;
-    poll();
-    assert.equal(pendingTap, false);
-    poll();
-    assert.deepEqual(messages.slice(-3).map((m) => m.buttons), [0, 4096, 0]);
-
-    Object.assign(browser, { getGamepads: () => [physical] });
-    messages.length = 0;
-    writable = false;
-    poll();
-    writable = true;
-    poll();
-    assert.deepEqual(
-      messages.map(({ type, id, activeMask }) => [type, id, activeMask]),
-      [
-        ['gamepad_disconnect', 0, 2],
-        ['gamepad_connect', 0, undefined],
-        ['gamepad_state', 0, 3],
-        ['gamepad_connect', 1, undefined],
-        ['gamepad_state', 1, 3],
-      ],
-    );
-    assert.equal(messages[1].gamepadType, 2);
-    assert.equal(messages[3].gamepadType, 1);
-
-    shown = false;
-    writable = false;
-    poll();
-    writable = true;
-    poll();
-    assert.equal(messages.at(-1)?.type, 'gamepad_disconnect');
-    assert.equal(messages.at(-1)?.id, 1);
-    assert.equal(messages.at(-1)?.activeMask, 1);
-
-    shown = true;
-    pendingTap = true;
-    const full = Array.from({ length: 16 }, (_, index) => ({ ...physical, index }));
-    Object.assign(browser, { getGamepads: () => full });
-    poll();
-    assert.equal(pendingTap, false);
-    assert.equal(messages.at(-1)?.activeMask, 0xffff);
-    Object.assign(browser, { getGamepads: () => [physical] });
-    messages.length = 0;
-    poll();
-    assert.equal(messages.find((m) => m.type === 'gamepad_state' && m.id === 1)?.buttons, 0);
-    capture.release();
-    for (const input of messages.slice(-2)) {
-      assert.equal(input.buttons, 0);
-      assert.equal(input.lt, 0);
-      assert.equal(input.lsX, 0);
-      assert.equal(input.rsY, 0);
-    }
-    capture.stop();
-    for (const input of messages.slice(-2)) {
-      assert.equal(input.type, 'gamepad_disconnect');
-      assert.equal(input.activeMask, 0);
-    }
-  } finally {
+  context.after(() => {
     capture?.stop();
     for (const [name, descriptor] of [
       ['navigator', originalNavigator],
@@ -135,5 +91,119 @@ test('touch shares physical slots, retries taps and disconnects, and releases al
       if (descriptor) Object.defineProperty(globalThis, name, descriptor);
       else Reflect.deleteProperty(globalThis, name);
     }
+  });
+  assert.ok(capture);
+  return { browser, capture, messages, options, physical, poll, tap, touch };
+}
+
+test('touch retries a rejected connection and tap without the Gamepad API', (context) => {
+  const { messages, options, poll, tap, touch } = setupCapture(context);
+  tap();
+  options.writable = false;
+  poll();
+  assert.equal(touch.read().buttons[0].pressed, true);
+  options.writable = true;
+  poll();
+  assert.equal(touch.read().buttons[0].pressed, false);
+  const first = messages.at(-1)!;
+  assert.equal(first.id, 0);
+  assert.equal(first.activeMask, 1);
+  assert.equal(first.buttons, 4096);
+  assert.equal(first.lt, 255);
+  assert.equal(first.lsX, 32767);
+  assert.equal(first.rsY, 32767);
+
+  poll();
+  tap();
+  options.writable = false;
+  poll();
+  assert.equal(touch.read().buttons[0].pressed, true);
+  options.writable = true;
+  poll();
+  assert.equal(touch.read().buttons[0].pressed, false);
+  poll();
+  assert.deepEqual(messages.slice(-3).map((m) => m.buttons), [0, 4096, 0]);
+});
+
+test('touch waits for its previous slot to disconnect before moving', (context) => {
+  const { browser, messages, options, physical, poll, tap } = setupCapture(context);
+  poll();
+  Object.assign(browser, { getGamepads: () => [physical] });
+  messages.length = 0;
+  tap();
+  options.rejectDisconnect = true;
+  poll();
+  assert.equal(messages.length, 0);
+  options.rejectDisconnect = false;
+  poll();
+  assert.deepEqual(
+    messages.map(({ type, id, activeMask }) => [type, id, activeMask]),
+    [
+      ['gamepad_disconnect', 0, 2],
+      ['gamepad_connect', 0, undefined],
+      ['gamepad_state', 0, 3],
+      ['gamepad_connect', 1, undefined],
+      ['gamepad_state', 1, 3],
+    ],
+  );
+  assert.equal(messages[1].gamepadType, 2);
+  assert.equal(messages[3].gamepadType, 1);
+  assert.equal(messages[4].buttons, 4096);
+});
+
+test('reopening touch finishes a rejected disconnect before reconnecting', (context) => {
+  const { browser, messages, options, physical, poll } = setupCapture(context);
+  Object.assign(browser, { getGamepads: () => [physical] });
+  poll();
+  // The physical pad can successfully report the removal in its mask
+  // even if the touch disconnect itself is rejected. Reopening immediately
+  // still requires a new arrival so the host knows the controller type.
+  options.shown = false;
+  options.rejectDisconnect = true;
+  physical.axes = [0.5];
+  poll();
+  assert.equal(messages.at(-1)?.activeMask, 1);
+  options.shown = true;
+  options.rejectDisconnect = false;
+  messages.length = 0;
+  poll();
+  assert.deepEqual(
+    messages.map((input) => input.type),
+    ['gamepad_disconnect', 'gamepad_connect', 'gamepad_state'],
+  );
+
+  options.shown = false;
+  options.writable = false;
+  poll();
+  options.writable = true;
+  poll();
+  assert.equal(messages.at(-1)?.type, 'gamepad_disconnect');
+  assert.equal(messages.at(-1)?.id, 1);
+  assert.equal(messages.at(-1)?.activeMask, 1);
+});
+
+test('full slots discard old taps and shutdown clears all controllers', (context) => {
+  const { browser, capture, messages, physical, poll, tap, touch } = setupCapture(context);
+  tap();
+  const full = Array.from({ length: 16 }, (_, index) => ({ ...physical, index }));
+  Object.assign(browser, { getGamepads: () => full });
+  poll();
+  assert.equal(touch.read().buttons[0].pressed, false);
+  assert.equal(messages.at(-1)?.activeMask, 0xffff);
+  Object.assign(browser, { getGamepads: () => [physical] });
+  messages.length = 0;
+  poll();
+  assert.equal(messages.find((m) => m.type === 'gamepad_state' && m.id === 1)?.buttons, 0);
+  capture.release();
+  for (const input of messages.slice(-2)) {
+    assert.equal(input.buttons, 0);
+    assert.equal(input.lt, 0);
+    assert.equal(input.lsX, 0);
+    assert.equal(input.rsY, 0);
+  }
+  capture.stop();
+  for (const input of messages.slice(-2)) {
+    assert.equal(input.type, 'gamepad_disconnect');
+    assert.equal(input.activeMask, 0);
   }
 });

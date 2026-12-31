@@ -1,6 +1,8 @@
 <script setup lang="ts">
-import { computed, ref, onMounted, onBeforeUnmount, watch } from 'vue';
+import { computed, reactive, ref, onMounted, onBeforeUnmount, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
+import { TouchGamepadState } from '@/utils/webrtc/touchGamepad';
+
 const { t } = useI18n();
 const label = (key: string) => t('ui.browser_stream.gamepad.' + key);
 
@@ -20,29 +22,12 @@ const box = ref<HTMLElement>(),
 const width = ref(0),
   height = ref(0),
   base = ref(0);
-const axes = ref([0, 0, 0, 0]);
-const buttons = ref(
-  Array.from({ length: 17 }, () => ({ pressed: false, touched: false, value: 0 })),
-);
+const pad = reactive(new TouchGamepadState());
 const held = new Map<number | string, string>();
 const swipeLocked = computed(() => active.value && locked.value);
 const compact = computed(() => width.value < 760);
-// Keep taps between frames until one poll successfully submits them.
-const pending = new Set<number>();
-function consumeTaps() {
-  pending.clear();
-}
 function read() {
-  if (!active.value) return null;
-  const snapshot = pending.size ? buttons.value.slice() : buttons.value;
-  for (const index of pending) snapshot[index] = { pressed: true, touched: true, value: 1 };
-  return {
-    id: 'Xbox Touch',
-    axes: axes.value,
-    buttons: snapshot,
-    connected: true,
-    consumeTaps: pending.size ? consumeTaps : undefined,
-  };
+  return active.value ? pad.read() : null;
 }
 defineExpose({ read, active, swipeLocked, compact });
 
@@ -200,7 +185,7 @@ function stickAxis(key: string) {
 function stickStyle(key: string) {
   const axis = stickAxis(key);
   return {
-    transform: 'translate(' + axes.value[axis] * 47 + '%,' + axes.value[axis + 1] * 47 + '%)',
+    transform: 'translate(' + pad.axes[axis] * 47 + '%,' + pad.axes[axis + 1] * 47 + '%)',
   };
 }
 function move(e: PointerEvent) {
@@ -213,30 +198,23 @@ function move(e: PointerEvent) {
     y = e.clientY - r.top - r.height / 2;
   const scale = Math.max(0.245 * r.width, Math.hypot(x, y), 1),
     axis = stickAxis(key);
-  axes.value[axis] = x / scale;
-  axes.value[axis + 1] = y / scale;
-}
-function setButton(key: string, pressed: boolean) {
-  const b = buttons.value[Number(key)];
-  if (b) {
-    b.pressed = b.touched = pressed;
-    b.value = Number(pressed);
-  }
+  pad.axes[axis] = x / scale;
+  pad.axes[axis + 1] = y / scale;
 }
 function press(e: PointerEvent | KeyboardEvent) {
   const key = (e.target as HTMLElement).closest('button')?.dataset.k;
   if (!active.value || !key) return;
-  const button = buttons.value[Number(key)];
+  const button = Number(key);
+  const isButton = pad.pressed[button] !== undefined;
   if (e instanceof KeyboardEvent) {
-    if (!button || !['Enter', ' '].includes(e.key)) return;
+    if (!isButton || !['Enter', ' '].includes(e.key)) return;
     e.preventDefault();
     if (e.repeat) return;
-  } else if (e.button !== 0 || (!button && key !== 'LS' && key !== 'RS')) return;
+  } else if (e.button !== 0 || (!isButton && key !== 'LS' && key !== 'RS')) return;
   const id = e instanceof KeyboardEvent ? e.key : e.pointerId;
   if (held.has(id) || [...held.values()].includes(key)) return;
   held.set(id, key);
-  if (button) pending.add(Number(key));
-  setButton(key, true);
+  if (isButton) pad.press(button);
   if (e instanceof PointerEvent) {
     e.preventDefault();
     try {
@@ -250,20 +228,19 @@ function press(e: PointerEvent | KeyboardEvent) {
 function release(id: string | number, cancelled = false) {
   const key = held.get(id);
   if (!key) return;
-  if (cancelled) pending.delete(Number(key));
   held.delete(id);
   if (key === 'LS' || key === 'RS') {
     const axis = stickAxis(key);
-    axes.value[axis] = axes.value[axis + 1] = 0;
-  } else setButton(key, false);
+    pad.axes[axis] = pad.axes[axis + 1] = 0;
+  } else pad.release(Number(key), cancelled);
 }
 function releaseKeys() {
   release(' ', true);
   release('Enter', true);
 }
 function reset() {
-  pending.clear();
-  for (const id of held.keys()) release(id);
+  held.clear();
+  pad.reset();
 }
 function closeMenu() {
   menu.value = false;
@@ -298,7 +275,7 @@ function closeMenu() {
         :key="c.key"
         type="button"
         :data-k="c.key"
-        :class="[c.kind, { down: buttons[Number(c.key)]?.pressed }]"
+        :class="[c.kind, { down: pad.pressed[Number(c.key)] }]"
         :style="c.style"
         :title="c.title"
         :aria-label="c.title"
@@ -345,7 +322,7 @@ function closeMenu() {
           :key="k"
           type="button"
           :data-k="k"
-          :class="{ down: buttons[k].pressed }"
+          :class="{ down: pad.pressed[k] }"
           :aria-label="titles[k]"
           :title="titles[k]"
         >
