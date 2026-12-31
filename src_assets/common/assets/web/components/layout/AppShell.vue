@@ -1,14 +1,16 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
-import { useRoute } from 'vue-router';
+import { useRoute, useRouter } from 'vue-router';
 
-import { UiIcon } from '@/components/ui';
+import { apiPost } from '@/api/client';
+import { InlineAlert, UiIcon } from '@/components/ui';
 import { useSystemStore } from '@/stores/system';
 import UpdateNotice from './UpdateNotice.vue';
 
 const system = useSystemStore();
 const route = useRoute();
+const router = useRouter();
 const { t } = useI18n();
 const baseUrl = import.meta.env.BASE_URL;
 const mobileQuery = window.matchMedia('(max-width: 767px)');
@@ -64,6 +66,33 @@ const statusIcon = computed(() => {
   if (system.health === 'streaming') return 'activity';
   return 'check-circle';
 });
+
+const preferenceSaveError = ref(false);
+const preferencePending = ref(false);
+async function selectLegacyWebUi(event: MouseEvent): Promise<void> {
+  if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  if (preferencePending.value) return;
+  preferencePending.value = true;
+  preferenceSaveError.value = false;
+  // The shell survives navigation, even a round trip back to the same URL.
+  const link = event.currentTarget as HTMLAnchorElement;
+  const sourceRoute = router.currentRoute.value;
+  const stillCurrent = () => link.isConnected && router.currentRoute.value === sourceRoute;
+  try {
+    const result = await apiPost<{ status: boolean }>('/api/web-ui-preference', {
+      preference: 'legacy',
+    });
+    if (result?.status !== true) throw new Error('Preference save was not confirmed by the host');
+    if (stillCurrent()) window.location.assign('/');
+  } catch (error) {
+    if (!stillCurrent()) return;
+    console.warn('Could not save the legacy web UI preference:', error);
+    preferenceSaveError.value = true;
+  } finally {
+    preferencePending.value = false;
+  }
+}
 
 function isCurrent(path: string): boolean {
   if (path === '/') return route.path === '/';
@@ -260,7 +289,23 @@ onBeforeUnmount(() => {
             </button>
           </div>
         </div>
-        <a class="sidebar__legacy" href="/" :title="t('ui.shell.classic_interface')">
+        <InlineAlert
+          v-if="preferenceSaveError"
+          class="sidebar__preference-error"
+          tone="danger"
+          announce="assertive"
+          :dismiss-label="t('_common.dismiss')"
+          @dismiss="preferenceSaveError = false"
+        >
+          {{ t('ui.shell.preference_save_failed') }}
+        </InlineAlert>
+        <a
+          class="sidebar__legacy"
+          href="/"
+          :aria-busy="preferencePending"
+          :title="t('ui.shell.classic_interface')"
+          @click="selectLegacyWebUi"
+        >
           <UiIcon name="external-link" :size="16" />
           <span class="sidebar__label">{{ t('ui.shell.classic_interface') }}</span>
         </a>
@@ -301,3 +346,12 @@ onBeforeUnmount(() => {
     </main>
   </div>
 </template>
+
+<style scoped>
+.app-shell--collapsed .sidebar__preference-error {
+  position: absolute;
+  left: calc(100% + var(--vs-space-12));
+  bottom: var(--vs-space-12);
+  width: 20rem;
+}
+</style>

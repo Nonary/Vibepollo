@@ -55,6 +55,7 @@
 #include "confighttp.h"
 #include "crypto.h"
 #include "file_handler.h"
+#include "web_ui_preference.h"
 #include "globals.h"
 #include "http_auth.h"
 #include "httpcommon.h"
@@ -546,33 +547,28 @@ namespace confighttp {
 
   }  // namespace
 
-  static std::string get_web_ui_host_for_local_open() {
-    const auto address_family = net::af_from_enum_string(config::sunshine.address_family);
-    // Derive the advertised host from the same accessor the listeners bind through.
-    // Resolving the configured value independently let an unparseable bind_address
-    // be advertised verbatim while the acceptors had already degraded to the family
-    // wildcard, so the logged/tray URL pointed at an address nothing listens on.
-    const auto bind_address = net::get_bind_address(address_family);
+  struct web_ui_listener_t {
+    std::string address;
+    std::uint16_t port;
+    std::string local_host;
+  };
 
-    boost::system::error_code ec;
-    const auto address = boost::asio::ip::make_address(bind_address, ec);
-    if (ec) {
-      // get_bind_address only returns a validated address or the family wildcard.
-      return address_family == net::IPV4 ? "127.0.0.1"s : "localhost"s;
-    }
-
-    if (address.is_unspecified()) {
-      return address.is_v4() ? "127.0.0.1"s : "localhost"s;
-    }
-
-    return net::addr_to_url_escaped_string(address);
+  static const web_ui_listener_t &web_ui_listener() {
+    // The tray can start before the HTTPS thread. Both use the same startup
+    // settings for the lifetime of the listener, even during config reloads.
+    static const auto listener = [] {
+      const auto family = net::af_from_enum_string(config::sunshine.address_family);
+      const auto address = net::get_bind_address(family);
+      return web_ui_listener_t {
+        address, net::map_port(PORT_HTTPS), policy::get_web_ui_host_for_local_open(address, family == net::IPV4)
+      };
+    }();
+    return listener;
   }
 
   std::string get_web_ui_url(std::string_view path) {
-    auto port_https = net::map_port(PORT_HTTPS);
-    auto url = std::format("https://{}:{}", get_web_ui_host_for_local_open(), port_https);
-    url += path;
-    return url;
+    const auto &listener = web_ui_listener();
+    return policy::make_web_ui_url(listener.local_host, listener.port, path);
   }
 
   // Forward declaration for error helper implemented later
@@ -3758,6 +3754,41 @@ namespace confighttp {
     }
   }
 
+  /**
+   * @brief Save the tray's Classic/V2 choice, without applying or rewriting
+   *        unrelated pending host configuration (POST /api/web-ui-preference).
+   */
+  void postWebUiPreference(resp_https_t response, req_https_t request) {
+    if (!validateContentType(response, request, "application/json") ||
+        !authenticate(response, request)) {
+      return;
+    }
+    print_req(request);
+    try {
+      std::stringstream ss;
+      ss << request->content.rdbuf();
+      const auto payload = nlohmann::json::parse(ss);
+      if (!payload.is_object() || payload.size() != 1 ||
+          !payload.contains("preference") || !payload["preference"].is_string()) {
+        bad_request(response, request, "Expected a single preference string");
+        return;
+      }
+      const auto preference = payload["preference"].get<std::string>();
+      if (!web_ui_preference::valid(preference)) {
+        bad_request(response, request, "Preference must be legacy or v2");
+        return;
+      }
+      if (!web_ui_preference::host().write(preference)) {
+        service_unavailable(response, "Unable to persist the web UI preference");
+        return;
+      }
+      send_response(response, nlohmann::json {{"status", true}, {"preference", preference}});
+    } catch (const std::exception &e) {
+      BOOST_LOG(warning) << "Web UI preference update rejected: " << e.what();
+      bad_request(response, request, "Invalid web UI preference request");
+    }
+  }
+
   // Lightweight session status for UI messaging
   void getSessionStatus(resp_https_t response, req_https_t request) {
     if (!authenticate(response, request)) {
@@ -6411,8 +6442,7 @@ namespace confighttp {
   void start() {
     platf::set_thread_name("confighttp");
     auto shutdown_event = mail::man->event<bool>(mail::shutdown);
-    auto port_https = net::map_port(PORT_HTTPS);
-    auto address_family = net::af_from_enum_string(config::sunshine.address_family);
+    const auto &listener = web_ui_listener();
 
     https_server_t server(config::nvhttp.cert, config::nvhttp.pkey);
     configure_https_listener_diagnostics(server, [](std::string_view message) {
@@ -6531,6 +6561,8 @@ namespace confighttp {
     // Partial updates for config settings; merges with existing file and
     // removes keys when value is null or empty string.
     register_api_route("^/api/config$", "PATCH", patchConfig);
+    // Separate storage: switching Classic/V2 must not apply a deferred port or drop config comments.
+    register_api_route("^/api/web-ui-preference$", "POST", postWebUiPreference);
     // Capability cache lookup resolves the current output/adapter and can test
     // desktop duplication. Keep display-driver waits off the HTTPS event loop,
     // including while a paused application retains its virtual display.
@@ -6651,8 +6683,8 @@ namespace confighttp {
     register_api_route("^/api/auth/sessions$", "GET", listSessions);
     register_api_route("^/api/auth/sessions/([A-Fa-f0-9]+)$", "DELETE", revokeSession);
     server.config.reuse_address = true;
-    server.config.address = net::get_bind_address(address_family);
-    server.config.port = port_https;
+    server.config.address = listener.address;
+    server.config.port = listener.port;
 
     auto accept_and_run = [&](auto *server) {
       try {
@@ -6665,7 +6697,7 @@ namespace confighttp {
         if (shutdown_event->peek()) {
           return;
         }
-        BOOST_LOG(fatal) << "Couldn't start Configuration HTTPS server on port ["sv << port_https << "]: "sv << err.what();
+        BOOST_LOG(fatal) << "Couldn't start Configuration HTTPS server on port ["sv << listener.port << "]: "sv << err.what();
         shutdown_event->raise(true);
         return;
       }

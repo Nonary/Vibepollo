@@ -91,4 +91,7 @@ namespace file_handler {
    * @examples_end
    */
   int write_file(const char *path, const std::string_view &contents);
+
+  /// Keep native paths intact, including wide application-data paths on Windows.
+  int write_file(const std::filesystem::path &path, std::string_view contents);
 }  // namespace file_handler

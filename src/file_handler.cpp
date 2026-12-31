@@ -202,4 +202,8 @@ namespace file_handler {
   int write_file(const char *path, const std::string_view &contents) {
     return default_handler().write_file(path, contents);
   }
+
+  int write_file(const std::filesystem::path &path, std::string_view contents) {
+    return default_handler().write_file(path, contents);
+  }
 }  // namespace file_handler

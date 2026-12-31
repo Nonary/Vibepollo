@@ -315,6 +315,30 @@ editing the `conf` file in a text editor. Use the examples as reference.
     </tr>
 </table>
 
+#### Web UI preference
+
+Choosing **Use V2 Web UI** or **Classic interface** sets which interface
+**Open Vibepollo** opens from the system tray for everyone on the host.
+Middle-clicking or holding a modifier key leaves the preference unchanged.
+
+The choice is stored in `web-ui-preference.conf` within Vibepollo's
+application data directory, separate from `sunshine.conf`.
+
+```ini
+# Preferred Web UI for the system tray (legacy or v2).
+webui = v2
+```
+
+Set `webui` to `v2` for `/v2/` or `legacy` for Classic (`/`). The tray defaults
+to Classic if the setting is missing or invalid. It reads the first active
+`webui` entry. Saving updates all active entries and preserves comments and
+unrelated lines.
+
+The authenticated, CSRF-protected `POST /api/web-ui-preference` endpoint
+leaves `sunshine.conf` and the running listener unchanged. Pending settings
+stay pending. If the save fails, the current page displays an error so you
+can retry.
+
 ### lid_close_ends_streams
 
 <table>

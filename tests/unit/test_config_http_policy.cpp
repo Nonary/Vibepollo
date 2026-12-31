@@ -48,4 +48,18 @@ namespace confighttp::policy {
     EXPECT_EQ(make_web_ui_url("[2001:db8::154]", 47990, "/login"),
               "https://[2001:db8::154]:47990/login");
   }
+
+  TEST(ConfigHttpPolicyTest, LocalOpenFallsBackToLoopbackForInvalidBindAddresses) {
+    EXPECT_EQ(get_web_ui_host_for_local_open("invalid address", true), "127.0.0.1");
+    EXPECT_EQ(get_web_ui_host_for_local_open("invalid address", false), "localhost");
+  }
+
+  TEST(ConfigHttpPolicyTest, TrayPathsUseUrlSafeMappedAndScopedAddresses) {
+    EXPECT_EQ(make_web_ui_url(get_web_ui_host_for_local_open("::ffff:192.0.2.1", false), 47990, "/v2/"),
+              "https://192.0.2.1:47990/v2/");
+    // The OS can render the scope as either an interface name or a number.
+    const auto scoped = make_web_ui_url(get_web_ui_host_for_local_open("fe80::1%1", false), 47990, "/");
+    EXPECT_TRUE(scoped.starts_with("https://[fe80::1%25"));
+    EXPECT_TRUE(scoped.ends_with("]:47990/"));
+  }
 }  // namespace confighttp::policy
