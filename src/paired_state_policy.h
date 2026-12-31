@@ -58,6 +58,13 @@ namespace nvhttp::state_policy {
     return true;
   }
 
+  inline bool valid_pairing_metadata(const nlohmann::json &root) {
+    for (const auto key : {"remote_display_layout", "last_notified_version"}) {
+      if (root.contains(key) && !root[key].is_string()) return false;
+    }
+    return true;
+  }
+
   // Old property-tree writers encode empty arrays as "". Normalize only those
   // known containers; preserve every Apollo permission, command and unknown key.
   // Offline duplicate inspection may retain repeated certificates. Normal
@@ -68,9 +75,7 @@ namespace nvhttp::state_policy {
     if (!tree.is_object() || !tree.contains("root") || !tree["root"].is_object()) return false;
     auto &root = tree["root"];
     if (!root.contains("uniqueid") || !root["uniqueid"].is_string() || !valid_uuid(root["uniqueid"])) return false;
-    for (const auto key : {"remote_display_layout", "last_notified_version"}) {
-      if (root.contains(key) && !root[key].is_string()) return false;
-    }
+    if (!valid_pairing_metadata(root)) return false;
     const auto array = [](nlohmann::json &node) {
       if (node == "") node = nlohmann::json::array();
       return node.is_array();
@@ -242,11 +247,18 @@ namespace nvhttp::state_policy {
 
   // The authoritative state selector must have accepted the bootstrap snapshot
   // or confirmed that both copies are absent before assigning an identity.
+  inline bool can_initialize_pairing_snapshot(const nlohmann::json &tree) {
+    if (!tree.is_object()) return false;
+    const auto root = tree.find("root");
+    return root == tree.end() ||
+           (root->is_object() && !root->contains("uniqueid") && !root->contains("named_devices") &&
+            !root->contains("devices") && valid_pairing_metadata(*root));
+  }
+
   inline bool initialize_pairing_snapshot(nlohmann::json &tree, const std::string &identity) {
-    if (!tree.is_object() || (tree.contains("root") && !tree["root"].is_object())) return false;
+    if (!can_initialize_pairing_snapshot(tree)) return false;
     auto candidate = tree;
     auto &root = candidate["root"];
-    if (root.contains("uniqueid") || root.contains("named_devices") || root.contains("devices")) return false;
     root["uniqueid"] = identity;
     root["named_devices"] = nlohmann::json::array();
     if (!normalize_snapshot(candidate)) return false;

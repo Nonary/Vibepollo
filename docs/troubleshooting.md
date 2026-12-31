@@ -121,9 +121,11 @@ automatic reset requires colocated `sunshine_state.json` and
 
 If a previous release was interrupted on its first launch, the TLS files may
 exist with neither a pairing snapshot nor a recovery copy. If you have verified
-that no client has ever paired, sign in to the Web UI, open **Devices**, and
-choose **Initialize pairing**. After confirmation, the host saves a new
-identity and loads it on its next retry.
+that no client has ever paired, sign in to the Web UI and open **Clients**.
+Follow **Open Devices** or go directly to `/v2/devices` on the same host.
+Choose **Initialize pairing** and confirm. The host saves the identity and
+retries loading it automatically. The option appears only after the host
+has checked both snapshots and found an eligible empty profile.
 
 If only one TLS file is present, restore the matching pair from the same host.
 The host retries incomplete or mismatched TLS files without replacing them.

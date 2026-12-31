@@ -54,6 +54,7 @@ interface PairedDevice {
 interface ClientsResponse {
   named_certs?: unknown[];
   pairing_state_ready?: boolean;
+  pairing_initialization_available?: boolean;
   status?: boolean;
   platform?: string;
 }
@@ -96,6 +97,7 @@ async function unpairAll(): Promise<void> {
 
 const devices = ref<PairedDevice[]>([]);
 const pairingStateUnavailable = ref(false);
+const canInitializePairing = ref(false);
 const initializePairingOpen = ref(false);
 const initializePairingBusy = ref(false);
 
@@ -109,6 +111,7 @@ async function initializePairing(): Promise<void> {
     });
     if (response.status !== true) throw new Error('pairing-initialization-rejected');
     initializePairingOpen.value = false;
+    canInitializePairing.value = false;
     notice.value = t('ui.devices.initialize_pairing.success');
     await loadDevices(true, true);
   } catch {
@@ -539,6 +542,9 @@ async function loadDevices(silent = false, force = false): Promise<void> {
     if (revision !== devicesLoadRevision) return;
     if (response.status === false) throw new Error(t('ui.devices.error.list_rejected'));
     pairingStateUnavailable.value = response.pairing_state_ready === false;
+    canInitializePairing.value =
+      pairingStateUnavailable.value && response.pairing_initialization_available === true;
+    if (!canInitializePairing.value) initializePairingOpen.value = false;
     const incoming = Array.isArray(response.named_certs)
       ? response.named_certs.map((device, index) => normalizeDevice(device, index))
       : [];
@@ -902,7 +908,7 @@ onBeforeUnmount(() => {
           :busy-label="t('ui.devices.action.refreshing')"
           @click="loadDevices()"
         />
-        <RouterLink class="vs-button vs-button--primary" to="/pair">
+        <RouterLink v-if="!pairingStateUnavailable" class="vs-button vs-button--primary" to="/pair">
           <UiIcon name="plus" aria-hidden="true" />
           <span>{{ t('ui.devices.action.pair') }}</span>
         </RouterLink>
@@ -994,16 +1000,24 @@ onBeforeUnmount(() => {
       <EmptyState
         v-else-if="!devices.length"
         :title="t(pairingStateUnavailable ? 'ui.devices.initialize_pairing.unavailable' : 'ui.devices.empty.title')"
-        :description="t(pairingStateUnavailable ? 'ui.devices.initialize_pairing.description' : 'ui.devices.empty.description')"
+        :description="
+          t(
+            canInitializePairing
+              ? 'ui.devices.initialize_pairing.description'
+              : pairingStateUnavailable
+                ? 'ui.devices.initialize_pairing.pending'
+                : 'ui.devices.empty.description',
+          )
+        "
         icon="devices"
       >
         <template #actions>
           <AppButton
-            v-if="pairingStateUnavailable"
+            v-if="canInitializePairing"
             :label="t('ui.devices.initialize_pairing.action')"
             @click="initializePairingOpen = true"
           />
-          <RouterLink v-else class="vs-button vs-button--primary" to="/pair">
+          <RouterLink v-else-if="!pairingStateUnavailable" class="vs-button vs-button--primary" to="/pair">
             {{ t('ui.devices.action.pair_indefinite') }}
           </RouterLink>
         </template>

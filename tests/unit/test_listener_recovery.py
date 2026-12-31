@@ -12,6 +12,7 @@ def section(source, start, end, offset=0):
 
 
 TLS_PROGRAM = r'''
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <filesystem>
@@ -26,7 +27,7 @@ TLS_PROGRAM = r'''
 #include <string>
 #include <string_view>
 #include <utility>
-#include "src/startup_retry.h"
+#include "src/https_listener_startup.h"
 
 using namespace std::literals;
 struct Log { auto &operator<<(const auto &) { return *this; } } log_sink;
@@ -79,10 +80,9 @@ namespace uuid_util {
   };
 }
 namespace nvhttp::state_policy {
-  bool initialize_pairing_snapshot(nlohmann::json &tree, const std::string &id) {
-    tree["root"]["uniqueid"] = id;
-    return true;
-  }
+  @METADATA@
+  bool normalize_snapshot(nlohmann::json &) { return true; }
+  @SNAPSHOT@
 }
 
 // The selector and writer are independent of the TLS filesystem. An existing
@@ -101,6 +101,7 @@ namespace statefile {
     return mutex;
   }
   auto load_primary_state(nlohmann::json &tree) {
+    tree = nlohmann::json::object();
     if (storage == Storage::selection_denied) return json_load_result_e::failed;
     if (identity.empty()) return json_load_result_e::missing;
     tree["root"]["uniqueid"] = identity;
@@ -112,6 +113,38 @@ namespace statefile {
     ++writes;
   }
   @STATE_INIT@
+}
+
+namespace nvhttp {
+  @RECOVERY_STATE@
+  @RECOVERY_CONTROL@
+  unsigned loads = 0;
+  bool load_state() {
+    ++loads;
+    auto parse_state = [](const auto &tree) -> std::optional<bool> {
+      if (tree.contains("root") && tree["root"].contains("uniqueid")) return true;
+      return std::nullopt;
+    };
+    nlohmann::json tree;
+    @SELECTION@
+    return true;
+  }
+  struct RecoveryShutdown {
+    std::chrono::seconds elapsed {};
+    bool view(std::chrono::seconds delay) {
+      assert(pairing_initialization_available());
+      // Confirm just as the retry interval reaches its five-minute cap.
+      if (elapsed == 465s) {
+        assert(initialize_pairing());
+        assert(!pairing_initialization_available() && !initialize_pairing());
+      }
+      elapsed += delay;
+      return elapsed > 465s + 1s;
+    }
+  };
+  void recover(RecoveryShutdown *shutdown_event) {
+    @STATE_WAIT@
+  }
 }
 
 namespace boost::asio::ssl {
@@ -196,6 +229,24 @@ struct https_server_t {
   https_server_t(const std::string &cert, const std::string &key): id(read(cert)) {
     if (id != read(key)) throw std::runtime_error("TLS pair mismatch");
   }
+
+  struct { unsigned short port = 47990; } config;
+  struct Io {
+    unsigned runs = 0;
+    void run() { ++runs; }
+  } io;
+  Io *io_service = &io;
+  bool open = false;
+  unsigned attempts = 0;
+  void start(auto ready) {
+    assert(!open);
+    open = true;
+    if (++attempts == 1) {
+      throw boost::system::system_error(make_error_code(boost::system::errc::address_in_use));
+    }
+    ready(config.port);
+  }
+  void stop() { open = false; }
 };
 bool temp_available = false;
 unsigned temp_attempts = 0;
@@ -205,9 +256,17 @@ std::unique_ptr<https_server_t> make_bootstrap_config_server() {
   return std::make_unique<https_server_t>("temporary");
 }
 
-void start_configuration(Shutdown *shutdown_event, std::string &served_id) {
+namespace platf { void set_thread_name(std::string_view) {} }
+std::string get_web_ui_url() { return {}; }
+void start_configuration(Shutdown *shutdown_event, std::string &served_id, bool conflict = false) {
+  using namespace confighttp;
 @CONFIG_RETRY@
   served_id = server.id;
+  if (conflict) {
+@CONFIG_LISTENER@
+    accept_and_run();
+    assert(server.attempts == 2 && server.io.runs == 1);
+  }
 }
 
 int main(int argc, char **argv) {
@@ -215,6 +274,43 @@ int main(int argc, char **argv) {
   const std::string_view test = argv[1];
   using namespace statefile;
   fs::create_directory("credentials");
+  if (test == "FreshInstallBindConflict") {
+    assert(http::init() == 0 && writes == 1);
+    Shutdown shutdown;
+    shutdown.on_wait = [&] {
+      // NVHTTP starts after the UI's first bind attempt and before its retry.
+      assert(!shutdown.peek() && nvhttp::load_state());
+    };
+    std::string served_id;
+    start_configuration(&shutdown, served_id, true);
+    assert(shutdown.waits == 1 && nvhttp::loads == 1 && served_id == "generated");
+    assert(http::init() == 0 && nvhttp::load_state());
+    assert(identity == "new-host" && writes == 1 && http::generated == 1);
+    return 0;
+  }
+  if (test == "ConfirmedRecoveryDuringBackoff") {
+    write_pair("existing");
+    assert(http::init() == 0 && identity.empty());
+    assert(!nvhttp::pairing_initialization_available() && !nvhttp::initialize_pairing());
+    nvhttp::RecoveryShutdown shutdown;
+    nvhttp::recover(&shutdown);
+    assert(shutdown.elapsed == 466s && nvhttp::loads == 7);
+    assert(identity == "new-host" && writes == 1 && !nvhttp::pairing_initialization_available());
+    return 0;
+  }
+  if (test == "RecoveryRechecksSelection") {
+    write_pair("existing");
+    assert(!nvhttp::load_state() && nvhttp::pairing_initialization_available());
+    storage = Storage::selection_denied;
+    assert(!nvhttp::initialize_pairing() && !nvhttp::load_state());
+    assert(!nvhttp::pairing_initialization_available() && writes == 0);
+    storage = Storage::writable;
+    assert(!nvhttp::load_state() && nvhttp::pairing_initialization_available());
+    identity = "restored";
+    assert(!nvhttp::initialize_pairing() && nvhttp::load_state());
+    assert(!nvhttp::pairing_initialization_available() && identity == "restored" && writes == 0);
+    return 0;
+  }
   if (test == "RestartAfterKeyPublication") {
     if (!fs::exists(config::nvhttp.pkey)) {
       deny_after_key = true;
@@ -486,6 +582,7 @@ int main(int argc, char **argv) {
 
 
 TLS_CASES = (
+    "FreshInstallBindConflict", "ConfirmedRecoveryDuringBackoff", "RecoveryRechecksSelection",
     "RestartAfterKeyPublication",
     "FirstTlsWriteFailure", "RestoreDuringFirstSelection", "ExistingTlsNoIdentity", "IncompleteTlsOnEntry",
     "ExistingTlsOnEntry", "HealthyWithoutTemp", "NoTempAfterRecovery", "TemporaryWhilePending", "ShutdownBeforeRecovery",
@@ -502,13 +599,22 @@ def make_program(read_source, group):
     if group == "tls":
         http = read_source("httpcommon.cpp")
         config = read_source("confighttp.cpp")
+        policy = read_source("paired_state_policy.h")
+        nvhttp = read_source("nvhttp.cpp")
         return (TLS_PROGRAM
+                .replace("@METADATA@", section(policy, "  inline bool valid_pairing_metadata(", "\n\n"))
+                .replace("@SNAPSHOT@", section(policy, "  inline bool can_initialize_pairing_snapshot(", "\n}  // namespace"))
+                .replace("@RECOVERY_STATE@", section(nvhttp, "    enum class pairing_recovery_e", "    std::atomic<uint32_t>"))
+                .replace("@RECOVERY_CONTROL@", section(nvhttp, "  bool pairing_initialization_available()", "  void start()"))
+                .replace("@SELECTION@", section(nvhttp, "      const auto primary = statefile::load_primary_state(tree);", "      if (!parsed->collapsed.empty())"))
+                .replace("@STATE_WAIT@", section(nvhttp, "      std::chrono::seconds retry_delay = 15s;", "\n    } else {", nvhttp.index("  void start() {")))
                 .replace("@STATE_DECL@", section(read_source("state_storage.h"), "  enum class pairing_initialization_e", "\n  /**"))
                 .replace("@STATE_INIT@", section(read_source("state_storage.cpp"), "  pairing_initialization_e initialize_pairing_state(", "  bool load_json_for_update("))
                 .replace("@HTTP_PRIVATE@", section(http, "  namespace {\n", "\n#ifdef _WIN32", http.index("namespace http {")))
                 .replace("@HTTP_INIT@", section(http, "\n\n", "\n  }", http.index("    switch (user_creds_state")))
                 .replace("@HTTP_FINISH@", section(http, "  bool pairing_bootstrap_pending", "  void refresh_origin_acl"))
                 .replace("@TLS_GENERATE@", section(http, "  int create_creds(", "  bool download_file("))
+                .replace("@CONFIG_LISTENER@", section(config, "    auto accept_and_run =", "    api_token_manager.load_api_tokens();"))
                 .replace("@CONFIG_RETRY@", section(config, "\n\n", "    configure_https_listener_diagnostics(", config.index("    auto address_family =", config.index("  void start() {")))))
 
     nvhttp = read_source("nvhttp.cpp")
@@ -537,6 +643,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", default="c++")
     parser.add_argument("--json-include", default="")
+    parser.add_argument("--boost-include", default="")
     parser.add_argument("--case", choices=TLS_CASES + LAUNCH_CASES)
     parser.add_argument("--revision", help="Read the tested source from a local Git revision")
     args = parser.parse_args()
@@ -557,7 +664,7 @@ def main():
             source = build / f"{group}.cpp"
             source.write_text(make_program(read_source, group))
             binary = build / f"{group}.exe"
-            includes = [f"-I{path}" for path in args.json_include.split(";") if path]
+            includes = [f"-I{path}" for path in (args.json_include + ";" + args.boost_include).split(";") if path]
             subprocess.run([args.compiler, "-std=c++20", "-Wall", "-Wextra", "-Werror", *includes,
                             "-I", str(root), str(source), "-o", str(binary)], check=True)
             for case in selected:

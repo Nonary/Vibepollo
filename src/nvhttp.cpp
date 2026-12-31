@@ -2451,6 +2451,8 @@ namespace nvhttp {
     // Serialize layout writes with pairing removal through coordinator updates.
     std::mutex display_layout_mutex;
     std::atomic_bool authorization_state_ready {false};
+    enum class pairing_recovery_e { unavailable, awaiting_confirmation, retry_requested };
+    std::atomic<pairing_recovery_e> pairing_recovery {pairing_recovery_e::unavailable};
     std::atomic<uint32_t> session_id_counter;
 
 
@@ -2840,7 +2842,16 @@ namespace nvhttp {
       };
       nlohmann::json tree;
       const auto primary = statefile::load_primary_state(tree);
+      pairing_recovery = pairing_recovery_e::unavailable;
       if (primary == statefile::json_load_result_e::failed) return false;
+      // The configuration UI is already running during normal startup. Only
+      // offer recovery after selection rules out a previous pairing identity.
+      if (primary == statefile::json_load_result_e::missing ||
+          (primary == statefile::json_load_result_e::loaded && state_policy::can_initialize_pairing_snapshot(tree))) {
+        pairing_recovery = pairing_recovery_e::awaiting_confirmation;
+        BOOST_LOG(error) << "Missing pairing identity. If no client has ever paired, open /v2/devices in the Web UI to initialize pairing.";
+        return false;
+      }
       const auto original_tree = tree;
       auto parsed = primary == statefile::json_load_result_e::loaded ? parse_state(tree) : std::nullopt;
       if (!parsed) {
@@ -7984,6 +7995,19 @@ namespace nvhttp {
     return authorization_state_ready.load(std::memory_order_acquire);
   }
 
+  bool pairing_initialization_available() {
+    return pairing_recovery == pairing_recovery_e::awaiting_confirmation;
+  }
+
+  bool initialize_pairing() {
+    // The writer repeats selection under the state lock in case the profile
+    // changed since the UI fetched the client list.
+    if (!pairing_initialization_available() ||
+        statefile::initialize_pairing_state() != statefile::pairing_initialization_e::initialized) return false;
+    pairing_recovery = pairing_recovery_e::retry_requested;
+    return true;
+  }
+
   void start() {
     platf::set_thread_name("nvhttp");
 #if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
@@ -8015,8 +8039,15 @@ namespace nvhttp {
       while (!load_state()) {
         BOOST_LOG(error) << "Pairing and streaming are unavailable because durable pairing state could not be loaded; retrying in "sv
                          << retry_delay.count() << " seconds."sv;
-        if (shutdown_event->view(retry_delay)) {
-          return;
+        // Preserve disk retry backoff, but notice a confirmed Web UI repair
+        // within a second even when the next automatic retry is minutes away.
+        auto remaining = retry_delay;
+        while (remaining > 0s) {
+          const auto recovery = pairing_recovery.load();
+          if (recovery == pairing_recovery_e::retry_requested) break;
+          const auto delay = recovery == pairing_recovery_e::awaiting_confirmation ? 1s : remaining;
+          if (shutdown_event->view(delay)) return;
+          remaining -= delay;
         }
         retry_delay = std::min<std::chrono::seconds>(retry_delay * 2, 5min);
       }

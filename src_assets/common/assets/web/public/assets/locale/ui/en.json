@@ -506,6 +506,7 @@
       },
       "initialize_pairing": {
         "unavailable": "Pairing state is unavailable",
+        "pending": "Waiting for the host to load pairing state. If this persists, check the host logs.",
         "description": "If setup was interrupted before any device paired, you can create the missing pairing identity.",
         "action": "Initialize pairing",
         "title": "Initialize pairing on this host?",

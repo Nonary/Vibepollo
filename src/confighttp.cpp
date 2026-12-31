@@ -2783,6 +2783,7 @@ namespace confighttp {
     nlohmann::json output_tree;
     output_tree["named_certs"] = named_certs;
     output_tree["pairing_state_ready"] = nvhttp::pairing_state_ready();
+    output_tree["pairing_initialization_available"] = nvhttp::pairing_initialization_available();
 #ifdef _WIN32
     output_tree["platform"] = "windows";
 #endif
@@ -3275,12 +3276,9 @@ namespace confighttp {
       return;
     }
 
-    if (config::sunshine.flags[config::flag::FRESH_STATE] || nvhttp::pairing_state_ready() ||
-        statefile::initialize_pairing_state() != statefile::pairing_initialization_e::initialized) {
-      send_response(response, {{"status", false}});
-      return;
-    }
-    send_response(response, {{"status", true}});
+    const bool initialized = !config::sunshine.flags[config::flag::FRESH_STATE] &&
+                             !nvhttp::pairing_state_ready() && nvhttp::initialize_pairing();
+    send_response(response, {{"status", initialized}});
   }
 
   /**

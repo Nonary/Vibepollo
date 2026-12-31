@@ -1084,17 +1084,21 @@ TEST(StateStoragePrimary, InitialPairingSnapshotKeepsMetadataAndReservesOneIdent
     const auto identity = "11111111-1111-1111-1111-111111111111";
     expected["root"]["uniqueid"] = identity;
     expected["root"]["named_devices"] = nlohmann::json::array();
+    EXPECT_TRUE(nvhttp::state_policy::can_initialize_pairing_snapshot(snapshot));
     ASSERT_TRUE(nvhttp::state_policy::initialize_pairing_snapshot(snapshot, identity));
     EXPECT_EQ(snapshot, expected);
+    EXPECT_FALSE(nvhttp::state_policy::can_initialize_pairing_snapshot(snapshot));
     EXPECT_FALSE(nvhttp::state_policy::initialize_pairing_snapshot(snapshot, "22222222-2222-2222-2222-222222222222"));
     EXPECT_EQ(snapshot, expected);
   }
 }
 
 TEST(StateStoragePrimary, InitialPairingSnapshotRefusesUnidentifiedPairingRecords) {
-  for (const auto input : {R"({"root":{"devices":[]}})", R"({"root":{"named_devices":[]}})", R"({"root":null})"}) {
+  for (const auto input : {R"({"root":{"devices":[]}})", R"({"root":{"named_devices":[]}})", R"({"root":null})",
+                           R"({"root":{"remote_display_layout":[]}})", R"({"root":{"last_notified_version":42}})"}) {
     const auto original = nlohmann::json::parse(input);
     auto snapshot = original;
+    EXPECT_FALSE(nvhttp::state_policy::can_initialize_pairing_snapshot(snapshot));
     EXPECT_FALSE(nvhttp::state_policy::initialize_pairing_snapshot(snapshot, "11111111-1111-1111-1111-111111111111"));
     EXPECT_EQ(snapshot, original);
   }

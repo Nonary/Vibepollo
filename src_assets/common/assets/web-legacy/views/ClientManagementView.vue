@@ -64,7 +64,14 @@
           </div>
         </div>
       </template>
-      <div class="space-y-4">
+      <n-alert v-if="canInitializePairing" type="warning">
+        {{ $t('clients.pairing_identity_missing') }}
+        <a href="/v2/devices" class="text-primary underline">{{ $t('clients.review_pairing') }}</a>
+      </n-alert>
+      <n-alert v-else-if="pairingStateUnavailable" type="info">
+        {{ $t('clients.pairing_state_pending') }}
+      </n-alert>
+      <div v-else class="space-y-4">
         <n-form
           class="grid grid-cols-1 gap-4 md:grid-cols-[minmax(8rem,12rem)_minmax(12rem,1fr)_auto] md:items-end"
           @submit.prevent="registerDevice"
@@ -820,7 +827,7 @@
                 : $t('troubleshooting.unpair_single_no_devices')
             }}
           </span>
-          <small>{{
+          <small v-if="!pairingStateUnavailable">{{
             clients.length > 0 ? $t('clients.empty_filtered_desc') : $t('clients.empty_pair_hint')
           }}</small>
           <n-button v-if="hasClientFilters" size="small" tertiary @click="clearClientFilters">
@@ -1048,6 +1055,8 @@ interface ClientApiEntry {
 interface ClientsListResponse {
   status: boolean;
   named_certs: ClientApiEntry[];
+  pairing_state_ready?: boolean;
+  pairing_initialization_available?: boolean;
   platform?: string;
 }
 
@@ -1142,6 +1151,8 @@ const apiTokensSectionRef = ref<HTMLElement | null>(null);
 const clients = ref<ClientViewModel[]>([]);
 const clientsLoading = ref<boolean>(true);
 const clientsReady = ref<boolean>(false);
+const pairingStateUnavailable = ref(false);
+const canInitializePairing = ref(false);
 const clientsRefreshing = ref<boolean>(false);
 const clientsLoadError = ref<string>('');
 const lastRefreshedAt = ref<number | null>(null);
@@ -1659,6 +1670,9 @@ async function refreshClients(
       platform.value = response.platform;
     }
     if (response.status === true && Array.isArray(response.named_certs)) {
+      pairingStateUnavailable.value = response.pairing_state_ready === false;
+      canInitializePairing.value =
+        pairingStateUnavailable.value && response.pairing_initialization_available === true;
       const prior = new Map(clients.value.map((client) => [client.uuid, client] as const));
       const mapped = response.named_certs.map((entry) => {
         const uuid = entry.uuid ?? '';
