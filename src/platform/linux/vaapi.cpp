@@ -417,6 +417,12 @@ namespace va {
     int convert(platf::img_t &img) override {
       auto &descriptor = (egl::img_descriptor_t &) img;
 
+      converted_frame = {};
+      if (descriptor.wayland_layout_retry_pending()) {
+        converted_frame.repeats_previous = true;
+        return 0;
+      }
+
       if (descriptor.sequence == 0) {
         // For dummy images, use a blank RGB texture instead of importing a DMA-BUF
         rgb = egl::create_blank(img);
@@ -424,10 +430,12 @@ namespace va {
         auto rgb_opt = rgb_import.prepare(display.get(), gbm.get(), descriptor.sd);
 
         if (!rgb_opt) {
-          return -1;
+          converted_frame.repeats_previous = rgb_import.can_retry_layout() && descriptor.request_wayland_layout_retry(rgb_import.layout_consumer_id());
+          return converted_frame.repeats_previous ? 0 : -1;
         }
 
         rgb = std::move(*rgb_opt);
+        descriptor.mark_wayland_layout_working(rgb_import.layout_consumer_id());
         sequence = descriptor.sequence;
       }
 

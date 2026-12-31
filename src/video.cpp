@@ -3154,6 +3154,7 @@ namespace video {
 
     auto capture_pacing_for_display = [&]() {
       capture_pacing_context_t pacing;
+      pacing.track_codec_mix = disp && disp->tracks_capture_codec_mix();
 #ifdef _WIN32
       pacing.adjust_to_display = true;
       if (auto *windows_display = dynamic_cast<platf::dxgi::display_base_t *>(disp.get())) {
@@ -3561,6 +3562,13 @@ namespace video {
             // advance that observation only after every old encoder released
             // its display reference, then republish it for encoder selection.
             if (disp->commit_pending_capture_metadata()) {
+              if (disp->tracks_capture_codec_mix()) {
+                // A subscriber may still hold the old DMA-BUF in its image
+                // event if every encoder exited before the wait loop ran.
+                for (auto &capture_ctx : capture_ctxs) {
+                  capture_ctx.images->reset();
+                }
+              }
               display_wp = disp;
               reinit_event.reset();
               continue;

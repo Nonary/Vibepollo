@@ -79,9 +79,13 @@ namespace pyrowave::host {
 #endif
         }
         std::string capture_device;
-        if (auto *img = dynamic_cast<egl::img_descriptor_t *>(&image)) {
+        auto *img = dynamic_cast<egl::img_descriptor_t *>(&image);
+        if (img) {
           if (!img->sequence || img->sd.fds[0] < 0) {
             return 1;
+          }
+          if (img->wayland_layout_retry_pending()) {
+            return 1;  // A queued frame from before the capture layout switched.
           }
           source.surface = &img->sd;
           source.width = display->width;
@@ -130,9 +134,16 @@ namespace pyrowave::host {
         }
         bool records = params.framing == policy::framing_e::records;
         auto boundary = records ? std::size_t(UINT32_MAX) : protocol::LENGTH_PREFIXED_PACKET_BOUNDARY;
-        if (!core->encode(source, budget.bytes_per_frame(), boundary, scratch, packets, detail)) {
+        bool capture_import_failed = false;
+        if (!core->encode(source, budget.bytes_per_frame(), boundary, scratch, packets, detail, &capture_import_failed)) {
+          if (capture_import_failed && img && img->request_wayland_layout_retry(layout_consumer_id)) {
+            return 1;
+          }
           BOOST_LOG(error) << "PyroWave: " << detail;
           return -1;
+        }
+        if (img) {
+          img->mark_wayland_layout_working(layout_consumer_id);
         }
         if (records) {
           if (packets.size() != 1) {
@@ -166,6 +177,7 @@ namespace pyrowave::host {
       std::string snapshot_render_device;
       egl::snapshot_device_t snapshot_device;
       egl::gpu_snapshot_t snapshot;
+      const std::shared_ptr<egl::wayland_layout_consumer_t> layout_consumer_id = std::make_shared<egl::wayland_layout_consumer_t>();
       std::unique_ptr<linux_gpu::core_t> core;
 #ifdef SUNSHINE_ENABLE_NV_TRUEHDR
       std::unique_ptr<platf::rtx_hdr::foreground_t> foreground;
@@ -201,6 +213,10 @@ namespace pyrowave::host {
     source.pixels = pixels.data();
     source.width = source.height = 128;
     source.stride = 512;
-    return core->encode(source, 65536, UINT32_MAX, bits, packets, detail);
+    if (!core->encode(source, 65536, UINT32_MAX, bits, packets, detail)) {
+      return false;
+    }
+    core->remember_capture_modifiers();
+    return true;
   }
 }  // namespace pyrowave::host

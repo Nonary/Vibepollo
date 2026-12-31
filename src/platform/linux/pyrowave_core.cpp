@@ -19,6 +19,7 @@
 #include <cstring>
 #include <drm_fourcc.h>
 #include <fcntl.h>
+#include <map>
 #include <linux/dma-buf.h>
 #include <mutex>
 #include <poll.h>
@@ -39,29 +40,47 @@ namespace pyrowave::linux_gpu {
     dispatch_gate_t loader_gate;
     instance_lifetime_t process_instances;
 
+    struct capture_modifier_t {
+      std::uint32_t fourcc;
+      std::uint64_t modifier;
+      VkExtent3D max_extent;
+    };
+    std::mutex capture_modifiers_mutex;
+    std::map<dev_t, std::vector<capture_modifier_t>> capture_modifiers;
+
+    constexpr std::pair<std::uint32_t, VkFormat> capture_formats[] {
+      {DRM_FORMAT_XRGB8888, VK_FORMAT_B8G8R8A8_UNORM},
+      {DRM_FORMAT_ARGB8888, VK_FORMAT_B8G8R8A8_UNORM},
+      {DRM_FORMAT_XBGR8888, VK_FORMAT_R8G8B8A8_UNORM},
+      {DRM_FORMAT_ABGR8888, VK_FORMAT_R8G8B8A8_UNORM},
+      {DRM_FORMAT_XRGB2101010, VK_FORMAT_A2R10G10B10_UNORM_PACK32},
+      {DRM_FORMAT_ARGB2101010, VK_FORMAT_A2R10G10B10_UNORM_PACK32},
+      {DRM_FORMAT_XBGR2101010, VK_FORMAT_A2B10G10R10_UNORM_PACK32},
+      {DRM_FORMAT_ABGR2101010, VK_FORMAT_A2B10G10R10_UNORM_PACK32},
+      {DRM_FORMAT_XBGR16161616F, VK_FORMAT_R16G16B16A16_SFLOAT},
+      {DRM_FORMAT_ABGR16161616F, VK_FORMAT_R16G16B16A16_SFLOAT},
+      {DRM_FORMAT_XBGR16161616, VK_FORMAT_R16G16B16A16_UNORM},
+      {DRM_FORMAT_ABGR16161616, VK_FORMAT_R16G16B16A16_UNORM},
+    };
+
     VkFormat format_for(std::uint32_t fourcc) {
-      switch (fourcc) {
-        case DRM_FORMAT_XRGB8888:
-        case DRM_FORMAT_ARGB8888:
-          return VK_FORMAT_B8G8R8A8_UNORM;
-        case DRM_FORMAT_XBGR8888:
-        case DRM_FORMAT_ABGR8888:
-          return VK_FORMAT_R8G8B8A8_UNORM;
-        case DRM_FORMAT_XRGB2101010:
-        case DRM_FORMAT_ARGB2101010:
-          return VK_FORMAT_A2R10G10B10_UNORM_PACK32;
-        case DRM_FORMAT_XBGR2101010:
-        case DRM_FORMAT_ABGR2101010:
-          return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
-        case DRM_FORMAT_XBGR16161616F:
-        case DRM_FORMAT_ABGR16161616F:
-          return VK_FORMAT_R16G16B16A16_SFLOAT;
-        case DRM_FORMAT_XBGR16161616:
-        case DRM_FORMAT_ABGR16161616:
-          return VK_FORMAT_R16G16B16A16_UNORM;
-        default:
-          return VK_FORMAT_UNDEFINED;
+      for (const auto &[key, format] : capture_formats) {
+        if (key == fourcc) {
+          return format;
+        }
       }
+      return VK_FORMAT_UNDEFINED;
+    }
+
+    std::vector<VkDrmFormatModifierPropertiesEXT> modifier_properties(VkPhysicalDevice gpu, VkFormat format) {
+      VkDrmFormatModifierPropertiesListEXT mods {VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT};
+      VkFormatProperties2 props {VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &mods};
+      vkGetPhysicalDeviceFormatProperties2(gpu, format, &props);
+      std::vector<VkDrmFormatModifierPropertiesEXT> list(mods.drmFormatModifierCount);
+      mods.pDrmFormatModifierProperties = list.data();
+      vkGetPhysicalDeviceFormatProperties2(gpu, format, &props);
+      list.resize(std::min(list.size(), std::size_t(mods.drmFormatModifierCount)));
+      return list;
     }
 
     struct alignas(16) uniform_t {
@@ -83,6 +102,7 @@ namespace pyrowave::linux_gpu {
     PyroWave::Encoder encoder;
     config_t config;
     import_diagnostics::device_t diagnostic_device;
+    std::optional<dev_t> capture_node;
     Vulkan::Program *program = nullptr;
     Vulkan::ImageHandle planes[3];
     Vulkan::ImageHandle cursor_image, gamma_image;
@@ -170,6 +190,9 @@ namespace pyrowave::linux_gpu {
         }
         const char *extensions[] = {VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME};
         if (context.init_device(gpu, VK_NULL_HANDLE, extensions, 1)) {
+          if (exact) {
+            capture_node = node.st_rdev;
+          }
           diagnostic_device.configured_device = c.render_device;
           diagnostic_device.gpu_name.assign(properties.properties.deviceName, strnlen(properties.properties.deviceName, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE));
           diagnostic_device.vendor_id = properties.properties.vendorID;
@@ -278,14 +301,7 @@ namespace pyrowave::linux_gpu {
         error = import_diagnostics::describe(s, format, import_diagnostics::classify(s, format, {}), diagnostic_device);
         return {};
       }
-      VkDrmFormatModifierPropertiesListEXT mods {VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT};
-      VkFormatProperties2 props {VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &mods};
-      vkGetPhysicalDeviceFormatProperties2(context.get_gpu(), format, &props);
-      std::vector<VkDrmFormatModifierPropertiesEXT> list(mods.drmFormatModifierCount);
-      mods.pDrmFormatModifierProperties = list.data();
-      vkGetPhysicalDeviceFormatProperties2(context.get_gpu(), format, &props);
-      list.resize(std::min(list.size(), std::size_t(mods.drmFormatModifierCount)));
-      const auto check = import_diagnostics::classify(s, format, list);
+      const auto check = import_diagnostics::classify(s, format, modifier_properties(context.get_gpu(), format));
       if (check.rejection != import_diagnostics::rejection_e::none) {
         error = import_diagnostics::describe(s, format, check, diagnostic_device);
         return {};
@@ -390,6 +406,56 @@ namespace pyrowave::linux_gpu {
 #endif
   }
 
+  void core_t::remember_capture_modifiers() const {
+    if (!impl->capture_node) {
+      return;
+    }
+
+    std::vector<capture_modifier_t> supported;
+    {
+      auto lock = loader_gate.lock_shared();
+      const auto gpu = impl->context.get_gpu();
+      for (const auto &[fourcc, format] : capture_formats) {
+        for (const auto &mod : modifier_properties(gpu, format)) {
+          if (mod.drmFormatModifierPlaneCount != 1 ||
+              !import_diagnostics::supports_linear_sampling(mod.drmFormatModifierTilingFeatures)) {
+            continue;
+          }
+          VkPhysicalDeviceImageDrmFormatModifierInfoEXT tiling {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT};
+          tiling.drmFormatModifier = mod.drmFormatModifier;
+          tiling.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+          VkPhysicalDeviceExternalImageFormatInfo external {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO, &tiling};
+          external.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+          VkPhysicalDeviceImageFormatInfo2 image {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, &external};
+          image.format = format;
+          image.type = VK_IMAGE_TYPE_2D;
+          image.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+          image.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+          VkExternalImageFormatProperties memory {VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES};
+          VkImageFormatProperties2 properties {VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2, &memory};
+          if (vkGetPhysicalDeviceImageFormatProperties2(gpu, &image, &properties) == VK_SUCCESS &&
+              (memory.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT)) {
+            supported.push_back({fourcc, mod.drmFormatModifier, properties.imageFormatProperties.maxExtent});
+          }
+        }
+      }
+    }
+    std::lock_guard lock(capture_modifiers_mutex);
+    capture_modifiers.insert_or_assign(*impl->capture_node, std::move(supported));
+  }
+
+  std::optional<bool> core_t::supports_capture_modifier(dev_t node, std::uint32_t fourcc, std::uint64_t modifier, std::uint32_t width, std::uint32_t height) {
+    std::lock_guard lock(capture_modifiers_mutex);
+    auto it = capture_modifiers.find(node);
+    if (it == capture_modifiers.end()) {
+      return std::nullopt;
+    }
+    return std::ranges::any_of(it->second, [&](const auto &entry) {
+      return entry.fourcc == fourcc && entry.modifier == modifier &&
+             width <= entry.max_extent.width && height <= entry.max_extent.height;
+    });
+  }
+
   void core_t::shutdown() {
     std::shared_ptr<instance_factory_t> retired;
     {
@@ -410,7 +476,10 @@ namespace pyrowave::linux_gpu {
     return core;
   }
 
-  bool core_t::encode(const source_t &s, std::size_t budget, std::size_t boundary, std::vector<std::uint8_t> &bitstream, std::vector<packet_t> &packets, std::string &error) {
+  bool core_t::encode(const source_t &s, std::size_t budget, std::size_t boundary, std::vector<std::uint8_t> &bitstream, std::vector<packet_t> &packets, std::string &error, bool *capture_import_failed) {
+    if (capture_import_failed) {
+      *capture_import_failed = false;
+    }
     auto lock = loader_gate.lock_shared();
     auto &d = *impl;
     budget = std::min<std::size_t>(budget, UINT32_MAX) & ~std::size_t(3);
@@ -423,6 +492,9 @@ namespace pyrowave::linux_gpu {
     auto source = s.surface ? d.prepare_surface(s, error, used_linear_upload_fallback) :
                               (s.pixels && s.stride >= s.width * 4 ? d.upload(s.pixels, s.width, s.height, s.stride, VK_FORMAT_B8G8R8A8_UNORM) : Vulkan::ImageHandle {});
     if (!source) {
+      if (capture_import_failed) {
+        *capture_import_failed = s.surface != nullptr;
+      }
       if (error.empty()) {
         error = "no valid capture image";
       }

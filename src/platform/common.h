@@ -881,6 +881,11 @@ namespace platf {
       return false;
     }
 
+    /** Whether shared capture buffer selection depends on the active codecs. */
+    [[nodiscard]] virtual bool tracks_capture_codec_mix() const {
+      return false;
+    }
+
     virtual bool get_hdr_metadata(SS_HDR_METADATA &metadata) {
       std::memset(&metadata, 0, sizeof(metadata));
       return false;

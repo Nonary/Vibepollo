@@ -21,6 +21,10 @@ root = Path(sys.argv[1]).resolve()
 platform = root / "src/platform/linux"
 read = lambda name: (platform / name).read_text()
 graphics = method(read("graphics.cpp"), "std::optional<rgb_t> rgb_import_t::prepare")
+header = read("graphics.h")
+retry = "\n".join(method(header, signature) for signature in (
+    "bool wayland_layout_retry_pending(", "bool request_wayland_layout_retry(", "void mark_wayland_layout_working(")
+    if signature in header)
 vulkan = method(read("vulkan_encode.cpp"), "bool prepare_source(")
 pyro = method(read("pyrowave_core.cpp"), "Vulkan::ImageHandle prepare_surface(")
 
@@ -33,7 +37,7 @@ for name, file, owner in [
     ("vaapi", "vaapi.cpp", "class va_vram_t"),
 ]:
     convert = method(read(file).split(owner, 1)[1], "int convert(")
-    start = convert.index("if (descriptor.sequence == 0)")
+    start = convert.index("converted_frame = {}")
     end = convert.index("sws.load_vram(", start)
     methods.append(f"int {name}() {{ {convert[start:end]} return rgb; }}")
 
@@ -45,11 +49,14 @@ assert "snapshot_device.copy(snapshot, snapshot_render_device, frame, import)" i
 
 program = r"""
 #include "src/platform/linux/dmabuf_surface.h"
+#include <atomic>
 #include <cassert>
 #include <fcntl.h>
 #include <functional>
 #include <iostream>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 
 using Surface = egl::surface_descriptor_t;
@@ -71,18 +78,30 @@ int upload(const Surface &s) { assert(&s == original); calls += 'C'; return 3; }
 struct Handle { int *get() const { return nullptr; } };
 namespace gbm { using device = int; }
 namespace gl { struct { void Finish() {} } ctx; }
-int eglGetCurrentContext() { return 1; }
-int eglQueryAPI() { return 1; }
+int current_context = 1, current_api = 1;
+bool lose_context = false, lose_api = false;
+int eglGetCurrentContext() { return current_context; }
+int eglQueryAPI() { return current_api; }
 #define BOOST_LOG(level) std::clog
+struct wayland_layout_consumer_t {};
 namespace egl {
   struct display_t { using pointer = int*; };
   using rgb_t = int;
   struct rgb_import_t {
     struct { bool has_output() { return false; }
-      bool copy(int*, int*, const Surface &s, const auto &accept) { return snapshot_copy(s, accept); }
+      bool copy(int*, int*, const Surface &s, const auto &accept) {
+        const bool result = snapshot_copy(s, accept);
+        if (lose_context) current_context = 0;
+        if (lose_api) current_api = 0;
+        return result;
+      }
     } snapshot;
     bool snapshot_logged = false;
     bool direct_logged = false;
+    bool context_restored = true;
+    bool can_retry_layout() const { return context_restored; }
+    std::shared_ptr<wayland_layout_consumer_t> id = std::make_shared<wayland_layout_consumer_t>();
+    const auto &layout_consumer_id() const { return id; }
     std::optional<int> prepare(int*, int*, const Surface&);
   };
   std::optional<int> import_source(int*, const Surface &s) {
@@ -93,12 +112,22 @@ namespace egl {
   int create_blank(int) { return 0; }
   @GRAPHICS@
 }
+@RETRY_STATE@;
+using retry_state_t = wayland_layout_retry_t;
 struct Gl {
   egl::rgb_import_t rgb_import;
   Handle display, gbm;
   int img = 0, rgb = 0;
   unsigned sequence = 0;
-  struct { Surface sd; unsigned sequence = 0; } descriptor;
+  struct { bool repeats_previous = false; } converted_frame;
+  struct {
+    Surface sd;
+    unsigned sequence = 0;
+    std::shared_ptr<retry_state_t> wayland_layout_retry;
+    bool wayland_layout_retry_allowed = false;
+    std::shared_ptr<std::atomic_bool> wayland_recovery;
+    @RETRY@
+  } descriptor;
   @METHODS@
   int ram() {
     struct { Surface &sd; } surface {descriptor.sd};
@@ -154,11 +183,47 @@ int main() {
     assert(uploaded == (image && *image == 3));
     return image ? *image : -1;
   });
+  auto test_layout_retry_with_restored_context = [&](auto run) {
+    auto &signal = gl.descriptor.wayland_layout_retry;
+    signal = std::make_shared<retry_state_t>();
+    gl.descriptor.wayland_layout_retry_allowed = true;
+    tier = 3; s.modifier = 42; ++gl.descriptor.sequence; calls.clear();
+    assert(run() == 0 && calls == "DGI" && gl.converted_frame.repeats_previous && signal->failed_consumer.load());
+    ++gl.descriptor.sequence; calls.clear();
+    assert(run() == 0 && calls.empty() && gl.converted_frame.repeats_previous);
+    signal.reset();
+    tier = 1; s.modifier = 0; ++gl.descriptor.sequence;
+    assert(run() == 1 && calls == "D" && !gl.converted_frame.repeats_previous);
+  };
+  test_layout_retry_with_restored_context([&] { return gl.nvenc(); });
+  test_layout_retry_with_restored_context([&] { return gl.ffmpeg_cuda(); });
+  test_layout_retry_with_restored_context([&] { return gl.vaapi(); });
+  std::cout << "Three EGL consumers passed layout retry, queued frame skip, and resumed conversion\n";
+  auto test_snapshot_restore_failure = [&](auto run) {
+    auto &signal = gl.descriptor.wayland_layout_retry;
+    for (bool context_failure : {false, true}) {
+      signal = std::make_shared<retry_state_t>();
+      gl.descriptor.wayland_layout_retry_allowed = true;
+      lose_context = context_failure;
+      lose_api = !context_failure;
+      // Use linear to check that an invalid context prevents CPU upload too.
+      tier = 3; s.modifier = 0; ++gl.descriptor.sequence; calls.clear();
+      assert(run() == -1 && calls == "DGI" && !gl.converted_frame.repeats_previous && !signal->failed_consumer.load());
+      lose_context = lose_api = false;
+      current_context = current_api = 1;
+    }
+    signal.reset();
+  };
+  test_snapshot_restore_failure([&] { return gl.nvenc(); });
+  test_snapshot_restore_failure([&] { return gl.ffmpeg_cuda(); });
+  test_snapshot_restore_failure([&] { return gl.vaapi(); });
+  std::cout << "Three EGL consumers terminated on context or API restore failure\n";
   close(s.fds[0]);
 }
 """
 program = "#include <memory>\n#include <tuple>\n" + program
-for key, value in dict(GRAPHICS=graphics, METHODS="\n".join(methods), RAM=ram, VULKAN=vulkan, PYRO=pyro).items():
+program = program.replace("@RETRY_STATE@", method(header, "struct wayland_layout_retry_t {"))
+for key, value in dict(GRAPHICS=graphics, RETRY=retry, METHODS="\n".join(methods), RAM=ram, VULKAN=vulkan, PYRO=pyro).items():
     program = program.replace("@" + key + "@", value)
 with tempfile.TemporaryDirectory() as tmp:
     source = Path(tmp) / "routes.cpp"

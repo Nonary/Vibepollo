@@ -8,6 +8,11 @@
 #include <bitset>
 #include <chrono>
 #include <functional>
+#include <map>
+#include <span>
+#include <sys/types.h>
+#include <utility>
+#include <vector>
 
 #ifdef SUNSHINE_BUILD_WAYLAND
   #include <linux-dmabuf-unstable-v1.h>
@@ -33,15 +38,23 @@ namespace wl {
     void destroy();
 
     egl::surface_descriptor_t sd;
+    std::shared_ptr<egl::wayland_layout_retry_t> layout_retry;
+    bool layout_retry_allowed = false;
+    std::shared_ptr<std::atomic_bool> recovery;
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
   };
+
+  class interface_t;
 
   class dmabuf_t {
   public:
     enum status_e {
       WAITING,  ///< Waiting for a frame
       READY,  ///< Frame is ready
+      RETRY,  ///< Start another frame with a different GBM layout
+      DRAIN,  ///< Release encoder and image references, keeping the negotiated layouts
       REINIT,  ///< Reinitialize the frame
+      ERROR,  ///< Capture recovery is exhausted
     };
 
     dmabuf_t();
@@ -52,7 +65,10 @@ namespace wl {
     dmabuf_t &operator=(const dmabuf_t &) = delete;
     dmabuf_t &operator=(dmabuf_t &&) = delete;
 
-    void listen(zwlr_screencopy_manager_v1 *screencopy_manager, zwp_linux_dmabuf_v1 *dmabuf_interface, wl_output *output, bool blend_cursor = false);
+    void listen(const interface_t &capture_interface, wl_output *output, bool blend_cursor = false);
+    void abandon_frame();
+    void require_egl_import(platf::mem_type_e consumer) { egl_consumer = consumer; }
+    const std::string &render_device() const { return render_path; }
     static void buffer_params_created(void *data, struct zwp_linux_buffer_params_v1 *params, struct wl_buffer *wl_buffer);
     static void buffer_params_failed(void *data, struct zwp_linux_buffer_params_v1 *params);
     void buffer(zwlr_screencopy_frame_v1 *frame, std::uint32_t format, std::uint32_t width, std::uint32_t height, std::uint32_t stride);
@@ -74,10 +90,41 @@ namespace wl {
 
   private:
     bool init_gbm();
+    void cancel_frame();
+    bool finish_params(zwp_linux_buffer_params_v1 *params);
     void cleanup_gbm();
-    void create_and_copy_dmabuf(zwlr_screencopy_frame_v1 *frame);
+    std::optional<bool> probed_modifier_support(std::uint64_t modifier) const;
+    bool keep_default_bo(struct gbm_bo *bo);
+    enum class egl_import_e { unsupported, direct, external_only };
+    using egl_modifiers_t = std::map<std::uint64_t, egl_import_e>;
+    std::optional<egl_import_e> egl_modifier_support(std::uint64_t modifier);
+    std::optional<egl_modifiers_t> query_egl_modifiers();
+    bool modifier_rejected(std::uint64_t modifier) const;
+    void reject_current_modifier(bool timed_out = false);
+    void create_and_copy_dmabuf();
 
-    zwp_linux_dmabuf_v1 *dmabuf_interface {nullptr};
+    const interface_t *capture_interface {nullptr};
+    bool using_compatible_default = false;
+    enum class modifier_state_e { ready, retrying, rejected };
+    std::map<std::pair<std::uint32_t, std::uint64_t>, modifier_state_e> modifier_states;
+    std::optional<platf::mem_type_e> egl_consumer;
+    std::map<std::uint32_t, std::optional<egl_modifiers_t>> egl_modifiers;
+    struct consumer_layout_t {
+      std::shared_ptr<egl::wayland_layout_retry_t> signal = std::make_shared<egl::wayland_layout_retry_t>();
+      bool rejected = false;
+      bool had_fallback = false;
+      bool retained_default = false;
+      bool capacity_fallback = false;
+    };
+    struct consumer_format_t {
+      std::map<std::uint64_t, consumer_layout_t> layouts;
+      std::shared_ptr<std::atomic_bool> recovery;
+      bool retry_allocation = false;
+      enum class capacity_e { normal, draining, prefer_explicit };
+      capacity_e capacity = capacity_e::normal;
+      void update_recovery();
+    };
+    std::map<std::uint32_t, consumer_format_t> consumer_formats;
 
     struct {
       bool supported {false};
@@ -94,6 +141,12 @@ namespace wl {
       std::uint32_t height;
     } dmabuf_info;
 
+    std::string render_path;
+    std::optional<dev_t> render_node;
+    int gbm_render_fd = -1;
+    zwlr_screencopy_frame_v1 *current_capture {nullptr};
+    zwp_linux_buffer_params_v1 *pending_params {nullptr};
+    std::vector<zwp_linux_buffer_params_v1 *> abandoned_params;
     struct gbm_device *gbm_device {nullptr};
     struct gbm_bo *current_bo {nullptr};
     struct wl_buffer *current_wl_buffer {nullptr};
@@ -154,7 +207,12 @@ namespace wl {
     interface_t &operator=(const interface_t &) = delete;
     interface_t &operator=(interface_t &&) = delete;
 
-    void listen(wl_registry *registry);
+    void listen(wl_registry *registry, bool prefer_linear_dmabuf = false);
+    bool negotiates_dmabuf_modifiers() const { return prefer_linear_dmabuf; }
+    bool supports_dmabuf_modifier(std::uint32_t format, std::uint64_t modifier) const;
+    std::span<const std::pair<std::uint32_t, std::uint64_t>> advertised_dmabuf_modifiers() const {
+      return dmabuf_modifiers;
+    }
 
     bool operator[](interface_e bit) const {
       return interface[bit];
@@ -169,6 +227,8 @@ namespace wl {
     void add_interface(wl_registry *registry, std::uint32_t id, const char *interface, std::uint32_t version);
     void del_interface(wl_registry *registry, uint32_t id);
 
+    bool prefer_linear_dmabuf = false;
+    std::vector<std::pair<std::uint32_t, std::uint64_t>> dmabuf_modifiers;
     std::bitset<MAX_INTERFACES> interface;
     wl_registry_listener listener;
   };
