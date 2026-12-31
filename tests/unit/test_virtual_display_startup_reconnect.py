@@ -118,6 +118,7 @@ def admission(preflight=False):
     ))
     functions = '\n'.join(function(integration, signature) for signature in [
         'std::chrono::milliseconds operation_wait_slice(', 'HelperProcessState helper_process_state(',
+        'bool lock_pending_apply_execution(',
         'bool restore_expected_with_live_helper(', 'bool disarm_helper_restore_if_running(',
         'static void invalidate_apply_verification(',
     ])
@@ -267,13 +268,9 @@ struct Process { HANDLE get_process_handle() { return 1; } void terminate() { ++
 Process &helper_proc() { return process; }
 void terminate_helper_process() { helper_proc().terminate(); }
 bool sleep_with_cancellation(std::chrono::milliseconds wait, const std::function<bool()> &c, Time d) {
-  fake_now += wait; return !cancellation_requested(c) && fake_now < d;
+  fake_now = std::min(fake_now + wait, d); return !cancellation_requested(c) && fake_now < d;
 }
 std::mutex &pending_apply_execution_mutex() { static std::mutex m; return m; }
-bool lock_pending_apply_execution(std::unique_lock<std::mutex> &lock, const std::function<bool()> &c, Time d) {
-  if (cancellation_requested(c) || operation_deadline_expired(d)) return false;
-  lock.lock(); return true;
-}
 namespace platf::display_helper_client {
   bool send_disarm_restore_fast(int timeout, Time deadline) {
     ++fast_calls;
@@ -366,6 +363,21 @@ void reset() {
 }
 int main() {
 ''' + (ordered_tests if preflight else '') + r'''
+  {
+    reset(); first_send_ok = true;
+    const auto deadline = fake_now + 80ms;
+    const auto disarm = make_stream_start_restore_disarm({}, deadline);
+    disarm();
+    require(!g_restore_expected, "preflight failed to drain the previous restore");
+    // Teardown owns the execution lock across send_revert, but publishes
+    // its guard only after the write returns. Admission must wait or defer.
+    std::lock_guard teardown(pending_apply_execution_mutex());
+    bool admitted = false;
+    std::thread reconnect([&] { admitted = admit(deadline, [] { return false; }, disarm); });
+    reconnect.join();
+    require(!admitted && fake_now == deadline && fast_calls == 1,
+            "admission raced a new REVERT before its guard was published");
+  }
   {
     reset();
     require(first_launch_tv_off(fake_now + 2s), "TV-off first launch did not recover its stale pipe");
@@ -1041,5 +1053,5 @@ with tempfile.TemporaryDirectory(prefix='virtual-display-startup-') as temporary
             continue
         source, binary = directory / f'{name}.cpp', directory / name
         source.write_text(factory())
-        subprocess.run([args.compiler, '-std=c++20', '-Wall', '-Wextra', '-Werror', str(source), '-o', str(binary)], check=True)
+        subprocess.run([args.compiler, '-std=c++20', '-Wall', '-Wextra', '-Werror', '-pthread', str(source), '-o', str(binary)], check=True)
         subprocess.run([str(binary)], check=True)

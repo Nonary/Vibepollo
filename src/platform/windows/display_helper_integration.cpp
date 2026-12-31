@@ -1769,7 +1769,7 @@ namespace {
             return false;
           }
         }
-      } else {
+      } else if (wait == WAIT_OBJECT_0) {
         // Process exited; fall through to restart
         platf::display_helper_client::set_expected_helper_process_id(0);
         platf::display_helper_client::set_private_control_pipe_name({});
@@ -1777,6 +1777,13 @@ namespace {
         GetExitCodeProcess(h, &exit_code);
         BOOST_LOG(debug) << "Display helper process detected as exited (code=" << exit_code << "); preparing restart.";
         g_running_helper_legacy.reset();
+      } else {
+        // A failed probe must not send a possibly restoring helper through
+        // kill_all_helper_processes while preparing the next APPLY.
+        const auto error = GetLastError();
+        BOOST_LOG(warning) << "Display helper: could not confirm process state (winerr="
+                           << error << "), deferring restart.";
+        return false;
       }
     }
     if (shutting_down ||
@@ -2990,12 +2997,13 @@ namespace display_helper_integration {
   bool restore_in_progress(
     std::function<bool()> cancellation_predicate,
     const std::chrono::steady_clock::time_point operation_deadline) {
-    if (shutdown_requested()) {
+    // REVERT publishes its guard after writing to the pipe. A new teardown
+    // can start after preflight, so serialize both the read and any clearing
+    // of a stopped helper's guard with that dispatch.
+    std::unique_lock<std::mutex> execution_lock(pending_apply_execution_mutex(), std::defer_lock);
+    if (shutdown_requested() ||
+        !lock_pending_apply_execution(execution_lock, cancellation_predicate, operation_deadline)) {
       return true;
-    }
-    if ((cancellation_predicate && cancellation_predicate()) ||
-        operation_deadline_expired(operation_deadline)) {
-      return g_restore_expected.load(std::memory_order_relaxed);
     }
     const bool restoring = restore_expected_with_live_helper(
       cancellation_predicate,
