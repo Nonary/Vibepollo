@@ -1461,16 +1461,20 @@ namespace proc {
     if (!launch_session->dd_config_option_override && _app.dd_config_option_override) {
       launch_session->dd_config_option_override = _app.dd_config_option_override;
     }
+    const bool using_lossless_provider = _app.lossless_scaling_framegen &&
+                                         boost::iequals(_app.frame_generation_provider, "lossless-scaling");
     std::optional<double> effective_lossless_target = launch_session->lossless_scaling_target_fps;
-    if (
-      (!effective_lossless_target || *effective_lossless_target <= 0) &&
-      launch_session->fps > 0
-    ) {
+    const bool automatic_lossless_target =
+      (!effective_lossless_target || *effective_lossless_target <= 0) && launch_session->fps > 0;
+    // A retry cannot retarget the provider prepared for this application execution.
+    launch_session->lossless_scaling_fps_prepared = using_lossless_provider && automatic_lossless_target;
+    if (automatic_lossless_target) {
       effective_lossless_target = (double) launch_session->fps / 1000.0;
     }
     launch_session->lossless_scaling_target_fps = effective_lossless_target;
 
     std::optional<int> effective_lossless_rtss = launch_session->lossless_scaling_rtss_limit;
+    launch_session->lossless_scaling_rtss_limit_derived = false;
     if (
       (!effective_lossless_rtss || *effective_lossless_rtss <= 0) &&
       effective_lossless_target && *effective_lossless_target > 0
@@ -1478,6 +1482,7 @@ namespace proc {
       int computed_limit = (int) std::lround(*effective_lossless_target * 0.5);
       if (computed_limit > 0) {
         effective_lossless_rtss = computed_limit;
+        launch_session->lossless_scaling_rtss_limit_derived = true;
       } else {
         effective_lossless_rtss.reset();
       }
@@ -2234,8 +2239,6 @@ namespace proc {
     _env["SUNSHINE_FRAME_GENERATION_PROVIDER"] =
       _app.frame_generation_enabled ? _app.frame_generation_provider : "";
 
-    const bool using_lossless_provider = _app.lossless_scaling_framegen &&
-                                         boost::iequals(_app.frame_generation_provider, "lossless-scaling");
     if (lossless_scaling_enabled) {
       _env[ENV_LOSSLESS_ENABLED] = "1";
       _env["SUNSHINE_LOSSLESS_SCALING_FRAMEGEN"] = _app.lossless_scaling_framegen ? "1" : "";
@@ -3526,7 +3529,9 @@ namespace proc {
   active_session_guard_t proc_t::active_session_guard() const {
     std::scoped_lock lk(_apps_mutex);
     active_session_guard_t guard;
-    guard.has_active_app = _app_id > 0;
+    guard.app_id = _app_id.load(std::memory_order_acquire);
+    guard.has_active_app = guard.app_id > 0;
+    guard.app_uuid = guard.has_active_app ? _app.uuid : std::string();
     guard.playnite_id = guard.has_active_app ? _app.playnite_id : std::string();
     guard.uses_playnite = guard.has_active_app && !_app.playnite_id.empty();
     guard.client_uuid = guard.has_active_app ? _active_client_uuid : std::string();

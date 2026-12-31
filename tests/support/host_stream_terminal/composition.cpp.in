@@ -156,7 +156,7 @@ struct LockedState {std::mutex mutex;SessionState state;auto lock(){return std::
 struct client_disconnect_result_t {bool disconnected=false;std::vector<remote_session::role_e> pending_roles;std::vector<std::uint64_t> pending_generations;};
 struct rtsp_server_t {
  LockedState _session_state;Pool startup_pool,io_context;host_stream_control::startup_dispatch_t startup_tasks;std::atomic_bool stopping=false;
- struct launch_session_entry_t {std::shared_ptr<launch_session_t> session;std::chrono::steady_clock::time_point expires_at;bool startup_claimed=false;};
+@LAUNCH_ENTRY@
  std::mutex _launch_sessions_mutex;std::vector<launch_session_entry_t> _launch_sessions;
  struct Timer {void cancel(){}} raised_timer;
  void arm_launch_timer_locked(){}
