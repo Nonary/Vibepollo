@@ -155,6 +155,7 @@ program = r'''
 #include <mutex>
 #include <optional>
 #include <set>
+#include <shared_mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -185,6 +186,16 @@ struct NullLog { template<class T> NullLog &operator<<(const T &) { return *this
 #define BOOST_LOG(level) NullLog {}
 
 namespace config {
+  struct ApplyGate {
+    bool writing = false, reading = false;
+    bool try_lock_shared() {
+      assert(!reading);
+      reading = !writing;
+      return reading;
+    }
+    void unlock_shared() { assert(reading); reading = false; }
+  };
+  ApplyGate &apply_gate_mutex() { static ApplyGate gate; return gate; }
   struct video_t {
     enum class virtual_display_mode_e { disabled, per_client, shared };
     virtual_display_mode_e virtual_display_mode = virtual_display_mode_e::disabled;
@@ -220,14 +231,16 @@ namespace integration_fake {
   display_helper::failed_revert_policy::slot_t failed_revert;
   int watchdog_starts = 0;
   std::stop_source worker_stop;
-  std::function<void()> during_first_interval;
+  std::function<void()> during_first_interval, during_second_interval;
   bool pipe_dead = false;
   int pipe_resets = 0;
   int sleeps = 0;
   void advance_clock() {
+    assert(!config::apply_gate_mutex().reading);
     assert(++sleeps <= 150);
     if (sleeps == 10 && during_first_interval) during_first_interval();
     if (sleeps == 50) helper_start_result = true;
+    if (sleeps == 60 && during_second_interval) during_second_interval();
   }
 #endif
   void reset() {
@@ -246,6 +259,7 @@ namespace integration_fake {
     watchdog_starts = 0;
     worker_stop = std::stop_source{};
     during_first_interval = {};
+    during_second_interval = {};
     pipe_dead = false;
     pipe_resets = 0;
     sleeps = 0;
@@ -572,6 +586,24 @@ static void test_idle_settings_save_retries_in_the_watchdog_loop() {
   watchdog_proc(worker_stop.get_token());
   assert(worker_stop.stop_requested() && sleeps == 50);
   assert(revert_sends == 1 && last_prefer_golden && !failed_revert.pending());
+}
+
+static void test_settings_write_supersedes_retry_before_dispatch() {
+  using namespace integration_fake;
+  reset(); helper_start_result = false;
+  assert(!display_helper_integration::revert(false, false, false));
+  helper_start_result = true;
+  // A new save is installing configuration, before it reserves cleanup and
+  // issues its own REVERT. The watchdog must leave the old request alone.
+  config::apply_gate_mutex().writing = true;
+  during_first_interval = [] {
+    assert(helper_calls == 1 && revert_sends == 0 && failed_revert.pending());
+    assert(display_helper_integration::revert(true, false, false));
+    config::apply_gate_mutex().writing = false;
+  };
+  watchdog_proc(worker_stop.get_token());
+  assert(!config::apply_gate_mutex().writing && !config::apply_gate_mutex().reading);
+  assert(worker_stop.stop_requested() && revert_sends == 1 && last_prefer_golden);
 }
 
 static void test_ordinary_replay_cannot_override_disabled_configuration() {
@@ -995,6 +1027,24 @@ namespace platf::display_helper_client {
 ''' + ping_send + r'''
 }
 
+#if HAS_REPLAY
+static void test_settings_write_keeps_live_stream_heartbeat() {
+  using namespace integration_fake;
+  reset(); stream_active = true;
+  during_first_interval = [] {
+    config::apply_gate_mutex().writing = true;
+    ping_wire_fake::last_payload.clear();
+  };
+  during_second_interval = [] {
+    assert(ping_wire_fake::last_payload == std::vector<std::uint8_t>{1});
+    config::apply_gate_mutex().writing = false;
+    stream_active = false;
+  };
+  watchdog_proc(worker_stop.get_token());
+  assert(sleeps == 100 && helper_starts == 1 && revert_sends == 0);
+}
+#endif
+
 static void test_ping_wire_format_keeps_plain_probes_unowned() {
   using namespace ping_wire_fake;
   assert(platf::display_helper_client::send_ping(std::nullopt));
@@ -1035,6 +1085,8 @@ int main() {
   test_stream_end_recovers_a_dead_cached_pipe();
   test_session_only_automation_does_not_lose_its_final_restore();
   test_idle_settings_save_retries_in_the_watchdog_loop();
+  test_settings_write_supersedes_retry_before_dispatch();
+  test_settings_write_keeps_live_stream_heartbeat();
   test_ordinary_replay_cannot_override_disabled_configuration();
   test_replay_is_retained_until_dispatch_and_preserves_cleanup_policy();
   test_drained_launch_cannot_renew_missed_removal_authority();

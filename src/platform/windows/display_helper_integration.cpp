@@ -23,6 +23,7 @@
   #include <mutex>
   #include <optional>
   #include <set>
+  #include <shared_mutex>
   #include <string>
   #include <string_view>
   #include <thread>
@@ -2390,86 +2391,71 @@ namespace {
       );
     };
 
-    while (!st.stop_requested()) {
-      try {
-        if (watchdog_should_stop(st)) {
-          break;
+    auto poll = [&] {
+      // A settings save installs new policy before it reserves cleanup and
+      // sends its own REVERT. Never wait behind the writer or hold this gate
+      // across the polling interval.
+      std::shared_lock config_lock(config::apply_gate_mutex(), std::try_to_lock);
+      if (!config_lock.owns_lock()) {
+        // A live stream still needs its heartbeat. Ping uses only transport
+        // state. Reconnect and retry can wait for the settings write to end.
+        if (helper_ready && stream_is_active_or_pending()) {
+          (void) ping_with_stream_owner();
         }
-        if (!dd_feature_enabled()) {
-          if (helper_ready) {
-            if (!orphan_recovery_monitor().awaiting_final_restore()) {
-              platf::display_helper_client::reset_connection();
-            }
-            helper_ready = false;
-          }
-          // A per-session virtual display can be the only reason automation
-          // was enabled. Finish its accepted restore under the idle gates
-          // without starting the normal helper heartbeat while disabled.
-          if (g_failed_revert.pending()) {
-            retry_failed_revert_if_idle();
-            if (watchdog_should_stop(st)) {
-              break;
-            }
-          }
-          sleep_interruptible(kActiveInterval);
-          continue;
-        }
+        return kActiveInterval;
+      }
+      if (watchdog_should_stop(st)) {
+        return kActiveInterval;
+      }
 
-        if (!helper_ready) {
-          helper_ready = ensure_helper_started();
-          if (!helper_ready) {
-            sleep_interruptible(kActiveInterval);
-            continue;
-          }
-          if (ping_with_stream_owner() && g_failed_revert.pending()) {
-            retry_failed_revert_if_idle();
-            if (watchdog_should_stop(st)) {
-              break;
-            }
-          }
-        }
-
-        // This worker only needs a snapshot to select its polling interval.
-        // session_count() reaps STOPPING sessions, whose join path can call
-        // stop_watchdog() and make this worker attempt to join itself. For the
-        // same reason read the app id instead of running(): running() can drive a
-        // deferred launch and call terminate(), which this worker must not do.
-        const bool suspended =
-          (rtsp_stream::session_count_no_cleanup() == 0) &&
-          (proc::proc.current_app_id() > 0);
-        const auto interval = suspended && !g_failed_revert.pending() ? kSuspendedInterval : kActiveInterval;
-        sleep_interruptible(interval);
-        if (watchdog_should_stop(st)) {
-          break;
-        }
-
-        if (!ping_with_stream_owner()) {
-          if (watchdog_should_stop(st)) {
-            break;
-          }
-          // Avoid logging ping failures to reduce log spam; proceed to reconnect
+      if (!dd_feature_enabled()) {
+        if (helper_ready && !orphan_recovery_monitor().awaiting_final_restore()) {
           platf::display_helper_client::reset_connection();
-          helper_ready = ensure_helper_started();
-          if (!helper_ready) {
-            continue;
+        }
+        helper_ready = false;
+        // Skip the heartbeat. A retired virtual session's accepted REVERT
+        // can still start the helper under the replay gates below.
+      } else {
+        if (helper_ready && !ping_with_stream_owner()) {
+          if (watchdog_should_stop(st)) {
+            return kActiveInterval;
           }
-          // Do not re-apply automatically on reconnect; just confirm IPC is reachable.
-          helper_ready = ping_with_stream_owner();
+          platf::display_helper_client::reset_connection();
+          helper_ready = false;
         }
-        if (helper_ready) {
-          retry_failed_revert_if_idle();
+        if (!helper_ready) {
+          // Reconnect without re-applying the last stream's layout.
+          helper_ready = ensure_helper_started() && ping_with_stream_owner();
+          if (!helper_ready) {
+            return kActiveInterval;
+          }
         }
+      }
+
+      retry_failed_revert_if_idle();
+      if (watchdog_should_stop(st) || !helper_ready || g_failed_revert.pending()) {
+        return kActiveInterval;
+      }
+      // Use snapshots only. session_count() and running() can drive
+      // teardown or launch work and re-enter stop_watchdog().
+      const bool suspended = rtsp_stream::session_count_no_cleanup() == 0 && proc::proc.current_app_id() > 0;
+      return suspended ? kSuspendedInterval : kActiveInterval;
+    };
+
+    while (!st.stop_requested()) {
+      auto interval = kActiveInterval;
+      try {
+        interval = poll();
       } catch (const std::exception &e) {
         BOOST_LOG(error) << "Display helper watchdog failed: " << e.what();
         reset_connection_noexcept();
         helper_ready = false;
-        sleep_interruptible(kActiveInterval);
       } catch (...) {
         BOOST_LOG(error) << "Display helper watchdog failed with an unknown exception.";
         reset_connection_noexcept();
         helper_ready = false;
-        sleep_interruptible(kActiveInterval);
       }
+      sleep_interruptible(interval);
     }
   }
 
@@ -2868,10 +2854,6 @@ namespace display_helper_integration {
       return false;
     }
     clear_pending_apply_queue_locked();
-    // Keep a missed REVERT until this APPLY succeeds: the new layout's owner
-    // then restores it when its own session ends. If setup fails, is skipped
-    // or is cancelled, the watchdog still replays the original REVERT.
-    display_helper::failed_revert_policy::apply_scope_t failed_revert_apply {g_failed_revert};
 
     // Remember the session's virtual display before the APPLY payload is built so the
     // helper can exclude it from the pre-apply baseline it may capture.
@@ -2907,7 +2889,9 @@ namespace display_helper_integration {
       if (startup_cancellation_predicate()) return false;
       if (verification_ticket) *verification_ticket = *ticket;
     }
-    failed_revert_apply.applied(true);
+    // The execution lock excludes replay through verification. Only a
+    // successful replacement takes over responsibility for restoration.
+    g_failed_revert.clear();
     return true;
   }
 
@@ -2919,13 +2903,13 @@ namespace display_helper_integration {
     const RevertOwnershipPolicy ownership_policy,
     const FinalRestoreDisplayPolicy display_policy) {
     return dispatch_revert({
-      prefer_golden_if_current_missing,
-      override_managed_ownership,
-      allow_disabled_recovery,
-      ownership_policy == RevertOwnershipPolicy::RetainPausedNormalGame,
-      display_policy == FinalRestoreDisplayPolicy::RemoveAfterRestore,
-      proc::proc.current_app_id() > 0,
-      g_final_restore_cleanup_generation.load(std::memory_order_acquire),
+      .prefer_golden_if_current_missing = prefer_golden_if_current_missing,
+      .override_managed_ownership = override_managed_ownership,
+      .allow_disabled_recovery = allow_disabled_recovery,
+      .retain_paused_app = ownership_policy == RevertOwnershipPolicy::RetainPausedNormalGame,
+      .remove_display_after_restore = display_policy == FinalRestoreDisplayPolicy::RemoveAfterRestore,
+      .issued_with_app_running = proc::proc.current_app_id() > 0,
+      .cleanup_generation = g_final_restore_cleanup_generation.load(std::memory_order_acquire),
     }, recovery_ticket, {});
   }
 
@@ -3380,21 +3364,18 @@ namespace display_helper_integration {
     BOOST_LOG(info) << "Display helper: applying deferred configuration for session " << pending.session_id << ".";
     // This entry point's predicate belongs to an owned shutdown worker by
     // contract, so a caller that supplies one is shutdown-class.
-    bool ok;
-    {
-      // Settle before the idle-stop path releases the execution lock. A
-      // subsequent REVERT may already be waiting to record a new failure.
-      display_helper::failed_revert_policy::apply_scope_t failed_revert_apply {g_failed_revert};
-      ok = apply_internal(
-        pending.request,
-        false,
-        nullptr,
-        cancellation_predicate,
-        ApplyRetryPolicy::Full,
-        {},
-        static_cast<bool>(cancellation_predicate)
-      );
-      failed_revert_apply.applied(ok);
+    const bool ok = apply_internal(
+      pending.request,
+      false,
+      nullptr,
+      cancellation_predicate,
+      ApplyRetryPolicy::Full,
+      {},
+      static_cast<bool>(cancellation_predicate)
+    );
+    if (ok) {
+      // Clear before releasing the execution lock to the next REVERT.
+      g_failed_revert.clear();
     }
     if (ok && stream_was_live_when_claimed && session) {
       if (const auto generation = active_session_generation_for(*session)) {

@@ -1,5 +1,4 @@
 #include <gtest/gtest.h>
-#include <stdexcept>
 #include <src/platform/windows/failed_revert_policy.h>
 
 namespace policy = display_helper::failed_revert_policy;
@@ -104,67 +103,27 @@ TEST(FailedRevertPolicy, RevertIssuedWhilePausedReplaysWithTheAppStillPaused) {
   EXPECT_FALSE(replay->retain_paused_app);
 }
 
-TEST(FailedRevertPolicy, SuccessfulApplyClearsAndALaterFailureReplacesTheMissedRevert) {
+TEST(FailedRevertPolicy, LaterFailureReplacesTheMissedRevert) {
   policy::slot_t slot;
   slot.remember(paused_game_restore());
-  {
-    policy::apply_scope_t apply {slot};
-    apply.applied(true);
-  }
-  EXPECT_FALSE(slot.pending());
-  EXPECT_FALSE(slot.replayable(idle).has_value());
-
-  slot.remember(paused_game_restore());
-  slot.remember(final_stream_restore());
+  auto final = final_stream_restore();
+  final.cleanup_generation = 42;
+  slot.remember(final);
   const auto replay = slot.replayable(idle);
   ASSERT_TRUE(replay.has_value());
   EXPECT_FALSE(replay->retain_paused_app);
   EXPECT_TRUE(replay->remove_display_after_restore);
+  EXPECT_EQ(replay->cleanup_generation, 42u);
 }
 
-TEST(FailedRevertPolicy, FailedOrCancelledApplyKeepsTheOriginalRevertForReplay) {
-  policy::slot_t slot;
-  policy::request_t missed;
-  missed.prefer_golden_if_current_missing = false;
-  missed.override_managed_ownership = true;
-  missed.allow_disabled_recovery = true;
-  missed.remove_display_after_restore = true;
-  slot.remember(missed);
-
-  // A resume APPLY for a recreated display fails its setup, or is cancelled
-  // when the resume aborts: either way it never calls applied(true).
-  for (const bool cancelled : {false, true}) {
-    {
-      policy::apply_scope_t apply {slot};
-      // While the APPLY is in flight, the watchdog must not replay under it.
-      EXPECT_FALSE(slot.replayable(idle).has_value());
-      if (!cancelled) {
-        apply.applied(false);
-      }
-    }
-    EXPECT_TRUE(slot.pending());
-  }
-
-  // The helper is reachable again and the host is idle: the original REVERT
-  // replays with its original policies.
-  const auto replay = slot.replayable(idle);
-  ASSERT_TRUE(replay.has_value());
-  EXPECT_FALSE(replay->prefer_golden_if_current_missing);
-  EXPECT_TRUE(replay->override_managed_ownership);
-  EXPECT_TRUE(replay->allow_disabled_recovery);
-  EXPECT_TRUE(replay->remove_display_after_restore);
-  EXPECT_TRUE(slot.pending());
-}
-
-TEST(FailedRevertPolicy, ApplyThatThrowsKeepsTheMissedRevert) {
-  policy::slot_t slot;
-  slot.remember(final_stream_restore());
-  try {
-    policy::apply_scope_t apply {slot};
-    throw std::runtime_error("apply failed");
-  } catch (const std::runtime_error &) {
-  }
-  EXPECT_TRUE(slot.replayable(idle).has_value());
+TEST(FailedRevertPolicy, DisabledAutomationRequiresExplicitRecoveryOrRetiredVirtualSession) {
+  auto request = final_stream_restore();
+  EXPECT_FALSE(request.can_finish_while_disabled());
+  request.enabled_by_virtual_session = true;
+  EXPECT_TRUE(request.can_finish_while_disabled());
+  request.enabled_by_virtual_session = false;
+  request.allow_disabled_recovery = true;
+  EXPECT_TRUE(request.can_finish_while_disabled());
 }
 
 // The idle DD settings-save path: streaming_will_stop() has already stopped the
