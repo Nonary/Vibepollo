@@ -76,10 +76,14 @@ namespace platf::vhf_keyboard_mouse {
       assert(!receipt.wait()); // no cursor/key-state-based success
       assert(!receipt.pending.empty()); // timed-out receipts remain uncertain
 
-      receipt.pending.clear();
+      assert(receipt.discard_desktop_receipts() && receipt.wait());
       asynchronous_stream(receipt);
       coalesced_absolute(receipt);
       observer_scope(receipt);
+
+      receipt.removed = true;
+      assert(!receipt.discard_desktop_receipts());
+      assert(!receipt.arm(expected));
     }
 
     static void asynchronous_stream(mouse_receipt &receipt) {

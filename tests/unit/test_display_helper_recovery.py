@@ -50,6 +50,21 @@ def function(source, signature):
 
 integration_source = integration_path.read_text()
 integration = function(integration_source, "bool revert(const bool prefer_golden_if_current_missing, const bool override_managed_ownership")
+pending_apply = function(integration_source, "bool apply_pending_if_ready(").replace(
+    "std::chrono::steady_clock::now()", "integration_fake::now"
+)
+pending_types = "\n".join(
+    function(integration_source, marker) + ";"
+    for marker in ("struct PendingSessionSnapshot", "struct PendingApplyState")
+).replace("rtsp_stream::launch_session_t::resolution_override_t", "int")
+pending_state = "\n".join(
+    function(integration_source, marker)
+    for marker in ("std::mutex &pending_apply_mutex()", "std::optional<PendingApplyState> &pending_apply_state()")
+)
+pending_timing = "\n".join(
+    line for line in integration_source.splitlines()
+    if line.strip().startswith("constexpr ") and (" kDeferredApply" in line or " kMaxDeferredApplyAttempts " in line)
+)
 legacy = function(legacy_path.read_text(), "void attempt_revert_after_disconnect(ServiceState &state, std::atomic<bool> &running, uint64_t connection_epoch)")
 legacy_source = legacy_path.read_text()
 heartbeat_ping = function(legacy_source, "void record_heartbeat_ping()")
@@ -126,12 +141,14 @@ ticket_declaration = ticket_declaration.replace("OWNERSHIP_DEFAULT", ", RevertOw
 ticket_declaration = ticket_declaration.replace("FINAL_RESTORE_DEFAULT", ", FinalRestoreDisplayPolicy = FinalRestoreDisplayPolicy::Retain" if has_final_restore_policy_parameter else "")
 
 program = r'''
+#include <algorithm>
 #include <atomic>
 #include <array>
 #include <cassert>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <mutex>
 #include <optional>
@@ -323,6 +340,80 @@ namespace display_helper_integration {
   bool stream_is_active_or_pending() { return integration_fake::stream_active; }
 ''' + ticket_declaration + integration + r'''
 ''' + integration_wrapper + r'''
+}
+
+namespace integration_fake {
+  std::chrono::steady_clock::time_point now {};
+  bool locked = false;
+  int apply_calls = 0;
+}
+namespace platf {
+  bool is_running_as_system() { return true; }
+  [[maybe_unused]] bool is_lock_screen_active() { return integration_fake::locked; }
+}
+namespace rtsp_stream { struct launch_session_t; }
+namespace display_helper_integration {
+  struct DisplayApplyRequest { rtsp_stream::launch_session_t *session {}; };
+}
+''' + pending_types + r'''
+namespace rtsp_stream {
+  struct launch_session_t : PendingSessionSnapshot {};
+}
+''' + pending_state + '\n' + pending_timing + '\n' + function(integration_source, "std::chrono::milliseconds deferred_apply_retry_delay(") + r'''
+enum class ApplyRetryPolicy { Full };
+bool lock_pending_apply_execution(std::unique_lock<std::mutex> &lock, const std::function<bool()> &) {
+  lock.lock();
+  return true;
+}
+bool user_session_ready() { return true; }
+bool stream_is_active_or_pending() { return true; }
+bool apply_internal(const display_helper_integration::DisplayApplyRequest &request, bool, void *,
+                    const std::function<bool()> &, ApplyRetryPolicy, std::chrono::steady_clock::time_point, bool) {
+  assert(request.session && request.session->id == 42);
+  ++integration_fake::apply_calls;
+  return true;
+}
+std::optional<int> active_session_generation_for(const rtsp_stream::launch_session_t &) { return {}; }
+void adopt_watchdog_session_generation(int) {}
+void stop_watchdog() {}
+namespace proc { struct { int current_app_id() const { return 0; } } proc; }
+namespace display_helper_integration {
+''' + pending_apply + r'''
+}
+
+static void test_deferred_apply_waits_through_lock_and_restarts_delay() {
+  using namespace integration_fake;
+  using display_helper_integration::apply_pending_if_ready;
+  const auto poll = [] { return apply_pending_if_ready({}); };
+  const auto queue = [] {
+    auto &pending = pending_apply_state().emplace();
+    pending.has_session = true;
+    pending.session_id = pending.session_snapshot.id = 42;
+  };
+  queue();
+  locked = true;
+  for (int poll_index = 0; poll_index < 10; ++poll_index) {
+    now += 7s;
+    assert(!poll());
+  }
+  assert(apply_calls == 0 && pending_apply_state()->attempts == 0);
+  locked = false;
+  assert(!poll());
+  now += 1999ms;
+  assert(!poll());
+  now += 1ms;
+  assert(poll() && apply_calls == 1 && !pending_apply_state());
+
+  queue();
+  assert(!poll());
+  now += 1s;
+  locked = true;
+  assert(!poll());
+  now += 7s;
+  locked = false;
+  assert(!poll());
+  now += 2s;
+  assert(poll() && apply_calls == 2 && !pending_apply_state());
 }
 
 #if HAS_OWNERSHIP_POLICY
@@ -771,6 +862,7 @@ static void test_ping_does_not_clear_an_explicit_restore_request() {
 }
 
 int main() {
+  test_deferred_apply_waits_through_lock_and_restarts_delay();
   test_engine_defaults_and_restore();
   test_legacy_virtual_screen_uses_exact_layout_target();
 #if HAS_OWNERSHIP_POLICY
