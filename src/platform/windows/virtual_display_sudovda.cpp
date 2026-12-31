@@ -2043,92 +2043,214 @@ namespace VDISPLAY_SUDOVDA {
       return false;
     }
 
-    bool luid_equals(const LUID &lhs, const LUID &rhs) {
-      return lhs.LowPart == rhs.LowPart && lhs.HighPart == rhs.HighPart;
-    }
-
-    struct DisplayConfigIdentity {
-      std::optional<std::wstring> source_gdi_device_name;
-      std::optional<std::wstring> monitor_device_path;
-      std::optional<std::wstring> monitor_friendly_device_name;
+    struct added_monitor_source_t {
+      LUID adapter;
+      UINT id;
     };
 
-    std::optional<DisplayConfigIdentity> query_display_config_identity_inner(const VIRTUAL_DISPLAY_ADD_OUT &output) {
-      const UINT flags = QDC_VIRTUAL_MODE_AWARE | QDC_DATABASE_CURRENT;
-      UINT path_count = 0;
-      UINT mode_count = 0;
-      if (GetDisplayConfigBufferSizes(flags, &path_count, &mode_count) != ERROR_SUCCESS) {
-        return std::nullopt;
+    struct added_monitor_path_t {
+      std::string path;
+      bool active;
+      std::vector<added_monitor_source_t> sources;
+      bool name_access_denied;
+    };
+
+    bool shares_added_monitor_source(const added_monitor_path_t &lhs, const added_monitor_path_t &rhs) {
+      return std::any_of(lhs.sources.begin(), lhs.sources.end(), [&](const auto &left) {
+        return std::any_of(rhs.sources.begin(), rhs.sources.end(), [&](const auto &right) {
+          return luid_equal(left.adapter, right.adapter) && left.id == right.id;
+        });
+      });
+    }
+
+    struct added_monitor_query_t {
+      bool topology_read = false;
+      std::optional<added_monitor_path_t> target;
+      bool continuity_lost = false;
+      bool proven_monitor_active = false;
+      std::vector<std::pair<LUID, UINT>> denied_peer_targets {};
+    };
+
+    std::pair<LONG, std::string> read_monitor_target_name(const LUID &adapter, UINT id) {
+      DISPLAYCONFIG_TARGET_DEVICE_NAME target_name {};
+      target_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+      target_name.header.size = sizeof(target_name);
+      target_name.header.adapterId = adapter;
+      target_name.header.id = id;
+      const LONG name_result = DisplayConfigGetDeviceInfo(&target_name.header);
+      std::string monitor_path;
+      if (name_result == ERROR_SUCCESS && target_name.monitorDevicePath[0] != L'\0') {
+        monitor_path = platf::to_utf8(target_name.monitorDevicePath);
+      }
+      return {name_result, std::move(monitor_path)};
+    }
+
+    added_monitor_query_t query_added_monitor_path_inner(
+      const VIRTUAL_DISPLAY_ADD_OUT &output,
+      const std::string &proven_path
+    ) {
+      // The driver target may be available only before Windows activates it on
+      // another adapter. Read its monitor interface path from the live topology.
+      std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+      const auto query_paths = [&](UINT flags) -> LONG {
+        for (int attempt = 0; attempt < 3; ++attempt) {
+          UINT path_count = 0;
+          UINT mode_count = 0;
+          const LONG size_result = GetDisplayConfigBufferSizes(flags, &path_count, &mode_count);
+          if (size_result != ERROR_SUCCESS) {
+            return size_result;
+          }
+
+          paths.resize(path_count);
+          std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
+          const LONG result = QueryDisplayConfig(flags, &path_count, path_count ? paths.data() : nullptr, &mode_count, mode_count ? modes.data() : nullptr, nullptr);
+          if (result == ERROR_INSUFFICIENT_BUFFER) {
+            continue;
+          }
+          if (result == ERROR_SUCCESS) {
+            paths.resize(path_count);
+          }
+          return result;
+        }
+        return ERROR_INSUFFICIENT_BUFFER;
+      };
+
+      LONG result = query_paths(QDC_ALL_PATHS | QDC_VIRTUAL_MODE_AWARE);
+      if (result == ERROR_INVALID_PARAMETER || result == ERROR_NOT_SUPPORTED) {
+        result = query_paths(QDC_ALL_PATHS);
+      }
+      if (result != ERROR_SUCCESS) {
+        return {};
       }
 
-      std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);
-      std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
-      if (QueryDisplayConfig(flags, &path_count, path_count ? paths.data() : nullptr, &mode_count, mode_count ? modes.data() : nullptr, nullptr) != ERROR_SUCCESS) {
-        return std::nullopt;
-      }
-
-      for (UINT i = 0; i < path_count; ++i) {
-        const auto &path = paths[i];
-        if (!luid_equals(path.targetInfo.adapterId, output.AdapterLuid) || path.targetInfo.id != output.TargetId) {
+      bool active = false;
+      std::vector<added_monitor_source_t> sources;
+      for (const auto &path : paths) {
+        const auto &target = path.targetInfo;
+        if (!target.targetAvailable || !luid_equal(target.adapterId, output.AdapterLuid) || target.id != output.TargetId) {
           continue;
         }
 
-        DisplayConfigIdentity identity;
-
-        DISPLAYCONFIG_SOURCE_DEVICE_NAME source_name {};
-        source_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
-        source_name.header.size = sizeof(source_name);
-        source_name.header.adapterId = path.sourceInfo.adapterId;
-        source_name.header.id = path.sourceInfo.id;
-        if (DisplayConfigGetDeviceInfo(&source_name.header) == ERROR_SUCCESS && source_name.viewGdiDeviceName[0] != L'\0') {
-          identity.source_gdi_device_name = std::wstring(source_name.viewGdiDeviceName);
+        const added_monitor_source_t source {path.sourceInfo.adapterId, path.sourceInfo.id};
+        if ((path.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0) {
+          // Once active, the target has one established source.
+          sources.assign(1, source);
+          active = true;
+          break;
         }
-
-        DISPLAYCONFIG_TARGET_DEVICE_NAME target_name {};
-        target_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
-        target_name.header.size = sizeof(target_name);
-        target_name.header.adapterId = path.targetInfo.adapterId;
-        target_name.header.id = path.targetInfo.id;
-        if (DisplayConfigGetDeviceInfo(&target_name.header) == ERROR_SUCCESS) {
-          if (target_name.monitorFriendlyDeviceName[0] != L'\0') {
-            identity.monitor_friendly_device_name = std::wstring(target_name.monitorFriendlyDeviceName);
-          }
-          if (target_name.monitorDevicePath[0] != L'\0') {
-            identity.monitor_device_path = std::wstring(target_name.monitorDevicePath);
-          }
-        }
-
-        return identity;
+        sources.push_back(source);
+      }
+      std::optional<added_monitor_path_t> added_target;
+      if (!sources.empty()) {
+        auto [name_result, monitor_path] = read_monitor_target_name(output.AdapterLuid, output.TargetId);
+        added_target = added_monitor_path_t {
+          std::move(monitor_path), active, std::move(sources), name_result == ERROR_ACCESS_DENIED,
+        };
       }
 
-      return std::nullopt;
+      bool proven_monitor_active = !proven_path.empty() && added_target && added_target->active &&
+                                   equals_ci(added_target->path, proven_path);
+      std::vector<std::pair<LUID, UINT>> denied_peers;
+      if (!proven_path.empty() && !proven_monitor_active) {
+        // CCD can still expose the original monitor when enumeration lacks its GDI source name.
+        proven_monitor_active = std::any_of(paths.begin(), paths.end(), [&](const auto &path) {
+          const auto &target = path.targetInfo;
+          if ((path.flags & DISPLAYCONFIG_PATH_ACTIVE) == 0 || !target.targetAvailable ||
+              (luid_equal(target.adapterId, output.AdapterLuid) && target.id == output.TargetId)) {
+            return false;
+          }
+
+          const auto [peer_result, peer_path] = read_monitor_target_name(target.adapterId, target.id);
+          if (peer_result == ERROR_ACCESS_DENIED) {
+            denied_peers.emplace_back(target.adapterId, target.id);
+          }
+          return equals_ci(peer_path, proven_path);
+        });
+      }
+      return {true, std::move(added_target), false, proven_monitor_active, std::move(denied_peers)};
     }
 
-    std::optional<DisplayConfigIdentity> query_display_config_identity(const VIRTUAL_DISPLAY_ADD_OUT &output) {
-      // Try without impersonation first (works if already in user context)
-      if (auto result = query_display_config_identity_inner(output)) {
-        return result;
-      }
-
-      // QueryDisplayConfig requires user session context when running as SYSTEM
+    template<class Read>
+    auto read_display_state_as_user(Read read) -> decltype(read()) {
+      // QueryDisplayConfig requires the user's session when running as SYSTEM.
       HANDLE user_token = platf::retrieve_users_token(false);
       if (!user_token) {
-        BOOST_LOG(debug) << "query_display_config_identity: unable to retrieve user token";
-        return std::nullopt;
+        return {};
       }
 
-      std::optional<DisplayConfigIdentity> result;
+      decltype(read()) result;
       const auto impersonation_ec = platf::impersonate_current_user(user_token, [&]() {
-        result = query_display_config_identity_inner(output);
+        result = read();
       });
-
       CloseHandle(user_token);
 
       if (impersonation_ec) {
-        BOOST_LOG(debug) << "query_display_config_identity: impersonation failed";
+        BOOST_LOG(debug) << "SudoVDA display query: impersonation failed";
+        return {};
+      }
+      return result;
+    }
+
+    added_monitor_query_t query_added_monitor_path(
+      const VIRTUAL_DISPLAY_ADD_OUT &output,
+      const std::string &proven_path = {}
+    ) {
+      const auto read = [&]() {
+        return query_added_monitor_path_inner(output, proven_path);
+      };
+      auto result = read();
+      if (!result.topology_read) {
+        return read_display_state_as_user(read);
+      }
+      const bool added_name_denied = result.target && result.target->name_access_denied;
+      if (result.proven_monitor_active || (!added_name_denied && result.denied_peer_targets.empty())) {
+        return result;
       }
 
+      auto user_result = read_display_state_as_user([&]() -> added_monitor_query_t {
+        // Retry the denied names from the original snapshot. The presence of
+        // the proven interface can veto a refresh even when the new name was readable.
+        for (const auto &[adapter, id] : result.denied_peer_targets) {
+          if (equals_ci(read_monitor_target_name(adapter, id).second, proven_path)) {
+            return {false, std::nullopt, false, true};
+          }
+        }
+        return added_name_denied ? read() : added_monitor_query_t {};
+      });
+      if (user_result.proven_monitor_active) {
+        result.proven_monitor_active = true;
+        return result;
+      }
+      if (user_result.topology_read) {
+        // Inactive targets can expose alternate sources in either session.
+        if (!user_result.target || !shares_added_monitor_source(*result.target, *user_result.target) ||
+            (result.target->active && !user_result.target->active)) {
+          return {true, std::nullopt, true};
+        }
+        return user_result;
+      }
       return result;
+    }
+
+    template<class Matches>
+    std::optional<display_device::EnumeratedDeviceList> enumerate_creation_devices(Matches matches) {
+      const auto read = []() {
+        return platf::display_helper::Coordinator::instance().enumerate_devices(
+          display_device::DeviceEnumerationDetail::Minimal
+        );
+      };
+      const auto contains_expected = [&](const auto &devices) {
+        return devices && std::any_of(devices->begin(), devices->end(), matches);
+      };
+
+      auto devices = read();
+      // Direct enumeration can omit the requested monitor or expose only an inactive source.
+      if (!contains_expected(devices)) {
+        if (auto user_devices = read_display_state_as_user(read); contains_expected(user_devices)) {
+          return user_devices;
+        }
+      }
+      return devices;
     }
 
     std::optional<std::wstring> resolve_monitor_device_path_once(
@@ -3866,20 +3988,20 @@ namespace VDISPLAY_SUDOVDA {
         return std::nullopt;
       }
 
+      const auto matches_device_id = [&](const auto &device) {
+        return is_virtual_display_device(device) && equals_ci(device.m_device_id, expected_device_id);
+      };
       constexpr auto kIdentityTimeout = std::chrono::seconds(2);
       constexpr auto kPollInterval = std::chrono::milliseconds(50);
       const auto deadline = std::chrono::steady_clock::now() + kIdentityTimeout;
       while (!stop_token.stop_requested() && std::chrono::steady_clock::now() < deadline) {
-        const auto devices =
-          platf::display_helper::Coordinator::instance().enumerate_devices(
-            display_device::DeviceEnumerationDetail::Minimal
-          );
+        const auto devices = enumerate_creation_devices([&](const auto &device) {
+          return matches_device_id(device) && (device.m_info || !device.m_display_name.empty());
+        });
         if (devices) {
           const display_device::EnumeratedDevice *exact_match = nullptr;
           for (const auto &device : *devices) {
-            if (!is_virtual_display_device(device) ||
-                device.m_device_id.empty() ||
-                !equals_ci(device.m_device_id, expected_device_id)) {
+            if (!matches_device_id(device)) {
               continue;
             }
             if (exact_match) {
@@ -3923,66 +4045,102 @@ namespace VDISPLAY_SUDOVDA {
       constexpr auto kPollInterval = std::chrono::milliseconds(50);
       const auto deadline = std::chrono::steady_clock::now() + kIdentityTimeout;
 
-      std::optional<DisplayConfigIdentity> display_config_identity;
-      std::optional<std::wstring> added_gdi_name;
+      std::optional<added_monitor_path_t> monitor;
+      std::optional<added_monitor_path_t> unnamed_target;
+      std::optional<added_monitor_path_t> pending_refresh;
+      std::optional<std::string> refreshed_path;
+      bool may_refresh_path = false;
       while (!stop_token.stop_requested() && std::chrono::steady_clock::now() < deadline) {
-        if (auto current_identity = query_display_config_identity(output)) {
-          display_config_identity = std::move(current_identity);
-        }
-
-        wchar_t added_name[CCHDEVICENAME] {};
-        if (GetAddedDisplayName(output, added_name) && added_name[0] != L'\0') {
-          added_gdi_name = std::wstring(added_name);
-        }
-
-        const std::optional<std::string> monitor_path =
-          display_config_identity &&
-              display_config_identity->monitor_device_path &&
-              !display_config_identity->monitor_device_path->empty() ?
-            std::make_optional(platf::to_utf8(*display_config_identity->monitor_device_path)) :
-            std::nullopt;
-        std::vector<std::string> gdi_names;
-        if (display_config_identity &&
-            display_config_identity->source_gdi_device_name &&
-            !display_config_identity->source_gdi_device_name->empty()) {
-          gdi_names.push_back(
-            normalize_display_name(
-              platf::to_utf8(*display_config_identity->source_gdi_device_name)
-            )
-          );
-        }
-        if (added_gdi_name && !added_gdi_name->empty()) {
-          const auto normalized = normalize_display_name(platf::to_utf8(*added_gdi_name));
-          if (std::find(gdi_names.begin(), gdi_names.end(), normalized) == gdi_names.end()) {
-            gdi_names.push_back(normalized);
+        if (!monitor) {
+          auto query = query_added_monitor_path(output);
+          auto &current = query.target;
+          const bool target_disappeared = query.topology_read && !current && unnamed_target;
+          const bool active_source_changed = current && unnamed_target && unnamed_target->active &&
+            (!current->active || !shares_added_monitor_source(*current, *unnamed_target));
+          if (query.continuity_lost || target_disappeared || active_source_changed) {
+            BOOST_LOG(error) << "Lost SudoVDA target continuity before resolving the monitor interface path.";
+            return std::nullopt;
+          }
+          if (current) {
+            if (current->path.empty()) {
+              unnamed_target = std::move(current);
+            } else {
+              monitor = std::move(current);
+              may_refresh_path = !monitor->active;
+            }
           }
         }
 
-        if (monitor_path || !gdi_names.empty()) {
-          const auto devices =
-            platf::display_helper::Coordinator::instance().enumerate_devices(
-              display_device::DeviceEnumerationDetail::Minimal
-            );
+        if (monitor) {
+          const auto active_path = [](const auto &device, const std::string &path) {
+            // An active path can have a GDI name before its source mode or EDID is ready.
+            return equals_ci(device.m_monitor_device_path, path) && (device.m_info || !device.m_display_name.empty());
+          };
+          const auto active_monitor = [&](const auto &device) {
+            return active_path(device, monitor->path);
+          };
+          auto devices = enumerate_creation_devices(active_monitor);
+          const auto original_is_active = [&]() {
+            return devices && std::any_of(devices->begin(), devices->end(), active_monitor);
+          };
+
+          if (original_is_active()) {
+            may_refresh_path = false;
+            refreshed_path.reset();
+          } else if (may_refresh_path) {
+            // Even a failed enumeration or an inactive alternate can coincide with
+            // the driver target disappearing. Only the proven path survives that gap.
+            auto query = query_added_monitor_path(output, monitor->path);
+            auto &current = query.target;
+            if (!query.topology_read) {
+              // A failed read alone does not establish removal. Keep waiting unless
+              // enumeration lost the interface or a pending source needed rechecking.
+              const auto matches_monitor = [&](const auto &device) {
+                return equals_ci(device.m_monitor_device_path, monitor->path);
+              };
+              may_refresh_path = !pending_refresh && (!devices || std::any_of(devices->begin(), devices->end(), matches_monitor));
+            } else if (!current || query.continuity_lost || query.proven_monitor_active) {
+              may_refresh_path = false;
+            } else if (pending_refresh && !pending_refresh->active) {
+              // An inactive gap must end with the proven interface before activation can refresh it.
+              may_refresh_path = !current->active && equals_ci(current->path, monitor->path);
+              pending_refresh.reset();
+            } else if (pending_refresh &&
+                       (!current->active || !shares_added_monitor_source(*current, *pending_refresh))) {
+              may_refresh_path = false;
+            } else if (current->path.empty()) {
+              // Recheck the source on every poll until Windows supplies the active path.
+              pending_refresh = std::move(current);
+            } else if (current->active) {
+              refreshed_path = std::move(current->path);
+              may_refresh_path = false;
+            } else {
+              may_refresh_path = equals_ci(current->path, monitor->path);
+            }
+          }
+
+          if (refreshed_path) {
+            const auto active_refresh = [&](const auto &device) {
+              return active_path(device, *refreshed_path);
+            };
+            if (!devices || std::none_of(devices->begin(), devices->end(), active_refresh)) {
+              if (auto refreshed_devices = enumerate_creation_devices(active_refresh)) {
+                devices = std::move(refreshed_devices);
+              }
+            }
+            // CCD can still see the proven path before its GDI name returns.
+            if (original_is_active() || query_added_monitor_path(output, monitor->path).proven_monitor_active) {
+              refreshed_path.reset();
+            }
+          }
+
           if (devices) {
+            const auto &selected_path = refreshed_path ? *refreshed_path : monitor->path;
             const display_device::EnumeratedDevice *exact_match = nullptr;
             for (const auto &device : *devices) {
-              if (!is_virtual_display_device(device) || device.m_device_id.empty()) {
-                continue;
-              }
-
-              const bool monitor_path_matches =
-                monitor_path &&
-                !device.m_monitor_device_path.empty() &&
-                equals_ci(device.m_monitor_device_path, *monitor_path);
-              const auto normalized_display_name =
-                device.m_display_name.empty() ?
-                  std::string {} :
-                  normalize_display_name(device.m_display_name);
-              const bool gdi_name_matches =
-                !monitor_path &&
-                !normalized_display_name.empty() &&
-                std::find(gdi_names.begin(), gdi_names.end(), normalized_display_name) != gdi_names.end();
-              if (!monitor_path_matches && !gdi_name_matches) {
+              if (!is_virtual_display_device(device) ||
+                  device.m_device_id.empty() ||
+                  !equals_ci(device.m_monitor_device_path, selected_path)) {
                 continue;
               }
 
@@ -4004,9 +4162,7 @@ namespace VDISPLAY_SUDOVDA {
               return exact_virtual_display_identity_t {
                 .device_id = exact_match->m_device_id,
                 .display_name = platf::from_utf8(exact_match->m_display_name),
-                .monitor_device_path = exact_match->m_monitor_device_path.empty() ?
-                                         std::nullopt :
-                                         std::make_optional(platf::from_utf8(exact_match->m_monitor_device_path)),
+                .monitor_device_path = platf::from_utf8(exact_match->m_monitor_device_path),
               };
             }
           }
@@ -4028,43 +4184,32 @@ namespace VDISPLAY_SUDOVDA {
       const std::optional<std::wstring> &display_name,
       const std::optional<std::string> &device_id
     ) {
-      auto devices = platf::display_helper::Coordinator::instance().enumerate_devices(display_device::DeviceEnumerationDetail::Minimal);
-      if (!devices) {
-        return false;
-      }
-
       std::optional<std::string> normalized_name;
       if (display_name && !display_name->empty()) {
         normalized_name = normalize_display_name(platf::to_utf8(*display_name));
       }
 
-      for (const auto &device : *devices) {
+      const auto matches = [&](const auto &device) {
         if (!is_virtual_display_device(device)) {
-          continue;
+          return false;
         }
 
         if (device_id && !device_id->empty()) {
-          if (!device.m_device_id.empty() && equals_ci(device.m_device_id, *device_id)) {
-            return true;
-          }
-          continue;
+          return equals_ci(device.m_device_id, *device_id);
         }
 
         if (normalized_name) {
           const auto device_name = normalize_display_name(device.m_display_name);
           const auto friendly_name = normalize_display_name(device.m_friendly_name);
-          if ((!device_name.empty() && device_name == *normalized_name) ||
-              (!friendly_name.empty() && friendly_name == *normalized_name)) {
-            return true;
-          }
+          return (!device_name.empty() && device_name == *normalized_name) ||
+                 (!friendly_name.empty() && friendly_name == *normalized_name);
         }
 
-        if ((!device_id || device_id->empty()) && !normalized_name) {
-          return true;
-        }
-      }
+        return true;
+      };
 
-      return false;
+      const auto devices = enumerate_creation_devices(matches);
+      return devices && std::any_of(devices->begin(), devices->end(), matches);
     }
 
     bool confirm_virtual_display_persistence(
