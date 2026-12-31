@@ -13,6 +13,8 @@ root = Path(__file__).resolve().parents[2]
 rtsp = (root / 'src/rtsp.cpp').read_text()
 start = rtsp.index('        std::shared_ptr<stream::session_t> stream_session;')
 gate = rtsp[start:rtsp.index('        server->post([server, socket', start)]
+# Exercise the Windows startup branch with fixture types on every host.
+gate = gate.replace('#ifdef _WIN32', '#if 1').replace('std::chrono::steady_clock::now()', 'startup_now')
 stream = (root / 'src/stream.cpp').read_text()
 def function(source, name):
     start = source.index(name)
@@ -59,11 +61,18 @@ program = r'''
 #include <vector>
 #include "src/rtsp_launch_registry.h"
 using namespace std::string_view_literals;
+using namespace std::chrono_literals;
+constexpr std::chrono::steady_clock::time_point startup_now {10s};
 namespace pending_policy = rtsp_stream::pending_policy;
 namespace host_stream_control {struct activity_guard_t {explicit operator bool() const {return true;}};}
 namespace config {
  struct {std::chrono::seconds ping_timeout{30};} stream;
+ struct video_t {
+   enum class virtual_display_mode_e {per_client, shared};
+   virtual_display_mode_e virtual_display_mode = virtual_display_mode_e::per_client;
+ } video;
 }
+using display_mode = config::video_t::virtual_display_mode_e;
 namespace asio {void post(int, const auto &callback) {callback();}}
 struct TestLog {
  TestLog &operator<<(const auto &) {return *this;}
@@ -75,7 +84,12 @@ struct qualification_probe_t final : platf::capture_qualification_t {
  void encoded(std::uint32_t) noexcept override {}
  void cancel() noexcept override {++cancellations;}
 };
-struct monitor_t {std::shared_ptr<platf::capture_qualification_t> capture_qualification;};
+struct monitor_t {
+ std::shared_ptr<platf::capture_qualification_t> capture_qualification {};
+ int dynamicRange = 0;
+ bool force_sdr = false, prefer_sdr_10bit = false, rtx_hdr_active = false;
+ std::chrono::steady_clock::time_point virtual_display_hdr_settle_until {};
+};
 struct Launch {
  std::shared_ptr<platf::capture_qualification_t> capture_qualification;
  remote_session::role_e role=remote_session::role_e::monitor;
@@ -86,6 +100,8 @@ struct Launch {
  bool monitor_stream_published=false, new_monitor_display=false;
  std::shared_ptr<void> audio_context_guard, display_power_guard, exact_target_hold;
  std::array<std::uint8_t,16> virtual_display_guid_bytes{};
+ bool virtual_display = false, virtual_display_needs_resume_apply = false;
+ std::optional<display_mode> virtual_display_mode_override;
 };
 constexpr int ML_FF_SESSION_ID_V1=2;
 bool compatible=true;
@@ -169,11 +185,12 @@ struct Server {
  @RETIREMENT@
 };
 bool activates_vulkan_hdr_layer_for_stream(const monitor_t&) {return false;}
-void run(int code,bool late,bool can_start=true,bool new_display=false) {
+void run(int code,bool late,bool can_start=true,bool new_display=false,
+         const Launch &request={}, monitor_t monitor={}, bool expect_hdr_deadline=false) {
  compatible=can_start;released=started=reconciled=0;
  result=code;throws=late;partial_registration=false;unlocked_on_destroy=false;
  Server value;auto *server=&value;
- auto session=std::make_shared<Launch>();
+ auto session=std::make_shared<Launch>(request);
  session->new_monitor_display=new_display;
  session->virtual_display_guid_bytes[0]=42;
  // Production's startup clone carries identity. The pending launch owns the
@@ -189,12 +206,14 @@ void run(int code,bool late,bool can_start=true,bool new_display=false) {
  assert(value.session_raise(session));
  assert(value.retain_pending_runtime_holds(launch_session));
  const std::string remote_address="fake",client_uuid="client";
- struct {monitor_t monitor; int mlFeatureFlags=ML_FF_SESSION_ID_V1;} config;
+ struct {monitor_t monitor; int mlFeatureFlags=ML_FF_SESSION_ID_V1;} config {monitor};
  // Stands in for the scope guard that finishes the claim if startup unwinds early.
  struct {bool armed=true; void disable() {armed=false;}} startup_claim_guard;
  {
  std::unique_lock lifecycle_lock{lifecycle};std::unique_lock _hot_apply_gate{apply};
  @GATE@
+ assert(config.monitor.virtual_display_hdr_settle_until ==
+        (expect_hdr_deadline ? startup_now + 5s : std::chrono::steady_clock::time_point {}));
  assert(!_hot_apply_gate.owns_lock()&&!lifecycle_lock.owns_lock());
  assert(startup_failed==(!compatible||late||code!=0));
  assert(startup_status==(code==stream::session::START_PACING_REJECTED&&!late?400:500));
@@ -235,6 +254,33 @@ void run(int code,bool late,bool can_start=true,bool new_display=false) {
 int main(){
  run(-1,false);run(stream::session::START_PACING_REJECTED,false);run(0,false);run(0,true);
  run(0,false,false,false);run(0,false,false,true);
+
+ const auto check_hdr = [](const Launch &request, monitor_t monitor, bool expected = false) {
+   run(0, false, true, false, request, monitor, expected);
+ };
+ Launch retained;
+ retained.virtual_display = true;
+ retained.virtual_display_needs_resume_apply = true;
+ const monitor_t native_hdr {.dynamicRange = 1};
+ check_hdr(retained, native_hdr, true);
+ check_hdr(retained, {});
+ check_hdr(retained, {.dynamicRange = 1, .force_sdr = true});
+ check_hdr(retained, {.dynamicRange = 1, .prefer_sdr_10bit = true});
+ check_hdr(retained, {.dynamicRange = 1, .rtx_hdr_active = true});
+
+ auto fresh = retained;
+ fresh.virtual_display_needs_resume_apply = false;
+ check_hdr(fresh, native_hdr);
+ auto physical = retained;
+ physical.virtual_display = false;
+ check_hdr(physical, native_hdr);
+ auto overridden = retained;
+ overridden.virtual_display_mode_override = display_mode::shared;
+ check_hdr(overridden, native_hdr);
+ config::video.virtual_display_mode = display_mode::shared;
+ check_hdr(retained, native_hdr);
+ overridden.virtual_display_mode_override = display_mode::per_client;
+ check_hdr(overridden, native_hdr, true);
 }
 '''.replace('@PACING@',pacing).replace('@GATE@',gate).replace('@RETIREMENT@',retirement)
 with tempfile.TemporaryDirectory(prefix='rtsp-startup-gate-') as directory:
@@ -242,4 +288,4 @@ with tempfile.TemporaryDirectory(prefix='rtsp-startup-gate-') as directory:
     sanitizer_flags = ['-fsanitize=address,undefined'] if os.name != 'nt' else []
     subprocess.run([args.compiler,'-std=c++23','-Wall','-Wextra','-Werror','-Wno-misleading-indentation',*sanitizer_flags,'-I',str(root),str(cpp),str(root/'src/rtsp_pending_policy.cpp'),'-o',str(binary)],check=True)
     subprocess.run([str(binary)],check=True)
-print('PASS: admitted RTSP startup transfers the original capture ticket, cancels failed starts once, and preserves monitor retirement and retry behavior')
+print('PASS: six RTSP startup cases and ten Windows HDR deadline eligibility cases')

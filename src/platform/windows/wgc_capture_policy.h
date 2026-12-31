@@ -48,7 +48,7 @@ namespace platf::dxgi::wgc_policy {
     bool hdr;
   };
 
-  constexpr bool matches_captured_target(
+  constexpr bool matches_captured_output(
     const output_target_identity_t &captured,
     const output_target_identity_t &observed
   ) noexcept {
@@ -62,7 +62,14 @@ namespace platf::dxgi::wgc_policy {
            captured.rect_top == observed.rect_top &&
            captured.rect_right == observed.rect_right &&
            captured.rect_bottom == observed.rect_bottom &&
-           captured.rotation == observed.rotation &&
+           captured.rotation == observed.rotation;
+  }
+
+  constexpr bool matches_captured_target(
+    const output_target_identity_t &captured,
+    const output_target_identity_t &observed
+  ) noexcept {
+    return matches_captured_output(captured, observed) &&
            captured.hdr_valid == observed.hdr_valid &&
            captured.hdr == observed.hdr;
   }
