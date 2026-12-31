@@ -15,6 +15,11 @@ def section(source, start, end):
 
 
 reservation = section(private, "    struct reservation_t {", "    struct pending_retirement_t {")
+dummy_activation = section(private, "    bool same_disabled_dummy(", "    void discard_encoded_retirement(")
+retire = section(private, "  static bool retire_reservation(", "  bool remote_apply_composed_topology(")
+reject = section(private, "  bool release_rejected_preparation(", "  bool preserve_physical_for_encoded_owner(")
+restore = private[private.index("  static bool revert_locked("):]
+reservation_plan = section(restore, "    std::set<std::string> reserved_outputs;", "    if (!load_snapshot_if_needed(manager))")
 lookup = section(private, "    std::string connector_sysfs_path(", "    bool connector_is_connected(")
 reserve = section(private, "    std::optional<std::string> reserve_output(", "  }  // namespace")
 prepare = section(private, "      const auto previous = manager.reservations.find(identity);",
@@ -23,6 +28,8 @@ rollback = section(backend, "  void prepared_display_t::rollback(", "  const bac
 program = r"""
 #include "src/platform/linux/private_display_capture_policy.h"
 #include "src/platform/linux/kmsgrab_managed_connector.h"
+#include "src/platform/linux/private_display_restore_policy.h"
+#include "src/display_target_lease.h"
 #include <cassert>
 #include <chrono>
 #include <cctype>
@@ -30,31 +37,68 @@ program = r"""
 #include <iostream>
 #include <set>
 using namespace platf;
+using json = int;
 #define BOOST_LOG(level) std::cerr
 #define SUNSHINE_BUILD_DRM 1
 std::filesystem::path drm_class_fixture;
-namespace restore_policy {
-enum class connection_result_e { failed, published, pending };
-template<class... Args> connection_result_e connect_with_snapshot_and_publication(Args&&...) { std::abort(); }
+namespace platf::linux_private_display::restore_policy {
+// Both scanouts keep their mode. Only frame delivery changes on disable.
+bool retirement_survivor_ready(int, int, auto frame) { return frame(); }
 }
+namespace restore_policy = platf::linux_private_display::restore_policy;
 """
 program += reservation
 program += r"""
 struct state_t {
+  std::mutex mutex;
+  std::vector<composed_scanout_t> composed_scanouts;
+  std::atomic<std::uint64_t> cleanup_generation {0};
+  std::optional<std::uint64_t> whole_desktop_restore_generation;
+  struct guard_t { struct { std::string name; } source; };
+  struct retirement_t { guard_t *gate; };
+  std::atomic<retirement_t *> protected_retirement {nullptr};
   std::map<std::string, reservation_t> reservations;
   linux_private_display_capture::reserved_connector_t reserved_capture;
   std::set<std::string> newly_connected_reservations;
-  int snapshot {};
+  std::optional<int> snapshot;
 };
+state_t &state() { static state_t manager; return manager; }
 bool published = true;
+bool dummy_on = true, lose_frame = false;
+std::map<std::string, std::string> identities {{"DP-1", "original"}};
+auto physical_connector_identities(int) { return identities; }
 int reads, fail_read;
 std::optional<int> query_configuration() {
   if (++reads == fail_read) return std::nullopt;
   return 1;
 }
-const int *find_output(const int &config, const std::string &name) { return published && name == "DP-1" ? &config : nullptr; }
+const int *find_output(const int &config, const std::string &name) {
+  static const int peer = 2;
+  if (name == "Virtual-2") return &peer;
+  return published && name == "DP-1" ? &config : nullptr;
+}
 bool connected(int) { return true; }
-bool enabled(int) { return true; }
+bool enabled(int output) { return output == 2 || dummy_on; }
+bool process_shutdown_preserve_requested() { return false; }
+std::string client_reservation_identity(const std::string &client) { return client; }
+void discard_encoded_retirement() {}
+void remember_scale(state_t &, const std::string &, const int *) {}
+bool reserved_connector_verified_disconnected(const auto &) { std::abort(); }
+bool disconnect_reserved_output(const auto &) { std::abort(); }
+bool preserve_physical_for_encoded_owner(const std::string &) { return false; }
+std::vector<std::string> capture_output_names() { return {"Virtual-2"}; }
+bool has_retirement_frame(int, const auto &) { return !lose_frame || dummy_on; }
+bool execute_configuration(const std::vector<std::string> &args, const char *) {
+  assert(args == std::vector<std::string>{"output.DP-1.disable"});
+  dummy_on = false;
+  return true;
+}
+bool wait_for_configuration(auto check) { return check(1); }
+bool reactivate_retired_outputs(int, const std::set<std::string> &outputs) {
+  assert(outputs == std::set<std::string>{"DP-1"});
+  dummy_on = true;
+  return true;
+}
 bool snapshot_configuration_if_needed(state_t &, int) { std::abort(); }
 bool connect_managed_output(const std::string &) { std::abort(); }
 bool wait_for_output_publication(const std::string &) { std::abort(); }
@@ -77,10 +121,17 @@ bool capture_output_available(const std::string &, const std::optional<std::stri
 }
 struct result_t { std::string error; bool reused_private_capture {}; };
 """
-program += lookup.replace('"/sys/class/drm"', "drm_class_fixture") + reserve
+program += lookup.replace('"/sys/class/drm"', "drm_class_fixture") + dummy_activation + reserve + retire + reject
 program += r"""
+bool plan_unplugs(state_t &manager, std::set<std::string> &expected) {
+  auto current = query_configuration();
+""" + reservation_plan + r"""
+  expected = reserved_outputs;
+  return true;
+}
 bool prepare(state_t &manager, const std::string &identity, std::string &target, bool &reused) {
   struct {
+    std::uint32_t id {47};
     std::optional<config::video_t::virtual_display_layout_e> virtual_display_layout_override;
     std::optional<std::string> exclusive_private_capture;
     bool virtual_display_failed {};
@@ -97,19 +148,17 @@ program += prepare + r"""
   return false;
 }
 int immediate, scheduled;
-int token_rollbacks, recompositions, native_releases;
-bool remote_owner {};
+int token_rollbacks, token_releases;
 namespace platf::linux_private_display {
   void restore_after_failed_preparation() { ++scheduled; }
-  bool remote_remove_owned_display(const std::string &) { ++native_releases; return true; }
 }
 namespace remote_display_topology {
   struct coordinator_t {
     bool rollback_normal_game_identity(const std::string &, std::uint64_t) { ++token_rollbacks; return true; }
-    std::vector<std::string> protected_remote_monitor_client_ids() {
-      return remote_owner ? std::vector<std::string>{"owner"} : std::vector<std::string>{};
+    void release_normal_game_identity(const std::string &, std::uint64_t token) {
+      assert(token == 48);
+      ++token_releases;
     }
-    bool reapply_composed_topology() { ++recompositions; return true; }
   };
   coordinator_t &instance() { static coordinator_t coordinator; return coordinator; }
 }
@@ -128,7 +177,7 @@ int main(int, char **argv) {
     std::filesystem::create_directories(path);
     std::ofstream(path / "status") << value;
   };
-  state_t manager;
+  auto &manager = state();
   std::string target;
   bool reused {};
   status(0, "connected"); status(1, "disconnected");
@@ -165,7 +214,8 @@ int main(int, char **argv) {
   manager.reservations.clear(); // Real release ends the old pin.
   status(0, "disconnected");
   fail_read = 2;
-  assert(!prepare(manager, "fresh", target, reused) && manager.reservations.empty());
+  assert(!prepare(manager, "fresh", target, reused));
+  assert(manager.reservations.at("fresh").cleanup_pending);
   fail_read = 0;
   assert(prepare(manager, "fresh", target, reused) && target == "card1:DP-1" && !reused);
   prepared_display_t{true, reused}.rollback(true);
@@ -174,12 +224,55 @@ int main(int, char **argv) {
   assert(immediate == 2 && scheduled == 2);
   // An RTSP token created for an existing WebRTC reservation can be retired independently.
   rollback_new_linux_display_identity("owner", 47, true);
-  assert(token_rollbacks == 1 && recompositions == 0 && native_releases == 0);
+  assert(token_rollbacks == 1 && token_releases == 0);
   rollback_new_linux_display_identity("owner", 48, false);
-  assert(token_rollbacks == 2 && recompositions == 1 && native_releases == 1);
-  remote_owner = true;
-  rollback_new_linux_display_identity("owner", 49, false);
-  assert(token_rollbacks == 3 && recompositions == 2 && native_releases == 1);
+  assert(token_rollbacks == 1 && token_releases == 1);
+
+  // Only the launch that obtained a new slot can release it on rejection.
+  assert(release_rejected_preparation("fresh", 46) && manager.reservations.contains("fresh"));
+  assert(release_rejected_preparation("fresh", 47) && manager.reservations.empty());
+  dummy_on = false;
+  assert(reserve_output(manager, "monitor", false, false) == "DP-1");
+  assert(prepare(manager, "monitor", target, reused));
+  assert(release_rejected_preparation("monitor", 47));
+  assert(!manager.reservations.at("monitor").cleanup_pending);
+
+  // Losing EDID during activation must not forget that this dummy was off.
+  identities.clear();
+  note_dummy_activation(manager, 1, "DP-1");
+  dummy_on = true;
+  manager.composed_scanouts.push_back({"Virtual-2", 2, std::nullopt, true});
+  auto release = [&] { return retire_reservation(manager, manager.reservations.find("monitor")); };
+  identities["DP-1"] = "replacement";
+  assert(!release() && dummy_on);
+  identities["DP-1"] = "original";
+  manager.reservations.emplace("mirror", manager.reservations.at("monitor"));
+  assert(retire_reservation(manager, manager.reservations.find("mirror")) && dummy_on);
+  lose_frame = true;
+  assert(!release() && dummy_on && manager.reservations.contains("monitor"));
+  lose_frame = false;
+  assert(release() && !dummy_on);
+
+  // A superseding client can take over the only transferred slot without
+  // turning off the scanout that still protects the desktop.
+  assert(reserve_output(manager, "monitor", false, false) == "DP-1");
+  note_dummy_activation(manager, 1, "DP-1");
+  dummy_on = true;
+  manager.whole_desktop_restore_generation = 0;
+  assert(release() && manager.reservations.at("monitor").cleanup_pending);
+  std::set<std::string> unplugs;
+  assert(plan_unplugs(manager, unplugs) && unplugs.empty());
+  identities.clear();
+  assert(!plan_unplugs(manager, unplugs));
+  identities["DP-1"] = "original";
+  manager.reservations.emplace("virtual", reservation_t{
+    "Virtual-1", kms::managed_connector_t{"card0", "Virtual-1", 1}});
+  assert(plan_unplugs(manager, unplugs) && unplugs == std::set<std::string>{"Virtual-1"});
+  manager.reservations.erase("virtual");
+  ++manager.cleanup_generation;
+  assert(prepare(manager, "successor", target, reused));
+  assert(dummy_on && !manager.reservations.contains("monitor"));
+  assert(!manager.reservations.at("successor").cleanup_pending);
 }
 """
 with tempfile.TemporaryDirectory() as scratch:

@@ -1,6 +1,7 @@
 /** @file Incident and readiness gates for passive Linux display recovery. */
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <exception>
 #include <map>
@@ -10,6 +11,33 @@
 #include <utility>
 
 namespace platf::linux_private_display::recovery_policy {
+  /** Hot-unplug can restore the staged guard's saved coordinates. Never
+   * rebaseline an unrelated physical edit between connector retirements. */
+  template <typename Json>
+  bool remembered_guard_position(Json verified, const Json &fresh, const Json &staged, const Json &destination) {
+    const auto name = staged.value("name", std::string {});
+    const auto guard = [&](const auto &output) { return output.value("name", std::string {}) == name; };
+    const auto prior = std::ranges::find_if(verified, guard);
+    const auto saved = std::ranges::find_if(destination["outputs"], guard);
+    if (prior == verified.end() || saved == destination["outputs"].end() ||
+        !prior->value("connected", false) || !prior->value("enabled", false) ||
+        prior->value("pos", Json::object()) != staged["pos"] || !saved->contains("pos")) return false;
+    (*prior)["pos"] = (*saved)["pos"];
+    // KWin can free the guard's original priority slot on the same unplug.
+    if (verified != fresh && saved->contains("priority")) (*prior)["priority"] = (*saved)["priority"];
+    return verified == fresh;
+  }
+
+  template <typename Topology>
+  struct staged_layout_t {
+    Topology observed;
+    Topology destination;
+
+    const Topology *destination_for(const Topology &current) const {
+      return current == observed ? &destination : nullptr;
+    }
+  };
+
   struct connector_state_t {
     bool known {false};
     bool connected {false};

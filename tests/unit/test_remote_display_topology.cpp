@@ -2333,6 +2333,33 @@ TEST(RemoteDisplayTopology, FailedCreationRollbackDoesNotRemoveRetainedMonitor) 
   EXPECT_EQ(coordinator.snapshot({})["capacity"]["used"], 1);
 }
 
+TEST(RemoteDisplayTopology, TokenCheckedReleaseRetriesRejectedLaunchWithoutRemovingPeer) {
+  remote_display_topology::coordinator_t coordinator;
+  bool disconnected = false;
+  std::vector<std::string> attempted;
+  coordinator.set_runtime_callbacks({
+    .create_or_reclaim = [](const auto &, const auto &, const auto &) { return true; },
+    .apply_composed_topology = [](const auto &) { return true; },
+    .exact_target_has_current_mode_and_dxgi = [](const auto &uuid, const auto &) { return std::optional<std::string> {uuid}; },
+    .remove_owned_display = [&](const auto &uuid) { attempted.push_back(uuid); return disconnected; },
+  });
+  ASSERT_TRUE(coordinator.activate_or_resume("peer", "Peer", {}, 1).ready);
+  const auto launch = coordinator.reserve_normal_game_identity("failed", "Failed launch", {});
+  ASSERT_TRUE(launch.newly_reserved);
+  coordinator.release_normal_game_identity("failed", launch.token + 1);
+  EXPECT_TRUE(attempted.empty());
+  coordinator.release_normal_game_identity("failed", launch.token);
+  EXPECT_TRUE(coordinator.normal_game_release_pending());
+  EXPECT_EQ(coordinator.managed_client_identity_count(), 2U);
+  EXPECT_TRUE(coordinator.snapshot("peer", 1).accepted);
+  disconnected = true;
+  coordinator.release_drained_normal_game_identities();
+  EXPECT_FALSE(coordinator.normal_game_release_pending());
+  EXPECT_EQ(coordinator.managed_client_identity_count(), 1U);
+  EXPECT_TRUE(coordinator.snapshot("peer", 1).accepted);
+  EXPECT_EQ(attempted, (std::vector<std::string> {"failed", "failed"}));
+}
+
 TEST(RemoteDisplayTopology, FailedApplyAndLeaseLossRetainOwnershipWithoutFallback) {
   remote_display_topology::coordinator_t coordinator;
   coordinator.set_runtime_callbacks({.create_or_reclaim = [](const auto &, const auto &, const auto &) { return true; }, .apply_composed_topology = [](const auto &) { return false; }, .exact_target_has_current_mode_and_dxgi = [](const auto &, const auto &) { return std::optional<std::string> {}; }});

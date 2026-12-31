@@ -7,6 +7,7 @@
 #include <future>
 #include <gtest/gtest.h>
 #include <latch>
+#include <memory>
 #include <mutex>
 #include <src/platform/linux/private_display_cleanup_policy.h>
 #include <src/platform/linux/private_display_emergency_policy.h>
@@ -120,6 +121,37 @@ TEST(LinuxPrivateDisplayCleanupPolicy, TerminalActionCannotOverrideSupersedingLa
     std::chrono::steady_clock::time_point::max(), [&](std::uint64_t) { completed = true; }, policy::admission_e::override_owners);
   EXPECT_EQ(result, policy::result_e::failed);
   EXPECT_FALSE(completed);
+}
+
+TEST(LinuxPrivateDisplayCleanupPolicy, UncertainMaintenanceSettlesOnlyTheCurrentIdleHold) {
+  for (const bool broker_failure : {false, true}) {
+    for (const bool supersede : {false, true}) {
+      std::mutex lifecycle, display;
+      std::atomic<std::uint64_t> generation {1};
+      bool allowed = true;
+      auto hold = std::make_shared<int>(1);
+      const auto outcome = policy::run_delayed_restore(lifecycle, display, generation, 1,
+        [] { return true; }, [&] {
+          const auto result = policy::terminate_outputs(std::array {"Virtual-1"},
+            [&] { allowed = false; return false; },
+            [&](const auto &) { allowed = !broker_failure; return allowed; },
+            [](const auto &) { ADD_FAILURE() << "verified across a fence"; return true; },
+            [&] { return allowed; });
+          if (supersede) ++generation;
+          return result.virtual_displays_removed;
+        }, {}, std::chrono::steady_clock::time_point::max(),
+        [](auto) { ADD_FAILURE() << "reconciled owners after failed removal"; },
+        policy::admission_e::override_owners, [&](auto claim) {
+          std::unique_lock lock {display, std::try_to_lock};
+          EXPECT_TRUE(lock.owns_lock());
+          EXPECT_EQ(claim, 2U);
+          hold.reset();
+        });
+      EXPECT_EQ(outcome, policy::result_e::failed);
+      EXPECT_FALSE(allowed);
+      EXPECT_EQ(bool(hold), supersede);
+    }
+  }
 }
 
 TEST(LinuxPrivateDisplayCleanupPolicy, TerminalRemovalContinuesWithoutPhysicalRestoreAndVerifiesEverySlot) {
@@ -330,6 +362,56 @@ TEST(LinuxPrivateDisplayCleanupPolicy, PersistentFailureStopsAfterConfiguredRetr
   EXPECT_EQ(generation, 4U);
 }
 
+TEST(LinuxPrivateDisplayCleanupPolicy, IdleFailureReleasesRetainedScreenAfterTheLastAttempt) {
+  std::mutex lifecycle, display;
+  std::atomic<std::uint64_t> generation {1};
+  constexpr std::array delays {0ms, 0ms};
+  auto screen_hold = std::make_shared<int>(1);
+  const std::weak_ptr<int> inhibitor = screen_hold;
+  int attempts = 0;
+  EXPECT_EQ(policy::run_delayed_restore_with_retries(lifecycle, display, generation, 1,
+              [] { return false; }, [&](auto, auto) {
+                ++attempts;
+                EXPECT_FALSE(inhibitor.expired());
+                return false;
+              }, [] { return true; }, delays, {}, 30s, policy::no_completion_t {},
+              [&](bool last_attempt) {
+                if (last_attempt) screen_hold.reset();
+              }), policy::result_e::failed);
+  EXPECT_EQ(attempts, 3);
+  EXPECT_TRUE(inhibitor.expired());
+}
+
+TEST(LinuxPrivateDisplayCleanupPolicy, ThrowingRestoreStillSettlesScreenInhibition) {
+  std::mutex lifecycle, display;
+  std::atomic<std::uint64_t> generation {1};
+  auto hold = std::make_shared<int>(1);
+  const std::weak_ptr<int> inhibitor = hold;
+  const auto recovery_snapshot = std::make_shared<int>(2);
+  EXPECT_THROW(policy::run_delayed_restore_with_retries(lifecycle, display, generation, 1,
+                 [] { return false; }, [](auto, auto) -> bool { throw std::runtime_error {"invalid output"}; },
+                 [] { return true; }, {}, {}, 30s, policy::no_completion_t {},
+                 [&](bool terminal) { if (terminal) hold.reset(); }),
+               std::runtime_error);
+  EXPECT_TRUE(inhibitor.expired());
+  EXPECT_EQ(*recovery_snapshot, 2);
+}
+
+TEST(LinuxPrivateDisplayCleanupPolicy, UnclaimedDeadlineStillSettlesScreenInhibition) {
+  std::mutex lifecycle, display;
+  std::atomic<std::uint64_t> generation {1};
+  auto hold = std::make_shared<int>(1);
+  const std::weak_ptr<int> inhibitor = hold;
+  EXPECT_EQ(policy::run_delayed_restore_with_retries(lifecycle, display, generation, 1,
+              [] { return false; }, [](auto, auto) {
+                ADD_FAILURE() << "expired restore attempted mutation";
+                return false;
+              }, [] { return true; }, {}, {}, 0ms, policy::no_completion_t {},
+              [&](bool terminal) { if (terminal) hold.reset(); }), policy::result_e::failed);
+  EXPECT_TRUE(inhibitor.expired());
+  EXPECT_EQ(generation, 1U);
+}
+
 TEST(LinuxPrivateDisplayCleanupPolicy, UncertainHelperCompletionFencesAllRetries) {
   std::mutex lifecycle, display;
   std::atomic<std::uint64_t> generation {1};
@@ -351,7 +433,8 @@ TEST(LinuxPrivateDisplayCleanupPolicy, NewAdmissionDuringFailedAttemptCannotBeCl
                 ++attempts;
                 generation.fetch_add(1);
                 return false;
-              }, [] { return true; }, delays), policy::result_e::superseded);
+              }, [] { return true; }, delays, {}, 30s, policy::no_completion_t {},
+              [](bool) { ADD_FAILURE() << "superseded claim ran failure cleanup"; }), policy::result_e::superseded);
   EXPECT_EQ(attempts, 1);
 }
 

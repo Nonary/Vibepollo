@@ -4009,6 +4009,9 @@ namespace stream {
 
 #ifdef __linux__
       if (display_target::leases().protected_output() || capture_runtime_owned || topology.has_live_managed_client_identity()) {
+        if (proc::proc.current_app_id() <= 0 || config::video.dd.config_revert_on_disconnect) {
+          platf::linux_private_display::release_fenced_idle_screen_hold(capture_runtime_owned);
+        }
 #else
       if (display_target::leases().protected_output() || capture_runtime_owned || topology.managed_client_identity_count() != 0) {
 #endif

@@ -44,6 +44,9 @@ namespace {
     bool disconnect_acknowledged_without_removal {false};
     bool prevent_final_repair {false};
     bool disable_guard_after_hotplug {false};
+    bool restore_guard_position_after_hotplug {false};
+    bool reject_repositioning_live_guard {false};
+    bool require_full_negative_layout {false};
     bool guard_recovery_configured {false}, guard_recovery_checked {false};
     unsigned max_active_outputs {0};
     unsigned allowed_checks {0}, cancel_at_check {0};
@@ -80,6 +83,8 @@ namespace {
           result.activate.push_back("output." + name + ".enable");
           result.activate.push_back("output." + name + ".mode." + saved.value("currentModeId", std::string {"1"}));
           result.activate.push_back("output." + name + ".priority." + std::to_string(saved.value("priority", 0)));
+          const auto pos = saved.value("pos", json::object());
+          result.activate.push_back("output." + name + ".position." + std::to_string(pos.value("x", 0)) + "," + std::to_string(pos.value("y", 0)));
         } else {
           result.deactivate.push_back("output." + name + ".disable");
         }
@@ -109,6 +114,9 @@ namespace {
       events.push_back(stage);
       configurations.push_back(arguments);
       if (fail_stage == stage) return false;
+      if (require_full_negative_layout &&
+          std::ranges::find(arguments, "output.DP-1.position.-1920,0") != arguments.end() &&
+          std::ranges::find(arguments, "output.DP-2.enable") == arguments.end()) return false;
       if (stage == "guard recovery configuration") guard_recovery_configured = true;
       if (stage == "final configuration" && prevent_final_repair) return true;
       auto proposed = current;
@@ -130,7 +138,9 @@ namespace {
             if (block_activation_output == name) continue;
             if (auto *output = find(name); output && output->value("connected", false)) {
               const int priority = output->value("priority", 0);
+              const auto position = output->value("pos", json::object());
               *output = saved;
+              (*output)["pos"] = position;
               // KWin keeps physical priorities shifted until private hot-unplug.
               if (auto *private_output = find("Virtual-1"); private_output && private_output->value("connected", false)) {
                 (*output)["priority"] = priority;
@@ -138,6 +148,15 @@ namespace {
             }
           } else if (argument == "output." + name + ".disable") {
             if (auto *output = find(name)) (*output)["enabled"] = false;
+          } else if (const auto prefix = "output." + name + ".position."; argument.starts_with(prefix)) {
+            const auto coordinates = argument.substr(prefix.size());
+            const int x = std::stoi(coordinates);
+            const int y = std::stoi(coordinates.substr(coordinates.find(',') + 1));
+            if (x < 0 || y < 0) {
+              if ((!retiring.empty() && !disconnected()) ||
+                  (reject_repositioning_live_guard && stage == "final configuration")) return false;
+            }
+            if (auto *output = find(name)) (*output)["pos"] = {{"x", x}, {"y", y}};
           } else if (argument == "output." + name + ".priority." + std::to_string(saved.value("priority", 0))) {
             if (auto *output = find(name)) {
               const auto *private_output = find("Virtual-1");
@@ -155,15 +174,18 @@ namespace {
       return true;
     }
 
-    bool wait_snapshot(const json &expected, bool final) {
+    bool wait_snapshot(const json &expected, bool final, const json *alternate = nullptr) {
       ++snapshot_checks;
       const auto stage = final ? "final verification" : expected["outputs"].size() == 1 ?
                            (guard_recovery_configured && !guard_recovery_checked ? "guard recovery activation" :
                             snapshot_checks == 1 ? "guard activation" : "guard activation recheck") : "topology activation";
       if (std::string {stage} == "guard recovery activation") guard_recovery_checked = true;
       events.emplace_back(stage);
-      return fail_stage != stage && policy::snapshot_matches(expected, current, final);
+      return fail_stage != stage && (policy::snapshot_matches(expected, current, final) ||
+                                    (alternate && policy::snapshot_matches(*alternate, current, final)));
     }
+
+    void note_staged_guard(const json &) {}
 
     bool wait_capture(const std::string &name) {
       ++capture_checks;
@@ -188,6 +210,7 @@ namespace {
       if (auto *second = find("DP-2")) (*second)["priority"] = 2;
       if (panel_reenabled_by_hotplug) (*find("eDP-1"))["enabled"] = true;
       if (disable_guard_after_hotplug) (*find("DP-1"))["enabled"] = false;
+      if (restore_guard_position_after_hotplug) (*find("DP-1"))["pos"] = baseline["outputs"][1]["pos"];
       return true;
     }
 
@@ -374,6 +397,63 @@ TEST(LinuxPrivateDisplayRestoreTransaction, BaselineAtCompositorOutputCapacityRe
   EXPECT_TRUE((*compositor.find("DP-1"))["enabled"]);
   EXPECT_TRUE((*compositor.find("DP-2"))["enabled"]);
   EXPECT_FALSE((*compositor.find("Virtual-1"))["connected"]);
+}
+
+TEST(LinuxPrivateDisplayRestoreTransaction, NegativeSavedGuardPositionIsDeferredUntilFullRestore) {
+  for (const bool recover_after_hotplug : {false, true}) {
+    SCOPED_TRACE(recover_after_hotplug);
+    compositor_t compositor;
+    compositor.baseline["outputs"][1]["pos"] = {{"x", -1920}, {"y", 0}};
+    compositor.disable_guard_after_hotplug = recover_after_hotplug;
+    EXPECT_EQ(compositor.restore(), transaction::result_e::restored);
+    ASSERT_FALSE(compositor.configurations.empty());
+    EXPECT_NE(std::ranges::find(compositor.configurations.front(), "output.DP-1.position.0,0"),
+              compositor.configurations.front().end());
+    EXPECT_TRUE(std::ranges::any_of(compositor.configurations, [](const auto &arguments) {
+      return std::ranges::find(arguments, "output.DP-1.position.-1920,0") != arguments.end();
+    }));
+    EXPECT_TRUE(policy::snapshot_matches(compositor.baseline, compositor.current, true));
+  }
+}
+
+TEST(LinuxPrivateDisplayRestoreTransaction, RestagesLostGuardWhenNegativePlacementNeedsBothMonitors) {
+  compositor_t compositor;
+  compositor.baseline["outputs"][1]["pos"]["x"] = -1920;
+  compositor.disable_guard_after_hotplug = true;
+  compositor.require_full_negative_layout = true;
+  ASSERT_EQ(compositor.restore(), transaction::result_e::restored);
+  EXPECT_TRUE(compositor.guard_recovery_checked);
+  EXPECT_TRUE(policy::snapshot_matches(compositor.baseline, compositor.current, true));
+}
+
+TEST(LinuxPrivateDisplayRestoreTransaction, FailedDisconnectPreservesAnAlreadyExactNegativeGuard) {
+  compositor_t compositor;
+  compositor.baseline["outputs"][1]["pos"]["x"] = -1920;
+  *compositor.find("DP-1") = compositor.baseline["outputs"][1];
+  compositor.fail_stage = "disconnect";
+  EXPECT_EQ(compositor.restore(), transaction::result_e::connector_disconnect_failed);
+  EXPECT_EQ((*compositor.find("DP-1"))["pos"]["x"], -1920);
+}
+
+TEST(LinuxPrivateDisplayRestoreTransaction, RestoresNegativeGuardDirectlyAfterVerifiedRemoval) {
+  compositor_t compositor;
+  compositor.baseline["outputs"][1]["pos"]["x"] = -1920;
+  *compositor.find("Virtual-1") = {{"name", "Virtual-1"}, {"connected", false}, {"enabled", false}};
+  compositor.retiring.clear();
+  compositor.reject_repositioning_live_guard = true;
+  EXPECT_EQ(compositor.restore(), transaction::result_e::restored);
+  EXPECT_TRUE(policy::snapshot_matches(compositor.baseline, compositor.current, true));
+}
+
+TEST(LinuxPrivateDisplayRestoreTransaction, AcceptsExactGuardRememberedBetweenRetirements) {
+  compositor_t compositor;
+  compositor.baseline["outputs"][1]["pos"]["x"] = -1920;
+  compositor.retiring.insert("Virtual-2");
+  compositor.current["outputs"].push_back({{"name", "Virtual-2"}, {"connected", true}, {"enabled", true}});
+  compositor.restore_guard_position_after_hotplug = true;
+  EXPECT_EQ(compositor.restore(), transaction::result_e::restored);
+  EXPECT_FALSE((*compositor.find("Virtual-2"))["connected"]);
+  EXPECT_TRUE(policy::snapshot_matches(compositor.baseline, compositor.current, true));
 }
 
 TEST(LinuxPrivateDisplayRestoreTransaction, FirstHotplugThatDisablesGuardPreservesRemainingPrivateScanoutForRetry) {

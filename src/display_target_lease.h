@@ -104,6 +104,7 @@ namespace display_target {
              barrier_->uncertain.load(std::memory_order_acquire) || barrier_->borrowers != 0;
     }
     bool completion_uncertain() const { return barrier_->uncertain; }
+    bool has_borrowers() const { return barrier_->borrowers != 0; }
     // May run from a native runtime_hold destructor while the registry mutex
     // is held. No locks, callbacks, or native actions are allowed here.
     void fence_unknown_release() noexcept {

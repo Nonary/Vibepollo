@@ -227,6 +227,15 @@ TEST(LinuxPrivateDisplayRecoveryPolicy, RechecksVerifiedPostGuardTopologyBeforeR
     verified_after_guard, std::string {"HDMI-A-1:connected,enabled,1920x1080@60"}));
 }
 
+TEST(LinuxPrivateDisplayRecoveryPolicy, OnlyUnchangedStagingRetainsThePendingDestination) {
+  const policy::staged_layout_t stage {std::vector {0, 1920}, std::vector {-1920, 1920}};
+  const auto *pending = stage.destination_for({0, 1920});
+  ASSERT_NE(pending, nullptr);
+  EXPECT_EQ(*pending, (std::vector {-1920, 1920}));
+  EXPECT_EQ(stage.destination_for({500, 1920}), nullptr);
+  EXPECT_EQ(stage.destination_for({0, 2500}), nullptr);
+}
+
 TEST(LinuxPrivateDisplayRecoveryPolicy, KScreenTopologyChangesAreEventsAndUnknownReadsResetBaseline) {
   policy::topology_change_tracker_t<std::string> events;
   events.prime("HDMI-A-1:connected,disabled");

@@ -115,6 +115,10 @@ namespace platf::linux_private_display {
       // Keep the card and DRM connector object acquired by this reservation,
       // including while the output is unpublished or shared with another client.
       std::optional<kms::managed_connector_t> managed_connector;
+      std::optional<std::string> disabled_dummy_identity;
+      bool enabled_dummy_for_session {false};
+      bool cleanup_pending {false};
+      std::optional<std::uint32_t> prepared_by;
 
       bool matches_capture_target(const std::string &target) const {
         return target == name || (managed_connector && target == managed_connector->sysfs_card.filename().string() + ':' + name);
@@ -123,6 +127,13 @@ namespace platf::linux_private_display {
       bool still_present() const {
         return !managed_connector || kms::find_managed_connector(name) == managed_connector;
       }
+    };
+
+    struct composed_scanout_t {
+      std::string name;
+      json mode;
+      std::optional<kms::managed_connector_t> managed_connector;
+      bool owned_client;
     };
 
     struct pending_retirement_t {
@@ -145,17 +156,22 @@ namespace platf::linux_private_display {
     struct state_t {
       std::mutex mutex;
       std::optional<json> snapshot;
+      // The latest verified physical geometry left by a temporary restore guard.
+      std::optional<recovery_policy::staged_layout_t<json>> staged_layout;
       bool snapshot_loaded {false};
       bool snapshot_legacy_record {false};
       bool snapshot_greeter_handoff {false};
       std::map<std::string, std::string> snapshot_physical_identities;
       std::map<std::string, reservation_t> reservations;
+      std::vector<composed_scanout_t> composed_scanouts;
+      std::optional<std::uint64_t> whole_desktop_restore_generation;
       linux_private_display_capture::reserved_connector_t reserved_capture;
       std::map<std::string, double> retained_scales;
       std::set<std::string> newly_connected_reservations;
       // KDE's idle screen-off reconfigures every GPU. On NVIDIA it wedged GSP
       // while only a retained private output was lit and no client remained,
-      // so a layout without lit physical screens keeps this until restore.
+      // so a layout without lit physical screens keeps this during the idle
+      // retention period and any scheduled restore attempts.
       std::shared_ptr<void> retained_screen_hold;
       std::atomic<std::uint64_t> cleanup_generation {0};
       std::atomic<std::uint64_t> reset_generation {0};
@@ -317,6 +333,9 @@ namespace platf::linux_private_display {
         if (!value.contains("outputs") || !value["outputs"].is_array()) {
           throw std::runtime_error("KScreen response has no outputs array");
         }
+        if (!std::ranges::all_of(value["outputs"], [](const auto &output) { return output.is_object(); })) {
+          throw std::runtime_error("KScreen response contains a malformed output");
+        }
         return value;
       } catch (const std::exception &error) {
         BOOST_LOG(warning) << "Linux private display: invalid KScreen JSON: " << error.what();
@@ -458,6 +477,21 @@ namespace platf::linux_private_display {
       return !is_managed_output(name) || broker_set_connected(name, false);
     }
 
+    bool disconnect_reserved_output(const kms::managed_connector_t &connector) {
+      std::shared_lock lock {topology_mutation_gate};
+      return restore_policy::disconnect_reserved_connector(
+        [&] { return is_managed_output(connector.name); },
+        [&] { return kms::find_managed_connector(connector.name) == connector; },
+        [&] { return !process_shutdown_preserve_requested() && restore_allowed() && broker_set_connected(connector.name, false); },
+        [&] {
+          lock.unlock();
+          return wait_for_configuration([&](const json &observed) {
+            const auto *output = find_output(observed, connector.name);
+            return !output || !connected(*output);
+          });
+        });
+    }
+
     std::string connector_sysfs_path(const std::string &name, bool allow_unique_virtual = false) {
       std::error_code error;
       const std::filesystem::path drm_class {"/sys/class/drm"};
@@ -591,6 +625,12 @@ namespace platf::linux_private_display {
       const bool compositor_inactive = !output || !connected(*output);
       return recovery_policy::managed_connector_retired(
         true, true, kernel_disconnected, compositor_inactive);
+    }
+
+    bool reserved_connector_verified_disconnected(const kms::managed_connector_t &connector) {
+      const auto &card = connector.sysfs_card;
+      return kms::find_managed_connector(connector.name) == connector &&
+             managed_connector_verified_disconnected(connector.name, (card / (card.filename().string() + "-" + connector.name)).string());
     }
 
     bool connector_hdr_capable(const std::string &name) {
@@ -869,7 +909,7 @@ namespace platf::linux_private_display {
         if (mode_policy::managed_connector_name(name)) continue;
         const auto *present = find_output(current, name);
         const bool is_connected = present && connected(*present);
-        if (!is_connected) {
+        if (!is_connected || !connected(saved)) {
           continue;
         }
         const auto prefix = "output." + name + ".";
@@ -909,11 +949,15 @@ namespace platf::linux_private_display {
       return arguments;
     }
 
-    bool wait_for_snapshot_activation(const json &snapshot, const bool final = false) {
+    bool wait_for_snapshot_activation(const json &snapshot, const bool final = false,
+                                      const json *alternate = nullptr, json *matched = nullptr) {
       const auto managed = discover_managed_outputs();
       const std::set<std::string> managed_outputs {managed.begin(), managed.end()};
       return wait_for_configuration([&](const json &current) {
-        return restore_policy::snapshot_matches(snapshot, current, final, managed_outputs);
+        if (!restore_policy::snapshot_matches(snapshot, current, final, managed_outputs) &&
+            !(alternate && restore_policy::snapshot_matches(*alternate, current, final, managed_outputs))) return false;
+        if (matched) *matched = current;
+        return true;
       }, final);
     }
 
@@ -1119,6 +1163,31 @@ namespace platf::linux_private_display {
         result.emplace(name, resolved.string() + ":" + bytes);
       }
       return result;
+    }
+
+    bool same_disabled_dummy(const reservation_t &lease, const json &configuration) {
+      const auto ids = physical_connector_identities(configuration);
+      const auto identity = ids.find(lease.name);
+      return identity != ids.end() && identity->second == lease.disabled_dummy_identity;
+    }
+
+    void note_dummy_activation(state_t &manager, const json &configuration, const std::string &name) {
+      const auto *output = find_output(configuration, name);
+      if (!output || !connected(*output) || enabled(*output)) return;
+      const bool has_disabled_lease = std::ranges::any_of(manager.reservations, [&](const auto &entry) {
+        return entry.second.name == name && entry.second.disabled_dummy_identity.has_value();
+      });
+      if (!has_disabled_lease) return;
+      const auto ids = physical_connector_identities(configuration);
+      const auto identity = ids.find(name);
+      // A transient EDID read failure cannot discharge the original lease.
+      // Recheck that identity before any disable, even when activation was blind.
+      for (auto &[_, reservation] : manager.reservations) {
+        if (reservation.name == name && reservation.disabled_dummy_identity &&
+            (identity == ids.end() || reservation.disabled_dummy_identity == identity->second)) {
+          reservation.enabled_dummy_for_session = true;
+        }
+      }
     }
 
     void discard_encoded_retirement() {
@@ -1446,8 +1515,14 @@ namespace platf::linux_private_display {
       return true;
     }
 
+    json staged_layout_signature(const json &configuration) {
+      return restore_policy::staged_layout_signature(physical_topology_signature(configuration));
+    }
+
     bool snapshot_configuration_if_needed(state_t &manager, const json &configuration) {
       if (!load_snapshot_if_needed(manager)) return false;
+      if (manager.snapshot && manager.staged_layout &&
+          manager.staged_layout->destination_for(staged_layout_signature(configuration))) return true;
       bool refreshed = false;
       if (!handoff_policy::capture(manager.snapshot, configuration, private_output_set(), !manager.reservations.empty(), manager.snapshot_greeter_handoff, [&](const json &snapshot) {
             refreshed = persist_snapshot(snapshot);
@@ -1457,6 +1532,7 @@ namespace platf::linux_private_display {
         return false;
       }
       if (refreshed) {
+        manager.staged_layout.reset();
         manager.snapshot_greeter_handoff = false;
         manager.snapshot_physical_identities.clear();
       }
@@ -1489,6 +1565,30 @@ namespace platf::linux_private_display {
           return false;
         });
       };
+      // A later launch can cancel an accepted whole-desktop restore. Reuse
+      // its unowned slot through the usual exact reservation checks, without
+      // disconnecting what may still be the last working scanout.
+      if (!manager.reservations.contains(identity)) {
+        const auto &pool = config::video.dd.virtual_display_outputs;
+        for (auto it = manager.reservations.begin(); it != manager.reservations.end(); ++it) {
+          const auto &lease = it->second;
+          if (!lease.cleanup_pending || (!pool.empty() && std::ranges::find(pool, lease.name) == pool.end())) continue;
+          if (std::ranges::any_of(manager.reservations, [&](const auto &entry) {
+                return entry.first != it->first && entry.second.name == lease.name;
+              })) continue;
+          if (lease.managed_connector) {
+            if (!lease.still_present()) continue;
+          } else {
+            const auto current = query_configuration();
+            if (pool.empty() || !current || !same_disabled_dummy(lease, *current)) continue;
+          }
+          if (manager.newly_connected_reservations.erase(it->first)) manager.newly_connected_reservations.insert(identity);
+          auto slot = manager.reservations.extract(it);
+          slot.key() = identity;
+          manager.reservations.insert(std::move(slot));
+          break;
+        }
+      }
       if (const auto existing = manager.reservations.find(identity); existing != manager.reservations.end()) {
         const auto &reservation = existing->second;
         if (!reservation.still_present()) return std::nullopt;
@@ -1508,7 +1608,7 @@ namespace platf::linux_private_display {
           return std::nullopt;
         }
         // A failed observation cannot give a paused game a different connector.
-        if (manager.reserved_capture.bound_to(existing->second.name)) return std::nullopt;
+        if (reservation.cleanup_pending || manager.reserved_capture.bound_to(existing->second.name)) return std::nullopt;
         manager.reservations.erase(existing);
       }
 
@@ -1540,7 +1640,11 @@ namespace platf::linux_private_display {
           if (!connector) continue;
           const auto connection = connect(candidate);
           if (connection != restore_policy::connection_result_e::failed) {
-            manager.reservations.emplace(identity, reservation_t {candidate, connector});
+            manager.reservations.emplace(identity, reservation_t {
+              .name = candidate,
+              .managed_connector = connector,
+              .cleanup_pending = connection != restore_policy::connection_result_e::published,
+            });
             manager.newly_connected_reservations.insert(identity);
             if (connection == restore_policy::connection_result_e::published) return candidate;
             return std::nullopt;
@@ -1549,7 +1653,15 @@ namespace platf::linux_private_display {
         }
         if (const auto configuration = query_configuration()) {
           if (const auto *output = find_output(*configuration, candidate); output && connected(*output)) {
-            manager.reservations.emplace(identity, reservation_t {candidate, std::nullopt});
+            std::optional<std::string> disabled_dummy;
+            if (!enabled(*output)) {
+              const auto physical = physical_connector_identities(*configuration);
+              if (const auto it = physical.find(candidate); it != physical.end()) disabled_dummy = it->second;
+            }
+            manager.reservations.emplace(identity, reservation_t {
+              .name = candidate,
+              .disabled_dummy_identity = std::move(disabled_dummy),
+            });
             return candidate;
           }
         }
@@ -1743,8 +1855,9 @@ namespace platf::linux_private_display {
       const bool shared = mode == config::video_t::virtual_display_mode_e::shared;
       const auto identity = reservation_identity(session, shared);
       const auto previous = manager.reservations.find(identity);
-      const bool already_bound = previous != manager.reservations.end() && manager.reserved_capture.bound_to(previous->second.name);
-      result.reused_private_capture = already_bound;
+      const bool had_reservation = previous != manager.reservations.end();
+      const bool already_bound = had_reservation && manager.reserved_capture.bound_to(previous->second.name);
+      result.reused_private_capture = already_bound && !previous->second.cleanup_pending;
       const auto output_name = reserve_output(manager, identity, no_active_sessions, shared);
       if (!output_name) {
         result.error = "No unreserved Linux private display could be connected";
@@ -1778,15 +1891,19 @@ namespace platf::linux_private_display {
         }
 #endif
         if (!result.error.empty()) {
-          if (!already_bound) {
-            manager.reservations.erase(identity);
-            manager.newly_connected_reservations.erase(identity);
+          if (!had_reservation) {
+            manager.reservations.at(identity).cleanup_pending = true;
           }
           // Guarded restoration handles new acquisitions. A failed resume leaves
           // a previously qualified reservation with its original owner.
           session.virtual_display_failed = true;
           return false;
         }
+        // Reusing a live monitor never gives this launch rollback authority.
+        // A pending lease, however, has already lost its previous owner.
+        auto &lease = manager.reservations.at(identity);
+        lease.prepared_by = (!had_reservation || lease.cleanup_pending) ? std::optional {session.id} : std::nullopt;
+        lease.cleanup_pending = false;
         result.active = true;
         result.output_name = *output_name;
         session.virtual_display = true;
@@ -2360,6 +2477,10 @@ namespace platf::linux_private_display {
         return use_current_output();
       }
     }
+    if (reservation.disabled_dummy_identity) {
+      std::lock_guard lock {manager.mutex};
+      note_dummy_activation(manager, *configuration, session.virtual_display_device_id);
+    }
 
     // A newly enabled output can expose its requested HDR bit before KWin has
     // committed the mode and color pipeline. First settle the topology, then
@@ -2575,6 +2696,9 @@ namespace platf::linux_private_display {
                        << client_uuid << "'.";
       return false;
     }
+    auto &lease = manager.reservations.at(client_reservation_identity(client_uuid));
+    lease.cleanup_pending = false;
+    lease.prepared_by.reset();
     BOOST_LOG(info) << "Linux Remote Monitor: client '" << client_uuid
                     << "' owns private connector " << *output << ".";
     return true;
@@ -2608,6 +2732,79 @@ namespace platf::linux_private_display {
     }
   }
 
+  static bool retire_reservation(state_t &manager, std::map<std::string, reservation_t>::iterator reservation) {
+    const auto &lease = reservation->second;
+    const auto &name = lease.name;
+    const bool shared = std::ranges::any_of(manager.reservations, [&](const auto &entry) {
+      return entry.first != reservation->first && entry.second.name == name;
+    });
+    if (!shared && (lease.managed_connector || lease.enabled_dummy_for_session)) {
+      // An accepted whole-desktop restore retains the platform reservation,
+      // even while the coordinator retires its last logical role.
+      if (manager.whole_desktop_restore_generation == manager.cleanup_generation.load(std::memory_order_acquire)) {
+        reservation->second.cleanup_pending = true;
+        return true;
+      }
+      if (const auto configuration = query_configuration()) {
+        remember_scale(manager, reservation->first, find_output(*configuration, name));
+      }
+      const auto current = query_configuration();
+      if (!current) return false;
+      const auto *departing = find_output(*current, name);
+      if (lease.managed_connector) {
+        if (!lease.still_present()) return false;
+        if ((!departing || !connected(*departing)) && reserved_connector_verified_disconnected(*lease.managed_connector)) {
+          manager.newly_connected_reservations.erase(reservation->first);
+          manager.reservations.erase(reservation);
+          return true;
+        }
+      } else if (!departing || !connected(*departing)) {
+        manager.newly_connected_reservations.erase(reservation->first);
+        manager.reservations.erase(reservation);
+        return true;
+      }
+      std::vector<composed_scanout_t> survivors;
+      std::ranges::copy_if(manager.composed_scanouts, std::back_inserter(survivors),
+        [&](const auto &entry) { return entry.name != name; });
+      const auto survivors_ready = [&](const json &observed) {
+        const auto captures = capture_output_names();
+        return restore_policy::capture_ready_for_composition(survivors, [&](const auto &entry) {
+          const auto *output = find_output(observed, entry.name);
+          return output && std::ranges::find(captures, entry.name) != captures.end() &&
+                 restore_policy::retirement_survivor_ready(entry.mode, *output, [&] {
+                   return has_retirement_frame(*output, entry.managed_connector);
+                 });
+        });
+      };
+      if (!survivors_ready(*current)) return false;
+      if (lease.managed_connector) {
+        if (!disconnect_reserved_output(*lease.managed_connector)) return false;
+      } else if (enabled(*departing)) {
+        if (!same_disabled_dummy(lease, *current) || preserve_physical_for_encoded_owner(name)) return false;
+        if (!execute_configuration({"output." + name + ".disable"}, "restore disabled private dummy") ||
+            !wait_for_configuration([&](const json &observed) {
+              const auto *output = find_output(observed, name);
+              return (!output || !connected(*output) || !enabled(*output)) && survivors_ready(observed);
+            })) {
+          // The modeset itself can stop presentation on the qualified peer.
+          // Recover only this lease's scanout and leave the release pending.
+          if (same_disabled_dummy(lease, *current)) {
+            reactivate_retired_outputs(*current, {name});
+          }
+          return false;
+        }
+      }
+    }
+    const auto guard = manager.protected_retirement.load();
+    if (!shared && guard && guard->gate->source.name == name) {
+      discard_encoded_retirement();
+      manager.protected_retirement.store(nullptr);
+    }
+    manager.newly_connected_reservations.erase(reservation->first);
+    manager.reservations.erase(reservation);
+    return true;
+  }
+
   bool remote_apply_composed_topology(
     const std::vector<remote_display_topology::node_t> &nodes
   ) {
@@ -2619,7 +2816,12 @@ namespace platf::linux_private_display {
     // An empty composition occurs when a headless final owner releases. The
     // saved pre-stream topology is the authoritative way to disable its output.
     if (nodes.empty()) {
-      return revert();
+      auto &manager = state();
+      std::lock_guard lock {manager.mutex};
+      manager.composed_scanouts.clear();
+      const bool accepted = revert();
+      if (accepted) manager.whole_desktop_restore_generation = manager.cleanup_generation.load(std::memory_order_acquire);
+      return accepted;
     }
 
     auto configuration = query_configuration();
@@ -2640,6 +2842,8 @@ namespace platf::linux_private_display {
 
     auto &manager = state();
     std::lock_guard lock {manager.mutex};
+    manager.whole_desktop_restore_generation.reset();
+    manager.composed_scanouts.clear();
     const auto generation = manager.cleanup_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
     manager.restore_dispatcher.cancel(generation);
     if (!snapshot_configuration_if_needed(manager, *configuration)) {
@@ -2776,9 +2980,7 @@ namespace platf::linux_private_display {
     std::vector<std::string> activate_arguments;
     std::vector<std::string> hdr_rearm_arguments;
     std::vector<std::string> hdr_arguments;
-    std::vector<std::string> deactivate_arguments;
-    std::set<std::string> retiring_outputs;
-    bool retiring_active_scanout = false;
+    bool departing_scanout = false;
     int next_priority = 2;
     for (std::size_t i = 0; i < desired.size(); ++i) {
       auto &entry = desired[i];
@@ -2827,19 +3029,15 @@ namespace platf::linux_private_display {
       activate_arguments.push_back(prefix + "priority." + std::to_string(i == primary_index ? 1 : next_priority++));
     }
 
-    for (const auto &output : (*configuration)["outputs"]) {
-      const auto name = output.value("name", std::string {});
-      if (connected(output) && !desired_names.contains(name) && !preserve_physical_for_encoded_owner(name)) {
-        deactivate_arguments.push_back("output." + name + ".disable");
-        retiring_outputs.insert(name);
-      }
-    }
-
-    // Activate and verify the destination before retiring previous scanouts.
-    // A successful KScreen transaction alone does not prove capture readiness.
+    // Apply only the requested layout. Outputs absent from its baseline can
+    // include reconnected physical monitors or unrelated virtual displays.
+    // The coordinator's separate release callback owns connector retirement.
     activate_arguments.insert(activate_arguments.end(), hdr_rearm_arguments.begin(), hdr_rearm_arguments.end());
     if (!execute_configuration(activate_arguments, "Remote Monitor topology activation")) {
       return false;
+    }
+    for (const auto &entry : desired) {
+      if (entry.owned_client) note_dummy_activation(manager, *configuration, entry.name);
     }
 
     const auto topology_matches = [&](const json &current) {
@@ -2873,12 +3071,6 @@ namespace platf::linux_private_display {
     if (!execute_configuration(hdr_arguments, "Remote Monitor HDR activation")) {
       return false;
     }
-    const auto has_retiring_scanout = [&](const json &current) {
-      return std::ranges::any_of(current["outputs"], [&](const auto &output) {
-        return connected(output) && enabled(output) &&
-               retiring_outputs.contains(output.value("name", std::string {}));
-      });
-    };
     const auto composed_modes_match = [&](const json &current) {
       return topology_matches(current) && std::ranges::all_of(desired, [&](const auto &entry) {
         if (!entry.owned_client) {
@@ -2890,10 +3082,17 @@ namespace platf::linux_private_display {
                linux_hdr::wcg_matches(entry.expected_wcg, linux_hdr::observed_wcg(output));
       });
     };
+    std::optional<json> qualified_layout;
     const bool verified = wait_for_configuration([&](const json &current) {
-      // KWin can change a previously disabled output during the modeset.
-      retiring_active_scanout = has_retiring_scanout(current);
-      return composed_modes_match(current);
+      departing_scanout = restore_policy::composition_has_departing_scanout(current, desired_names, [&](const auto &name) {
+        return std::ranges::any_of(manager.reservations, [&](const auto &reservation) {
+          return reservation.second.name == name &&
+                 (reservation.second.managed_connector || reservation.second.enabled_dummy_for_session);
+        });
+      });
+      if (!composed_modes_match(current)) return false;
+      qualified_layout = current;
+      return true;
     }, !hdr_rearm_arguments.empty());
     if (!verified) {
       BOOST_LOG(error) << "Linux Remote Monitor: timed out verifying the composed mode/HDR/WCG/scale state.";
@@ -2907,32 +3106,29 @@ namespace platf::linux_private_display {
         return has_retirement_frame(*find_output(current, entry.name), entry.managed_connector);
       });
     };
-    const auto retirement_result = restore_policy::retire_after_frame(retiring_active_scanout,
-      [&] { return wait_for_configuration(frames_ready); },
-      [] { return !process_shutdown_preserve_requested() && restore_allowed(); },
-      [&] { return execute_configuration(deactivate_arguments, "Remote Monitor topology retirement"); },
-      [&] {
-        return wait_for_configuration([&](const json &current) {
-          return !has_retiring_scanout(current) && frames_ready(current);
-        });
-      });
-    if (retirement_result == restore_policy::retirement_e::no_frame) {
+    if (!restore_allowed() || (departing_scanout && !wait_for_configuration(frames_ready)) ||
+        process_shutdown_preserve_requested() || !restore_allowed()) {
       BOOST_LOG(error) << "Linux Remote Monitor: capture readiness was not confirmed; preserving the previous outputs.";
       return false;
     }
-    if (retirement_result != restore_policy::retirement_e::verified) {
-      BOOST_LOG(error) << "Linux Remote Monitor: could not verify the composed outputs after retirement.";
-      if (!reactivate_retired_outputs(*configuration, retiring_outputs)) {
-        BOOST_LOG(error) << "Linux Remote Monitor: could not confirm reactivation of the previous outputs.";
-      }
-      return false;
+    for (const auto &entry : desired) {
+      manager.composed_scanouts.push_back({
+        entry.name, *find_output(*qualified_layout, entry.name), entry.managed_connector, entry.owned_client,
+      });
     }
     // Invalidate the old transition only after the composed layout succeeds.
     // Its independent protection for a retained normal owner survives.
     discard_encoded_retirement();
     for (const auto &entry : desired) {
       if (entry.owned_client) {
+        manager.reservations.at(entry.identity).prepared_by.reset();
         manager.newly_connected_reservations.erase(entry.identity);
+      }
+    }
+    for (auto it = manager.reservations.begin(); it != manager.reservations.end();) {
+      const auto reservation = it++;
+      if (reservation->second.cleanup_pending && !desired_names.contains(reservation->second.name)) {
+        (void) retire_reservation(manager, reservation);
       }
     }
     BOOST_LOG(info) << "Linux Remote Monitor: applied a " << desired.size()
@@ -3023,39 +3219,18 @@ namespace platf::linux_private_display {
     if (reservation == manager.reservations.end()) {
       return true;
     }
-    const auto output_name = reservation->second.name;
-    if (const auto configuration = query_configuration()) {
-      remember_scale(manager, reservation->first, find_output(*configuration, output_name));
-    }
-    const bool still_reserved = std::ranges::any_of(manager.reservations, [&](const auto &entry) {
-      return entry.first != reservation->first && entry.second.name == output_name;
-    });
-    if (!still_reserved) {
-      const auto configuration = query_configuration();
-      const auto capture_outputs = capture_output_names();
-      const bool has_capture_ready_survivor = configuration &&
-                                              std::ranges::any_of((*configuration)["outputs"], [&](const json &output) {
-                                                const auto name = output.value("name", std::string {});
-                                                return name != output_name && connected(output) && enabled(output) &&
-                                                       std::ranges::find(capture_outputs, name) != capture_outputs.end();
-                                              });
-      if (!has_capture_ready_survivor) {
-        BOOST_LOG(warning) << "Linux private display: preserving released output " << output_name
-                           << " because no distinct capture-ready scanout can guard its disconnect.";
-      } else if (reservation->second.managed_connector && reservation->second.still_present() &&
-                 !disconnect_managed_output(output_name)) {
-        BOOST_LOG(error) << "Linux private display: failed to disconnect released output " << output_name << '.';
-        return false;
-      }
-    }
-    const auto guard = manager.protected_retirement.load();
-    if (!still_reserved && guard && guard->gate->source.name == output_name) {
-      discard_encoded_retirement();
-      manager.protected_retirement.store(nullptr);
-    }
-    manager.newly_connected_reservations.erase(reservation->first);
-    manager.reservations.erase(reservation);
-    return true;
+    return retire_reservation(manager, reservation);
+  }
+
+  bool release_rejected_preparation(const std::string &client_uuid, const std::uint32_t session_id) {
+    auto target_mutation = display_target::leases().begin_mutation();
+    auto &manager = state();
+    std::lock_guard lock {manager.mutex};
+    const auto reservation = manager.reservations.find(client_reservation_identity(client_uuid));
+    if (reservation == manager.reservations.end() || reservation->second.prepared_by != session_id) return true;
+    reservation->second.prepared_by.reset();
+    reservation->second.cleanup_pending = true;
+    return target_mutation && !process_shutdown_preserve_requested() && retire_reservation(manager, reservation);
   }
 
   bool preserve_physical_for_encoded_owner(const std::string &name) {
@@ -3146,7 +3321,8 @@ namespace platf::linux_private_display {
     const std::map<std::string, std::string> *allowed_managed_identities = nullptr,
     const bool require_dpms_on_before_retirement = false,
     std::vector<std::string> *failed_managed_retirements = nullptr,
-    json *verified_physical_topology_before_retirement = nullptr
+    json *verified_physical_topology_before_retirement = nullptr,
+    json *selected_recovery_target = nullptr
   ) {
     auto target_mutation = display_target::leases().begin_mutation();
     if (!target_mutation) return false;
@@ -3160,10 +3336,6 @@ namespace platf::linux_private_display {
     if (!manager.snapshot && manager.reservations.empty() && private_names.empty()) {
       return true;
     }
-    std::set<std::string> reserved_outputs;
-    for (const auto &[_, reservation] : manager.reservations) {
-      reserved_outputs.insert(reservation.name);
-    }
     const auto current = query_configuration();
     if (current) {
       if (observed_topology) *observed_topology = *current;
@@ -3171,6 +3343,17 @@ namespace platf::linux_private_display {
     }
     if (!current || !restore_allowed()) {
       return false;
+    }
+    // Hardware dummies stay physically connected. Restore their saved state
+    // in the desktop plan, never through broker unplug and disappearance.
+    std::set<std::string> reserved_outputs;
+    for (const auto &[_, reservation] : manager.reservations) {
+      if (reservation.managed_connector) {
+        reserved_outputs.insert(reservation.name);
+      } else if (reservation.enabled_dummy_for_session) {
+        const auto *output = find_output(*current, reservation.name);
+        if (output && connected(*output) && enabled(*output) && !same_disabled_dummy(reservation, *current)) return false;
+      }
     }
     if (!load_snapshot_if_needed(manager)) return false;
     auto restore_snapshot = manager.snapshot;
@@ -3180,7 +3363,9 @@ namespace platf::linux_private_display {
     });
     const auto effective_target_policy = manager.snapshot_greeter_handoff ?
       recovery_policy::target_policy_e::automatic_recovery : target_policy;
-    const bool preserve_live_physical_layout = recovery_policy::select_target(
+    const auto *staged_destination = manager.staged_layout ?
+      manager.staged_layout->destination_for(staged_layout_signature(*current)) : nullptr;
+    const bool preserve_live_physical_layout = !staged_destination && recovery_policy::select_target(
       effective_target_policy, has_enabled_physical_output) == recovery_policy::target_e::live_physical_layout;
     if (preserve_live_physical_layout) {
       // Automatic recovery must respect physical choices made while an older
@@ -3191,6 +3376,8 @@ namespace platf::linux_private_display {
         BOOST_LOG(warning) << "Linux private display: automatic recovery has no enabled physical baseline; preserving saved topology.";
         return false;
       }
+    } else if (staged_destination) {
+      restore_snapshot = *staged_destination;
     }
     if (manager.snapshot_greeter_handoff && !preserve_live_physical_layout && restore_snapshot &&
         !handoff_policy::physical_identities_match(*restore_snapshot, *current,
@@ -3242,6 +3429,17 @@ namespace platf::linux_private_display {
       reserved_outputs.insert(orphaned.begin(), orphaned.end());
     };
     remember_orphans();
+    // A preceding explicit removal or a failed earlier attempt can have
+    // already unplugged a reserved slot. Do not stage a guard for that slot.
+    std::erase_if(reserved_outputs, [&](const auto &name) {
+      const auto *present = find_output(*current, name);
+      if (present && connected(*present)) return false;
+      const auto reservation = std::ranges::find_if(manager.reservations, [&](const auto &entry) {
+        return entry.second.name == name && entry.second.managed_connector.has_value();
+      });
+      return reservation != manager.reservations.end() &&
+             reserved_connector_verified_disconnected(*reservation->second.managed_connector);
+    });
     auto arguments = restore_arguments(*restore_snapshot, *current, reserved_outputs);
     if (!arguments.guard_output && !preserve_live_physical_layout && use_live_fallback()) {
       restore_snapshot = manager.snapshot;
@@ -3264,8 +3462,23 @@ namespace platf::linux_private_display {
       std::optional<std::string> guard_output;
       std::vector<std::string> *failed_managed_retirements;
       json *verified_physical_topology_before_retirement;
+      const json &destination;
+      std::optional<recovery_policy::staged_layout_t<json>> &staged_layout;
       json verified_physical_topology;
       bool topology_deactivation_applied {false};
+      std::optional<json> staged_guard;
+
+      void note_staged_guard(const json &guard) {
+        staged_guard = guard;
+      }
+
+      // Save the observation that verified staging, before capture or final
+      // placement can fail and exhaust the remaining helper budget.
+      void remember_staging(const json &observed) {
+        if (staged_guard && restore_policy::snapshot_matches(*staged_guard, observed)) {
+          staged_layout = recovery_policy::staged_layout_t {staged_layout_signature(observed), destination};
+        }
+      }
 
       phased_configuration_t plan(const json &snapshot, const json &current, const std::set<std::string> &retiring) {
         return restore_arguments(snapshot, current, retiring);
@@ -3277,8 +3490,12 @@ namespace platf::linux_private_display {
         }
         return configured;
       }
-      bool wait_snapshot(const json &snapshot, const bool final) {
-        return wait_for_snapshot_activation(snapshot, final);
+      bool wait_snapshot(const json &snapshot, const bool final, const json *alternate = nullptr) {
+        if (!staged_guard || final) return wait_for_snapshot_activation(snapshot, final, alternate);
+        json observed;
+        if (!wait_for_snapshot_activation(snapshot, false, alternate, &observed)) return false;
+        remember_staging(observed);
+        return true;
       }
       bool wait_capture(const std::string &name) {
         if (!wait_for_capture_publication(name)) return false;
@@ -3296,9 +3513,14 @@ namespace platf::linux_private_display {
         if (automatic_recovery) {
           if (!restore_allowed()) return false;
           const auto fresh = query_configuration();
-          if (!fresh || verified_physical_topology.is_null() ||
-              !recovery_policy::topology_still_matches(verified_physical_topology,
-                                                        physical_topology_signature(*fresh))) return false;
+          if (!fresh || verified_physical_topology.is_null()) return false;
+          const auto physical = physical_topology_signature(*fresh);
+          if (!recovery_policy::topology_still_matches(verified_physical_topology, physical)) {
+            if (!staged_guard || !recovery_policy::remembered_guard_position(
+                  verified_physical_topology, physical, (*staged_guard)["outputs"].front(), destination)) return false;
+            verified_physical_topology = physical;
+            if (verified_physical_topology_before_retirement) *verified_physical_topology_before_retirement = physical;
+          }
           if (!guard_output || !wait_for_capture_publication(*guard_output) || !restore_allowed()) return false;
           const auto power_deadline = restore_context ? restore_context->deadline :
             std::chrono::steady_clock::now() + helper_reply_timeout;
@@ -3342,7 +3564,9 @@ namespace platf::linux_private_display {
         return gone;
       }
       std::optional<json> query() {
-        return query_configuration();
+        auto settled = query_configuration();
+        if (settled) remember_staging(*settled);
+        return settled;
       }
       bool allowed() {
         return !process_shutdown_preserve_requested() && restore_allowed();
@@ -3354,7 +3578,10 @@ namespace platf::linux_private_display {
       arguments.guard_output,
       failed_managed_retirements,
       verified_physical_topology_before_retirement,
+      *restore_snapshot,
+      manager.staged_layout,
     };
+    if (selected_recovery_target) *selected_recovery_target = *restore_snapshot;
     const auto result = restore_transaction::perform_guarded_restore(*restore_snapshot, *current, reserved_outputs, operations);
     if (result != restore_transaction::result_e::restored) {
       if (failure_result) *failure_result = result;
@@ -3366,6 +3593,7 @@ namespace platf::linux_private_display {
       return false;
     }
     manager.snapshot.reset();
+    manager.staged_layout.reset();
     manager.snapshot_greeter_handoff = false;
     manager.snapshot_physical_identities.clear();
     manager.protected_retirement.store(nullptr);
@@ -3499,6 +3727,7 @@ namespace platf::linux_private_display {
               restore_transaction::result_e failure = restore_transaction::result_e::cancelled;
               json observed_before_restore;
               json verified_physical_layout;
+              json selected_recovery_target;
               std::vector<std::string> failed_retirements;
               const auto power_deadline = deadline;
               if (!revert_locked(manager, &failure,
@@ -3507,7 +3736,8 @@ namespace platf::linux_private_display {
                                  &managed_identities,
                                  dpms_wake_observed,
                                  &failed_retirements,
-                                 &verified_physical_layout)) {
+                                 &verified_physical_layout,
+                                 &selected_recovery_target)) {
                 const bool connector_cleanup_failure =
                   recovery_policy::solely_virtual_cleanup_failed(
                     failure == restore_transaction::result_e::connector_disconnect_failed,
@@ -3573,9 +3803,12 @@ namespace platf::linux_private_display {
                   if (identity == managed_identities.end() ||
                       !managed_connector_verified_disconnected(name, identity->second)) return false;
                 }
+                if (!fresh || selected_recovery_target.is_null() ||
+                    !restore_policy::snapshot_matches(selected_recovery_target, *fresh, true)) return false;
                 if (!wait_for_capture_publication(guard_name) || !restore_allowed() || recovery_owner_active() ||
                     !statefile::save_linux_display_snapshot(std::nullopt)) return false;
                 manager.snapshot.reset();
+                manager.staged_layout.reset();
                 manager.snapshot_greeter_handoff = false;
                 manager.snapshot_physical_identities.clear();
                 manager.protected_retirement.store(nullptr);
@@ -3733,7 +3966,7 @@ namespace platf::linux_private_display {
           [] {
             // Normal paused apps may reach their display timeout. Retained
             // Remote Monitors remain owners even without an active transport.
-            return stream::session::has_capture_runtime_owner() ||
+            return stream::session::has_capture_runtime_owner() || display_target::leases().has_borrowers() ||
                    !remote_display_topology::instance().protected_remote_monitor_client_ids().empty();
           },
           [&](const std::uint64_t claimed_generation, const auto deadline) {
@@ -3789,6 +4022,7 @@ namespace platf::linux_private_display {
             return true;
           }, [] {
             return !process_shutdown_preserve_requested() &&
+                   !display_target::leases().completion_uncertain() &&
                    !helper_completion_unknown.load(std::memory_order_acquire);
           }, retry_delays, stop, restore_operation_timeout, [](const std::uint64_t) {
             // The lifecycle gate is still held and the display mutex released.
@@ -3797,6 +4031,8 @@ namespace platf::linux_private_display {
             if (!process_shutdown_preserve_requested() && !stream::session::has_capture_runtime_owner()) {
               remote_display_topology::instance().complete_restored_normal_game_cleanup();
             }
+          }, [&manager](bool) {
+            if (!process_shutdown_preserve_requested()) manager.retained_screen_hold.reset();
           });
         if (result == cleanup_policy::result_e::failed) {
           BOOST_LOG(error) << "Linux display helper: restore failed; preserving saved topology (reason=" << reason << ").";
@@ -3818,6 +4054,23 @@ namespace platf::linux_private_display {
       }, std::max(delay, std::chrono::milliseconds::zero()));
     if (!accepted) BOOST_LOG(warning) << "Linux display helper: restore request was not accepted.";
     return accepted;
+  }
+
+  // The lifecycle gate protects the owner sample. Recheck a maintenance
+  // claim under the display lock in case a newer request has taken over.
+  static void release_idle_screen_hold(bool capture_runtime_owned, std::optional<std::uint64_t> claim) {
+    if (capture_runtime_owned || display_target::leases().has_borrowers() ||
+        remote_display_topology::instance().has_live_managed_client_identity()) return;
+    auto &manager = state();
+    std::lock_guard lock {manager.mutex};
+    if (!process_shutdown_preserve_requested() &&
+        (!claim || manager.cleanup_generation.load(std::memory_order_acquire) == *claim)) {
+      manager.retained_screen_hold.reset();
+    }
+  }
+
+  void release_fenced_idle_screen_hold(bool capture_runtime_owned) {
+    if (display_target::leases().completion_uncertain()) release_idle_screen_hold(capture_runtime_owned, std::nullopt);
   }
 
   bool revert() {
@@ -3887,6 +4140,11 @@ namespace platf::linux_private_display {
     manager.restore_dispatcher.cancel(generation);
     termination_result_t result;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds {90};
+    // Maintenance cancelled the idle worker. Settle its screen hold even
+    // when completion is uncertain, without lifting the native mutation fence.
+    const auto settle_idle_power = [&](std::uint64_t claimed_generation) {
+      if (!result.topology_restored) release_idle_screen_hold(stream::session::has_capture_runtime_owner(), claimed_generation);
+    };
     const auto outcome = cleanup_policy::run_delayed_restore(
       nvhttp::stream_lifecycle_mutex(), manager.mutex, manager.cleanup_generation, generation,
       [] { return true; },
@@ -3935,11 +4193,12 @@ namespace platf::linux_private_display {
           manager.newly_connected_reservations.clear();
         }
         return result.virtual_displays_removed;
-      }, {}, deadline, [](const std::uint64_t) {
+      }, {}, deadline, [&](const std::uint64_t claimed_generation) {
         // Drop logical owners only after verified removal and outside the display
         // lock. This avoids compositor callbacks recreating a terminated output.
         remote_display_topology::instance().shutdown(true);
-      }, cleanup_policy::admission_e::override_owners);
+        settle_idle_power(claimed_generation);
+      }, cleanup_policy::admission_e::override_owners, settle_idle_power);
     result.virtual_displays_removed = outcome == cleanup_policy::result_e::restored;
     BOOST_LOG(info) << "Linux private display: terminal cleanup removed=" << result.virtual_displays_removed
                     << ", restored=" << result.topology_restored << '.';

@@ -64,6 +64,9 @@
 #if defined(_WIN32) || defined(__linux__)
   #include "display_helper_integration.h"
   #include "remote_display_topology.h"
+#ifdef __linux__
+  #include "platform/linux/private_display.h"
+#endif
 #endif
 #include "paused_app_monitor.h"
 #ifdef _WIN32
@@ -3665,6 +3668,8 @@ namespace proc {
       // Use one app-owned request for immediate and deferred finalization.
       // A replacement can cancel it if startup takes ownership in between.
       defer_display_revert();
+#elif defined(__linux__)
+      platf::linux_private_display::release_fenced_idle_screen_hold(stream::session::has_capture_runtime_owner());
 #endif
       if (other_streaming_session_active) {
         BOOST_LOG(info) << "Deferring display revert after app termination because another streaming session is still active.";
