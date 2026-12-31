@@ -5,7 +5,8 @@ param([string]$LogDirectory = "$env:ProgramFiles\Apollo\config\logs")
 function Get-SteamAudioEvent([string]$Line, [string]$Endpoint) {
     if ($Line -notmatch '^\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}\]: Info: (.+)$') { return }
     $message = $Matches[1]
-    if ($message -match '^Selected audio sink: virtual-[^{}]+(\{.+\})$' -and $Matches[1] -eq $Endpoint) {
+    # Selection precedes routing and can still be cancelled without a restore.
+    if ($message -match '^Assigned audio sink: virtual-[^{}]+(\{.+\})$' -and $Matches[1] -eq $Endpoint) {
         return 'Start'
     }
     if ($message -match '^Restoring (retained )?audio state after terminal app end\.$') {

@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 
 $endpoint = '{0.0.0.00000000}.{00000000-0000-0000-0000-000000000001}'
 $prefix = '[2026-01-01 10:00:00.123]: Info: '
-$start = $prefix + 'Selected audio sink: virtual-Stereo' + $endpoint
+$start = $prefix + 'Assigned audio sink: virtual-Stereo' + $endpoint
 $stop = $prefix + 'Restoring audio state after terminal app end.'
 $retained = $prefix + 'Restoring retained audio state after terminal app end.'
 $state = @{ Active = $false; RestoreAt = $null }
@@ -15,9 +15,10 @@ function Assert-Step([string]$Line, [int]$Time, [string]$Expected) {
 }
 
 Assert-Step $stop 0 ''
+Assert-Step ($start.Replace('Assigned', 'Selected')) 0 ''
 Assert-Step ($start.Replace('Info:', 'Debug:')) 1 ''
 Assert-Step ($start.Replace('0001}', '0002}')) 2 ''
-Assert-Step ($prefix + 'Selected audio sink: Speakers') 3 ''
+Assert-Step ($prefix + 'Assigned audio sink: Speakers') 3 ''
 Assert-Step $start 4 'Start'
 Assert-Step $start 5 ''
 Assert-Step ($prefix + 'CLIENT DISCONNECTED') 6 ''

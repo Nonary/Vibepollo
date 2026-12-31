@@ -13,7 +13,9 @@ export interface BrowserGamepadCapture {
   stop: () => void;
 }
 
-type Controller = Pick<Gamepad, 'id' | 'index' | 'connected' | 'buttons' | 'axes'>;
+type Controller = Pick<Gamepad, 'id' | 'index' | 'connected' | 'buttons' | 'axes'> & {
+  consumeTaps?: () => void;
+};
 interface GamepadCaptureOptions {
   touch?: () => Omit<Controller, 'index'> | null;
   enabled?: () => boolean;
@@ -428,6 +430,9 @@ export function attachBrowserGamepadCapture(
           seen.add(index);
           activeMask |= 1 << index;
           connectedPads.push({ index, pad: { ...touch, index } });
+        } else {
+          // A later unplug must not replay old taps made with no slot available.
+          touch.consumeTaps?.();
         }
       }
       for (const { index, pad } of connectedPads) {
@@ -461,6 +466,7 @@ export function attachBrowserGamepadCapture(
           previous.rsY !== snapshot.rsY;
         const timestamp = now();
         if (
+          pad.consumeTaps ||
           changed ||
           meta.needsResync ||
           timestamp - (meta.lastStateSentAt ?? 0) >= GAMEPAD_STATE_HEARTBEAT_MS
@@ -482,6 +488,7 @@ export function attachBrowserGamepadCapture(
             ts: timestamp,
           });
           if (didSend) {
+            pad.consumeTaps?.();
             states.set(index, snapshot);
             meta.connected = true;
             meta.needsResync = false;

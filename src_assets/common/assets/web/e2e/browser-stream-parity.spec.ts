@@ -1141,6 +1141,17 @@ test.describe('touch controller', () => {
           Reflect.deleteProperty(button, 'setPointerCapture');
         });
         await key('1').evaluate((button) => {
+          // Reject the first B tap just as a full data channel would.
+          const channel = (window as any).__browserStreamInputChannel;
+          const send = channel.send.bind(channel);
+          channel.send = (payload: string) => {
+            const input = JSON.parse(payload);
+            if (input.type === 'gamepad_state' && input.buttons === 8192) {
+              channel.send = send;
+              throw new DOMException('Send buffer full', 'OperationError');
+            }
+            send(payload);
+          };
           for (const type of ['keydown', 'keyup'])
             button.dispatchEvent(new KeyboardEvent(type, { bubbles: true, key: 'Enter' }));
         });

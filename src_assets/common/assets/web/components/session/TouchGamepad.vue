@@ -27,14 +27,22 @@ const buttons = ref(
 const held = new Map<number | string, string>();
 const swipeLocked = computed(() => active.value && locked.value);
 const compact = computed(() => width.value < 760);
-// Keep a tap that starts and ends between two animation frames for one poll.
+// Keep taps between frames until one poll successfully submits them.
 const pending = new Set<number>();
+function consumeTaps() {
+  pending.clear();
+}
 function read() {
   if (!active.value) return null;
   const snapshot = pending.size ? buttons.value.slice() : buttons.value;
   for (const index of pending) snapshot[index] = { pressed: true, touched: true, value: 1 };
-  pending.clear();
-  return { id: 'Xbox Touch', axes: axes.value, buttons: snapshot, connected: true };
+  return {
+    id: 'Xbox Touch',
+    axes: axes.value,
+    buttons: snapshot,
+    connected: true,
+    consumeTaps: pending.size ? consumeTaps : undefined,
+  };
 }
 defineExpose({ read, active, swipeLocked, compact });
 
