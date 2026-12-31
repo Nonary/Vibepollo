@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { providerSupported } from '@/utils/providerCapabilities';
+import { buildSteamExclusions } from '@/utils/steamExclusions';
 import GameLibrarySetup from '../../web-legacy/components/GameLibrarySetup.vue';
 import { useUnsavedChanges } from '@/composables/useUnsavedChanges';
 import { computed, nextTick, onMounted, onUnmounted, ref, watch, type Ref } from 'vue';
@@ -282,7 +283,7 @@ function exclusionEntries(): Array<{ id: string; name: string }> {
     return entries
       .map((entry) => {
         if (typeof entry === 'string') return { id: entry, name: '' };
-        return { id: String(entry?.id ?? '').trim(), name: String(entry?.name ?? '').trim() };
+        return { id: String(entry?.id ?? '').trim(), name: String(entry?.name ?? '') };
       })
       .filter((entry) => entry.id || entry.name);
   }
@@ -455,6 +456,15 @@ function getIntegrationData<T>(
   });
 }
 
+function setSteamGames(games: unknown, resetDraft = true): void {
+  steamGames.value = (Array.isArray(games) ? games : []).filter(
+    (game): game is SteamGame =>
+      Boolean(game) && typeof game === 'object' && !Array.isArray(game),
+  );
+  steamGamesError.value = '';
+  if (resetDraft && !steamExclusionsDirty.value) resetSteamExclusionDraft();
+}
+
 async function loadSteamGames(resetDraft = true): Promise<void> {
   steamGamesRequest?.abort();
   const request = new AbortController();
@@ -468,11 +478,7 @@ async function loadSteamGames(resetDraft = true): Promise<void> {
       payload && typeof payload === 'object' && !Array.isArray(payload)
         ? (payload as { games?: unknown }).games
         : payload;
-    steamGames.value = (Array.isArray(games) ? games : []).filter(
-      (game): game is SteamGame =>
-        Boolean(game) && typeof game === 'object' && !Array.isArray(game),
-    );
-    if (resetDraft && !steamExclusionsDirty.value) resetSteamExclusionDraft();
+    setSteamGames(games, resetDraft);
   } catch (cause) {
     if (steamGamesRequest !== request) return;
     steamGames.value = [];
@@ -520,11 +526,12 @@ async function loadStatus<T>(
   path: string,
   target: Ref<T | null>,
   onSuccess?: () => void,
+  timeout?: number,
 ): Promise<void> {
   pendingStatuses.value.add(id);
   delete statusErrors.value[id];
   try {
-    const status = await getIntegrationData<T>(path);
+    const status = await getIntegrationData<T>(path, { timeout });
     if (!status || typeof status !== 'object' || Array.isArray(status)) {
       throw new ApiError('invalid-json', 200);
     }
@@ -571,7 +578,19 @@ async function load(preserveNotice = false): Promise<void> {
 
     const checks: Promise<void>[] = [];
     if (providerSupported(system.metadata, 'steam')) {
-      checks.push(loadStatus('steam', '/api/steam/status', steam, () => void loadSteamGames()));
+      checks.push(
+        loadStatus('steam', '/api/steam/status?include_games=1', steam, () => {
+          const games = (steam.value as (SteamStatus & { games?: unknown }) | null)?.games;
+          if (Array.isArray(games)) {
+            steamGamesRequest?.abort();
+            steamGamesRequest = undefined;
+            steamGamesLoading.value = false;
+            setSteamGames(games);
+          } else {
+            void loadSteamGames();
+          }
+        }, 15000),
+      );
     }
     if (providerSupported(system.metadata, 'lutris')) {
       checks.push(loadStatus('lutris', '/api/lutris/status', lutris, () => void loadLutrisGames()));
@@ -1277,11 +1296,10 @@ async function saveSteamExclusions(): Promise<void> {
   steamExclusionsSaving.value = true;
   try {
     const gamesById = new Map(steamGames.value.map((game) => [steamGameId(game), game]));
-    const next = [...steamExclusionDraft.value]
-      .map((id) => ({ id, name: gamesById.has(id) ? steamGameName(gamesById.get(id)!) : '' }))
-      .sort(
-        (left, right) => left.name.localeCompare(right.name) || left.id.localeCompare(right.id),
-      );
+    const next = buildSteamExclusions(steamExclusionDraft.value, exclusionEntries(), (id) => {
+      const game = gamesById.get(id);
+      return game ? steamGameName(game) : undefined;
+    });
     await apiPatch('/api/config', { steam_exclude_games: next });
     if (steam.value) steam.value.exclude_games = next;
     steamExclusionOriginal.value = new Set(steamExclusionDraft.value);
