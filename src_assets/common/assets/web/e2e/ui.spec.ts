@@ -435,6 +435,34 @@ test('V2 switch to Classic leaves a saved port change pending', async ({ page })
   await expect(page).toHaveURL('/');
 });
 
+test('a pending switch saves once and does not redirect a later V2 page', async ({ page }) => {
+  await host(page, 'windows');
+  let finish!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  let attempts = 0;
+  await localRoute(page, '**/api/web-ui-preference', async (route) => {
+    attempts++;
+    await pending;
+    await route.fulfill({ json: { status: true, preference: 'legacy' } });
+  });
+  await page.goto('/v2/');
+  const link = page.locator('.sidebar__legacy');
+  try {
+    await link.dblclick();
+    await expect.poll(() => attempts).toBe(1);
+    await expect(link).toHaveAttribute('aria-busy', 'true');
+    await page.locator('.nav-link[href="/v2/logs"]').click();
+    await expect(page).toHaveURL('/v2/logs');
+  } finally {
+    finish();
+  }
+  await expect(link).toHaveAttribute('aria-busy', 'false');
+  await expect(page).toHaveURL('/v2/logs');
+  expect(attempts).toBe(1);
+});
+
 test('V2 preference save failure stays on V2 with a visible retry message', async ({ page }) => {
   await page.setViewportSize({ width: 900, height: 768 });
   await host(page, 'windows');
@@ -464,8 +492,14 @@ test('Classic stays on the dashboard after a failed save and retries only the pr
   });
   await page.goto(legacyUrl);
   const link = page.locator('.dashboard-page a[href="/v2/"]');
-  await link.click();
+  // Both activations occur before the first request can settle.
+  await link.evaluate((element) => {
+    const anchor = element as HTMLAnchorElement;
+    anchor.click();
+    anchor.click();
+  });
   await expect(page.getByText('Could not save the interface preference.')).toBeVisible();
+  expect(attempts).toBe(1);
   await expect(page).toHaveURL(legacyUrl);
   await link.click();
   await expect(page).toHaveURL('/v2/');

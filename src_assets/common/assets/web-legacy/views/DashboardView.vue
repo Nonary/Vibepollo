@@ -30,7 +30,7 @@
               </n-button>
             </a>
           </RouterLink>
-          <a href="/v2/" @click="selectV2WebUi">
+          <a href="/v2/" :aria-busy="preferencePending" @click="selectV2WebUi">
             <n-button tag="span" type="default" strong class="w-full justify-center sm:w-auto">
               <i class="fas fa-arrow-right-arrow-left" />
               <span>{{ $t('navbar.use_v2_web_ui') }}</span>
@@ -541,6 +541,7 @@
 <script setup lang="ts">
 import { ref, onMounted, onBeforeUnmount, computed } from 'vue';
 import { useI18n } from 'vue-i18n';
+import { useRouter } from 'vue-router';
 import { NCard, NAlert, useMessage, useDialog } from 'naive-ui';
 import ResourceCard from '@/ResourceCard.vue';
 import VirtualDisplayRecovery from '@/components/VirtualDisplayRecovery.vue';
@@ -567,18 +568,27 @@ import type { CrashDumpStatus } from '@/utils/crashDump';
 import { isCrashDumpEligible, sanitizeCrashDumpStatus } from '@/utils/crashDump';
 import { toIntlLocale } from '@/utils/intlLocale';
 
+const router = useRouter();
+const preferencePending = ref(false);
 async function selectV2WebUi(event: MouseEvent): Promise<void> {
   if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
   event.preventDefault();
+  if (preferencePending.value) return;
+  preferencePending.value = true;
+  const sourceRoute = router.currentRoute.value;
+  const stillCurrent = () => !stopped && router.currentRoute.value === sourceRoute;
   try {
     const result = await http.post<{ status: boolean }>('/api/web-ui-preference', { preference: 'v2' });
     if (result.status !== 200 || result.data?.status !== true) {
       throw new Error('Preference save was not confirmed by the host');
     }
-    window.location.assign('/v2/');
+    if (stillCurrent()) window.location.assign('/v2/');
   } catch (error) {
+    if (!stillCurrent()) return;
     console.warn('Could not save the V2 web UI preference:', error);
     message.error($t('navbar.web_ui_preference_save_failed'));
+  } finally {
+    preferencePending.value = false;
   }
 }
 

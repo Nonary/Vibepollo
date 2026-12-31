@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
-import { useRoute } from 'vue-router';
+import { useRoute, useRouter } from 'vue-router';
 
 import { apiPost } from '@/api/client';
 import { InlineAlert, UiIcon } from '@/components/ui';
@@ -10,6 +10,7 @@ import UpdateNotice from './UpdateNotice.vue';
 
 const system = useSystemStore();
 const route = useRoute();
+const router = useRouter();
 const { t } = useI18n();
 const baseUrl = import.meta.env.BASE_URL;
 const mobileQuery = window.matchMedia('(max-width: 767px)');
@@ -67,21 +68,32 @@ const statusIcon = computed(() => {
 });
 
 const preferenceSaveError = ref(false);
+const preferencePending = ref(false);
 async function selectLegacyWebUi(event: MouseEvent): Promise<void> {
   if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
   event.preventDefault();
+  if (preferencePending.value) return;
+  preferencePending.value = true;
   preferenceSaveError.value = false;
+  // The shell survives navigation, even a round trip back to the same URL.
+  const link = event.currentTarget as HTMLAnchorElement;
+  const sourceRoute = router.currentRoute.value;
+  const stillCurrent = () => link.isConnected && router.currentRoute.value === sourceRoute;
   try {
     const result = await apiPost<{ status: boolean }>('/api/web-ui-preference', {
       preference: 'legacy',
     });
     if (result?.status !== true) throw new Error('Preference save was not confirmed by the host');
-    window.location.assign('/');
+    if (stillCurrent()) window.location.assign('/');
   } catch (error) {
+    if (!stillCurrent()) return;
     console.warn('Could not save the legacy web UI preference:', error);
     preferenceSaveError.value = true;
+  } finally {
+    preferencePending.value = false;
   }
 }
+
 function isCurrent(path: string): boolean {
   if (path === '/') return route.path === '/';
   if (path === '/devices' && route.path === '/pair') return true;
@@ -290,6 +302,7 @@ onBeforeUnmount(() => {
         <a
           class="sidebar__legacy"
           href="/"
+          :aria-busy="preferencePending"
           :title="t('ui.shell.classic_interface')"
           @click="selectLegacyWebUi"
         >
