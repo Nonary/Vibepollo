@@ -210,15 +210,15 @@ namespace stream {
         // Start before capture. A wedged driver can prevent a newly created
         // thread from entering its function during teardown.
         try {
-          backstop_ = util::jthread([this](util::stop_token) {
-            std::unique_lock lock {mutex_};
-            cv_.wait(lock, [this] { return state_ != state_e::idle; });
-            if (cv_.wait_until(lock, expires_ + std::chrono::seconds(2), [this] {
-                  return state_ == state_e::completed;
+          backstop_ = util::jthread([timer = timer_](util::stop_token) {
+            std::unique_lock lock {timer->mutex};
+            timer->cv.wait(lock, [&] { return timer->state != state_e::idle; });
+            if (timer->cv.wait_until(lock, timer->expires + std::chrono::seconds(2), [&] {
+                  return timer->state == state_e::completed;
                 })) {
               return;
             }
-            state_ = state_e::firing;
+            timer->state = state_e::firing;
             lock.unlock();
             // The diagnostic worker may itself block logging or in DebugBreak.
             // Avoid logger, CRT and DLL shutdown locks on this last resort.
@@ -233,11 +233,11 @@ namespace stream {
 
       void arm(std::shared_ptr<std::atomic<const char *>> hung_stage) {
         {
-          std::lock_guard lock {mutex_};
+          std::lock_guard lock {timer_->mutex};
           hung_stage_ = std::move(hung_stage);
-          expires_ = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-          state_ = state_e::armed;
-          cv_.notify_all();
+          timer_->expires = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+          timer_->state = state_e::armed;
+          timer_->cv.notify_all();
         }
         try {
           worker_ = util::jthread([this](util::stop_token) {
@@ -260,13 +260,13 @@ namespace stream {
 
       void complete() {
         {
-          std::lock_guard lock {mutex_};
-          if (state_ == state_e::armed) {
+          std::lock_guard lock {timer_->mutex};
+          if (timer_->state == state_e::armed) {
             // Cancel the diagnostic, but keep the Windows deadline active
             // through worker_.join(). DLL initialization or detach can block
             // this worker even when all the media threads have returned.
-            state_ = state_e::joining_worker;
-            cv_.notify_all();
+            timer_->state = state_e::joining_worker;
+            timer_->cv.notify_all();
           }
         }
 
@@ -277,14 +277,17 @@ namespace stream {
         }
 #ifdef _WIN32
         {
-          std::lock_guard lock {mutex_};
-          if (state_ != state_e::firing) {
-            state_ = state_e::completed;
-            cv_.notify_all();
+          std::lock_guard lock {timer_->mutex};
+          if (timer_->state != state_e::firing) {
+            timer_->state = state_e::completed;
+            timer_->cv.notify_all();
           }
         }
         if (backstop_.joinable()) {
-          backstop_.join();
+          // Joining here would introduce one last unguarded wait for Windows
+          // DLL thread detach. Only the timer survives, never a session,
+          // diagnostic stage, or reference to this object.
+          backstop_.detach();
         }
 #endif
       }
@@ -298,17 +301,24 @@ namespace stream {
         firing,
       };
 
+      struct timer_t {
+        std::mutex mutex;
+        std::condition_variable cv;
+        state_e state {state_e::idle};
+        std::chrono::steady_clock::time_point expires {};
+      };
+
       void run() {
-        std::unique_lock lock {mutex_};
-        if (cv_.wait_until(lock, expires_, [this] {
-              return state_ != state_e::armed;
+        std::unique_lock lock {timer_->mutex};
+        if (timer_->cv.wait_until(lock, timer_->expires, [this] {
+              return timer_->state != state_e::armed;
             })) {
           return;
         }
 
-        // Completion and timeout are mutually exclusive under mutex_, so a
+        // Completion and timeout are mutually exclusive under the timer lock, so a
         // successful join cannot leave a stale watchdog that traps later.
-        state_ = state_e::firing;
+        timer_->state = state_e::firing;
         lock.unlock();
         BOOST_LOG(fatal) << "Hang detected! Session failed to terminate in 10 seconds. Stuck waiting for: "sv
                          << hung_stage_->load();
@@ -322,10 +332,7 @@ namespace stream {
       }
 
       std::shared_ptr<std::atomic<const char *>> hung_stage_;
-      std::mutex mutex_;
-      std::condition_variable cv_;
-      state_e state_ {state_e::idle};
-      std::chrono::steady_clock::time_point expires_ {};
+      std::shared_ptr<timer_t> timer_ = std::make_shared<timer_t>();
       util::jthread worker_;
 #ifdef _WIN32
       util::jthread backstop_;
@@ -2271,7 +2278,8 @@ namespace stream {
             const auto result = progress.observe(now, session->stats.frames_sent.load(std::memory_order_relaxed));
             if (result != pyrowave::progress_t::result_e::ok) {
               const bool expired = result == pyrowave::progress_t::result_e::stop;
-              BOOST_LOG(warning) << "PyroWave: no complete video frame sent for "sv
+              BOOST_LOG(warning) << (progress.capture_stalled ? "PyroWave: no capture callback for "sv :
+                                                               "PyroWave: no complete video frame sent for "sv)
                                  << std::chrono::duration_cast<std::chrono::seconds>(now - progress.last_progress).count()
                                  << "s, session="sv << session->launch_session_id
                                  << ", video thread="sv << progress.stage.load(std::memory_order_relaxed)

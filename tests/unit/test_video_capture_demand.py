@@ -26,6 +26,9 @@ def fixture(root):
     video = (root / 'src/video.cpp').read_text()
     capture = block(video, '  void captureThread(')
     callback = block(capture, 'auto push_captured_image_callback = ')
+    # Run the Windows per-subscriber code with the fake display on Linux too.
+    common = callback.index('        bool refresh_needed')
+    callback = callback[:common] + callback[common:].replace('#ifdef _WIN32', '').replace('#endif', '')
     create = next(line.strip() for line in capture.splitlines() if 'disp = platf::display(' in line)
     reset = next(line.strip() for line in capture.splitlines() if 'reset_display(disp,' in line)
     initial_loop = capture.index('while (capture_ctx_queue->running()) {')
@@ -70,6 +73,7 @@ def fixture(root):
     return r'''
 #include "src/video_capture_source.h"
 #include "src/video_policy.h"
+#include "src/pyrowave_progress.h"
 #include <cmath>
 #include <iostream>
 #include <map>
@@ -93,6 +97,7 @@ struct config_t {
   int encodingFramerate = 30000;
   int width = 1920;
   video::capture_source_e capture_source = video::capture_source_e::active_output;
+  std::shared_ptr<pyrowave::progress_t> pyrowave_progress;
 };
 namespace platf {
 struct img_t {
@@ -175,7 +180,7 @@ struct run_t {
     disp.reset();
 ''' + reset + r'''
   }
-  bool tick() {
+  bool tick(bool captured = true) {
     auto switch_display_event = std::make_shared<safe::event_t<int>>();
     std::uint64_t switch_display_generation = 0;
     std::optional<std::string> pending_switch_output;
@@ -187,7 +192,7 @@ struct run_t {
     const auto manual_switch_selection = video::policy::capture_selection_e::process_preferred;
 ''' + callback + r'''
     auto img = std::make_shared<platf::img_t>(platf::img_t {platf::generations});
-    const bool continued = push_captured_image_callback(std::move(img), true);
+    const bool continued = push_captured_image_callback(std::move(img), captured);
     if (artificial_reinit) {
       check(!continued, "demand change leaves capture before recreation");
       recreate();
@@ -217,6 +222,29 @@ struct run_t {
 int main() {
 ''' + parity + r'''
   for (bool event_driven : {false, true}) {
+    {
+      run_t run(event_driven);
+      run.add(60);
+      run.add(60);
+      run.start();
+      using progress = pyrowave::progress_t;
+      using result = progress::result_e;
+      auto monitor = std::make_shared<progress>(20);
+      run.capture_ctxs.at(1).config.pyrowave_progress = monitor;
+      const auto start = progress::clock::time_point {};
+      run.tick();
+      check(monitor->observe(start, 300801) == result::ok, "first completed frame");
+      for (int i = 1; i <= 40; ++i) {
+        run.tick(false);
+        check(monitor->observe(start + std::chrono::seconds(i), 300801 + i) == result::ok,
+              "idle callbacks keep a static desktop alive");
+      }
+      check(monitor->observe(start + 46s, 300847) == result::warn, "repeated sends masked a capture stall");
+      run.tick();
+      check(monitor->observe(start + 60s, 300861) == result::ok, "capture recovered");
+      check(monitor->observe(start + 71s, 300872) == result::warn, "second capture stall not reported");
+      check(monitor->observe(start + 91s, 300892) == result::stop, "frozen capture kept streaming repeats");
+    }
     {
       run_t run(event_driven);
       auto first = run.add(30); run.start(); first->stop();
@@ -329,7 +357,7 @@ int main() {
     }
   }
   check(platf::active == 0, "final producer released");
-  if (!failures) std::cout << "PASS: 26 source-derived scenarios; pending admission, effective Windows pacing and single producer checked\n";
+  if (!failures) std::cout << "PASS: 28 source-derived scenarios covering admission, Windows pacing, shared capture and stalls\n";
   return failures ? 1 : 0;
 }
 '''

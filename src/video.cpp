@@ -3926,6 +3926,13 @@ namespace video {
             continue;
           }
 
+#ifdef _WIN32
+          // display_base_t also calls back on snapshot timeout. An idle
+          // desktop is healthy even when the encoder repeats its last image.
+          if (capture_ctx->config.pyrowave_progress) {
+            capture_ctx->config.pyrowave_progress->capture_tick();
+          }
+#endif
           if (frame_captured) {
             capture_ctx->images->raise(img, disp->capture_crtc_id, disp->initial_presentation_sequence, disp->capture_output_id);
           } else {
@@ -7302,6 +7309,13 @@ namespace video {
       shutdown_event->raise(true);
     });
 
+#ifdef _WIN32
+    // A late subscriber can start sending dummy frames from an existing
+    // display even if the producer never returns to admit the subscription.
+    if (config.pyrowave_progress) {
+      config.pyrowave_progress->capture_tick();
+    }
+#endif
     if (!source_ctx.capture_ctx_queue->try_raise(capture_ctx_t {images, config, touch_port_event})) {
       BOOST_LOG(error) << "Shared capture session queue is full or stopped; rejecting the session."sv;
       return;

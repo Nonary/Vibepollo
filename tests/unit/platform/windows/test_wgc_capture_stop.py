@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compile production WGC waits/stop forwarding and the video join watchdog.
 
-Clock and Windows IPC/process operations are boundaries, accelerated 100x.
+Clock and Windows IPC/process operations are simulated with shortened deadlines.
 Production budgets are 15s (handle wait), 10s (watchdog) and 12s (forced exit). All cancellation,
 ownership, connection/config checkpoints and handle-wait decisions are extracted
 unchanged. Usage: script repository [compiler] [original-source directory].
@@ -59,6 +59,9 @@ watch=watch.replace('std::chrono::seconds(2)', 'std::chrono::milliseconds(100)')
 entry='            run();'
 if watch.count(entry)!=1:raise RuntimeError('Missing diagnostic worker entry')
 watch=watch.replace(entry, '            if(blocked=="worker"){diagnostic_entered=true;hang();}\n'+entry)
+# Model DLL thread detach after the backstop has acknowledged cancellation.
+entry=watch.index('std::unique_lock',watch.index('join_deadline_t() {'))
+watch=watch[:entry]+'thread_local exit_guard_t guard;\n            '+watch[entry:]
 join_anchor=stream.index('void join(session_t &session')
 start=stream.index('auto hung_stage = std::make_shared<std::atomic<const char *>>("video thread");',join_anchor)
 join=stream[start:stream.index('      // Watchdog coverage ends',start)]
@@ -95,6 +98,9 @@ using namespace std::literals;
 std::string_view blocked;
 std::atomic_bool diagnostic_entered{false};
 void hang(){for(;;)std::this_thread::sleep_for(1s);}
+struct exit_guard_t {
+ ~exit_guard_t(){if(blocked=="detach"){diagnostic_entered=true;hang();}}
+};
 std::ostringstream log_line(std::string_view level){
  if(level=="fatal" && blocked=="logger"){diagnostic_entered=true;hang();}
  return {};
@@ -208,13 +214,17 @@ int main(int argc,char**argv){
   session_t s;
   std::this_thread::sleep_for(300ms); // No deadline during live streaming.
   if(traps!=0)return 2;
-  if(blocked=="worker"){
+  if(blocked=="worker" || blocked=="detach"){
    s.videoThread=std::thread([]{});
    s.controlEnd.raise(true);
   }else{
    s.videoThread=std::thread(hang);
   }
   join_session(s);
+  if(blocked=="detach"){
+   for(int i=0;i<500 && !diagnostic_entered;++i)std::this_thread::sleep_for(1ms);
+   std::_Exit(diagnostic_entered && traps==0 ? 0 : 4);
+  }
   return 3;
  }
  for(int p=0;p<3;++p){cancel<platf::dxgi::display_wgc_ipc_vram_t>(p);cancel<platf::dxgi::display_wgc_ipc_ram_t>(p);}
@@ -239,6 +249,8 @@ with tempfile.TemporaryDirectory(prefix='wgc-stop-replay-') as temp:
     cpp=Path(temp)/'test.cpp';exe=Path(temp)/'test';cpp.write_text(code)
     subprocess.run([compiler,'-std=c++23','-O2','-pthread','-Wall','-Wextra',*compile_includes,str(cpp),'-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True,timeout=8)
+    subprocess.run([str(exe),'detach'],check=True,timeout=3)
+    print('PASS successful join with blocked Windows backstop detach')
     for blocked in ('logger','flush','trap','worker'):
         result=subprocess.run([str(exe),blocked],timeout=3)
         if result.returncode!=73:raise AssertionError(f'Failed to bound video join with blocked {blocked}: {result.returncode}')

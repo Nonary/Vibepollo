@@ -661,7 +661,8 @@ int main(int argc, char **argv) {
       require(nvhttp::released_monitors == std::vector<std::uint64_t> {101, 102, 103},
               "Devices disconnect must capture monitor ownership at the RTSP removal boundary");
       f.completed(true);
-    } else if (name == "pyrowave_stall") {
+    } else if (name == "pyrowave_stall" || name == "pyrowave_capture_stall") {
+      const bool capture_stall = name == "pyrowave_capture_stall";
       using progress = pyrowave::progress_t;
       const auto format = pyrowave::protocol::BITSTREAM_FORMAT;
       require(!progress::create(format, true, 20) && !progress::create(0, false, 20),
@@ -676,8 +677,11 @@ int main(int argc, char **argv) {
       f.server._sessions->push_back(&other);
       const auto tick = [&](auto elapsed) {
         ++other.stats.frames_sent;
+        other.video.progress->capture_tick();
+        if (!capture_stall) session.video.progress->capture_tick();
         stream::drain_once(&f.server, time_point {} + elapsed);
       };
+      session.video.progress->capture_tick();
       tick(0s);
       tick(1h);
       require(!session.shutdown_event->raised, "startup must not arm a mid-stream timeout");
@@ -685,13 +689,20 @@ int main(int argc, char **argv) {
       tick(1h);
       tick(1h + 29s);
       require(!session.shutdown_event->raised, "allow transient reinitialization");
-      ++session.stats.frames_sent;
-      tick(1h + 31s);
-      tick(1h + 61s);
-      require(!session.shutdown_event->raised, "a resumed frame must reset the timer");
-      ++session.stats.video_send_failures;
-      tick(1h + 62s);
+      if (capture_stall) {
+        // Successful repeats cannot substitute for capture callbacks.
+        ++session.stats.frames_sent;
+        tick(1h + 30s);
+      } else {
+        ++session.stats.frames_sent;
+        tick(1h + 31s);
+        tick(1h + 61s);
+        require(!session.shutdown_event->raised, "a resumed frame must reset the timer");
+        ++session.stats.video_send_failures;
+        tick(1h + 62s);
+      }
       f.completed(false);
+      require(session.video.progress->capture_stalled == capture_stall, "misidentified the stalled worker");
       require(!other.shutdown_event->raised && other_peer.connected, "stall stopped a healthy peer");
       require(!session.client_disconnected, "host video stall was blamed on the client");
     } else if (name == "pyrowave_sparse") {

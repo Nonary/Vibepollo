@@ -47,30 +47,56 @@ namespace pyrowave {
     // successful sends independently of the encoder, audio and client pings.
     std::atomic<const char *> stage {"starting capture"};
 
+    // Windows capture reports idle timeouts too. Zero leaves other backends
+    // (which may sleep indefinitely on a static desktop) unmonitored.
+    void capture_tick() {
+      capture_callbacks.fetch_add(1, std::memory_order_relaxed);
+    }
+
     result_e observe(clock::time_point now, std::uint64_t frames_sent) {
-      if (frames_sent == 0 || frames_sent != last_count) {
-        last_count = frames_sent;
-        last_progress = now;
-        warned = false;
-        return result_e::ok;
-      }
-      const auto elapsed = now - last_progress;
-      // Allow the WGC helper's 15-second handle handshake during display reinit.
-      if (elapsed >= idle_interval + std::chrono::seconds(30)) {
-        return result_e::stop;
-      }
-      if (!warned && elapsed >= idle_interval + std::chrono::seconds(5)) {
-        warned = true;
-        return result_e::warn;
-      }
-      return result_e::ok;
+      // A successful repeat proves that the encoder and sender are running,
+      // but says nothing about the shared capture worker. Start both clocks
+      // only after the first send, and allow sparse repeats on the send side.
+      const auto callbacks = frames_sent ? capture_callbacks.load(std::memory_order_relaxed) : 0;
+      const auto capture_result = capture.observe(now, callbacks, {});
+      const auto send_result = sent.observe(now, frames_sent, idle_interval);
+      capture_stalled = capture_result != result_e::ok && capture_result >= send_result;
+      last_progress = capture_stalled ? capture.last_progress : sent.last_progress;
+      return capture_stalled ? capture_result : send_result;
     }
 
     clock::time_point last_progress {};
+    bool capture_stalled = false;
 
   private:
+    struct counter_t {
+      clock::time_point last_progress {};
+      std::uint64_t last_count = 0;
+      bool warned = false;
+
+      result_e observe(clock::time_point now, std::uint64_t count, std::chrono::duration<double> allowance) {
+        if (count == 0 || count != last_count) {
+          last_count = count;
+          last_progress = now;
+          warned = false;
+          return result_e::ok;
+        }
+        const auto elapsed = now - last_progress;
+        // Allow the WGC helper's 15-second handle handshake during display reinit.
+        if (elapsed >= allowance + std::chrono::seconds(30)) {
+          return result_e::stop;
+        }
+        if (!warned && elapsed >= allowance + std::chrono::seconds(5)) {
+          warned = true;
+          return result_e::warn;
+        }
+        return result_e::ok;
+      }
+    };
+
+    std::atomic<std::uint64_t> capture_callbacks {0};
+    counter_t capture;
+    counter_t sent;
     std::chrono::duration<double> idle_interval;
-    std::uint64_t last_count = 0;
-    bool warned = false;
   };
 }  // namespace pyrowave
