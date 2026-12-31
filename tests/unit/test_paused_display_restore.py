@@ -489,6 +489,27 @@ int main() {
   proc::proc.terminate();
   assert(fake::dispatches == 1 && fake::config_applies == 1 && !fake::watchdog);
 
+  // A startup queued during a successful app-end REVERT may abort. Neither
+  // direct cleanup nor the shared finalizer should retry that dispatch.
+  for (bool rearmed : {false, true}) {
+    reset();
+    proc::proc._active_client_vdd_identity_token = 0;
+    remote_display_topology::topology.identities = 0;
+    config::video.dd.config_revert_on_disconnect = false;
+    assert(finalize_shared_runtime_if_idle("pause"));
+    if (rearmed) arm_shared_runtime_cleanup();
+    fake::queue_startup_on_revert = true;
+    proc::proc.terminate();
+    assert(fake::rtsp_pending && fake::dispatches == 1 && !fake::deferred_revert);
+    fake::rtsp_pending = false;
+    finalize_shared_runtime_if_idle("startup-aborted");
+    assert(fake::dispatches == 1 && !shared_runtime_cleanup_armed && !fake::watchdog);
+    assert(fake::config_applies == 1 && fake::platform_stops == 1);
+    proc::proc = {};
+    start_shared_platform_if_needed();
+    assert(fake::watchdog && heartbeat_timeout_seconds(fake::watchdog) == 0);
+  }
+
   // Resume can apply a new display generation before admission. If helper
   // startup fails while an RTSP worker queues, that generation stays live
   // until the worker drains and the pending app restore can run again.
