@@ -271,6 +271,53 @@ int main() {
  }
 }
 '''
+# The driver stays open when a display creation deadline expires. Run the
+# real ping loop with cancellation synchronized to its first driver call.
+sudovda = (root / 'src/platform/windows/virtual_display_sudovda.cpp').read_text()
+watchdog = common + r'''
+#include <atomic>
+#include <stop_token>
+#include <thread>
+namespace display_helper::borrow {
+std::atomic_bool helper {false};
+auto &helper_process() { return helper; }
+struct native_mutation_scope_t { static bool enter(bool) { return true; } };
+}
+using HANDLE = int;
+constexpr HANDLE INVALID_HANDLE_VALUE = -1, SUDOVDA_DRIVER_HANDLE = 1;
+constexpr int FALSE = 0, DUPLICATE_SAME_ACCESS = 2;
+struct VIRTUAL_DISPLAY_GET_WATCHDOG_OUT { int Timeout = 1, Countdown = 1; };
+constexpr auto WATCHDOG_INIT_GRACE = std::chrono::seconds(1);
+std::atomic_bool g_watchdog_stop_requested {false}, g_watchdog_feed_requested {false};
+std::atomic<long long> g_watchdog_grace_deadline_ns {0};
+std::recursive_mutex g_virtual_display_operation_mutex;
+std::mutex g_watchdog_thread_mutex;
+std::thread g_watchdog_thread;
+std::stop_source startup;
+int pings = 0, closes = 0;
+int GetCurrentProcess() { return 1; }
+bool DuplicateHandle(int, int, int, HANDLE *out, int, int, int) { *out = 2; return true; }
+void CloseHandle(HANDLE handle) { assert(handle == 2); ++closes; }
+bool GetWatchdogTimeout(HANDLE, VIRTUAL_DISPLAY_GET_WATCHDOG_OUT &) { return true; }
+bool PingDriver(HANDLE) {
+ if (++pings == 1) startup.request_stop();
+ else g_watchdog_stop_requested = true;
+ return true;
+}
+bool within_grace_period(auto) { return true; }
+int steady_ticks_from_time(auto) { return 1; }
+void store_watchdog_fail_cb(auto) {}
+void dispatch_watchdog_fail_cb(auto) { assert(false); }
+''' + function(sudovda, '    void stop_watchdog_thread() {') + '\n' + function(sudovda, '  static bool start_ping_thread_impl(std::function<void()> failCb,') + r'''
+int main() {
+ assert(start_ping_thread_impl([] {}, startup.get_token()));
+ g_watchdog_thread.join();
+ assert(startup.stop_requested() && pings == 2 && closes == 1);
+ assert(!start_ping_thread_impl([] {}, startup.get_token()));
+ assert(!g_watchdog_thread.joinable());
+}
+'''
+
 startup_struct = nvhttp_source[nvhttp_source.index('    struct stream_display_startup_t'):nvhttp_source.index('    void resolve_physical_startup_fallback(')]
 display_helper_source = (root / 'src/platform/windows/display_helper_integration.cpp').read_text()
 recovery = common + r'''
@@ -487,7 +534,8 @@ void prepare_virtual_display_for_session(
  bool idle, bool changes, bool input_only, std::optional<std::string> &output,
  std::optional<unsigned> &, void *, const std::function<void()> &disarm,
  const std::function<bool()> &cancelled, std::chrono::steady_clock::time_point deadline,
- bool preserve, bool, bool skip_snapshot, bool reserve_normal_identity) {
+ bool preserve, bool, bool skip_snapshot, bool reserve_normal_identity, stream_display_startup_t *startup = nullptr) {
+ if (startup && creation_ok) startup->created_virtual_display = true;
  assert(skip_snapshot);
  assert(idle && changes && !input_only && !preserve && !cancelled());
  assert(!s->output_name_override && !config::output && !output);
@@ -638,7 +686,7 @@ int main() {
   const auto start = fake_now;
   stream_display_startup_t startup { .deadline = start + 8s };
   resolve_physical_startup_fallback(startup, *session);
-  const auto budgeted_physical = physical_active && physical_ready && !fail_first_physical;
+  const auto budgeted_physical = !private_catalog && physical_active && physical_ready && !fail_first_physical;
   assert(startup.deadline == start + (budgeted_physical ? 5s : 8s));
   physical_active = with_physical && !detach_physical;
   fake_now += elapsed;
@@ -646,6 +694,11 @@ int main() {
   last_create_deadline = {};
   selected_display_active = lose_display_during_open;
   config::deferred_output.reset();
+  if (locked && physical_active) {
+   selected_display_active = true;
+   config::deferred_output = output;
+   config::output.reset();
+  }
   if (expected_fallback && budgeted_physical) config::deferred_output = "selected-virtual";
   video::results = (queued_apply || recovery_display_active) ? std::vector{ready} : std::vector<video::capture_probe_result_e>{};
   if (lose_display_during_open) video::results.insert(video::results.begin(), ready);
@@ -654,6 +707,7 @@ int main() {
   bool revert = false;
   const auto result = recover_failed_capture_for_session(session, audio, output, hint, true, false, revert, nullptr, true, &startup);
   assert(result == expected);
+  assert(startup.created_virtual_display == (expected_recovery && creation_ok));
   if (result) assert(!startup.encoder_probe_failed);
   assert(session->physical_fallback_output == (expected_fallback ? std::optional<std::string>{"physical-id"} : std::nullopt));
   assert((std::count(calls.begin(), calls.end(), "create") == 1) == expected_recovery);
@@ -712,6 +766,15 @@ int main() {
  private_catalog = true;
  run_rtsp(true, 1s, 100ms, false, false, true, false);
  assert(std::count(calls.begin(), calls.end(), "physical-capture") == 0);
+ // A locked desktop can defer ordinary sessions, but its default output
+ // cannot stand in for a missing private requested-resolution display.
+ locked = queued_apply = true;
+ run_rtsp(false, 1s, 100ms, false, false, true);
+ assert(std::count(calls.begin(), calls.end(), "capture") == 0 && !pending_apply);
+ // The device can already be active while the runtime override is still deferred.
+ run_rtsp(true, 1s, 100ms, false, false, true);
+ assert(std::count(calls.begin(), calls.end(), "capture") == 0 && !pending_apply);
+ locked = queued_apply = false;
  private_catalog = false;
  // A second provider's virtual output is not a physical fallback.
  other_driver_active = true;
@@ -744,6 +807,60 @@ int main() {
  rollback_capture_display_recovery(normal);
  assert(platf::virtual_display_cleanup::cleanups == 2);
 
+}
+'''
+
+# Run the Windows abort guards after physical fallback has cleared the session VDD.
+teardown_marker = 'auto virtual_display_teardown_guard = util::fail_guard('
+
+
+def teardown_guard(route):
+    start = nvhttp_source.index(teardown_marker, nvhttp_source.index('stream_display_startup_t display_startup {', route))
+    return function(nvhttp_source[start:], '[&]() {') + '();'
+
+
+resume_route = nvhttp_source.index('bool revert_display_configuration {false};')
+record_creation = function(nvhttp_source, '            if (startup && !display_info->reused_existing)')
+abort_cleanup = common + r'''
+namespace stream::session { struct cleanup_reservation_t { ~cleanup_reservation_t() {} }; }
+namespace config { struct { struct { bool config_revert_on_disconnect = true; } dd; } video; }
+namespace platf::virtual_display_cleanup {
+int cleanups = 0;
+void run(const char *, bool) { ++cleanups; }
+}
+bool active = false;
+bool has_stream_session_activity() { return active; }
+int main() {
+ struct Session { bool virtual_display = false; std::string virtual_display_catalog_error; } session;
+ auto *launch_session = &session;
+ struct Startup { bool created_virtual_display = false; } display_startup;
+ auto abort_request = [&] {
+''' + teardown_guard(0) + '\n' + teardown_guard(resume_route) + r'''
+ };
+ using platf::virtual_display_cleanup::cleanups;
+ abort_request();
+ assert(cleanups == 0);
+ auto *startup = &display_startup;
+ struct Creation { bool reused_existing; };
+ auto created = [&](const Creation *display_info) {
+''' + record_creation + r'''
+ };
+ Creation reused {true}, fresh {false};
+ created(&reused);
+ abort_request();
+ assert(cleanups == 0);
+ created(&fresh);
+ created(&reused);
+ session.virtual_display_catalog_error = "preserve existing catalog";
+ abort_request();
+ assert(cleanups == 0);
+ session.virtual_display_catalog_error.clear();
+ active = true;
+ abort_request();
+ assert(cleanups == 0);
+ active = false;
+ abort_request();
+ assert(cleanups == 2);
 }
 '''
 
@@ -922,6 +1039,13 @@ int main() {
 video_source = (root / 'src/video.cpp').read_text()
 producer = function(video_source, '  struct private_capture_t {')
 producer = producer[:producer.index('    std::optional<std::string> select_switch(')] + '};'
+
+
+def after_open(open_call):
+    start = video_source.index(';', video_source.index(open_call)) + 1
+    return video_source[start:video_source.index('if (disp)', start)]
+
+
 live_selection = common + r'''
 #pragma GCC diagnostic ignored "-Wsign-compare"
 #define _WIN32
@@ -945,6 +1069,7 @@ auto map_output_name(const std::string &id) { return active_display_name_for_dev
 }
 namespace platf {
 using mem_type_e = int;
+struct display_t {};
 // Desktop Duplication filters both outputs that passed WGC preflight.
 auto display_names(int) { return std::vector<std::string>{"unrelated"}; }
 }
@@ -984,7 +1109,26 @@ int main() {
  assert(selected() == "physical"); // Async producer retains its original selection.
  selection = worker.bind_selection(config); // Sync producer re-enters with the mirror.
  assert(selected() == "physical");
+ // The GDI name can change ownership during the native open, including
+ // within a reset retry. Drop that display before publishing it to mirrors.
+ auto &private_capture = worker;
+ auto &display_names = names;
+ int display_p = index;
+ auto disp = std::make_shared<platf::display_t>();
+ auto check_open = [&] {
+''' + after_open('disp = platf::display(encoder.platform_formats->dev_type, display_names[display_p], capture_config)') + r'''
+ };
+ check_open();
+ assert(disp);
  display_device::physical_active = false;
+ check_open();
+ assert(!disp);
+ disp = std::make_shared<platf::display_t>();
+''' + after_open('reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], producer_config)') + r'''
+ assert(!disp);
+ disp = std::make_shared<platf::display_t>();
+''' + after_open('reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], synced_session_ctxs.front()->config)') + r'''
+ assert(!disp);
  assert(selected().empty());
  // A missing remote monitor still cannot use the game output.
  config.capture_source = video::capture_source_e::exact_output;
@@ -1062,7 +1206,23 @@ assert (root / 'src/main.cpp').read_text().count('VDISPLAY::ensure_display(requi
 
 with tempfile.TemporaryDirectory(prefix='capture-launch-recovery-') as directory:
     directory = Path(directory)
-    for name, program in [('live-selection', live_selection), ('handoff', handoff), ('classification', classification), ('wgc', wgc), ('driver', driver), ('duplication', duplication), ('recovery', recovery), ('preservation', preservation), ('startup', startup), ('call-sites', call_sites), ('native-classification', classification_init), ('default-adapter', adapter_filters), ('browser-rollback-order', guard_order)]:
+    for name, program in [
+        ('abort-cleanup', abort_cleanup),
+        ('live-selection', live_selection),
+        ('handoff', handoff),
+        ('classification', classification),
+        ('wgc', wgc),
+        ('driver', driver),
+        ('watchdog', watchdog),
+        ('duplication', duplication),
+        ('recovery', recovery),
+        ('preservation', preservation),
+        ('startup', startup),
+        ('call-sites', call_sites),
+        ('native-classification', classification_init),
+        ('default-adapter', adapter_filters),
+        ('browser-rollback-order', guard_order),
+    ]:
         source = directory / f'{name}.cpp'
         binary = directory / name
         source.write_text(program)

@@ -3546,15 +3546,17 @@ namespace VDISPLAY_SUDOVDA {
     const auto interval_ms = std::max<long long>(static_cast<long long>(watchdogOut.Timeout) * 1000ll / 3ll, 100ll);
     const auto sleep_duration = std::chrono::milliseconds(interval_ms);
 
-    std::thread ping_thread([sleep_duration, failure_cb = std::move(failure_cb), ping_handle, stop_token] {
+    // The request token bounds setup. Once started, the watchdog belongs to
+    // the open driver, which can be reused after a timed-out display creation.
+    std::thread ping_thread([sleep_duration, failure_cb = std::move(failure_cb), ping_handle] {
       auto close_ping_handle = [ping_handle]() {
         if (ping_handle != INVALID_HANDLE_VALUE) {
           CloseHandle(ping_handle);
         }
       };
-      const auto wait_for_watchdog_stop = [stop_token](std::chrono::steady_clock::duration duration) {
+      const auto wait_for_watchdog_stop = [](std::chrono::steady_clock::duration duration) {
         const auto deadline = std::chrono::steady_clock::now() + std::max(duration, std::chrono::steady_clock::duration::zero());
-        while (!stop_token.stop_requested() && !g_watchdog_stop_requested.load(std::memory_order_acquire)) {
+        while (!g_watchdog_stop_requested.load(std::memory_order_acquire)) {
           const auto now = std::chrono::steady_clock::now();
           if (now >= deadline) {
             return false;
@@ -3570,7 +3572,7 @@ namespace VDISPLAY_SUDOVDA {
       };
       uint8_t fail_count = 0;
       for (;;) {
-        if (stop_token.stop_requested() || g_watchdog_stop_requested.load(std::memory_order_acquire)) {
+        if (g_watchdog_stop_requested.load(std::memory_order_acquire)) {
           close_ping_handle();
           return;
         }
@@ -3593,7 +3595,7 @@ namespace VDISPLAY_SUDOVDA {
           fail_count += 1;
           if (fail_count > 3) {
             close_ping_handle();
-            if (!stop_token.stop_requested()) {
+            if (!g_watchdog_stop_requested.load(std::memory_order_acquire)) {
               BOOST_LOG(error) << "SudoVDA watchdog ping failed repeatedly; dispatching failure recovery.";
               dispatch_watchdog_fail_cb(failure_cb);
             }

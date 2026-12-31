@@ -1657,6 +1657,9 @@ namespace nvhttp {
       std::optional<std::string> physical_candidate {};
       std::optional<std::vector<std::vector<std::string>>> physical_topology {};
       bool encoder_probe_failed = false;
+      // Physical fallback clears the session's virtual target, but aborting
+      // before RTSP admission still has to unwind displays we created.
+      bool created_virtual_display = false;
 
       bool validate_encoder(std::optional<std::chrono::steady_clock::time_point> until) {
         encoder_probe_failed = until ? video::probe_encoders_until(*until) != 0 :
@@ -2030,7 +2033,7 @@ namespace nvhttp {
       }
 
 
-      if (startup && request_virtual_display && !is_input_only && !launch_session->requested_resolution_only) {
+      if (startup && !capture_display_recovery && request_virtual_display && !is_input_only && !launch_session->requested_resolution_only) {
         resolve_physical_startup_fallback(*startup, *launch_session);
         display_startup_deadline = startup->deadline;
       }
@@ -2250,6 +2253,9 @@ namespace nvhttp {
           );
           stop_creation_at_deadline.request_stop();
           if (display_info) {
+            if (startup && !display_info->reused_existing) {
+              startup->created_virtual_display = true;
+            }
             launch_session->virtual_display = true;
             launch_session->virtual_display_failed = false;
             if (display_info->device_id && !display_info->device_id->empty()) {
@@ -2389,6 +2395,12 @@ namespace nvhttp {
         capture_config.capture_output = config::video.output_name;
       }
       auto probe_session_capture = [&](std::optional<std::chrono::steady_clock::time_point> deadline) {
+        // A private catalog cannot use the login desktop while its override
+        // waits for unlock, even if the virtual device itself is enumerated.
+        if (session->requested_resolution_only &&
+            (!session->virtual_display || config::is_virtual_output_override_deferred(session->virtual_display_device_id))) {
+          return video::capture_probe_result_e::display_unavailable;
+        }
         if (!session->virtual_display) {
           return video::probe_capture(capture_config);
         }
@@ -2427,11 +2439,14 @@ namespace nvhttp {
       };
 
       auto use_physical_fallback = [&] {
-        if (!startup || session->requested_resolution_only || session->normal_vdd_capacity_rejected ||
+        if (!startup || session->normal_vdd_capacity_rejected ||
             !session->virtual_display_catalog_error.empty()) {
           return false;
         }
         cancel_virtual_recovery();
+        if (session->requested_resolution_only) {
+          return false;
+        }
         if (session->display_config_preapply_attempted &&
             remote_display_topology::instance().protected_remote_monitor_client_ids().empty()) {
           // Supersede a helper APPLY that timed out while mutating the virtual
@@ -2484,11 +2499,15 @@ namespace nvhttp {
         return true;
       };
 
+      const auto allow_runtime_retry = [&] {
+        return !session->requested_resolution_only &&
+               (!startup || (!startup->physical_output && platf::is_lock_screen_active()));
+      };
       const auto initial_deadline = startup ? std::optional {startup->deadline} : std::nullopt;
-      auto initial = startup && startup->physical_output && session->virtual_display_failed ?
+      auto initial = session->virtual_display_failed && !allow_runtime_retry() ?
         video::capture_probe_result_e::display_unavailable : probe_session_capture(initial_deadline);
       if (initial == video::capture_probe_result_e::display_unavailable &&
-          session->virtual_display && (!startup || (!startup->physical_output && platf::is_lock_screen_active())) &&
+          session->virtual_display && allow_runtime_retry() &&
           (config::is_virtual_output_override_deferred(session->virtual_display_device_id) ||
            display_helper_integration::has_pending_apply_for_session_display(*session))) {
         // Unlock can require a live stream before the deferred APPLY can run.
@@ -2505,8 +2524,7 @@ namespace nvhttp {
           initial != video::capture_probe_result_e::display_unavailable) {
         return true;
       }
-      if ((!startup || (!startup->physical_output && platf::is_lock_screen_active())) &&
-          initial != video::capture_probe_result_e::display_unavailable) {
+      if (initial != video::capture_probe_result_e::display_unavailable && allow_runtime_retry()) {
         return true;
       }
       // A monitor can become available during setup. Check before an exclusive
@@ -2567,7 +2585,8 @@ namespace nvhttp {
           false,
           include_identity_log_fields,
           true,
-          reserve_normal_identity
+          reserve_normal_identity,
+          startup
         );
         if (cancelled() || session->virtual_display_device_id.empty() || session->virtual_display_failed || !session->virtual_display || session->normal_vdd_capacity_rejected || !session->virtual_display_catalog_error.empty()) {
           return false;
@@ -2599,10 +2618,9 @@ namespace nvhttp {
         }
         // A delayed or deferred APPLY still needs a capture check on the recovered output.
         const auto retry = probe_session_capture(startup ? std::optional {deadline} : std::nullopt);
-        // Browser capture still owns its runtime retry for backend errors.
+        // Browser and locked-desktop sessions can retry transient backend errors.
         return retry == video::capture_probe_result_e::ready ||
-               (retry == video::capture_probe_result_e::capture_failed &&
-                (!startup || (!startup->physical_output && platf::is_lock_screen_active())));
+               (retry == video::capture_probe_result_e::capture_failed && allow_runtime_retry());
       };
       return recover_virtual() || use_physical_fallback();
     }
@@ -6203,7 +6221,8 @@ namespace nvhttp {
           return;
         }
 
-        if (!launch_session->virtual_display_catalog_error.empty() || !launch_session->virtual_display) {
+        if (!launch_session->virtual_display_catalog_error.empty() ||
+            (!launch_session->virtual_display && !display_startup.created_virtual_display)) {
           return;
         }
 
@@ -7052,7 +7071,8 @@ namespace nvhttp {
         return;
       }
 
-      if (!launch_session->virtual_display_catalog_error.empty() || !launch_session->virtual_display) {
+      if (!launch_session->virtual_display_catalog_error.empty() ||
+          (!launch_session->virtual_display && !display_startup.created_virtual_display)) {
         return;
       }
 

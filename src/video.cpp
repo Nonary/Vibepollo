@@ -3536,6 +3536,15 @@ namespace video {
       return refresh_displays(type, names, index, exact ? config.capture_output : std::nullopt, failures, &config, exact);
     }
 
+    void verify_fallback_output(std::shared_ptr<platf::display_t> &display, const std::string &name) const {
+      // A hotplug during the native open (including its retries) can assign
+      // this GDI name to a different monitor. Re-resolve on the next attempt.
+      if (display && physical_fallback_output &&
+          display_device::active_display_name_for_device_id(*physical_fallback_output) != name) {
+        display.reset();
+      }
+    }
+
     std::optional<std::string> select_switch(
       platf::mem_type_e dev_type, policy::capture_selection_e selection,
       int requested, const std::vector<std::string> &current_names,
@@ -3759,6 +3768,7 @@ namespace video {
                         << " output='" << display_names[display_p] << "'.";
       }
       disp = platf::display(encoder.platform_formats->dev_type, display_names[display_p], capture_config);
+      private_capture.verify_fallback_output(disp, display_names[display_p]);
       if (disp) {
         disp->recovery_capture_instance = capture_recovery::observations().begin_capture();
         break;
@@ -4186,6 +4196,7 @@ namespace video {
 
               // reset_display() will sleep between retries
               reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], producer_config);
+              private_capture.verify_fallback_output(disp, display_names[display_p]);
               if (disp) {
                 if (producer_config.capture_source != capture_source_e::exact_output) {
                   proc::proc.display_name = display_names[display_p];
@@ -6767,6 +6778,7 @@ namespace video {
 
       // reset_display() will sleep between retries
       reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], synced_session_ctxs.front()->config);
+      private_capture.verify_fallback_output(disp, display_names[display_p]);
       if (disp) {
         break;
       }
