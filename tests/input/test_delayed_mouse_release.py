@@ -25,6 +25,7 @@ def function(source, signature):
 
 PRELUDE = r'''
 #include "src/input_session_config.h"
+#include <algorithm>
 #include <array>
 #include <bitset>
 #include <atomic>
@@ -49,24 +50,38 @@ struct worker_t {
   struct timer_t { task_id_t task_id; };
   std::deque<std::function<void()>> tasks;
   std::map<task_id_t, std::function<void()>> timers;
+  std::map<task_id_t, std::chrono::milliseconds> due_at;
+  std::chrono::milliseconds now {};
   std::uintptr_t next_id = 10;
   void push(std::function<void()> f) { tasks.push_back(std::move(f)); }
   template<class Function, class Duration, class... Args>
-  timer_t pushDelayed(Function f, Duration, Args... args) {
+  timer_t pushDelayed(Function f, Duration delay, Args... args) {
     std::function<void()> callback = [=] { f(args...); };
     auto id = reinterpret_cast<task_id_t>(++next_id);
     timers.emplace(id, std::move(callback));
+    due_at.emplace(id, now + std::chrono::duration_cast<std::chrono::milliseconds>(delay));
     return {id};
   }
-  bool cancel(task_id_t id) { return timers.erase(id) != 0; }
-  void drain() {
-    while (!tasks.empty()) {
+  bool cancel(task_id_t id) { due_at.erase(id); return timers.erase(id) != 0; }
+  bool step() {
+    if (!tasks.empty()) {
       auto f = std::move(tasks.front()); tasks.pop_front(); f();
+      return true;
     }
+    auto due = std::min_element(due_at.begin(), due_at.end(),
+      [](const auto &a, const auto &b) { return a.second < b.second; });
+    if (due == due_at.end() || due->second > now) return false;
+    auto f = std::move(timers.at(due->first));
+    cancel(due->first);
+    f();
+    return true;
+  }
+  void drain() {
+    while (step()) {}
   }
   std::function<void()> take_timer() {
     assert(timers.size() == 1);
-    auto f = std::move(timers.begin()->second); timers.clear(); return f;
+    auto f = std::move(timers.begin()->second); timers.clear(); due_at.clear(); return f;
   }
   void fire() { take_timer()(); }
 } task_pool;
@@ -165,6 +180,7 @@ struct input_t {
   std::unique_ptr<platf::client_input_t> client_context;
   int accumulated_vscroll_delta = 0, accumulated_hscroll_delta = 0;
   worker_t::task_id_t mouse_left_button_timeout = nullptr;
+  std::chrono::steady_clock::time_point mouse_left_release_deadline;
   bool mouse_left_button_delay = true;
   std::mutex input_queue_lock;
   std::list<int> input_queue;
@@ -353,7 +369,8 @@ def main():
     source = args.source.read_text()
     handlers = '\n'.join(function(source, signature) for signature in (
         'void passthrough(std::shared_ptr<input_t> &input, PNV_REL_MOUSE_MOVE_PACKET packet)',
-        'void passthrough(std::shared_ptr<input_t> &input, PNV_MOUSE_BUTTON_PACKET packet)',
+        'void finish_mouse_left_release(',
+        'void passthrough(std::shared_ptr<input_t> &input, PNV_MOUSE_BUTTON_PACKET packet',
         'uint16_t host_keycode(uint16_t key)',
         'void release_key(const held_key_t &key)',
         'void free_gamepad(platf::input_t &platf_input, int id)',

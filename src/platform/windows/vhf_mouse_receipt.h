@@ -35,8 +35,15 @@ namespace platf::vhf_keyboard_mouse {
 
     ~mouse_receipt() { stop(); }
 
+    static bool is_owned_mouse(HANDLE device) {
+      return owned_collection(device) != 0;
+    }
+
     bool start() {
-      if (worker.joinable()) return false;
+      if (worker.joinable()) {
+        std::lock_guard lock(mutex);
+        return window != nullptr && hook != nullptr;
+      }
       worker = std::thread([this] { run(); });
       std::unique_lock lock(mutex);
       changed.wait(lock, [this] { return initialized; });
@@ -67,6 +74,7 @@ namespace platf::vhf_keyboard_mouse {
             std::lock_guard lock(mutex);
             relative_device = relative;
             absolute_device = absolute;
+            pending.clear();
             removed = false;
             return true;
           }

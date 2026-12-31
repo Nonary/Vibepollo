@@ -560,10 +560,11 @@ int main(int argc, char **argv) {
 '''
 
 
-def main():
+def main(build_tests=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source', type=Path, default=ROOT / 'src/input.cpp')
     parser.add_argument('--compiler', choices=('c++', 'msvc'), default='c++')
+    parser.add_argument('--case')
     args = parser.parse_args()
     source = args.source.read_text()
     prelude = production_prelude(source).replace('std::list<int> input_queue;', 'std::list<std::vector<uint8_t>> input_queue;\n  std::atomic_bool input_queue_task_scheduled {false};\n  int feedback_queue = 0;\n  bool persist_gamepads = false;')
@@ -588,7 +589,8 @@ namespace validation = input::validation;
         'void send_key_and_modifiers(const held_key_t &key, int shortcut_flags)',
         'void repeat_key(std::shared_ptr<input_t> input, uint16_t key_code)',
         'void passthrough(std::shared_ptr<input_t> &input, PNV_KEYBOARD_PACKET packet',
-        'void passthrough(std::shared_ptr<input_t> &input, PNV_MOUSE_BUTTON_PACKET packet)',
+        'void finish_mouse_left_release(',
+        'void passthrough(std::shared_ptr<input_t> &input, PNV_MOUSE_BUTTON_PACKET packet',
         'void free_gamepad(platf::input_t &platf_input, int id)',
         'void reset_gamepad(gamepad_t &gamepad)',
         'void passthrough(std::shared_ptr<input_t> &input, PSS_CONTROLLER_ARRIVAL_PACKET packet)',
@@ -597,12 +599,17 @@ namespace validation = input::validation;
         'void reset(std::shared_ptr<input_t> &input)',
     )
     handlers = '\n'.join(function(source, signature) for signature in signatures if signature in source)
+    test_source = build_tests(source, TESTS) if build_tests else TESTS
     import re
-    cases = list(dict.fromkeys(re.findall(r'test == "([^"]+)"', TESTS)))
+    cases = list(dict.fromkeys(re.findall(r'test == "([^"]+)"', test_source)))
+    if args.case:
+        if args.case not in cases:
+            parser.error(f'unknown case: {args.case}')
+        cases = [args.case]
     failed = []
     with tempfile.TemporaryDirectory(prefix='input-disconnect-') as temp:
         cpp, binary = Path(temp) / 'test.cpp', Path(temp) / ('test.exe' if os.name == 'nt' else 'test')
-        cpp.write_text(prelude + EXTRA + handlers + TESTS)
+        cpp.write_text(prelude + EXTRA + handlers + test_source)
         sources = [str(cpp), str(ROOT / 'src/input_validation_policy.cpp')]
         third_party = ROOT / 'third-party'
         if args.compiler == 'msvc':

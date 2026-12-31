@@ -27,6 +27,9 @@ namespace input {
    * @details Safe to call repeatedly. Allocate a new context before accepting a new session's input.
    */
   void reset(std::shared_ptr<input_t> &input);
+#ifdef _WIN32
+  bool retire_keyboard_mouse_for_cursor();
+#endif
   void passthrough(std::shared_ptr<input_t> &input, std::vector<std::uint8_t> &&input_data, const crypto::PERM &permission);
   // Order Guide neutralization on the input worker after a live permission loss.
   // Queued Guide presses retain admission permission and the permission generation.

@@ -68,6 +68,7 @@ namespace platf {
   struct input_raw_t { vhf_stub *vhf = nullptr; };
   using input_t = std::shared_ptr<input_raw_t>;
   bool use_vhf_keyboard_mouse(input_raw_t *) { return false; }
+  bool use_vhf_keyboard_mouse(input_raw_t *raw, bool) { return use_vhf_keyboard_mouse(raw); }
   struct touch_port_t { int offset_x, offset_y, width, height; };
   constexpr touch_port_t target_touch_port {0, 0, 65535, 65535};
 }
@@ -154,9 +155,12 @@ def main():
     common = function(args.input_source.read_text(),
                       'std::optional<std::pair<float, float>> client_to_touchport(')
     platform = args.platform_source.read_text()
-    handlers = '\n'.join(function(platform, signature) for signature in (
-        'void abs_mouse(', 'void move_mouse(',
-    ))
+    signatures = ['void abs_mouse(']
+    relative_helper = 'static void move_mouse_with_backend('
+    if relative_helper in platform:
+        signatures.append(relative_helper)
+    signatures.append('void move_mouse(')
+    handlers = '\n'.join(function(platform, signature) for signature in signatures)
     with tempfile.TemporaryDirectory(prefix='windows-absolute-mouse-') as temp:
         cpp, binary = Path(temp) / 'test.cpp', Path(temp) / 'test'
         cpp.write_text(PRELUDE + common + '\nnamespace platf {\n' + handlers + '\n}\n' + TESTS)

@@ -75,8 +75,8 @@ namespace input {
   void print(void *) {}
   // Only the OS/platform edge is replaced. Capture the exact packet passed by
   // the production switch, including its size, magic, and network byte order.
-  template<class Packet>
-  void passthrough(std::shared_ptr<input_t> &, Packet *packet, bool = true) {
+  template<class Packet, class... Metadata>
+  void passthrough(std::shared_ptr<input_t> &, Packet *packet, Metadata...) {
     const auto begin = reinterpret_cast<const std::uint8_t *>(packet);
     dispatched.emplace_back(begin, begin + sizeof(Packet));
   }
@@ -247,7 +247,14 @@ def main():
         '  batch_result_e batch(PNV_INPUT_HEADER',
         '  void passthrough_next_message(std::shared_ptr<input_t> input)',
     )
+    dispatch = '  static void dispatch_input_packet('
+    if dispatch in source:
+        signatures = (*signatures[:-1], dispatch, signatures[-1])
     bodies = [function(source, signature) for signature in signatures]
+    # Compile the Windows dispatcher branch without changing the platform seen by system headers.
+    bodies[-1] = bodies[-1].replace('#ifdef _WIN32', '#if 1')
+    if 'defer_keyboard_mouse(' in bodies[-1]:
+        bodies.insert(-1, 'bool defer_keyboard_mouse(const std::shared_ptr<input_t> &, queued_input_packet_t &) { return false; }')
     prelude = PRELUDE.replace('@QUEUED_PACKET@', function(source, '  struct queued_input_packet_t {') + ';')
     bodies[0] += ';'
     with tempfile.TemporaryDirectory(prefix='input-batching-') as temporary:

@@ -72,6 +72,8 @@
 #include "src/utility.h"
 #include "udp_send_retry.h"
 #include "utf_utils.h"
+#include "vhf_mouse_receipt.h"
+#include "src/input.h"
 
 // UDP_SEND_MSG_SIZE was added in the Windows 10 20H1 SDK
 #ifndef UDP_SEND_MSG_SIZE
@@ -1973,7 +1975,7 @@ namespace platf {
     }
 
     /**
-     * @brief Whether the raw input stack lists any mouse.
+     * @brief Whether Raw Input lists a mouse outside our VHF keyboard/mouse endpoint.
      *
      * Unlike `SM_MOUSEPRESENT`, this is neither faked by Mouse Keys nor left stale
      * when Windows misses a mouse arrival.
@@ -2000,7 +2002,7 @@ namespace platf {
         }
 
         return std::any_of(devices.begin(), devices.begin() + listed, [](const RAWINPUTDEVICELIST &device) {
-          return device.dwType == RIM_TYPEMOUSE;
+          return device.dwType == RIM_TYPEMOUSE && !vhf_keyboard_mouse::mouse_receipt::is_owned_mouse(device.hDevice);
         });
       }
       return std::nullopt;
@@ -2014,9 +2016,14 @@ namespace platf {
 
     /// @pre `mouse_keys_mutex` is held and the restore write succeeded.
     bool keep_mouse_keys_on_after_restore_locked(MOUSEKEYS &current, const MOUSEKEYS &target) {
+      if (!turns_mouse_keys_off(current, target) || GetSystemMetrics(SM_MOUSEPRESENT)) {
+        return false;
+      }
+      // A later physical arrival needs a transition through zero mice.
+      // Remove our missed VHF collections, even if no other mouse is listed.
+      const bool retired = input::retire_keyboard_mouse_for_cursor();
       // The original settings must be recoverable after exit before we defer them.
-      if (!mouse_keys_record_owner || !turns_mouse_keys_off(current, target) ||
-          GetSystemMetrics(SM_MOUSEPRESENT) || !raw_input_mouse_present().value_or(false)) {
+      if (!mouse_keys_record_owner || (retired && !raw_input_mouse_present().value_or(false))) {
         return false;
       }
 
@@ -2038,8 +2045,9 @@ namespace platf {
      * it: turning Mouse Keys off leaves `SM_MOUSEPRESENT` at 0 and the cursor hidden
      * while the mouse still moves it, until every mouse is removed and reconnected.
      * With a recovery record, turn Mouse Keys back on if Raw Input confirms a
-     * mouse is connected despite `SM_MOUSEPRESENT` being 0. On shutdown the
-     * polling worker is gone, so finish the restore even if Raw Input lists a mouse.
+     * mouse is connected despite `SM_MOUSEPRESENT` being 0, or if our VHF
+     * collections have yet to be removed. On shutdown the polling worker is
+     * gone, so finish the restore.
      *
      * Only the settings Sunshine still holds are restored, so if the current
      * settings cannot be read, nothing is written: Sunshine keeps ownership and

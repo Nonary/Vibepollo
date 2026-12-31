@@ -797,10 +797,13 @@ controller of another client. This option does not create or redirect controller
         <td>Description</td>
         <td colspan="2">
             Select how Vibepollo sends keyboard and mouse input on Windows. `auto` (the default)
-            prefers VHF when a compatible driver is available at input initialization and otherwise
-            uses Windows SendInput. `sendinput` always uses Windows SendInput; `vhf` explicitly
-            prefers virtual HID devices. Existing explicit settings are preserved. Backend selection
-            does not switch automatically just because a game starts or stops.
+            prefers VHF when a compatible driver is available and otherwise uses Windows SendInput.
+            `sendinput` always uses Windows SendInput. `vhf` explicitly prefers virtual HID devices.
+            The first allowed client mouse movement, button press, scroll, or keyboard press
+            starts virtual keyboard/mouse setup. This includes client-generated wake movements
+            and keys such as Browser Back that are ultimately delivered through SendInput.
+            Keyboard and mouse packets wait in order during setup. Controller input continues,
+            and the host's capture nudge and Unicode text alone do not start setup.
             VHF requires a compatible virtual input driver
             and Vibepollo running as SYSTEM or an elevated administrator. If the driver is missing,
             lacks the capability, or access is denied, Vibepollo uses SendInput. Auto logs this normal

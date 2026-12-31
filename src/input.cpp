@@ -236,6 +236,8 @@ namespace input {
     std::vector<uint8_t> data;
     uint64_t guide_permission_state = 1;
     bool guide_press_allowed = true;
+    std::chrono::steady_clock::time_point received_at = std::chrono::steady_clock::now();
+    std::optional<bool> guide_pressed_at_deferral = std::nullopt;
   };
 
   struct input_t {
@@ -300,6 +302,7 @@ namespace input {
     std::uint64_t observed_touch_port_event_generation {};
 
     thread_pool_util::ThreadPool::task_id_t mouse_left_button_timeout;
+    std::chrono::steady_clock::time_point mouse_left_release_deadline;
     bool mouse_left_button_delay = true;
 
     input::touch_port_t touch_port;
@@ -822,7 +825,16 @@ namespace input {
     );
   }
 
-  void passthrough(std::shared_ptr<input_t> &input, PNV_MOUSE_BUTTON_PACKET packet) {
+  void finish_mouse_left_release(const std::shared_ptr<input_t> &input) {
+    input->mouse_left_button_timeout = nullptr;
+    if (!mouse_press[BUTTON_LEFT] && mouse_press_owner[BUTTON_LEFT] == input.get()) {
+      platf::button_mouse(platf_input, BUTTON_LEFT, true);
+      mouse_press_owner[BUTTON_LEFT] = nullptr;
+    }
+  }
+
+  void passthrough(std::shared_ptr<input_t> &input, PNV_MOUSE_BUTTON_PACKET packet,
+                   std::chrono::steady_clock::time_point received_at = std::chrono::steady_clock::now()) {
     auto release = util::endian::little(packet->header.magic) == MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5;
     if (!config::input.mouse && !release) {
       return;
@@ -859,19 +871,14 @@ namespace input {
      * Keep the coordinate mode separate from the pending task so a mouse
      * move cannot discard the handle needed to cancel a delayed release.
      */
+    if (button == BUTTON_RIGHT && !release && input->mouse_left_button_timeout &&
+        received_at >= input->mouse_left_release_deadline) {
+      task_pool.cancel(input->mouse_left_button_timeout);
+      finish_mouse_left_release(input);
+    }
     if (button == BUTTON_LEFT && release && input->mouse_left_button_delay && !input->mouse_left_button_timeout) {
-      auto f = [input]() {
-        input->mouse_left_button_timeout = nullptr;
-        if (mouse_press[BUTTON_LEFT] || mouse_press_owner[BUTTON_LEFT] != input.get()) {
-          // A newer press must not be released by this old timer.
-          return;
-        }
-        platf::button_mouse(platf_input, BUTTON_LEFT, true);
-        mouse_press_owner[BUTTON_LEFT] = nullptr;
-      };
-
-      input->mouse_left_button_timeout = task_pool.pushDelayed(std::move(f), 10ms).task_id;
-
+      input->mouse_left_release_deadline = received_at + 10ms;
+      input->mouse_left_button_timeout = task_pool.pushDelayed(finish_mouse_left_release, 10ms, input).task_id;
       return;
     }
     if (
@@ -1060,7 +1067,8 @@ namespace input {
     return true;
   }
 
-  void passthrough(std::shared_ptr<input_t> &input, PNV_KEYBOARD_PACKET packet, bool guide_press_allowed = true) {
+  void passthrough(std::shared_ptr<input_t> &input, PNV_KEYBOARD_PACKET packet, bool guide_press_allowed = true,
+                   std::optional<bool> guide_pressed_at_deferral = std::nullopt) {
     const bool release = util::endian::little(packet->header.magic) == KEY_UP_EVENT_MAGIC;
     const uint16_t key_code = packet->keyCode & 0x00FF;
     if (passthrough_guide_key(*input, key_code, release, guide_press_allowed)) {
@@ -1095,7 +1103,7 @@ namespace input {
       for (const auto &[client_key, held] : input->keys) {
         update_shortcutFlags(&client_modifier_flags, client_key, false);
       }
-      if (input->guide_key_pressed) {
+      if (guide_pressed_at_deferral.value_or(input->guide_key_pressed)) {
         update_shortcutFlags(&client_modifier_flags, input->guide_button_key, false);
       }
       if ((packet->modifiers & MODIFIER_SHIFT) && !(client_modifier_flags & input_t::SHIFT)) {
@@ -2028,60 +2036,8 @@ namespace input {
     }
   }
 
-  /**
-   * @brief Called on a thread pool thread to process an input message.
-   * @param input The input context pointer.
-   */
-  void passthrough_next_message(std::shared_ptr<input_t> input) {
-    // Geometry notifications share the input worker with packets and synthetic
-    // repeats, so cancellation and map replacement remain serialized.
-    refresh_input_geometry(input);
-
-    // 'entry' backs the 'payload' pointer, so they must remain in scope together
-    queued_input_packet_t entry;
-    PNV_INPUT_HEADER payload;
-
-    // Lock the input queue while batching, but release it before sending
-    // the input to the OS. This avoids potentially lengthy lock contention
-    // in the control stream thread while input is being processed by the OS.
-    {
-      std::lock_guard<std::mutex> lg(input->input_queue_lock);
-
-      // If all entries have already been processed, nothing to do
-      if (input->input_queue.empty()) {
-        input->input_queue_task_scheduled.store(false, std::memory_order_release);
-        return;
-      }
-
-      // Pop off the first entry, which we will send
-      entry = std::move(input->input_queue.front());
-      payload = (PNV_INPUT_HEADER) entry.data.data();
-      input->input_queue.pop_front();
-
-      // Try to batch with remaining items on the queue
-      auto i = input->input_queue.begin();
-      while (!entry.data.empty() && i != input->input_queue.end()) {
-        const auto &batchable_entry = *i;
-        // Empty entries are ordered Guide neutralization after revocation.
-        if (batchable_entry.data.empty()) {
-          break;
-        }
-        auto batchable_payload = (PNV_INPUT_HEADER) batchable_entry.data.data();
-
-        auto batch_result = batch(payload, batchable_payload);
-        if (batch_result == batch_result_e::terminate_batch) {
-          // Stop batching
-          break;
-        } else if (batch_result == batch_result_e::batched) {
-          // Erase this entry since it was batched
-          i = input->input_queue.erase(i);
-        } else {
-          // We couldn't batch this entry, but try to batch later entries.
-          i++;
-        }
-      }
-    }
-
+  static void dispatch_input_packet(std::shared_ptr<input_t> &input, queued_input_packet_t &entry) {
+    auto *payload = reinterpret_cast<PNV_INPUT_HEADER>(entry.data.data());
     if (entry.data.empty()) {
       // Keep the consumed press latch until key-up. Native HOME and Back timer
       // state belong to the controller and survive retiring only this binding.
@@ -2105,7 +2061,7 @@ namespace input {
           break;
         case MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5:
         case MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5:
-          passthrough(input, (PNV_MOUSE_BUTTON_PACKET) payload);
+          passthrough(input, (PNV_MOUSE_BUTTON_PACKET) payload, entry.received_at);
           break;
         case SCROLL_MAGIC_GEN5:
           passthrough(input, (PNV_SCROLL_PACKET) payload);
@@ -2119,7 +2075,7 @@ namespace input {
           const bool guide_press_allowed = entry.guide_press_allowed &&
                                            (permission_state & 1) != 0 &&
                                            entry.guide_permission_state == permission_state;
-          passthrough(input, (PNV_KEYBOARD_PACKET) payload, guide_press_allowed);
+          passthrough(input, (PNV_KEYBOARD_PACKET) payload, guide_press_allowed, entry.guide_pressed_at_deferral);
           break;
         }
         case UTF8_TEXT_EVENT_MAGIC:
@@ -2157,6 +2113,137 @@ namespace input {
           passthrough(input, (PSS_STEAM_CONTROLLER_ATTRIBUTES_PACKET) payload);
           break;
       }
+    }
+  }
+
+#ifdef _WIN32
+  // Keep keyboard and mouse delivery ordered during discovery. Controller
+  // packets and their timers continue to run on the same input worker.
+  static std::list<std::pair<std::weak_ptr<input_t>, queued_input_packet_t>> deferred_keyboard_mouse;
+
+  bool retire_keyboard_mouse_for_cursor() {
+    return platf::retire_keyboard_mouse_for_cursor(platf_input);
+  }
+
+  static void drain_deferred_keyboard_mouse() {
+    auto [session, entry] = std::move(deferred_keyboard_mouse.front());
+    deferred_keyboard_mouse.pop_front();
+    if (auto input = session.lock()) {
+      std::unique_lock lock(input->input_queue_lock);
+      if (!input->input_closed) {
+        lock.unlock();
+        dispatch_input_packet(input, entry);
+      }
+    }
+    if (!deferred_keyboard_mouse.empty()) {
+      // A continuation belongs behind any timers that are already due.
+      task_pool.pushDelayed(drain_deferred_keyboard_mouse, 0ms);
+    }
+  }
+
+  static bool defer_keyboard_mouse(const std::shared_ptr<input_t> &input, queued_input_packet_t &entry) {
+    if (entry.data.empty()) return false;
+    auto *payload = reinterpret_cast<PNV_INPUT_HEADER>(entry.data.data());
+    const auto magic = util::endian::little(payload->magic);
+    bool activate;
+    switch (magic) {
+      case MOUSE_MOVE_REL_MAGIC_GEN5:
+      case MOUSE_MOVE_ABS_MAGIC:
+      case MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5:
+      case SCROLL_MAGIC_GEN5:
+      case SS_HSCROLL_MAGIC:
+        activate = config::input.mouse;
+        break;
+      case KEY_DOWN_EVENT_MAGIC:
+      case KEY_UP_EVENT_MAGIC: {
+        const auto *packet = reinterpret_cast<PNV_KEYBOARD_PACKET>(entry.data.data());
+        if (input->guide_button_key != 0 && (packet->keyCode & 0xff) == input->guide_button_key) return false;
+        activate = magic == KEY_DOWN_EVENT_MAGIC && config::input.keyboard;
+        break;
+      }
+      case MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5:
+      case UTF8_TEXT_EVENT_MAGIC:
+        activate = false;
+        break;
+      default:
+        return false;
+    }
+
+    if (deferred_keyboard_mouse.empty() &&
+        (!activate || !platf::start_keyboard_mouse(platf_input, drain_deferred_keyboard_mouse))) {
+      return false;
+    }
+    if (magic == KEY_DOWN_EVENT_MAGIC) {
+      entry.guide_pressed_at_deferral = input->guide_key_pressed;
+    } else if ((magic == MOUSE_MOVE_REL_MAGIC_GEN5 || magic == MOUSE_MOVE_ABS_MAGIC) &&
+               !deferred_keyboard_mouse.empty() && deferred_keyboard_mouse.back().first.lock() == input) {
+      auto *previous = reinterpret_cast<PNV_INPUT_HEADER>(deferred_keyboard_mouse.back().second.data.data());
+      if (batch(previous, payload) == batch_result_e::batched) {
+        return true;
+      }
+    }
+    deferred_keyboard_mouse.emplace_back(input, std::move(entry));
+    return true;
+  }
+#endif
+
+  /**
+   * @brief Called on a thread pool thread to process an input message.
+   * @param input The input context pointer.
+   */
+  void passthrough_next_message(std::shared_ptr<input_t> input) {
+    // Geometry notifications share the input worker with packets and synthetic
+    // repeats, so cancellation and map replacement remain serialized.
+    refresh_input_geometry(input);
+
+    queued_input_packet_t entry;
+
+    // Lock the input queue while batching, but release it before sending
+    // the input to the OS. This avoids potentially lengthy lock contention
+    // in the control stream thread while input is being processed by the OS.
+    {
+      std::lock_guard<std::mutex> lg(input->input_queue_lock);
+
+      // If all entries have already been processed, nothing to do
+      if (input->input_queue.empty()) {
+        input->input_queue_task_scheduled.store(false, std::memory_order_release);
+        return;
+      }
+
+      // Pop off the first entry, which we will send
+      entry = std::move(input->input_queue.front());
+      auto *payload = reinterpret_cast<PNV_INPUT_HEADER>(entry.data.data());
+      input->input_queue.pop_front();
+
+      // Try to batch with remaining items on the queue
+      auto i = input->input_queue.begin();
+      while (!entry.data.empty() && i != input->input_queue.end()) {
+        const auto &batchable_entry = *i;
+        // Empty entries are ordered Guide neutralization after revocation.
+        if (batchable_entry.data.empty()) {
+          break;
+        }
+        auto batchable_payload = (PNV_INPUT_HEADER) batchable_entry.data.data();
+
+        auto batch_result = batch(payload, batchable_payload);
+        if (batch_result == batch_result_e::terminate_batch) {
+          // Stop batching
+          break;
+        } else if (batch_result == batch_result_e::batched) {
+          // Erase this entry since it was batched
+          i = input->input_queue.erase(i);
+        } else {
+          // We couldn't batch this entry, but try to batch later entries.
+          i++;
+        }
+      }
+    }
+
+#ifdef _WIN32
+    if (!defer_keyboard_mouse(input, entry))
+#endif
+    {
+      dispatch_input_packet(input, entry);
     }
 
     bool schedule_next = false;
@@ -2363,8 +2450,12 @@ namespace input {
     // Workaround to ensure new frames will be captured when a client connects
     task_pool.pushDelayed([]() {
       if (mouse_controller) {
+#ifdef _WIN32
+        platf::nudge_mouse(platf_input);
+#else
         mouse_controller->move_relative({1, 1});
         mouse_controller->move_relative({-1, -1});
+#endif
       }
     },
                           100ms);

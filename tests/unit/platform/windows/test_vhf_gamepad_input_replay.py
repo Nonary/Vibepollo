@@ -148,9 +148,16 @@ public:
     std::atomic<unsigned> active_count{};
     bool recovery_failure_logged{};
     bool keyboard_mouse_owned{};
+    bool keyboard_mouse_binding{};
     bool keyboard_mouse_faulted{};
     bool keyboard_mouse_teardown_confirmed{};
     bool keyboard_mouse_recovery_needs_probe{};
+    void retire_idle_connection_locked() {
+      assert(active_count == 0 && keyboard_mouse_binding && recovery.pending());
+      client.close();
+      keyboard_mouse_owned = false;
+      recovery.reset();
+    }
     // REAL_OBSERVE
   };
   std::unique_ptr<impl_t> impl{std::make_unique<impl_t>()};

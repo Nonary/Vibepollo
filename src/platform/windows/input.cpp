@@ -14,7 +14,9 @@
 #include <atomic>
 #include <cmath>
 #include <mutex>
+#include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
 // lib includes
@@ -507,6 +509,7 @@ namespace platf {
 
   struct input_raw_t {
     ~input_raw_t() {
+      if (keyboard_mouse_startup.joinable()) keyboard_mouse_startup.join();
       delete vigem;
       delete vhf;
       delete usbip;
@@ -515,7 +518,13 @@ namespace platf {
     vigem_t *vigem;
     vhf_gamepad_t *vhf;
     usbip_gamepad_t *usbip;
-    bool vhf_keyboard_mouse {false};
+    // Discovery publishes the initial result. The input worker owns routing.
+    std::atomic_bool vhf_keyboard_mouse {false};
+    std::mutex keyboard_mouse_startup_mutex;
+    bool vhf_keyboard_mouse_automatic {false};
+    bool vhf_keyboard_mouse_starting {false};
+    bool vhf_keyboard_mouse_pending {false};
+    std::thread keyboard_mouse_startup;
     std::uint8_t vhf_held_buttons {0};
     // Pin a key's physical usage (or its Win32 fallback) from press to release,
     // even if the active keyboard layout changes while it is held.
@@ -580,10 +589,9 @@ namespace platf {
     // ViGEmBus should be reported.
     raw.vhf = new vhf_gamepad_t {};
     const bool vhf_available = raw.vhf->probe();
-    if (config::input.keyboard_mouse_backend == "auto"sv ||
-        config::input.keyboard_mouse_backend == "vhf"sv) {
-      raw.vhf_keyboard_mouse = raw.vhf->open_keyboard_mouse();
-    }
+    raw.vhf_keyboard_mouse_automatic = config::input.keyboard_mouse_backend == "auto"sv;
+    raw.vhf_keyboard_mouse_pending = raw.vhf_keyboard_mouse_automatic ||
+                                     config::input.keyboard_mouse_backend == "vhf"sv;
 
     raw.usbip = new usbip_gamepad_t {};
     const bool usbip_available = raw.usbip->probe();
@@ -624,9 +632,44 @@ namespace platf {
     BOOST_LOG(error) << "Couldn't send input"sv;
   }
 
-  // Do not replay the event that failed. A later event may use SendInput once
-  // the driver has confirmed synchronous removal of the VHF child.
+  bool start_keyboard_mouse(input_t &input, std::function<void()> ready) {
+    auto *raw = (input_raw_t *) input.get();
+    std::lock_guard lock(raw->keyboard_mouse_startup_mutex);
+    if (!std::exchange(raw->vhf_keyboard_mouse_pending, false)) return false;
+    if (raw->keyboard_mouse_startup.joinable()) raw->keyboard_mouse_startup.join();
+    try {
+      raw->keyboard_mouse_startup = std::thread {[raw, automatic = raw->vhf_keyboard_mouse_automatic, ready = std::move(ready)]() {
+        const bool opened = raw->vhf->open_keyboard_mouse(automatic);
+        {
+          std::lock_guard lock(raw->keyboard_mouse_startup_mutex);
+          raw->vhf_keyboard_mouse = opened;
+          raw->vhf_keyboard_mouse_starting = false;
+        }
+        task_pool.push(std::move(ready));
+      }};
+      raw->vhf_keyboard_mouse_starting = true;
+    } catch (const std::system_error &error) {
+      BOOST_LOG(warning) << "Using Windows SendInput because VHF keyboard/mouse discovery could not start ("sv << error.what() << ')';
+      return false;
+    }
+    return true;
+  }
+
+  bool retire_keyboard_mouse_for_cursor(input_t &input) {
+    if (!input) return true;
+    auto *raw = (input_raw_t *) input.get();
+    std::lock_guard lock(raw->keyboard_mouse_startup_mutex);
+    if (raw->vhf_keyboard_mouse_starting) return false;
+    if (!raw->vhf_keyboard_mouse) return true;
+    if (!raw->vhf->close_keyboard_mouse()) return false;
+    raw->vhf_keyboard_mouse = false;
+    raw->vhf_keyboard_mouse_pending = true;
+    return true;
+  }
+
   static bool use_vhf_keyboard_mouse(input_raw_t *raw) {
+    // Do not replay a failed event. Later events can use SendInput once the
+    // driver confirms synchronous removal of the VHF child.
     if (raw->vhf_keyboard_mouse && raw->vhf->keyboard_mouse_fallback_safe()) {
       raw->vhf_keyboard_mouse = false;
     }
@@ -697,6 +740,11 @@ namespace platf {
     mi.dy = deltaY;
 
     send_input(i);
+  }
+
+  void nudge_mouse(input_t &input) {
+    move_mouse(input, 1, 1);
+    move_mouse(input, -1, -1);
   }
 
   util::point_t get_mouse_loc(input_t &input) {
