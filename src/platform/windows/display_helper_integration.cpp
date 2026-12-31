@@ -1096,6 +1096,14 @@ namespace {
       cv_.notify_all();
     }
 
+    bool awaiting_final_restore() {
+      std::lock_guard lock(mutex_);
+      return incident_ && incident_->remove_after_restore &&
+             g_restore_expected.load(std::memory_order_acquire) &&
+             g_restore_generation.load(std::memory_order_acquire) == incident_->ticket.id &&
+             removal_current(*incident_);
+    }
+
     void stop() {
       std::jthread worker;
       {
@@ -1111,6 +1119,11 @@ namespace {
     }
 
   private:
+    static bool removal_current(const incident_t &incident) {
+      return g_final_restore_cleanup_generation.load(std::memory_order_acquire) == incident.cleanup_generation &&
+             g_last_apply_generation.load(std::memory_order_acquire) == incident.control_generation;
+    }
+
     bool current_incident(std::uint64_t revision, std::stop_token stop) {
       std::lock_guard lock(mutex_);
       return !stop.stop_requested() && !stopping_ && incident_ && incident_revision_ == revision;
@@ -1146,9 +1159,7 @@ namespace {
 
       std::optional<RecoveryStatusSnapshot> restored_acknowledgement;
       const auto completion_current = [&] {
-        return !incident.remove_after_restore ||
-               (g_final_restore_cleanup_generation.load(std::memory_order_acquire) == incident.cleanup_generation &&
-                g_last_apply_generation.load(std::memory_order_acquire) == incident.control_generation);
+        return !incident.remove_after_restore || removal_current(incident);
       };
       while (!stop.stop_requested() && current_incident(revision, stop)) {
         if (!completion_current()) return;
@@ -1341,6 +1352,8 @@ namespace {
           } catch (...) {
             BOOST_LOG(error) << "Wake recovery cleanup observer stopped this incident after an unknown exception.";
           }
+          std::lock_guard lock(mutex_);
+          if (incident_revision_ == revision) incident_.reset();
         }
       }
     }
@@ -1434,21 +1447,23 @@ namespace {
   // affect display configuration. On reconnect, we rebuild the full
   // SingleDisplayConfiguration from current Sunshine config + these fields.
 
-  bool dd_feature_enabled() {
+  bool dd_feature_configured() {
     using config_option_e = config::video_t::dd_t::config_option_e;
     if (config::video.dd.configuration_option != config_option_e::disabled) {
       return true;
     }
 
-    const bool virtual_display_selected =
-      (config::video.virtual_display_mode == config::video_t::virtual_display_mode_e::per_client ||
-       config::video.virtual_display_mode == config::video_t::virtual_display_mode_e::shared);
-    if (virtual_display_selected) {
-      return true;
-    }
+    return config::video.virtual_display_mode == config::video_t::virtual_display_mode_e::per_client ||
+           config::video.virtual_display_mode == config::video_t::virtual_display_mode_e::shared;
+  }
 
+  bool active_session_has_virtual_display() {
     std::lock_guard<std::mutex> lg(g_session_mutex);
     return g_active_session_dd && g_active_session_dd->virtual_display;
+  }
+
+  bool dd_feature_enabled() {
+    return dd_feature_configured() || active_session_has_virtual_display();
   }
 
   bool shutdown_requested() {
@@ -2189,7 +2204,9 @@ namespace {
                        << "; active generation is " << g_active_session_dd->generation << '.';
       return false;
     }
-    if (config::video.dd.config_revert_on_disconnect) {
+    // A final REVERT (including a watchdog replay) needs its original pipe
+    // to receive the helper's ticketed result after this worker stops.
+    if (config::video.dd.config_revert_on_disconnect && !orphan_recovery_monitor().awaiting_final_restore()) {
       platf::display_helper_client::reset_connection();
     }
     g_active_session_dd.reset();
@@ -2331,7 +2348,7 @@ namespace {
     // A settings save or deferred APPLY can run outside the lifecycle gate.
     // Serialize the lookup with dispatch, without waiting behind either one.
     std::unique_lock execution_lock(pending_apply_execution_mutex(), std::try_to_lock);
-    if (!execution_lock.owns_lock() || shutdown_requested() || !dd_feature_enabled()) {
+    if (!execution_lock.owns_lock() || shutdown_requested()) {
       return;
     }
     const auto request = g_failed_revert.replayable({
@@ -2342,7 +2359,7 @@ namespace {
         platf::virtual_display_cleanup::in_progress(),
       proc::proc.current_app_id() > 0,
     });
-    if (request) {
+    if (request && (request->can_finish_while_disabled() || dd_feature_enabled())) {
       BOOST_LOG(info) << "Display helper: retrying the REVERT the helper missed.";
       (void) display_helper_integration::dispatch_revert(*request, nullptr, std::move(execution_lock));
     }
@@ -2380,8 +2397,19 @@ namespace {
         }
         if (!dd_feature_enabled()) {
           if (helper_ready) {
-            platf::display_helper_client::reset_connection();
+            if (!orphan_recovery_monitor().awaiting_final_restore()) {
+              platf::display_helper_client::reset_connection();
+            }
             helper_ready = false;
+          }
+          // A per-session virtual display can be the only reason automation
+          // was enabled. Finish its accepted restore under the idle gates
+          // without starting the normal helper heartbeat while disabled.
+          if (g_failed_revert.pending()) {
+            retry_failed_revert_if_idle();
+            if (watchdog_should_stop(st)) {
+              break;
+            }
           }
           sleep_interruptible(kActiveInterval);
           continue;
@@ -2897,6 +2925,7 @@ namespace display_helper_integration {
       ownership_policy == RevertOwnershipPolicy::RetainPausedNormalGame,
       display_policy == FinalRestoreDisplayPolicy::RemoveAfterRestore,
       proc::proc.current_app_id() > 0,
+      g_final_restore_cleanup_generation.load(std::memory_order_acquire),
     }, recovery_ticket, {});
   }
 
@@ -2942,21 +2971,27 @@ namespace display_helper_integration {
     // Saving automation as disabled must still finish old recovery. Keep
     // ordinary app-end REVERTs gated so an always-disabled configuration does
     // not unexpectedly launch the helper and restore a saved golden layout.
-    // The watchdog replays a REVERT the helper never received with these same
-    // arguments. It only runs while automation is enabled.
+    // Snapshot eligibility before retiring the active virtual session. That
+    // retirement can turn off automation even though its restore is still due.
+    const bool configured = dd_feature_configured();
+    const bool automation_enabled = configured || active_session_has_virtual_display();
     const auto remember_missed_revert = [&]() {
       // A retry leaves the original request pending until delivery, including
       // when admission is temporarily closed or the pipe fails a second time.
       if (replay) return true;
-      if (!dd_feature_enabled() || shutdown_requested()) {
+      if (shutdown_requested() || (!automation_enabled && request.allow_disabled_recovery)) {
+        // A saved disable transition supersedes the previous configuration.
         g_failed_revert.clear();
         return false;
       }
-      g_failed_revert.remember(request);
+      if (!automation_enabled) return false;
+      auto missed = request;
+      missed.enabled_by_virtual_session = !configured;
+      g_failed_revert.remember(missed);
       retry_watchdog.arm();
       return true;
     };
-    if (!ensure_helper_started(false, request.allow_disabled_recovery)) {
+    if (!ensure_helper_started(false, request.can_finish_while_disabled())) {
       // Resume can publish an APPLY before the retained watchdog adopts its
       // generation. Once idle, retire that session under the APPLY lock as
       // on a failed send, or the watchdog will reject the app-end stop.
@@ -2987,7 +3022,6 @@ namespace display_helper_integration {
       &connection_generation);
     BOOST_LOG(info) << "Display helper: REVERT dispatch result=" << (ok ? "true" : "false");
     if (ok) {
-      g_failed_revert.clear();
       g_restore_expected.store(true, std::memory_order_relaxed);
       g_last_revert_us.store(now_steady_us(), std::memory_order_relaxed);
       if (recovery_ticket && connection_generation != 0) {
@@ -2999,15 +3033,15 @@ namespace display_helper_integration {
           std::move(cleanup_targets),
           std::move(known_physical_output_ids),
           request.remove_display_after_restore && !request.retain_paused_app,
-          g_final_restore_cleanup_generation.load(std::memory_order_acquire),
+          request.cleanup_generation,
           g_last_apply_generation.load(std::memory_order_acquire),
         });
       }
+      // Publish the observer's claim on the pipe before allowing idle stop.
+      g_failed_revert.clear();
     }
     clear_active_session();
     if (!ok) {
-      // Test automation eligibility after retiring the session, just as on
-      // startup failure. An expired virtual session alone cannot run the worker.
       (void) remember_missed_revert();
     }
     return ok;

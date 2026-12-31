@@ -26,6 +26,8 @@ while depth:
     depth += (source[end] == "{") - (source[end] == "}")
     end += 1
 observer = source[start:end].replace("private:", "public:") + ";"
+stop_start = source.index("static bool reset_connection_and_clear_active_session_if_generation(")
+watchdog_cleanup = source[stop_start:source.index("\n  }", stop_start) + 4]
 key_start = source.index("static std::string cleanup_target_key")
 key_brace = source.index("{", key_start)
 depth, key_end = 1, key_brace + 1
@@ -167,6 +169,21 @@ bool restore_physical_settings_snapshot(const physical_settings_snapshot_t &snap
   return fake::restore_succeeds;
 }
 ''' + cleanup_key + "\n" + observer + r'''
+OrphanRecoveryMonitor &orphan_recovery_monitor() {
+  static OrphanRecoveryMonitor monitor;
+  return monitor;
+}
+namespace config {
+  struct Video { struct DD { bool config_revert_on_disconnect = true; } dd; } video;
+}
+namespace platf::display_helper_client {
+  bool connected = true;
+  void reset_connection() { connected = false; }
+}
+std::mutex g_session_mutex;
+struct Session { std::uint64_t generation; };
+std::optional<Session> g_active_session_dd;
+''' + watchdog_cleanup + r'''
 void reset() {
   fake::owner = false; fake::physical = true; fake::removal_succeeds = true; fake::restore_succeeds = true;
   fake::removals = fake::captures = fake::restores = fake::parks = fake::passive_reads = 0;
@@ -192,6 +209,24 @@ void run(unsigned targets = 1, bool remove_after_restore = false) {
   monitor.run_incident(incident, 1, {});
 }
 int main() {
+  // REVERT was delivered on the retry. The worker stops before the helper
+  // replies. A different pipe cannot receive the original ticket's result.
+  reset();
+  auto &monitor = orphan_recovery_monitor();
+  monitor.started_ = true;
+  VDISPLAY::TrackedDisplayCleanupTarget target {{}, "a", VDISPLAY::ensure_display_backend_e::sunshine};
+  monitor.publish({{7, 3}, {target}, {"physical"}, true});
+  assert(reset_connection_and_clear_active_session_if_generation(std::nullopt));
+  assert(platf::display_helper_client::connected);
+  reply(RecoveryStatus::Restored);
+  monitor.run_incident(*monitor.incident_, monitor.incident_revision_, {});
+  assert(fake::removals == 1 && fake::passive_reads == 1);
+  // A superseded ticket cannot retain a later session's connection.
+  g_restore_generation.store(8);
+  g_active_session_dd = Session {4};
+  assert(reset_connection_and_clear_active_session_if_generation(4));
+  assert(!platf::display_helper_client::connected && !g_active_session_dd);
+
   VDISPLAY::TrackedDisplayCleanupTarget sunshine_target;
   sunshine_target.device_id = "same-output";
   sunshine_target.backend = VDISPLAY::ensure_display_backend_e::sunshine;

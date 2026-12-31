@@ -84,7 +84,8 @@ namespace display_helper_integration {
   // Cancellation remains effective even if helper startup or dispatch fails;
   // a later launch/resume may arm fresh recovery and supersede the restore.
   // Returns true on dispatch. With automation enabled, a failed helper
-  // start or write returns false and leaves the request for the watchdog.
+  // start or write returns false and leaves the request for the watchdog,
+  // even if retiring a virtual session turns automation back off.
   // Terminal user actions may explicitly override managed display ownership.
   // A saved enabled-to-disabled policy transition may finish old recovery even
   // though future display automation is disabled. Ordinary REVERTs stay gated.

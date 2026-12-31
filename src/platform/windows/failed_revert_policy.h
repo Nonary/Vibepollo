@@ -4,6 +4,7 @@
  */
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <mutex>
 #include <optional>
@@ -20,6 +21,14 @@ namespace display_helper::failed_revert_policy {
     bool remove_display_after_restore = false;
     // Whether an app was running (paused for /resume) when the REVERT was issued.
     bool issued_with_app_running = false;
+    // Launch/resume can revoke display removal while delivery is pending.
+    std::uint64_t cleanup_generation = 0;
+    // The active virtual session alone enabled this restore before retirement.
+    bool enabled_by_virtual_session = false;
+
+    bool can_finish_while_disabled() const {
+      return allow_disabled_recovery || enabled_by_virtual_session;
+    }
   };
 
   struct host_state_t {
