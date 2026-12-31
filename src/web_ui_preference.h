@@ -40,7 +40,12 @@ namespace web_ui_preference {
   }
 
   // Recognize only the exact webui key, not a commented-out or similarly named key.
-  inline bool is_setting_line(std::string_view line) {
+  inline bool is_setting_line(std::string_view line, bool first_line) {
+    // Windows editors may prefix the file with a UTF-8 BOM. Ignore it only
+    // for key recognition so the writer keeps the original bytes.
+    if (first_line && line.starts_with("\xEF\xBB\xBF")) {
+      line.remove_prefix(3);
+    }
     const auto equal = line.find('=');
     return equal != std::string_view::npos && trim(line.substr(0, equal)) == "webui";
   }
@@ -50,7 +55,7 @@ namespace web_ui_preference {
     while (offset < content.size()) {
       const auto end = content.find('\n', offset);
       const auto line = content.substr(offset, end == std::string_view::npos ? end : end - offset);
-      if (is_setting_line(line)) {
+      if (is_setting_line(line, offset == 0)) {
         const auto value = line.substr(line.find('=') + 1);
         const auto parsed = trim(value.substr(0, value.find('#')));
         return valid(parsed) ? std::string(parsed) : "legacy";
@@ -76,7 +81,7 @@ namespace web_ui_preference {
     while (offset < original.size()) {
       const auto end = original.find('\n', offset);
       const auto line = original.substr(offset, end == std::string_view::npos ? end : end - offset);
-      if (is_setting_line(line)) {
+      if (is_setting_line(line, offset == 0)) {
         const auto equal = line.find('=');
         auto value_start = equal + 1;
         while (value_start < line.size() && (line[value_start] == ' ' || line[value_start] == '\t')) {
@@ -161,6 +166,10 @@ namespace web_ui_preference {
       return content ? parse_conf(*content) : "legacy";
     }
 
+    std::string tray_path() const {
+      return read() == "v2" ? "/v2/" : "/";
+    }
+
     bool write(const std::string_view choice) {
       if (!valid(choice)) {
         return false;
@@ -177,14 +186,14 @@ namespace web_ui_preference {
     mutable std::mutex mutex_;
   };
 
+  inline store_t make_host_store(const std::filesystem::path &directory, store_t::writer_t writer) {
+    return {directory / "web-ui-preference.conf", read_conf_file, std::move(writer)};
+  }
+
   inline store_t &host() {
-    static store_t store {
-      platf::appdata() / "web-ui-preference.conf",
-      read_conf_file,
-      [](const std::filesystem::path &path, const std::string_view choice) {
-        return file_handler::write_file(path.string().c_str(), choice) == 0;
-      },
-    };
+    static auto store = make_host_store(platf::appdata(), [](const std::filesystem::path &path, std::string_view content) {
+      return file_handler::write_file(path.string().c_str(), content) == 0;
+    });
     return store;
   }
 }  // namespace web_ui_preference

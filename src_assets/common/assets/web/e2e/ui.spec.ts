@@ -394,11 +394,22 @@ test('bulk unpair requires a confirmation and calls the existing endpoint', asyn
   await expect.poll(() => calls).toBe(1);
 });
 
-test('V2 switch to Classic saves only the separate host UI preference', async ({ page }) => {
+test('V2 switch to Classic leaves a saved port change pending', async ({ page }) => {
   const configPatches = await host(page, 'windows', { port: 47989 });
+  await page.goto('/v2/settings?category=network#setting-port');
+  await page.locator('#setting-port').fill('50001');
+  await page.getByRole('button', { name: 'Save changes', exact: true }).click();
+  await expect(page.getByText('Saved. Restart Vibepollo to apply these changes.')).toBeVisible();
+  expect(configPatches).toEqual([{ port: 50001 }]);
+
+  const hostChanges: string[] = [];
+  page.on('request', (request) => {
+    const path = new URL(request.url()).pathname;
+    if (request.method() !== 'GET' && (path === '/api/config' || path === '/api/restart')) {
+      hostChanges.push(path);
+    }
+  });
   const preferences: string[] = [];
-  // The preference API is intentionally independent of /api/config.
-  // A config port change awaiting restart must not be accidentally applied.
   await localRoute(page, '**/api/web-ui-preference', async (route) => {
     expect(route.request().method()).toBe('POST');
     expect(route.request().headers()['x-csrf-token']).toBe('test-token');
@@ -407,7 +418,7 @@ test('V2 switch to Classic saves only the separate host UI preference', async ({
     preferences.push(payload.preference);
     await route.fulfill({ json: { status: true, preference: payload.preference } });
   });
-  // Match only Classic's exact landing; /v2/ must load the real V2 shell.
+  // Only the original listener should serve the Classic landing.
   await page.route('/', async (route) => {
     await route.fulfill({
       status: 200,
@@ -415,13 +426,12 @@ test('V2 switch to Classic saves only the separate host UI preference', async ({
       body: '<html><body>Classic UI test landing</body></html>',
     });
   });
-  await page.goto('/v2/');
   const link = page.locator('.sidebar__legacy');
   await expect(link).toHaveAttribute('href', '/');
   await link.click();
   await expect(page.getByText('Classic UI test landing')).toBeVisible();
   await expect.poll(() => preferences).toEqual(['legacy']);
-  expect(configPatches).toEqual([]);
+  expect(hostChanges).toEqual([]);
   await expect(page).toHaveURL('/');
 });
 

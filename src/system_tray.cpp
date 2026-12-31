@@ -105,9 +105,9 @@ namespace system_tray {
   void tray_open_ui_cb([[maybe_unused]] struct tray_menu *item) {
     // The isolated store serializes this read with the preference API's writes.
     // Never copy config::sunshine strings concurrently with a full config reload.
-    const auto preference = web_ui_preference::host().read();
-    BOOST_LOG(info) << "Opening "sv << (preference == "v2" ? "V2" : "legacy") << " UI from system tray"sv;
-    launch_ui(preference == "v2" ? "/v2/" : "/");
+    const auto path = web_ui_preference::host().tray_path();
+    BOOST_LOG(info) << "Opening UI from system tray at "sv << path;
+    launch_ui(path);
   }
 
   void

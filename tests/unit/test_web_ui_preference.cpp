@@ -15,8 +15,6 @@
 namespace {
   struct fake_files_t {
     std::string preference_conf;
-    std::string main_config = "# Keep this comment\nport = 47989 # restart pending\n";
-    int host_config_reload_calls = 0;
     bool refuse_writes = false;
     bool refuse_reads = false;
     int preference_write_calls = 0;
@@ -55,18 +53,6 @@ TEST(WebUiPreference, DefaultsToClassicAndRejectsInvalidValues) {
   EXPECT_NE(files.preference_conf.find("webui = legacy\n"), std::string::npos);
 }
 
-TEST(WebUiPreference, SavingChoiceDoesNotRewriteMainConfigOrApplyPendingRestart) {
-  fake_files_t files;
-  auto store = store_for(files);
-  const auto original_config = files.main_config;
-  EXPECT_TRUE(store.write("v2"));
-  EXPECT_EQ(store.read(), "v2");
-  EXPECT_EQ(files.main_config, original_config);
-  EXPECT_EQ(files.host_config_reload_calls, 0);
-  EXPECT_NE(files.main_config.find("# Keep this comment"), std::string::npos);
-  EXPECT_NE(files.main_config.find("port = 47989 # restart pending"), std::string::npos);
-}
-
 TEST(WebUiPreference, PreservesPreferenceCommentsUnknownSettingsAndCrLf) {
   fake_files_t files;
   files.preference_conf = "# User annotation\r\nother = keep\r\nwebui = legacy  # trailing comment\r\n# more notes\r\n";
@@ -87,6 +73,16 @@ TEST(WebUiPreference, MissingKeyUsesExistingLineEndings) {
             "# notes\r\nother = keep\r\nwebui = v2\r\n");
   EXPECT_EQ(web_ui_preference::update_conf("# notes\nother = keep", "legacy"),
             "# notes\nother = keep\nwebui = legacy\n");
+}
+
+TEST(WebUiPreference, FirstKeyAfterUtf8BomControlsTrayAndIsUpdatedInPlace) {
+  fake_files_t files;
+  files.preference_conf = "\xEF\xBB\xBFwebui = v2 # first\r\nwebui=legacy\r\n";
+  auto store = store_for(files);
+  EXPECT_EQ(store.tray_path(), "/v2/");
+  ASSERT_TRUE(store.write("legacy"));
+  EXPECT_EQ(files.preference_conf, "\xEF\xBB\xBFwebui = legacy # first\r\nwebui=legacy\r\n");
+  EXPECT_EQ(store.read(), "legacy");
 }
 
 TEST(WebUiPreference, OnlyRecognizesExplicitWebuiSetting) {
@@ -171,43 +167,62 @@ TEST(WebUiPreference, NativeReadFailureFallsBackToClassicAndSkipsWriter) {
   EXPECT_FALSE(wrote);
 }
 
-TEST(WebUiPreference, NativeFileSavePreservesCrLfBytes) {
-  const auto path = std::filesystem::temp_directory_path() /
-    ("vibepollo-ui-preference-crlf-" +
-     std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".conf");
-  const std::string original = "# User note\r\nother = keep\r\nwebui = legacy  # important\r\n";
-  EXPECT_EQ(web_ui_preference::read_conf_file(path), std::optional<std::string> {""});
-  {
+namespace {
+  // Use the host's path selection and reader with a binary writer. The
+  // file-handler tests separately cover atomic replacement and WriteFile.
+  bool write_bytes(const std::filesystem::path &path, std::string_view data) {
     std::ofstream output(path, std::ios::binary | std::ios::trunc);
-    ASSERT_TRUE(output.is_open());
-    output.write(original.data(), static_cast<std::streamsize>(original.size()));
-    ASSERT_TRUE(output.good());
+    output.write(data.data(), static_cast<std::streamsize>(data.size()));
+    output.close();
+    return output.good();
   }
-  web_ui_preference::store_t store {
-    path,
-    web_ui_preference::read_conf_file,
-    // Native binary I/O isolates the Windows CRLF read regression without
-    // linking the host file-handler implementation into this component test.
-    // Atomic replacement and Windows WriteFile behavior are covered by the
-    // independent FileHandlerPolicy / FileHandlerWindowsWrite tests.
-    [](const std::filesystem::path &target, const std::string_view data) {
-      std::ofstream output(target, std::ios::binary | std::ios::trunc);
-      if (!output.is_open()) {
-        return false;
+
+  class NativeWebUiPreference: public testing::Test {
+  protected:
+    const std::filesystem::path directory = std::filesystem::temp_directory_path() /
+      ("vibepollo-ui-preference-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    bool created = false;
+
+    void SetUp() override {
+      created = std::filesystem::create_directory(directory);
+      ASSERT_TRUE(created);
+    }
+
+    void TearDown() override {
+      if (created) {
+        std::filesystem::remove_all(directory);
       }
-      output.write(data.data(), static_cast<std::streamsize>(data.size()));
-      output.close();
-      return output.good();
-    },
+    }
   };
-  EXPECT_EQ(store.read(), "legacy");
-  EXPECT_TRUE(store.write("v2"));
+}
+
+TEST_F(NativeWebUiPreference, TrayReopensSavedInterfaceWithoutChangingPendingConfig) {
+  const auto config = directory / "sunshine.conf";
+  const std::string pending = "# Keep this comment\r\nport = 50001 # restart pending\r\n";
+  ASSERT_TRUE(write_bytes(config, pending));
   {
-    std::ifstream input(path, std::ios::binary);
-    ASSERT_TRUE(input.is_open());
-    const std::string bytes {(std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>()};
-    EXPECT_EQ(bytes, "# User note\r\nother = keep\r\nwebui = v2  # important\r\n");
+    auto store = web_ui_preference::make_host_store(directory, write_bytes);
+    EXPECT_EQ(store.tray_path(), "/");
+    ASSERT_TRUE(store.write("v2"));
+    EXPECT_EQ(store.tray_path(), "/v2/");
+    EXPECT_EQ(web_ui_preference::read_conf_file(config), pending);
   }
-  std::error_code ec;
-  std::filesystem::remove(path, ec);
+  auto reopened = web_ui_preference::make_host_store(directory, write_bytes);
+  EXPECT_EQ(reopened.tray_path(), "/v2/");
+  ASSERT_TRUE(reopened.write("legacy"));
+  EXPECT_EQ(web_ui_preference::make_host_store(directory, write_bytes).tray_path(), "/");
+  EXPECT_EQ(web_ui_preference::read_conf_file(config), pending);
+}
+
+TEST_F(NativeWebUiPreference, NativeFileSavePreservesCrLfBytes) {
+  const auto path = directory / "web-ui-preference.conf";
+  EXPECT_EQ(web_ui_preference::read_conf_file(path), std::optional<std::string> {""});
+  ASSERT_TRUE(write_bytes(path, "# User note\r\nother = keep\r\nwebui = legacy  # important\r\n"));
+  auto store = web_ui_preference::make_host_store(directory, write_bytes);
+  EXPECT_EQ(store.read(), "legacy");
+  ASSERT_TRUE(store.write("v2"));
+  std::ifstream input(path, std::ios::binary);
+  ASSERT_TRUE(input.is_open());
+  const std::string bytes {(std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>()};
+  EXPECT_EQ(bytes, "# User note\r\nother = keep\r\nwebui = v2  # important\r\n");
 }
