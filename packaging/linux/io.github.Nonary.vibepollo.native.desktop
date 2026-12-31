@@ -1,0 +1,9 @@
+[Desktop Entry]
+Categories=RemoteAccess;Network;
+Comment=Open the Vibepollo Web UI
+Exec=xdg-open https://localhost:47990
+Icon=@SUNSHINE_DESKTOP_ICON@
+Keywords=vibepollo;gamestream;stream;moonlight;remote play;
+Name=@PROJECT_NAME@
+Type=Application
+Version=1.0

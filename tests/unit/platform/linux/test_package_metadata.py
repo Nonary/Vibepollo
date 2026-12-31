@@ -50,4 +50,29 @@ if {brand}_freeze_controller; then exit 90; fi
             result = subprocess.run([shell, '-c', code], capture_output=True, text=True)
             assert result.returncode == 0, (label, shell, result.stderr)
             count += 1
-print(f'{brand}: {count} real socket-shape and timed-out freeze metadata cases passed across standalone package contexts')
+        if label != 'Arch':
+            definitions = function(source, brand + '_restore_template_is_masked')
+            if label in ('prerm', 'postrm', 'RPM preun', 'RPM postun'):
+                definitions += '\n' + function(source, prefix + '_unit_is_masked')
+            for mask, load, show_status, expected in (
+                ('masked', 'masked', 0, 0),
+                ('masked-runtime', 'masked', 0, 0),
+                ('disabled', 'masked', 0, 1),
+                ('masked-runtime', 'loaded', 0, 1),
+                ('masked-runtime', 'masked', 124, 1),
+            ):
+                code = definitions + f'''
+timeout() {{
+  case "$*" in
+    *"systemctl is-enabled {brand}-session-restore@.service") printf '%s\\n' {mask}; return 1 ;;
+    *"systemctl show {brand}-session-restore@2147483647.service --property=LoadState")
+      printf 'LoadState=%s\\n' {load}; return {show_status} ;;
+    *) return 1 ;;
+  esac
+}}
+{brand}_restore_template_is_masked
+'''
+                result = subprocess.run([shell, '-c', code], capture_output=True, text=True)
+                assert result.returncode == expected, (label, shell, mask, load, show_status, result.stderr)
+                count += 1
+print(f'{brand}: {count} socket, freeze and restore-template metadata cases passed across standalone package contexts')

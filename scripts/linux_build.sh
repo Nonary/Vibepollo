@@ -294,6 +294,7 @@ function add_arch_deps() {
     'python-jinja'  # glad OpenGL/EGL loader generator
     'python-setuptools'  # glad OpenGL/EGL loader generated, v2.0.0
     'shaderc'
+    'sqlite'
     'udev'
     'vulkan-icd-loader'
     'wayland'
@@ -336,6 +337,7 @@ function add_debian_based_deps() {
     "libopus-dev"
     "libpipewire-0.3-dev"
     "libpulse-dev"
+    "libsqlite3-dev"
     "libssl-dev"
     "libsystemd-dev"
     "libudev-dev"
@@ -443,6 +445,7 @@ function add_fedora_deps() {
     "python3-jinja2"  # glad OpenGL/EGL loader generator
     "python3-setuptools"  # glad OpenGL/EGL loader generated, v2.0.0
     "rpm-build"  # if you want to build an RPM binary package
+    "sqlite-devel"
     "vulkan-loader-devel"
     "glslc"
     "wget"  # necessary for cuda install with `run` file
@@ -840,7 +843,8 @@ elif grep -q "Ubuntu 22.04" /etc/os-release; then
   package_update_command="${sudo_cmd} apt-get update"
   package_install_command="${sudo_cmd} apt-get install -y"
   gcc_version="14"
-elif grep -q "Ubuntu 24.04" /etc/os-release; then
+elif grep -q "Ubuntu 24.04" /etc/os-release ||
+     grep -Eq "^UBUNTU_CODENAME=(noble|\"noble\"|'noble')$" /etc/os-release; then
   distro="ubuntu"
   version="24.04"
   package_update_command="${sudo_cmd} apt-get update"
