@@ -3830,6 +3830,7 @@ namespace stream {
     std::atomic_uint cleanup_reservations;
     bool shared_platform_started;
     bool shared_runtime_cleanup_armed;
+    bool shared_runtime_app_restore_dispatched;
     bool shared_runtime_force_display_revert_when_idle;
     bool shared_runtime_paused_restore_dispatched;
     std::optional<std::array<std::uint8_t, 16>> shared_runtime_virtual_display_guid_bytes;
@@ -3869,9 +3870,11 @@ namespace stream {
     }
 
     void arm_shared_runtime_cleanup(
-      const std::optional<std::array<std::uint8_t, 16>> virtual_display_guid_bytes
+      const std::optional<std::array<std::uint8_t, 16>> virtual_display_guid_bytes,
+      const bool app_restore_dispatched
     ) {
       shared_runtime_cleanup_armed = true;
+      shared_runtime_app_restore_dispatched = app_restore_dispatched;
       if (virtual_display_guid_bytes &&
           std::any_of(
             virtual_display_guid_bytes->begin(),
@@ -3927,6 +3930,11 @@ namespace stream {
       arm_shared_runtime_cleanup();
       shared_runtime_paused_restore_dispatched = false;
       if (shared_platform_started) {
+#ifdef _WIN32
+        // The helper watchdog can stop independently of platform scheduling.
+        // Reuse a running worker or restart it for the incoming stream.
+        display_helper_integration::start_watchdog();
+#endif
         return;
       }
 
@@ -3952,7 +3960,9 @@ namespace stream {
         return false;
       }
 
-      arm_shared_runtime_cleanup(context.virtual_display_guid_bytes);
+      // Preserve a direct app-end restore across idle retries. A new launch
+      // or platform start arms its own cleanup with the default value.
+      arm_shared_runtime_cleanup(context.virtual_display_guid_bytes, shared_runtime_app_restore_dispatched);
       shared_runtime_force_display_revert_when_idle =
         shared_runtime_force_display_revert_when_idle ||
         context.force_display_revert_when_idle;
@@ -3963,6 +3973,16 @@ namespace stream {
       if (proc::proc.rtsp_pause == proc::rtsp_pause_e::deferred) {
         return false;
       }
+
+#ifdef _WIN32
+      // Resume can reserve a game display without giving proc_t a token.
+      // The app may exit before the last capture drains, so retire those
+      // roles here, preserving Remote Monitors and any replacement app.
+      if (proc::proc.current_app_id() <= 0 && topology.managed_client_identity_count() != 0 &&
+          !has_capture_runtime_owner(context)) {
+        topology.release_all_normal_game_identities();
+      }
+#endif
 
       const bool capture_runtime_owned = has_capture_runtime_owner(context);
 #ifdef _WIN32
@@ -4049,7 +4069,11 @@ namespace stream {
                       << (is_paused ? "paused" : "ended")
                       << " stream (reason=" << reason << ").";
 
-      if (delay_virtual_display_cleanup_due_to_pause) {
+      if (shared_runtime_app_restore_dispatched && !is_paused && !deferred_app_revert &&
+          !shared_runtime_force_display_revert_when_idle) {
+        // REVERT is asynchronous. Leave the virtual display with the helper.
+        BOOST_LOG(debug) << "Display restore: app-end restore already dispatched.";
+      } else if (delay_virtual_display_cleanup_due_to_pause) {
         BOOST_LOG(info) << "Display cleanup: shared stream runtime paused with revert-on-disconnect disabled; "
                         << "scheduling virtual display removal without display restore in " << paused_timeout_secs << "s.";
         schedule_paused_display_cleanup(
@@ -4070,6 +4094,12 @@ namespace stream {
               true, false, false, nullptr,
               display_helper_integration::RevertOwnershipPolicy::AllOwnersMustRelease,
               retention_policy)) {
+          // An RTSP worker queued during REVERT can keep the Resume
+          // generation alive. Retry the failed app restore when it drains.
+          if (deferred_app_revert && has_capture_runtime_owner(context)) {
+            proc::defer_display_revert();
+            return false;
+          }
           BOOST_LOG(debug) << "Display helper: restore dispatch failed after final stream; virtual display remains active.";
         }
       } else {
@@ -4129,6 +4159,13 @@ namespace stream {
         platf::streaming_will_stop();
         shared_platform_started = false;
       }
+#ifdef _WIN32
+      else if (!is_paused) {
+        // A pause can release scheduling but retain the watchdog. A resume
+        // that never starts capture can still have rearmed idle cleanup.
+        display_helper_integration::stop_watchdog();
+      }
+#endif
 
       // A Remote Input/Monitor record can own the runtime configuration without
       // ever launching a process. Restore the global settings once the last
@@ -4142,6 +4179,7 @@ namespace stream {
         config::maybe_apply_deferred();
       }
       shared_runtime_cleanup_armed = false;
+      shared_runtime_app_restore_dispatched = false;
       shared_runtime_paused_restore_dispatched = false;
       shared_runtime_force_display_revert_when_idle = false;
       shared_runtime_virtual_display_guid_bytes.reset();
