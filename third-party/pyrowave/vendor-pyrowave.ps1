@@ -4,11 +4,9 @@ Refreshes the vendored PyroWave codec (upstream Themaister/pyrowave plus the
 pruned Granite subset its C API needs) and reapplies the local patches.
 
 .DESCRIPTION
-PyroWave has no bitstream version field, so the host (vibeshine) and the client
-(moonlight-qt) must be built from the same commits. Keep PYROWAVE_COMMIT and
-GRANITE_COMMIT identical in both repositories and record them in VENDOR.txt.
-patches/ and VENDOR.txt in moonlight-qt/pyrowave and
-vibeshine/third-party/pyrowave must stay identical.
+Pin the upstream codec and its matching Granite backend. The v1 patch series
+is specific to this source revision. The GameStream compatibility identifier
+is independent of the library revision.
 
 The result replaces <Destination> completely. Run from any directory:
 
@@ -18,10 +16,10 @@ CMakeLists.txt next to this script (vibeshine's build wrapper) is not touched.
 #>
 param(
     [string]$Destination = (Join-Path $PSScriptRoot "pyrowave"),
-    [string]$PatchDir = (Join-Path $PSScriptRoot "patches"),
+    [string]$PatchDir = (Join-Path $PSScriptRoot "patches/v1"),
     [string]$WorkDir = (Join-Path ([System.IO.Path]::GetTempPath()) "pyrowave-vendor"),
-    [string]$PyroWaveCommit = "186f0393b77f7755953b5ecde994bb1cec2e4155",
-    [string]$GraniteCommit = "b6cffd5ce81f540f0855e6778428483e14763d9b"
+    [string]$PyroWaveCommit = "a32b05e03d70826b19d4d11ff74fe166ed74371b",
+    [string]$GraniteCommit = "53090429539bf3404250d18fe58db971f0907c04"
 )
 
 $ErrorActionPreference = "Stop"
@@ -125,22 +123,18 @@ $Destination = $FinalDestination
 
 @"
 PyroWave codec, vendored by vendor-pyrowave.ps1. Do not edit by hand; add a
-patch under patches/ and rerun the script instead.
+patch under patches/v1/ and rerun the script instead.
 
 pyrowave:        $PyroWaveCommit (https://github.com/Themaister/pyrowave)
 Granite:         $GraniteCommit (https://github.com/Themaister/Granite)
 volk:            $(& git -C $graniteSrc rev-parse HEAD:third_party/volk)
 vulkan-headers:  $(& git -C $graniteSrc rev-parse HEAD:third_party/khronos/vulkan-headers)
 
-The PyroWave bitstream carries no version field. The host and the client must be
-built from the same pyrowave commit; the RTSP handshake advertises it as
-PYROWAVE_BITSTREAM_ID in pyrowave_protocol.h.
+The library implements upstream bitstream v1. GameStream retains the original
+186f0393 compatibility identifier for deployed hosts and clients.
 
-Local patch 0010-deterministic-record-padding.patch zeroes decoder-ignored
-sign bits and word-alignment tails on the GPU so identical coefficients produce
-identical records. It changes no decoded values or
-Vulkan feature requirements. scripts/regenerate-pyrowave-block-packing.py
-refreshes only the packing program, preserving all other programs/reflection.
+The patches/v1 series carries native integration changes, shader source changes
+and the corresponding compiled SPIR-V for this revision.
 "@ | Set-Content -Encoding utf8 (Join-Path (Split-Path $Destination) "VENDOR.txt")
 
 Write-Host "PyroWave vendored into $Destination"

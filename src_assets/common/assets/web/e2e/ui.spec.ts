@@ -401,12 +401,14 @@ test('V2 switch to Classic saves only the separate host UI preference', async ({
   // A config port change awaiting restart must not be accidentally applied.
   await localRoute(page, '**/api/web-ui-preference', async (route) => {
     expect(route.request().method()).toBe('POST');
+    expect(route.request().headers()['x-csrf-token']).toBe('test-token');
     const payload = route.request().postDataJSON();
+    expect(payload).toEqual({ preference: 'legacy' });
     preferences.push(payload.preference);
     await route.fulfill({ json: { status: true, preference: payload.preference } });
   });
   // Match only Classic's exact landing; /v2/ must load the real V2 shell.
-  await page.route('http://127.0.0.1:5173/', async (route) => {
+  await page.route('/', async (route) => {
     await route.fulfill({
       status: 200,
       contentType: 'text/html',
@@ -417,20 +419,49 @@ test('V2 switch to Classic saves only the separate host UI preference', async ({
   const link = page.locator('.sidebar__legacy');
   await expect(link).toHaveAttribute('href', '/');
   await link.click();
+  await expect(page.getByText('Classic UI test landing')).toBeVisible();
   await expect.poll(() => preferences).toEqual(['legacy']);
   expect(configPatches).toEqual([]);
-  await expect.poll(() => new URL(page.url()).pathname).toBe('/');
+  await expect(page).toHaveURL('/');
 });
 
 test('V2 preference save failure stays on V2 with a visible retry message', async ({ page }) => {
+  await page.setViewportSize({ width: 900, height: 768 });
   await host(page, 'windows');
   await localRoute(page, '**/api/web-ui-preference', async (route) => {
     await route.fulfill({ status: 503, json: { status: false } });
   });
   await page.goto('/v2/');
-  await page.locator('.sidebar__legacy').click();
-  await expect(page.getByRole('alert').getByText('Could not save the interface preference.')).toBeVisible();
-  await expect.poll(() => new URL(page.url()).pathname).toBe('/v2/');
+  const link = page.locator('.sidebar__legacy');
+  await link.click();
+  const alert = page.getByRole('alert').filter({ hasText: 'Could not save the interface preference.' });
+  await expect(alert).toBeInViewport({ ratio: 1 });
+  await expect(alert).toBeVisible();
+  await expect(link).toBeInViewport();
+  await expect(page).toHaveURL('/v2/');
+});
+
+test('Classic stays on the dashboard after a failed save and retries only the preference', async ({ page }) => {
+  const legacyUrl = classicUpdaterUrl() + '/';
+  const { patches, saves } = await legacyUpdaterHost(page);
+  let attempts = 0;
+  await localRoute(page, '**/api/web-ui-preference', async (route) => {
+    expect(route.request().method()).toBe('POST');
+    expect(route.request().headers()['x-csrf-token']).toBe('test-token');
+    expect(route.request().postDataJSON()).toEqual({ preference: 'v2' });
+    attempts++;
+    await route.fulfill({ json: { status: attempts > 1 } });
+  });
+  await page.goto(legacyUrl);
+  const link = page.locator('.dashboard-page a[href="/v2/"]');
+  await link.click();
+  await expect(page.getByText('Could not save the interface preference.')).toBeVisible();
+  await expect(page).toHaveURL(legacyUrl);
+  await link.click();
+  await expect(page).toHaveURL('/v2/');
+  expect(attempts).toBe(2);
+  expect(patches).toEqual([]);
+  expect(saves).toEqual([]);
 });
 
 test('Windows maintenance uses server-directed download markup', async ({ page }) => {

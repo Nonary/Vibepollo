@@ -3,8 +3,8 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n';
 import { useRoute } from 'vue-router';
 
-import { UiIcon } from '@/components/ui';
 import { apiPost } from '@/api/client';
+import { InlineAlert, UiIcon } from '@/components/ui';
 import { useSystemStore } from '@/stores/system';
 import UpdateNotice from './UpdateNotice.vue';
 
@@ -72,7 +72,9 @@ async function selectLegacyWebUi(event: MouseEvent): Promise<void> {
   event.preventDefault();
   preferenceSaveError.value = false;
   try {
-    const result = await apiPost<{ status: boolean }>('/api/web-ui-preference', { preference: 'legacy' });
+    const result = await apiPost<{ status: boolean }>('/api/web-ui-preference', {
+      preference: 'legacy',
+    });
     if (result?.status !== true) throw new Error('Preference save was not confirmed by the host');
     window.location.assign('/');
   } catch (error) {
@@ -275,10 +277,22 @@ onBeforeUnmount(() => {
             </button>
           </div>
         </div>
-        <p v-if="preferenceSaveError" class="sidebar__preference-error" role="alert">
+        <InlineAlert
+          v-if="preferenceSaveError"
+          class="sidebar__preference-error"
+          tone="danger"
+          announce="assertive"
+          :dismiss-label="t('_common.dismiss')"
+          @dismiss="preferenceSaveError = false"
+        >
           {{ t('ui.shell.preference_save_failed') }}
-        </p>
-        <a class="sidebar__legacy" href="/" :title="t('ui.shell.classic_interface')" @click="selectLegacyWebUi">
+        </InlineAlert>
+        <a
+          class="sidebar__legacy"
+          href="/"
+          :title="t('ui.shell.classic_interface')"
+          @click="selectLegacyWebUi"
+        >
           <UiIcon name="external-link" :size="16" />
           <span class="sidebar__label">{{ t('ui.shell.classic_interface') }}</span>
         </a>
@@ -321,13 +335,10 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.sidebar__preference-error {
-  margin: 0.5rem 0.75rem;
-  padding: 0.625rem 0.75rem;
-  border: 1px solid currentColor;
-  border-radius: 0.5rem;
-  color: #b91c1c;
-  font-size: 0.875rem;
-  line-height: 1.4;
+.app-shell--collapsed .sidebar__preference-error {
+  position: absolute;
+  left: calc(100% + var(--vs-space-12));
+  bottom: var(--vs-space-12);
+  width: 20rem;
 }
 </style>

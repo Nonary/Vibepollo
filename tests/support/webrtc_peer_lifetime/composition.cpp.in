@@ -81,7 +81,7 @@ void lwrtc_constraints_release(lwrtc_constraints_t *p){++constraints_releases;de
 namespace nvhttp {std::mutex lifecycle,launch_request_mutex;std::mutex &stream_lifecycle_mutex(){return lifecycle;}}
 namespace stream::session {inline std::atomic_int running_sessions=0,teardown_sessions=0;struct cleanup_reservation_t {~cleanup_reservation_t(){}};bool has_shared_runtime_owner(){return false;}bool finalize_shared_runtime_if_idle(const char*){return true;}}
 namespace rtsp_stream {inline bool owns_runtime=false;void terminate_sessions(bool){}bool has_pending_launch_or_startup(){return owns_runtime;}int session_count_no_cleanup(){return 0;}}
-namespace proc {inline int pauses=0;struct Proc{void terminate(){}void pause(bool){++pauses;}} proc;}
+namespace proc {enum class rtsp_pause_e {ready,deferred,terminating};inline int pauses=0;struct Proc{rtsp_pause_e rtsp_pause=rtsp_pause_e::ready;void terminate(){}void pause(bool){++pauses;}} proc;}
 namespace remote_session {void notify_monitor_shutdown(){}}
 namespace remote_display_topology {struct Topology{bool shutdown_complete(){return true;}} topology;Topology &instance(){return topology;}}
 std::atomic_bool physical=false;

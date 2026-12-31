@@ -23,6 +23,7 @@
 #include <optional>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <string_view>
 #include <thread>
 #include <type_traits>
@@ -546,19 +547,26 @@ namespace confighttp {
 
   }  // namespace
 
-  static std::string get_web_ui_host_for_local_open() {
-    const auto address_family = net::af_from_enum_string(config::sunshine.address_family);
-    // Derive the advertised host from the same accessor the listeners bind through.
-    // Resolving the configured value independently let an unparseable bind_address
-    // be advertised verbatim while the acceptors had already degraded to the family
-    // wildcard, so the logged/tray URL pointed at an address nothing listens on.
-    const auto bind_address = net::get_bind_address(address_family);
+  struct web_ui_listener_t {
+    net::af_e family;
+    std::string address;
+    std::uint16_t port;
+  };
 
+  static const web_ui_listener_t &web_ui_listener() {
+    // The tray can start before the HTTPS thread. Both use the same startup
+    // settings for the lifetime of the listener, even during config reloads.
+    static const auto family = net::af_from_enum_string(config::sunshine.address_family);
+    static const web_ui_listener_t listener {family, net::get_bind_address(family), net::map_port(PORT_HTTPS)};
+    return listener;
+  }
+
+  static std::string get_web_ui_host_for_local_open() {
+    const auto &listener = web_ui_listener();
     boost::system::error_code ec;
-    const auto address = boost::asio::ip::make_address(bind_address, ec);
+    const auto address = boost::asio::ip::make_address(listener.address, ec);
     if (ec) {
-      // get_bind_address only returns a validated address or the family wildcard.
-      return address_family == net::IPV4 ? "127.0.0.1"s : "localhost"s;
+      return listener.family == net::IPV4 ? "127.0.0.1"s : "localhost"s;
     }
 
     if (address.is_unspecified()) {
@@ -569,10 +577,7 @@ namespace confighttp {
   }
 
   std::string get_web_ui_url(std::string_view path) {
-    auto port_https = net::map_port(PORT_HTTPS);
-    auto url = std::format("https://{}:{}", get_web_ui_host_for_local_open(), port_https);
-    url += path;
-    return url;
+    return policy::make_web_ui_url(get_web_ui_host_for_local_open(), web_ui_listener().port, path);
   }
 
   // Forward declaration for error helper implemented later
@@ -1253,6 +1258,18 @@ namespace confighttp {
     }
   }
 
+  // Serialize registry changes with config saves, including deferred reloads.
+  std::mutex config_write_mutex;
+
+  bool read_vulkan_hdr_layer_preference() {
+    std::ifstream file {config::sunshine.config_file, std::ios::binary};
+    if (!file) {
+      throw std::runtime_error("Unable to read the saved Vulkan HDR layer setting.");
+    }
+    const std::string contents {std::istreambuf_iterator<char> {file}, std::istreambuf_iterator<char> {}};
+    return config::vulkan_hdr_layer_preference(contents);
+  }
+
   /**
    * @brief Health check for the Sunshine Vulkan HDR implicit layer (virtual-display HDR support).
    * @details `installed` reflects the actual HKLM registration; `enabled` reflects the configured
@@ -1264,9 +1281,10 @@ namespace confighttp {
       return;
     }
     try {
+      const std::lock_guard lock {config_write_mutex};
       nlohmann::json out;
       out["installed"] = platf::is_vulkan_hdr_layer_registered();
-      out["enabled"] = config::video.dd.vulkan_hdr_layer;
+      out["enabled"] = read_vulkan_hdr_layer_preference();
       send_response(response, out);
     } catch (...) {
       bad_request(response, request, "Failed to evaluate Vulkan HDR layer health");
@@ -1275,9 +1293,8 @@ namespace confighttp {
 
   /**
    * @brief (Re)register the Sunshine Vulkan HDR implicit layer (repair action for the warning banner).
-   * @details Forces registration regardless of current state; used when the installer's best-effort
-   *          registration was skipped/failed. Requires SYSTEM/admin rights (Sunshine's service runs
-   *          as SYSTEM). Does not change the configured enable/disable preference.
+   * @details Repairs a missing registration when the saved preference enables it.
+   *          Requires SYSTEM/admin rights (Sunshine's service runs as SYSTEM).
    * @api_examples{/api/health/vulkan-hdr-layer/register| POST| {"status":true,"installed":true,"enabled":true}}
    */
   void postVulkanHdrLayerRegister(resp_https_t response, req_https_t request) {
@@ -1285,11 +1302,16 @@ namespace confighttp {
       return;
     }
     try {
+      const std::lock_guard lock {config_write_mutex};
+      if (!read_vulkan_hdr_layer_preference()) {
+        bad_request(response, request, "The Vulkan HDR layer is disabled in Settings.");
+        return;
+      }
       const bool ok = platf::set_vulkan_hdr_layer_enabled(true);
       nlohmann::json out;
       out["status"] = ok;
       out["installed"] = platf::is_vulkan_hdr_layer_registered();
-      out["enabled"] = config::video.dd.vulkan_hdr_layer;
+      out["enabled"] = true;
       send_response(response, out);
     } catch (...) {
       bad_request(response, request, "Failed to register Vulkan HDR layer");
@@ -2332,23 +2354,33 @@ namespace confighttp {
    */
 
   /**
-   * @brief Close the currently running application.
+   * @brief Queue a close for the application running when the request is accepted.
    * @param response The HTTP response object.
    * @param request The HTTP request object.
+   * @param worker_pool The worker that can wait for application cleanup.
    *
    * @api_examples{/api/apps/close| POST| null}
    */
-  void closeApp(resp_https_t response, req_https_t request) {
-    if (!validateContentType(response, request, "application/json") || !authenticate(response, request)) {
+  void closeApp(resp_https_t response, req_https_t request, thread_pool_util::ThreadPool &worker_pool) {
+    if (!authenticate(response, request) || !validateContentType(response, request, "application/json")) {
       return;
     }
 
+    const auto instance = proc::proc.current_app_instance();
     print_req(request);
-
-    proc::proc.terminate();
-    nlohmann::json output_tree;
-    output_tree["status"] = true;
-    send_response(response, output_tree);
+    worker_pool.push([response, request, instance] {
+      try {
+        nlohmann::json output_tree;
+        output_tree["status"] = proc::proc.terminate_if_current(instance);
+        send_response(response, output_tree);
+      } catch (const std::exception &e) {
+        BOOST_LOG(error) << "Close application failed: " << e.what();
+        bad_request(response, request, "Internal server error");
+      } catch (...) {
+        BOOST_LOG(error) << "Close application failed with an unknown exception";
+        bad_request(response, request, "Internal server error");
+      }
+    });
   }
 
   /**
@@ -2672,13 +2704,16 @@ namespace confighttp {
 #ifdef _WIN32
       if (disable_fullscreen) {
         try {
-          auto current_cfg = config::parse_config(file_handler::read_file(config::sunshine.config_file.c_str()));
-          current_cfg["playnite_fullscreen_entry_enabled"] = "false";
-          std::stringstream config_stream;
-          for (const auto &kv : current_cfg) {
-            config_stream << kv.first << " = " << kv.second << std::endl;
+          {
+            const std::lock_guard lock {config_write_mutex};
+            auto current_cfg = config::parse_config(file_handler::read_file(config::sunshine.config_file.c_str()));
+            current_cfg["playnite_fullscreen_entry_enabled"] = "false";
+            std::stringstream config_stream;
+            for (const auto &kv : current_cfg) {
+              config_stream << kv.first << " = " << kv.second << std::endl;
+            }
+            file_handler::write_file(config::sunshine.config_file.c_str(), config_stream.str());
           }
-          file_handler::write_file(config::sunshine.config_file.c_str(), config_stream.str());
           config::apply_config_now();
           disabled_fullscreen_flag = true;
         } catch (...) {}
@@ -2991,9 +3026,11 @@ namespace confighttp {
   }
 
   /**
-   * @brief Unpair a client.
+   * @brief Update a paired client.
    * @param response The HTTP response object.
    * @param request The HTTP request object.
+   *
+   * Only `uuid` is required. A field that is left out keeps its stored value.
    *
    * The body for the POST request should be JSON serialized in the following format:
    * @code{.json}
@@ -3069,15 +3106,29 @@ namespace confighttp {
         return;
       }
 
-      std::string name = input_tree.value("name", "");
-      std::string display_mode = input_tree.value("display_mode", "");
-      std::string output_name_override = input_tree.value("output_name_override", "");
-      bool enable_legacy_ordering = input_tree.value("enable_legacy_ordering", true);
-      bool allow_client_commands = input_tree.value("allow_client_commands", true);
-      bool always_use_virtual_display = input_tree.value("always_use_virtual_display", false);
+      // A field the caller leaves out keeps its stored value. Without this, a
+      // request that carries only config_overrides would reset the name,
+      // permissions and commands of the client.
+      nlohmann::json stored = nlohmann::json::object();
+      for (const auto &client : nvhttp::get_all_clients()) {
+        if (client.value("uuid", "") == uuid) {
+          stored = client;
+          break;
+        }
+      }
+      const auto source = [&](const char *key) -> const nlohmann::json & {
+        return input_tree.contains(key) ? input_tree : stored;
+      };
+
+      std::string name = source("name").value("name", "");
+      std::string display_mode = source("display_mode").value("display_mode", "");
+      std::string output_name_override = source("output_name_override").value("output_name_override", "");
+      bool enable_legacy_ordering = source("enable_legacy_ordering").value("enable_legacy_ordering", true);
+      bool allow_client_commands = source("allow_client_commands").value("allow_client_commands", true);
+      bool always_use_virtual_display = source("always_use_virtual_display").value("always_use_virtual_display", false);
       bool prefer_10bit_sdr = false;
-      if (input_tree.contains("prefer_10bit_sdr") && !input_tree["prefer_10bit_sdr"].is_null()) {
-        prefer_10bit_sdr = util::get_non_string_json_value<bool>(input_tree, "prefer_10bit_sdr", false);
+      if (const auto &tree = source("prefer_10bit_sdr"); tree.contains("prefer_10bit_sdr") && !tree["prefer_10bit_sdr"].is_null()) {
+        prefer_10bit_sdr = util::get_non_string_json_value<bool>(tree, "prefer_10bit_sdr", false);
       }
       std::optional<std::unordered_map<std::string, std::string>> config_overrides;
       if (input_tree.contains("config_overrides")) {
@@ -3105,11 +3156,11 @@ namespace confighttp {
           config_overrides = std::move(overrides);
         }
       }
-      std::string virtual_display_mode = input_tree.value("virtual_display_mode", "");
-      std::string virtual_display_layout = input_tree.value("virtual_display_layout", "");
-      auto do_cmds = nvhttp::extract_command_entries(input_tree, "do");
-      auto undo_cmds = nvhttp::extract_command_entries(input_tree, "undo");
-      auto perm = static_cast<crypto::PERM>(input_tree.value("perm", static_cast<uint32_t>(crypto::PERM::_no)) & static_cast<uint32_t>(crypto::PERM::_all));
+      std::string virtual_display_mode = source("virtual_display_mode").value("virtual_display_mode", "");
+      std::string virtual_display_layout = source("virtual_display_layout").value("virtual_display_layout", "");
+      auto do_cmds = nvhttp::extract_command_entries(source("do"), "do");
+      auto undo_cmds = nvhttp::extract_command_entries(source("undo"), "undo");
+      auto perm = static_cast<crypto::PERM>(source("perm").value("perm", static_cast<uint32_t>(crypto::PERM::_no)) & static_cast<uint32_t>(crypto::PERM::_all));
       bool updated = nvhttp::update_device_info(
         uuid,
         name,
@@ -3128,7 +3179,7 @@ namespace confighttp {
       if (config_overrides.has_value() || hdr_profile.has_value() || input_tree.contains("requested_resolution_only")) {
         updated = nvhttp::update_device_info(
           uuid,
-          name,
+          input_tree.contains("name") ? std::optional<std::string> {name} : std::nullopt,
           display_mode,
           output_name_override,
           always_use_virtual_display,
@@ -3487,6 +3538,26 @@ namespace confighttp {
     send_response(response, output_tree);
   }
 
+  void persist_config(const std::string &contents, [[maybe_unused]] bool reconcile_vulkan_hdr_layer) {
+#ifdef _WIN32
+    const bool should_register = reconcile_vulkan_hdr_layer && config::vulkan_hdr_layer_preference(contents);
+    // Apply an opt-out before publishing it. On failure, the caller can retry
+    // without a saved "off" setting that still permits the DLL to load.
+    if (reconcile_vulkan_hdr_layer && !should_register && !platf::set_vulkan_hdr_layer_enabled(false)) {
+      throw std::runtime_error("Could not disable the Vulkan HDR layer in Windows. Run Vibepollo as a service or as administrator and try again.");
+    }
+#endif
+    if (file_handler::write_file(config::sunshine.config_file.c_str(), contents) != 0) {
+      throw std::runtime_error("Could not save the configuration file.");
+    }
+#ifdef _WIN32
+    // Apply an opt-in only after it has been saved.
+    if (should_register && !platf::set_vulkan_hdr_layer_enabled(true)) {
+      BOOST_LOG(warning) << "The Vulkan HDR layer is enabled but its Windows registration could not be applied.";
+    }
+#endif
+  }
+
   /**
    * @brief Save the configuration settings.
    * @param response The HTTP response object.
@@ -3502,38 +3573,6 @@ namespace confighttp {
    *
    * @api_examples{/api/config| POST| {"key":"value"}}
    */
-#ifdef _WIN32
-  /**
-   * @brief Apply a changed `vulkan_hdr_layer` preference to the system Vulkan implicit-layer
-   *        registration immediately, so the Web UI toggle takes effect without a restart.
-   * @details Best-effort: registering/unregistering the HKLM implicit layer requires SYSTEM/admin
-   *          rights (Sunshine's service runs as SYSTEM). No-op when the key is not in the body.
-   */
-  void reconcile_vulkan_hdr_layer_from_body(const nlohmann::json &body) {
-    if (!body.is_object()) {
-      return;
-    }
-    const auto it = body.find("vulkan_hdr_layer");
-    if (it == body.end()) {
-      return;
-    }
-    const nlohmann::json &v = *it;
-    bool enabled = true;
-    if (v.is_boolean()) {
-      enabled = v.get<bool>();
-    } else if (v.is_number()) {
-      enabled = v.get<double>() != 0.0;
-    } else if (v.is_string()) {
-      std::string s = v.get<std::string>();
-      std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
-        return (char) std::tolower(c);
-      });
-      enabled = !(s.empty() || s == "false" || s == "disabled" || s == "0" || s == "off" || s == "no");
-    }
-    platf::set_vulkan_hdr_layer_enabled(enabled);
-  }
-#endif
-
   void saveConfig(resp_https_t response, req_https_t request) {
     if (!validateContentType(response, request, "application/json") || !authenticate(response, request)) {
       return;
@@ -3560,11 +3599,17 @@ namespace confighttp {
         // we should migrate the config file to straight json and get rid of all this nonsense
         config_stream << k << " = " << (v.is_string() ? v.get<std::string>() : v.dump()) << std::endl;
       }
-      file_handler::write_file(config::sunshine.config_file.c_str(), config_stream.str());
-
+      {
 #ifdef _WIN32
-      reconcile_vulkan_hdr_layer_from_body(input_tree);
+        const std::lock_guard lock {config_write_mutex};
+        const bool reconcile_vulkan_hdr_layer =
+          input_tree.contains("vulkan_hdr_layer") ||
+          (read_vulkan_hdr_layer_preference() != config::vulkan_hdr_layer_preference(config_stream.str()));
+#else
+        constexpr bool reconcile_vulkan_hdr_layer = false;
 #endif
+        persist_config(config_stream.str(), reconcile_vulkan_hdr_layer);
+      }
 
       // Detect restart-required keys
       static const std::set<std::string> restart_required_keys = {
@@ -3634,6 +3679,9 @@ namespace confighttp {
       }
       normalize_adapter_config_patch(patch_tree);
 
+#ifdef _WIN32
+      std::unique_lock vulkan_lock {config_write_mutex};
+#endif
       // Load existing config into a map
       std::unordered_map<std::string, std::string> current = config::parse_config(
         file_handler::read_file(config::sunshine.config_file.c_str())
@@ -3669,10 +3717,9 @@ namespace confighttp {
       for (const auto &kv : current) {
         config_stream << kv.first << " = " << kv.second << std::endl;
       }
-      file_handler::write_file(config::sunshine.config_file.c_str(), config_stream.str());
-
+      persist_config(config_stream.str(), patch_tree.contains("vulkan_hdr_layer"));
 #ifdef _WIN32
-      reconcile_vulkan_hdr_layer_from_body(patch_tree);
+      vulkan_lock.unlock();
 #endif
 
       // Detect restart-required keys
@@ -3764,10 +3811,11 @@ namespace confighttp {
     // blocking every Web UI request while stream teardown waits after resume.
     // The RTSP and control loops own cleanup; report their current snapshots.
     const int active = rtsp_stream::session_count_no_cleanup() + static_cast<int>(webrtc_stream::active_session_count());
-    const bool app_running = proc::proc.current_app_id() > 0;
+    const auto app = proc::proc.current_app_metadata();
+    const bool app_running = app && app->id > 0;
     output_tree["activeSessions"] = active;
     output_tree["appRunning"] = app_running;
-    output_tree["appName"] = app_running ? proc::proc.get_last_run_app_name() : "";
+    output_tree["appName"] = app_running ? app->name : "";
     output_tree["paused"] = app_running && active == 0;
     output_tree["lastEncoderProbeFailed"] = video::last_encoder_probe_failed();
     output_tree["status"] = true;
@@ -6403,8 +6451,7 @@ namespace confighttp {
   void start() {
     platf::set_thread_name("confighttp");
     auto shutdown_event = mail::man->event<bool>(mail::shutdown);
-    auto port_https = net::map_port(PORT_HTTPS);
-    auto address_family = net::af_from_enum_string(config::sunshine.address_family);
+    const auto &listener = web_ui_listener();
 
     https_server_t server(config::nvhttp.cert, config::nvhttp.pkey);
     configure_https_listener_diagnostics(server, [](std::string_view message) {
@@ -6437,6 +6484,8 @@ namespace confighttp {
     blocking_route_pool.start(1);
     thread_pool_util::ThreadPool metadata_route_pool;
     metadata_route_pool.start(1);
+    thread_pool_util::ThreadPool close_route_pool;
+    close_route_pool.start(1);
     clear_token_route_catalog();
     auto register_api_route = [&](const char *pattern, const char *method, const auto &handler, bool stream_start = false) {
       server.resource[pattern][method] = [method, handler, stream_start](resp_https_t response, req_https_t request) {
@@ -6508,7 +6557,9 @@ namespace confighttp {
     register_api_route("^/api/apps/reorder$", "POST", reorderApps);
     register_api_route("^/api/apps/delete$", "POST", deleteApp);
     register_blocking_api_route("^/api/apps/launch$", "POST", launchApp, nullptr, true);
-    register_api_route("^/api/apps/close$", "POST", closeApp);
+    register_api_route("^/api/apps/close$", "POST", [&close_route_pool](auto response, auto request) {
+      closeApp(std::move(response), std::move(request), close_route_pool);
+    });
     register_api_route("^/api/apps/system/(desktop|monitor|input)/restore$", "POST", restoreSystemApp);
 #if defined(_WIN32) || defined(__linux__)
     register_api_route("^/api/apps/rtx_hdr/live$", "POST", updateAppRtxHdrLive);
@@ -6566,7 +6617,6 @@ namespace confighttp {
     register_api_route("^/api/clients/update$", "POST", updateClient);
     register_api_route("^/api/clients/unpair$", "POST", unpair);
     register_api_route("^/api/clients/disconnect$", "POST", disconnectClient);
-    register_api_route("^/api/apps/close$", "POST", closeApp);
     register_api_route("^/api/session/status$", "GET", getSessionStatus);
     register_api_route("^/api/host/stats$", "GET", getHostStats);
     register_api_route("^/api/host/info$", "GET", getHostInfo);
@@ -6642,8 +6692,8 @@ namespace confighttp {
     register_api_route("^/api/auth/sessions$", "GET", listSessions);
     register_api_route("^/api/auth/sessions/([A-Fa-f0-9]+)$", "DELETE", revokeSession);
     server.config.reuse_address = true;
-    server.config.address = net::get_bind_address(address_family);
-    server.config.port = port_https;
+    server.config.address = listener.address;
+    server.config.port = listener.port;
 
     auto accept_and_run = [&](auto *server) {
       try {
@@ -6656,7 +6706,7 @@ namespace confighttp {
         if (shutdown_event->peek()) {
           return;
         }
-        BOOST_LOG(fatal) << "Couldn't start Configuration HTTPS server on port ["sv << port_https << "]: "sv << err.what();
+        BOOST_LOG(fatal) << "Couldn't start Configuration HTTPS server on port ["sv << listener.port << "]: "sv << err.what();
         shutdown_event->raise(true);
         return;
       }
@@ -6682,8 +6732,10 @@ namespace confighttp {
     tcp.join();
     blocking_route_pool.stop();
     metadata_route_pool.stop();
+    close_route_pool.stop();
     blocking_route_pool.join();
     metadata_route_pool.join();
+    close_route_pool.join();
     webrtc_stream::shutdown_all_sessions();
     // util::jthread (cleanup_thread) auto-joins on destruction, no need for joinable/join
   }

@@ -1,0 +1,29 @@
+#pragma once
+
+#include <algorithm>
+#include <filesystem>
+#include <optional>
+#include <string_view>
+
+namespace platf::session_kwin_capture {
+  // Wayland exposes the output name without a DRM card number. Accept that
+  // name only when its sole kernel connector belongs to the broker's device.
+  inline std::optional<std::filesystem::path> unique_managed_connector(
+    std::string_view name, const std::filesystem::path &sysfs = "/sys"
+  ) {
+    std::optional<std::filesystem::path> result;
+    std::error_code error;
+    for (std::filesystem::directory_iterator it {sysfs / "class/drm", error}, end; !error && it != end; it.increment(error)) {
+      const auto entry = it->path().filename().string();
+      const auto separator = entry.find('-');
+      if (separator == std::string::npos || std::string_view(entry).substr(separator + 1) != name) continue;
+      const auto card = entry.substr(0, separator);
+      if (!card.starts_with("card") || card.size() == 4 ||
+          !std::all_of(card.begin() + 4, card.end(), [](char digit) { return digit >= '0' && digit <= '9'; })) continue;
+      const auto path = std::filesystem::canonical(it->path(), error);
+      if (error || result || path != sysfs / "devices/faux/vibeshine/drm" / card / entry) return {};
+      result = path;
+    }
+    return error ? std::nullopt : result;
+  }
+}

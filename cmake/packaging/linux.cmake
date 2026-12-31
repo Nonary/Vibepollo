@@ -114,11 +114,33 @@ else()
         set_target_properties(vibepollo_session_broker PROPERTIES OUTPUT_NAME "vibepollo-session-broker")
         target_include_directories(vibepollo_session_broker PRIVATE "${LIBCAP_INCLUDE_DIRS}")
         target_link_libraries(vibepollo_session_broker PRIVATE "${LIBCAP_LIBRARIES}")
+        pkg_check_modules(SESSION_AUDIO_PULSE REQUIRED IMPORTED_TARGET libpulse)
+        add_executable(vibepollo_session_audio_query
+                "${CMAKE_SOURCE_DIR}/packaging/linux/vibepollo-session-audio-query.c")
+        set_target_properties(vibepollo_session_audio_query PROPERTIES OUTPUT_NAME "vibepollo-session-audio-query")
+        target_link_libraries(vibepollo_session_audio_query PRIVATE PkgConfig::SESSION_AUDIO_PULSE)
+        pkg_check_modules(SESSION_AUDIO_PIPEWIRE QUIET IMPORTED_TARGET libpipewire-0.3)
+        if(SESSION_AUDIO_PIPEWIRE_FOUND)
+            target_sources(vibepollo_session_audio_query PRIVATE
+                    "${CMAKE_SOURCE_DIR}/packaging/linux/vibepollo-session-audio-restore.c")
+            target_compile_definitions(vibepollo_session_audio_query PRIVATE SESSION_AUDIO_PIPEWIRE)
+            target_link_libraries(vibepollo_session_audio_query PRIVATE PkgConfig::SESSION_AUDIO_PIPEWIRE)
+        endif()
         add_executable(vibepollo_touch_map
                 "${CMAKE_SOURCE_DIR}/packaging/linux/vibepollo-touch-map.c")
         set_target_properties(vibepollo_touch_map PROPERTIES OUTPUT_NAME "vibepollo-touch-map")
         target_include_directories(vibepollo_touch_map PRIVATE ${GIO_INCLUDE_DIRS})
         target_link_libraries(vibepollo_touch_map PRIVATE ${GIO_LIBRARIES})
+        if(KWIN_FOUND)
+            find_package(KF6Screen QUIET)
+            if(TARGET KF6::Screen)
+                add_library(vibepollo_kwin_output_identity MODULE
+                        "${CMAKE_SOURCE_DIR}/src/platform/linux/kwin_output_identity.cpp")
+                set_target_properties(vibepollo_kwin_output_identity PROPERTIES PREFIX "" OUTPUT_NAME "kwin-output-identity")
+                target_link_libraries(vibepollo_kwin_output_identity PRIVATE KF6::Screen)
+                install(TARGETS vibepollo_kwin_output_identity LIBRARY DESTINATION "/usr/lib/vibepollo")
+            endif()
+        endif()
         add_executable(vibepollo_display_power
                 "${CMAKE_SOURCE_DIR}/packaging/linux/vibepollo-display-power.c")
         set_target_properties(vibepollo_display_power PROPERTIES OUTPUT_NAME "vibepollo-display-power")
@@ -211,7 +233,31 @@ else()
                 RENAME "arch-package-hooks")
         install(FILES "${CMAKE_SOURCE_DIR}/packaging/linux/Arch/00-vibepollo-quiesce.hook"
                 DESTINATION "${CMAKE_INSTALL_DATADIR}/libalpm/hooks")
-        install(TARGETS vibepollo_session_exec vibepollo_app_supervisor
+        option(VIBESHINE_ARCH_KWIN_BRIDGE_REFRESH
+                "Validate and activate the KWin bridge after Arch package transactions" OFF)
+        if(VIBESHINE_ARCH_KWIN_BRIDGE_REFRESH)
+            if(NOT TARGET vibepollo_kwin_output_identity)
+                message(FATAL_ERROR "The Arch host package requires KWin capture and libKScreen for managed SDR recovery")
+            endif()
+            if(NOT VIBESHINE_KWIN_GPU_LIBRARY_INSTALL_DIR STREQUAL "/usr/lib/vibepollo/kwin-bridge")
+                message(FATAL_ERROR "The Arch KWin bridge must install to its inactive package directory")
+            endif()
+            set(_arch_bridge "${CMAKE_SOURCE_DIR}/packaging/linux/Arch")
+            install(PROGRAMS "${_arch_bridge}/vibepollo-kwin-bridge-rebuild"
+                    DESTINATION "${VIBESHINE_PRIVILEGED_LIBEXEC_INSTALL_DIR}")
+            install(FILES "${_arch_bridge}/95-vibepollo-kwin-bridge.hook"
+                          "${_arch_bridge}/00-vibepollo-kwin-bridge-deactivate.hook"
+                    DESTINATION "${CMAKE_INSTALL_DATADIR}/libalpm/hooks")
+            install(FILES "${_arch_bridge}/vibepollo-kwin-build.conf"
+                    DESTINATION "${VIBESHINE_SYSUSERS_INSTALL_DIR}")
+            install(FILES "${_arch_bridge}/kwin_bridge_abi.h"
+                    DESTINATION "${VIBESHINE_KWIN_GPU_LIBRARY_INSTALL_DIR}")
+            foreach(_kwin_unit IN ITEMS plasma-kwin_wayland plasma-login-kwin_wayland)
+                install(FILES "${_arch_bridge}/vibeshine-kwin-local-gpu.conf"
+                        DESTINATION "/usr/lib/systemd/user/${_kwin_unit}.service.d")
+            endforeach()
+        endif()
+        install(TARGETS vibepollo_session_exec vibepollo_app_supervisor vibepollo_session_audio_query
                 vibepollo_profile_import vibepollo_kwin_session_environment
                 vibepollo_provider_scan vibepollo_steam_launch vibepollo_display_power vibepollo_app_focus vibepollo_touch_map
                 RUNTIME DESTINATION "${VIBESHINE_PRIVILEGED_LIBEXEC_INSTALL_DIR}")
@@ -353,6 +399,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             "%attr(0755,root,root) ${CMAKE_INSTALL_FULL_BINDIR}/vibepollo"
             "%attr(0755,root,root) ${VIBESHINE_PRIVILEGED_LIBEXEC_INSTALL_DIR}/vibepollo-session-exec"
             "%attr(0700,root,root) %caps(cap_kill,cap_setgid,cap_setuid+p) ${VIBESHINE_PRIVILEGED_LIBEXEC_INSTALL_DIR}/vibepollo-session-broker"
+            "%attr(0755,root,root) ${VIBESHINE_PRIVILEGED_LIBEXEC_INSTALL_DIR}/vibepollo-session-audio-query"
             "%attr(0755,root,root) ${VIBESHINE_PRIVILEGED_LIBEXEC_INSTALL_DIR}/vibepollo-app-supervisor"
             "%attr(0755,root,root) ${VIBESHINE_PRIVILEGED_LIBEXEC_INSTALL_DIR}/vibepollo-touch-map"
             "%attr(0755,root,root) ${VIBESHINE_PRIVILEGED_LIBEXEC_INSTALL_DIR}/vibepollo-steam-launch"
@@ -406,6 +453,7 @@ set(CPACK_DEBIAN_PACKAGE_DEPENDS "\
             libnuma1, \
             libopus0, \
             libpulse0, \
+            pipewire-bin, \
             pulseaudio-utils, \
             python3 (>= 3.9), \
             libva2, \
@@ -443,6 +491,7 @@ set(CPACK_RPM_PACKAGE_REQUIRES "\
             miniupnpc >= 2.2.4, \
             numactl-libs >= 2.0.14, \
             openssl >= 3.0.2, \
+            /usr/bin/pw-metadata, \
             pulseaudio-libs >= 10.0, \
             socat, \
             util-linux")

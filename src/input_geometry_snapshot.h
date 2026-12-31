@@ -35,6 +35,10 @@ namespace platf {
     int offset_y = 0;
     int desktop_width = 0;
     int desktop_height = 0;
+    int desktop_logical_width = 0;
+    int desktop_logical_height = 0;
+    int output_logical_width = 0;
+    int output_logical_height = 0;
 
     bool operator==(const input_geometry_snapshot_t &) const = default;
   };

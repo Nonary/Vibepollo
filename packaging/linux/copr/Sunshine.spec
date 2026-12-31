@@ -149,6 +149,7 @@ Requires: jq
 Requires: /usr/bin/python3
 Requires: /usr/bin/pactl
 Requires: /usr/bin/parec
+Requires: /usr/bin/pw-metadata
 Requires: /usr/bin/python3
 Requires: /usr/bin/wayland-info
 Requires: /usr/bin/xdpyinfo
@@ -8343,6 +8344,7 @@ fi
 %attr(0755,root,root) %{_prefix}/libexec/vibeshine/vibepollo-touch-map
 %attr(0755,root,root) %{_prefix}/libexec/vibeshine/vibepollo-session-exec
 %attr(0700,root,root) %caps(cap_kill,cap_setgid,cap_setuid+p) %{_prefix}/libexec/vibeshine/vibepollo-session-broker
+%attr(0755,root,root) %{_prefix}/libexec/vibeshine/vibepollo-session-audio-query
 %{_prefix}/libexec/vibeshine/vibepollo-provider-scan
 %attr(0755,root,root) %{_prefix}/libexec/vibeshine/vibepollo-global-limiter.py
 %attr(0755,root,root) %{_prefix}/libexec/vibeshine/vibepollo-steam-launch

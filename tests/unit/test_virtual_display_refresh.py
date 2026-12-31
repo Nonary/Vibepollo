@@ -22,6 +22,11 @@ def function(text, signature):
 
 
 refresh = function((root / "src/rtsp.h").read_text(), "inline std::uint32_t effective_display_refresh_millihz(")
+refresh_decision_start = source.index("    const bool gen1_framegen_fix = ", source.index(
+    "bool SessionDisplayConfigurationHelper::configure_standard("
+))
+refresh_decision = source[refresh_decision_start:source.index("    const auto parsed =", refresh_decision_start)]
+
 program = r'''
 #include <cassert>
 #include <iostream>
@@ -30,7 +35,10 @@ program = r'''
 #include "src/platform/windows/virtual_display_refresh_policy.h"
 #include "src/platform/windows/display_helper_request_policy.h"
 #define BOOST_LOG(level) std::clog
-namespace config { using video_t = display_device::policy::video_config_t; }
+namespace config {
+ using video_t = display_device::policy::video_config_t;
+ struct { bool disable_vsync = true; } frame_limiter;
+}
 namespace rtsp_stream {
  struct launch_session_t : display_device::policy::session_t {
    int framegen_refresh_multiplier = 1;
@@ -43,6 +51,21 @@ namespace rtsp_stream {
 namespace platf {
  struct version_t { std::optional<std::uint32_t> build_number; };
  version_t query_windows_version() { return {BUILD}; }
+ bool has_nvidia_gpu() { return true; }
+ namespace frame_limiter_nvcp {
+   enum class frame_limit_state;
+   bool recovery_pending = false;
+   bool is_available(frame_limit_state * = nullptr, bool *pending = nullptr) {
+     if (pending) *pending = recovery_pending;
+     return true;
+   }
+ }
+}
+
+bool force_standard_refresh(bool dummy_plug_mode) {
+ struct { bool gen1_framegen_fix = false; bool gen2_framegen_fix = false; } session_;
+''' + refresh_decision + r'''
+ return should_force_refresh;
 }
 namespace display_device {
  using Resolution = policy::resolution_t;
@@ -85,6 +108,15 @@ namespace display_helper_integration::helpers {
 int main() {
  namespace policy = display_device::policy;
  namespace helpers = display_helper_integration::helpers;
+ platf::frame_limiter_nvcp::recovery_pending = true;
+ assert(force_standard_refresh(false));
+ assert(!force_standard_refresh(true));
+ config::frame_limiter.disable_vsync = false;
+ assert(!force_standard_refresh(false));
+ config::frame_limiter.disable_vsync = true;
+ platf::frame_limiter_nvcp::recovery_pending = false;
+ assert(!force_standard_refresh(false));
+
  config::video_t video;
  video.dd.configuration_option = policy::video_config_t::dd_t::config_option_e::ensure_active;
  video.dd.resolution_option = policy::video_config_t::dd_t::resolution_option_e::automatic;

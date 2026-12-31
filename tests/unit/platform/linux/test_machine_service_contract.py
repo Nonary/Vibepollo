@@ -603,7 +603,7 @@ if relay_worker.index("display_borrow_clear_uncertainty(mutation_lock)") > relay
     raise AssertionError("durable mutation marker must be retired before clean completion is acknowledged")
 require(broker, "if (!worker_exited) return VIBEPOLLO_SESSION_COMPLETION_UNKNOWN", "no acknowledgement before reap")
 require(broker, "terminate_display_worker(worker, worker_exited, status, signal_cross_uid_worker)", "display cancellation before acknowledgement")
-require(broker, "display_mutating && (cancelled || WIFSIGNALED(status))", "interrupted compositor mutations remain uncertain")
+require(broker, "mutating && (cancelled || WIFSIGNALED(status))", "interrupted session mutations remain uncertain")
 for method, handler in (("GET", "getClientDisplayLayout"), ("PUT", "putClientDisplayLayout")):
     require(confighttp, f'register_blocking_api_route("^/api/clients/display-layout$", "{method}", {handler})', "display queries outside HTTPS loop")
 initialize_body = private_display.split("\n  bool initialize() {", 1)[1].split(
@@ -637,7 +637,7 @@ if prepare.index("return result;") > prepare.index("cancel_scheduled_revert()"):
     raise AssertionError("failed power admission must preserve scheduled display cleanup")
 pending_handoff = rtsp.split("bool retain_pending_runtime_holds(", 1)[1].split("\n    void session_clear", 1)[0]
 require(pending_handoff, "entry.session->unique_id == snapshot->unique_id", "pending-to-startup power handoff identity guard")
-require(pending_handoff, "entry.expires_at > now", "pending-to-startup power handoff freshness guard")
+require(pending_handoff, "pending_launches_t::is_live(entry, now)", "pending-to-startup power handoff freshness guard")
 require(pending_handoff, "snapshot->display_power_guard = entry.session->display_power_guard", "pending-to-startup power handoff")
 require(stream, "session->display_power_guard = launch_session.display_power_guard", "active capture power ownership")
 require(stream, "session.display_power_guard.reset()", "capture teardown releases display power")
@@ -900,6 +900,10 @@ require(host, "/usr/bin/setpriv --inh-caps=-all --ambient-caps=-all", "private h
 
 # Native packages install and enable the controller, retain only the exact PAM
 # removal migration, and do not ship any obsolete login-path component.
+require(arch_pkgbuild, "'pipewire'", "Arch session audio metadata CLI")
+require(packaging, "pipewire-bin,", "Debian session audio metadata CLI")
+require(packaging, "/usr/bin/pw-metadata,", "CPack RPM session audio metadata CLI")
+require(rpm, "Requires: /usr/bin/pw-metadata", "COPR session audio metadata CLI")
 require(packaging, "vibepollo-session-controller", "native packaging")
 require(packaging, "vibepollo_kwin_session_environment", "native packaging")
 require(packaging, "vibepollo-kwin-session-environment.conf", "native packaging")
@@ -1227,7 +1231,13 @@ require(rpm, "%attr(0755,root,root) %{_prefix}/libexec/vibeshine/vibepollo-app-s
 require(rpm, "%attr(0755,root,root) %{_prefix}/libexec/vibeshine/vibepollo-steam-launch", "RPM deterministic manifest")
 require(rpm, "%attr(0755,root,root) %{_prefix}/libexec/vibeshine/vibepollo-kwin-session-environment", "RPM deterministic manifest")
 require(rpm, "%attr(0750,root,vibepollo) %caps(cap_sys_admin,cap_sys_nice+p) %{_prefix}/libexec/vibeshine/vibepollo-host", "RPM deterministic manifest")
-require(rpm, "%attr(0700,root,root) %caps(cap_kill,cap_setgid,cap_setuid+p) %{_prefix}/libexec/vibeshine/vibepollo-session-broker", "RPM deterministic manifest")
+rpm_files = rpm.split("\n%files\n", 1)[1]
+for metadata, binary in (
+    ("%attr(0755,root,root)", "vibepollo-session-exec"),
+    ("%attr(0700,root,root) %caps(cap_kill,cap_setgid,cap_setuid+p)", "vibepollo-session-broker"),
+    ("%attr(0755,root,root)", "vibepollo-session-audio-query"),
+):
+    require(rpm_files, f"\n{metadata} %{{_prefix}}/libexec/vibeshine/{binary}\n", "COPR session helper manifest")
 require(rpm, "%global build_semver %{lua:", "RPM application SemVer")
 require(rpm, "%global rpm_version %{lua:", "RPM native version normalization")
 require(rpm, "Version: %{rpm_version}", "RPM native version normalization")

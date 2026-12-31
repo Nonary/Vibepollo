@@ -4,6 +4,8 @@
  */
 #pragma once
 
+#include "hdr_policy.h"
+
 #include "private_display_mode_policy.h"
 
 #include <algorithm>
@@ -114,6 +116,29 @@ namespace platf::linux_private_display::restore_policy {
     return std::nullopt;
   }
 
+  /** A working peer cannot qualify a different client's private connector. */
+  template <typename Desired, typename HasFrame>
+  bool capture_ready_for_composition(const Desired &desired, HasFrame has_frame) {
+    bool has_reserved_target = false;
+    for (const auto &output : desired) {
+      if (output.owned_client || output.managed_connector) {
+        if (!has_frame(output)) return false;
+        has_reserved_target = true;
+      }
+    }
+    return has_reserved_target || std::ranges::any_of(desired, has_frame);
+  }
+
+  enum class retirement_e { verified, no_frame, configuration_failed, capture_lost };
+
+  template <typename FrameReady, typename Allowed, typename Retire, typename Verify>
+  retirement_e retire_after_frame(bool needs_frame, FrameReady ready, Allowed allowed, Retire retire, Verify verify) {
+    if (!allowed() || (needs_frame && !ready()) || !allowed()) return retirement_e::no_frame;
+    if (!retire()) return retirement_e::configuration_failed;
+    if (needs_frame && (!allowed() || !verify())) return retirement_e::capture_lost;
+    return retirement_e::verified;
+  }
+
   /** Revalidate a published survivor immediately before disabling an active scanout. */
   template <typename FindGuard, typename GuardActive, typename Allowed, typename Retire>
   bool retire_with_capture_guard(
@@ -133,7 +158,12 @@ namespace platf::linux_private_display::restore_policy {
    * disables only after connector retirement, when the output set has settled.
    */
   template <typename Configuration>
-  bool snapshot_matches(const Configuration &snapshot, const Configuration &current, const bool final = false) {
+  bool snapshot_matches(
+    const Configuration &snapshot,
+    const Configuration &current,
+    const bool final = false,
+    const std::set<std::string> &managed_outputs = {}
+  ) {
     const auto refresh = [](const auto &output) {
       const auto id = output.value("currentModeId", std::string {});
       for (const auto &mode : output.value("modes", Configuration::array())) {
@@ -168,7 +198,10 @@ namespace platf::linux_private_display::restore_policy {
       const bool equivalent_mode = known_size && known_refresh && size_matches && refresh_matches;
       // Equal identifiers cannot bypass saved semantic evidence. When it is
       // incomplete, require the identifier and every available constraint.
-      return (exact_mode || equivalent_mode) && size_matches && refresh_matches &&
+      const auto current_wcg = linux_hdr::observed_wcg(&*output);
+      const bool wcg_matches = !current_wcg || !managed_outputs.contains(saved.value("name", std::string {})) ||
+                               linux_hdr::wcg_matches(linux_hdr::observed_wcg(&saved), current_wcg);
+      return (exact_mode || equivalent_mode) && size_matches && refresh_matches && wcg_matches &&
              std::abs(saved.value("scale", 1.0) - output->value("scale", 1.0)) < 0.01 &&
              saved.value("pos", Configuration::object()) == output->value("pos", Configuration::object()) &&
              saved.value("rotation", 1) == output->value("rotation", 1) &&

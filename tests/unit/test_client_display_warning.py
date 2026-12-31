@@ -12,6 +12,8 @@ root = Path(__file__).resolve().parents[2]
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--source-dir', type=Path, default=root / 'src')
 parser.add_argument('--xml-output', type=Path)
+parser.add_argument('--compiler', default='g++')
+parser.add_argument('--include-dir', action='append', default=[])
 args = parser.parse_args()
 source = args.source_dir
 nvhttp = (source / 'nvhttp.cpp').read_text()
@@ -82,7 +84,7 @@ struct launch_session_t {
  bool virtual_display = false, client_requests_virtual_display = false, virtual_display_failed = false, client_display_warning_requested = false, input_only = false;
  remote_session::role_e role = remote_session::role_e::game;
  int appid = 42;
- std::optional<bool> client_virtual_display_override;
+ std::optional<bool> client_virtual_display_override, display_preparation_client_virtual_override;
  std::optional<std::string> output_name_override;
  std::optional<config::video_t::virtual_display_mode_e> virtual_display_mode_override;
  std::optional<config::video_t::virtual_display_layout_e> virtual_display_layout_override;
@@ -154,6 +156,28 @@ int main(int argc, char **argv) {
    assert(config::video.dd.configuration_option == Prep::verify_only);
    ++checks;
  };
+ for (const auto mode : {Mode::shared, Mode::per_client, Mode::disabled}) {
+   config::video.virtual_display_mode = mode;
+   rtsp_stream::launch_session_t routed;
+   for (const auto *alias : {"sunshine:virtual_display", "  SUNSHINE:sudovda_virtual_display  "}) {
+     routed.output_name_override = alias;
+     assert(linux_requests_virtual(routed));
+     routed.client_virtual_display_override = false;
+     assert(!linux_requests_virtual(routed));
+     routed.client_virtual_display_override.reset();
+     // The paired client selected Disabled before application fields supplied this alias.
+     routed.virtual_display_mode_override = Mode::disabled;
+     routed.display_preparation_client_virtual_override = false;
+     assert(!linux_requests_virtual(routed));
+     routed.display_preparation_client_virtual_override.reset();
+     routed.virtual_display_mode_override.reset();
+   }
+   routed.output_name_override = "HDMI-A-1";
+   assert(!linux_requests_virtual(routed));
+   routed.output_name_override.reset();
+   assert(linux_requests_virtual(routed) == (mode != Mode::disabled));
+ }
+ config::video.virtual_display_mode = Mode::per_client;
  rtsp_stream::launch_session_t physical;
  physical.client_virtual_display_override = false;
  physical.virtual_display_mode_override = Mode::disabled;
@@ -248,5 +272,6 @@ with tempfile.TemporaryDirectory(prefix='client-display-warning-') as temporary:
     cpp = directory / 'test.cpp'
     cpp.write_text(program)
     binary = directory / 'test'
-    subprocess.run(['g++', '-std=c++20', '-Wall', '-Wextra', '-Werror', '-I', str(source.parent), str(cpp), '-o', str(binary)], check=True)
+    includes = ['-I' + path for entry in args.include_dir for path in entry.split(';') if path]
+    subprocess.run([args.compiler, '-std=c++20', '-Wall', '-Wextra', '-Werror', '-I', str(source.parent), *includes, str(cpp), '-o', str(binary)], check=True)
     subprocess.run([str(binary)] + ([str(args.xml_output)] if args.xml_output else []), check=True)

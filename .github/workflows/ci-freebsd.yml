@@ -92,7 +92,6 @@ jobs:
           cpu: ${{ steps.processor_count.outputs.PROCESSOR_COUNT }}
           envs: 'BRANCH BUILD_VERSION COMMIT'
           # TODO: there is no libcap for freebsd... we need graphics/libdrm if we find a way to use libcap
-          # TODO: docs are off because doxygen is too old: https://www.freshports.org/devel/doxygen/ must be >= 1.10
           prepare: |
             set -e
 

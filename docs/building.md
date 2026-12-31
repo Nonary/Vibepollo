@@ -12,6 +12,12 @@ from `src_assets/common/assets/web`. Use `npm run build` for a production bundle
 
 ## Building Locally
 
+### API documentation (optional)
+
+To generate the API documentation, install Doxygen and Graphviz and configure
+CMake with `-DBUILD_DOCS=ON`. On macOS, `scripts/macos_build.sh --build-docs`
+also enables documentation and installs those tools when running the dependency step.
+
 ### Compiler
 It is recommended to use one of the following compilers:
 
@@ -121,8 +127,6 @@ You can either use [Homebrew](https://brew.sh) or [MacPorts](https://www.macport
 dependencies=(
   "boost"  # Optional
   "cmake"
-  "doxygen"  # Optional, for docs
-  "graphviz"  # Optional, for docs
   "icu4c"  # Optional, if boost is not installed
   "miniupnpc"
   "ninja"
@@ -150,8 +154,6 @@ If there are issues with an SSL header that is not found:
 dependencies=(
   "cmake"
   "curl"
-  "doxygen"  # Optional, for docs
-  "graphviz"  # Optional, for docs
   "libopus"
   "miniupnpc"
   "ninja"
@@ -193,8 +195,6 @@ dependencies=(
   "mingw-w64-${TOOLCHAIN}-cmake"
   "mingw-w64-${TOOLCHAIN}-cppwinrt"
   "mingw-w64-${TOOLCHAIN}-curl-winssl"
-  "mingw-w64-${TOOLCHAIN}-doxygen"  # Optional, for docs... better to install official Doxygen
-  "mingw-w64-${TOOLCHAIN}-graphviz"  # Optional, for docs
   "mingw-w64-${TOOLCHAIN}-libjpeg-turbo"
   "mingw-w64-${TOOLCHAIN}-libpng"
   "mingw-w64-${TOOLCHAIN}-libwebp"

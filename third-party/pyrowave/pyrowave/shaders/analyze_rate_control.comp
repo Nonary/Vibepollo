@@ -75,74 +75,78 @@ uint distortion_to_bucket_index(float d, float cost, float d_base, float cost_ba
     if (cost == cost_base)
         return 0;
 
-    // Compress a large range into 64 possible buckets.
+    // Compress a large range into 128 possible buckets.
     // Every band is ~1.5 dB.
-    // Greedily chase least added (weighted) distortion per byte removed from code stream.
+    // Order transitions by weighted distortion per payload word saved.
     float index = 60.0 + 2.0 * log2(max(d - d_base, 0.0) / (cost_base - cost));
-    return uint(max(index + 0.5, 0.0));
+    return uint(clamp(index + 0.5, 0.0, 127.0));
 }
 
-uint inclusive_max_clustered16(uint v)
-{
-    // Ensures that we never end up with a value > 127.
-    v = min(v, 128 - 16 + gl_SubgroupInvocationID);
-
-    for (uint i = 1; i < 16; i *= 2)
-    {
-        // Ensure monotonic progression for buckets.
-        // Separate every quant level out by at least one bucket.
-        uint up = subgroupShuffleUp(v, i) + i;
-        v = max(v, gl_SubgroupInvocationID >= i ? up : 0);
-    }
-
-    return v;
-}
-
+// Build the lower convex hull of (payload words, weighted error). A point
+// above an edge never wins at any price per word. Consecutive hull points
+// give the actual extra distortion paid for the next saving.
 void emit_rdo_operations()
 {
-    float distortion;
-    float cost;
+    if (gl_SubgroupInvocationID != 0)
+        return;
 
-    if (gl_SubgroupInvocationID < 16)
+    ivec2 group = ivec2(gl_WorkGroupID.xy);
+    uint block = registers.block_offset_32x32 + group.y * registers.block_stride_32x32 + group.x;
+    uint subdivision = block >> registers.block_index_shamt;
+    atomicAdd(buckets.consumed_payload, shared_rate_cost[0]);
+
+    uint hull[16];
+    hull[0] = 0;
+    uint count = 1;
+    for (uint q = 1; q < 16; ++q)
     {
-        cost = float(shared_rate_cost[gl_SubgroupInvocationID]);
-        distortion = shared_distortion[gl_SubgroupInvocationID];
-    }
-    else
-    {
-        // Dummy values.
-        cost = float(shared_rate_cost[gl_SubgroupInvocationID]);
-        distortion = 1e30;
-    }
-
-    uint bucket_index = distortion_to_bucket_index(distortion, cost, shared_distortion[0], float(shared_rate_cost[0]));
-    if (gl_SubgroupInvocationID == 0)
-        bucket_index = 0;
-
-    // Constraints:
-    // bucket_index for Q1 must be less than bucket_index for Q2 if Q1 < Q2.
-    // If a high quant target sees very favorable RD, lower bucket indices for lower Q values.
-    uint inclusive_bucket_index = inclusive_max_clustered16(bucket_index);
-
-    if (gl_SubgroupInvocationID == 0)
-    {
-        uint unquantized_cost = shared_rate_cost[0];
-        atomicAdd(buckets.consumed_payload, unquantized_cost);
-    }
-    else if (gl_SubgroupInvocationID < 16)
-    {
-        uint saving = shared_rate_cost[gl_SubgroupInvocationID - 1] - shared_rate_cost[gl_SubgroupInvocationID];
-
-        if (saving != 0)
+        uint best = q;
+        // Rounding to payload words can give several quantizers the same cost.
+        while (q + 1 < 16 && shared_rate_cost[q + 1] == shared_rate_cost[q])
         {
-            ivec2 block32x32_index = ivec2(gl_WorkGroupID.xy);
-            int block_index = registers.block_offset_32x32 +
-                block32x32_index.y * registers.block_stride_32x32 + block32x32_index.x;
-            uint subdivision = block_index >> registers.block_index_shamt;
-            atomicAdd(buckets.total_savings_per_bucket[inclusive_bucket_index * BLOCK_SPACE_SUBDIVISION + subdivision], saving);
-            buckets.rdo_operations[block_index + inclusive_bucket_index * registers.num_blocks_aligned] =
-                RDOperation(int(gl_SubgroupInvocationID), block_index | (saving << 16));
+            ++q;
+            if (shared_distortion[q] < shared_distortion[best])
+                best = q;
         }
+        uint cost = shared_rate_cost[best];
+        if (cost == shared_rate_cost[0])
+            continue;
+
+        while (count >= 2)
+        {
+            uint a = hull[count - 2], b = hull[count - 1];
+            float error_ab = shared_distortion[b] - shared_distortion[a];
+            float error_bc = shared_distortion[best] - shared_distortion[b];
+            if (error_ab * float(shared_rate_cost[b] - cost) <
+                error_bc * float(shared_rate_cost[a] - shared_rate_cost[b]))
+                break;
+            --count;
+        }
+        hull[count++] = best;
+    }
+
+    // The allocator stores one operation per block and bucket. Combine
+    // consecutive transitions that fall in the same logarithmic slope bucket.
+    uint start = 0, bucket = 0;
+    for (uint i = 1; i <= count; ++i)
+    {
+        uint previous = hull[i - 1];
+        uint next_bucket = 128;
+        if (i < count)
+        {
+            uint next = hull[i];
+            next_bucket = distortion_to_bucket_index(shared_distortion[next], float(shared_rate_cost[next]),
+                                                     shared_distortion[previous], float(shared_rate_cost[previous]));
+        }
+        if (i > 1 && next_bucket != bucket)
+        {
+            uint saving = shared_rate_cost[start] - shared_rate_cost[previous];
+            atomicAdd(buckets.total_savings_per_bucket[bucket * BLOCK_SPACE_SUBDIVISION + subdivision], saving);
+            buckets.rdo_operations[block + bucket * registers.num_blocks_aligned] =
+                RDOperation(int(previous), block | (saving << 16));
+            start = previous;
+        }
+        bucket = next_bucket;
     }
 }
 

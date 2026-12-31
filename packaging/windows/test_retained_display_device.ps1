@@ -25,10 +25,14 @@ if (!$FixtureCase) {
     # Installation opt-outs must bypass the driver script entirely.
     [xml]$wix = Get-Content (Join-Path $RepositoryRoot 'packaging/windows/wix/patch_custom_actions.wxs') -Raw
     # CPackWiXPatch is an unnamespaced patch document, unlike custom_actions.wxs.
-    $action = $wix.SelectSingleNode('//Custom[@Action="InstallVirtualDisplayDriver"]')
+    $action = $wix.SelectSingleNode('//Custom[@Action="InstallBundledDrivers"]')
+    [xml]$definitions = Get-Content (Join-Path $RepositoryRoot 'packaging/windows/wix/custom_actions.wxs') -Raw
+    $namespace = [Xml.XmlNamespaceManager]::new($definitions.NameTable)
+    $namespace.AddNamespace('w','http://schemas.microsoft.com/wix/2006/wi')
+    $arguments = $definitions.SelectSingleNode('//w:CustomAction[@Id="SetInstallBundledDrivers"]',$namespace).Value
     if (!$action -or !$action.InnerText.Contains('NOT REMOVE') -or
-        !$action.InnerText.Contains('INSTALL_DISPLAY_DRIVERS = "1"') -or
-        !$action.InnerText.Contains('INSTALL_VIRTUAL_DISPLAY_DRIVER <> "0"')) {
+        !$arguments.Contains('-InstallDisplayDrivers [INSTALL_DISPLAY_DRIVERS]') -or
+        !$arguments.Contains('-InstallVirtualDisplay [INSTALL_VIRTUAL_DISPLAY_DRIVER]')) {
         throw 'Explicit MSI display-driver opt-outs must remain authoritative.'
     }
     Write-Host "$($cases.Count) production guard/device repair fixtures and MSI opt-out wiring passed. Windows inventory, signature verification and mutation boundaries were mocked; inventory child processes and deadlines were real; no driver, trust, service or display operation ran."
@@ -155,7 +159,10 @@ try {
     function Assert-Administrator {}
     function Assert-Artifact { param($Path) }
     function Resolve-SystemToolPath { param($ToolName) $ToolName }
-    function Initialize-DriverStateRegistryAccess { $script:calls += 'registry' }
+    function Initialize-DriverStateRegistryAccess {
+        param([string]$DeviceInstanceId)
+        $script:calls += if ($DeviceInstanceId) { "registry:$DeviceInstanceId" } else { 'registry' }
+    }
     function Stop-ApolloForDriverInstall { $script:calls += 'stop-service' }
     function Stop-VirtualDisplayBrokerForDriverInstall { $script:calls += 'stop-broker' }
     function Start-VirtualDisplayBrokerIfNeeded { $script:calls += 'restore-broker' }
@@ -191,6 +198,9 @@ try {
             $creates=@($script:calls | Where-Object { $_.StartsWith('--create-device-node|') })
             Assert-That ($creates.Count -eq $(if ($FixtureCase.StartsWith('broken-')) {0} else {1})) 'Node creation must follow actual presence'
             Assert-That ((@($script:calls -match '^/restart-device\|').Count -gt 0) -eq $FixtureCase.StartsWith('broken-')) 'Only present failed devices may restart'
+        } elseif ($FixtureCase -eq 'healthy-equal') {
+            # This is also the state left by a successful bind followed by a failed inventory.
+            Assert-That (($script:calls -join ',') -eq "registry:$($node.DeviceID)") 'A healthy equal-version retry must prepare registry access for the bound device'
         } elseif ($FixtureCase -in @('reboot-pending','sticky-reboot','native-reboot')) {
             Assert-That ($script:calls -contains 'reboot-warning') 'Reboot must stop further repair and emit the established marker'
             Assert-That (-not ($script:calls -match '^/add-driver|^/restart-device|^/scan-devices')) 'No native work may follow a reboot-required result'

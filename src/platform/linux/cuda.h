@@ -46,13 +46,14 @@ namespace cuda {
    */
   std::unique_ptr<platf::avcodec_encode_device_t> make_avcodec_gl_encode_device(int width, int height, int offset_x, int offset_y);
 
-  /** Create the experimental native NVENC device for a GL/DMA-BUF capture source. */
+  /** Create a native NVENC device for a DMA-BUF or tightly packed 8-bit BGRA source. */
   std::unique_ptr<platf::nvenc_encode_device_t> make_nvenc_gl_encode_device(
     int width,
     int height,
     int offset_x,
     int offset_y,
-    platf::pix_fmt_e pix_fmt
+    platf::pix_fmt_e pix_fmt,
+    bool system_memory = false
   );
 
   /** Create a blank GL/CUDA display used only for hardware encoder probing. */

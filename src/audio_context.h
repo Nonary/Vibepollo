@@ -8,6 +8,7 @@
 #include "thread_safe.h"
 
 #include <functional>
+#include <mutex>
 #include <string_view>
 #include <thread>
 
@@ -15,7 +16,9 @@ namespace audio {
   struct audio_ctx_t {
     std::unique_ptr<std::atomic_bool> sink_flag;
     std::unique_ptr<platf::audio_control_t> control;
+    std::unique_ptr<platf::audio_control_t> failed_refresh_control;
     bool restore_sink {false};
+    bool retry_discovery {false};
     platf::sink_t sink;
   };
 
@@ -37,12 +40,14 @@ namespace audio {
     context_manager_t(const context_manager_t &) = delete;
     context_manager_t &operator=(const context_manager_t &) = delete;
 
-    audio_ctx_ref_t acquire();
+    audio_ctx_ref_t acquire(std::shared_ptr<void> *join_hold = nullptr);
     std::shared_ptr<void> before_display_change(bool audio_enabled);
     std::shared_ptr<void> before_display_change(bool audio_enabled, bool input_only) {
       return input_only ? std::shared_ptr<void> {} : before_display_change(audio_enabled);
     }
-    int assign(audio_ctx_t &ctx, const std::string &sink, bool capture_only);
+    int assign(audio_ctx_t &ctx, const std::string &sink, bool capture_only,
+               const std::function<bool()> &cancelled = {}, bool allow_host_monitor = false,
+               const std::function<bool()> &wait_for_retry = {});
     void app_started();
     void app_termination_requested();
     void owner_acquired();
@@ -60,6 +65,7 @@ namespace audio {
     void restore(audio_ctx_t &ctx);
     void log(std::string_view message);
 
+    std::timed_mutex assignment_mutex_;
     context_environment_t environment_;
     lifecycle::state_t<retained_t> state_;
     safe::shared_t<audio_ctx_t> shared_;

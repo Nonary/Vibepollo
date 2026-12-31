@@ -201,7 +201,9 @@ namespace webrtc_stream {
     void prepare_virtual_display_for_webrtc_session(
       const std::shared_ptr<rtsp_stream::launch_session_t> &session,
       bool allow_display_changes,
-      std::optional<config::runtime_output_override_lease_t> &output_override_lease
+      std::optional<config::runtime_output_override_lease_t> &output_override_lease,
+      const std::function<void()> &disarm_startup_restore,
+      const std::chrono::steady_clock::time_point disarm_deadline
     ) {
       if (!session) {
         return;
@@ -245,9 +247,10 @@ namespace webrtc_stream {
         config::video.output_name == VDISPLAY::SUDOVDA_VIRTUAL_DISPLAY_SELECTION;
       const bool client_requests_virtual = session->client_requests_virtual_display;
       const bool metadata_requests_virtual = session->app_metadata && session->app_metadata->virtual_screen;
-      bool request_virtual_display =
+      bool request_virtual_display = session->display_preparation_client_virtual_override.value_or(
         session->virtual_display || config_requests_virtual || client_requests_virtual || metadata_requests_virtual ||
-        forced_sudavda_virtual_display;
+        forced_sudavda_virtual_display
+      );
       const auto requested_virtual_display_mode =
         session->virtual_display_mode_override.value_or(config::video.virtual_display_mode);
       const bool shared_virtual_display_mode =
@@ -300,6 +303,11 @@ namespace webrtc_stream {
         request_virtual_display = true;
         app_output_override.reset();
         has_app_output_override = false;
+      }
+      // A new app launch must retain the paired client's physical route.
+      // Frame generation and the caller's real capture-failure recovery can still select a virtual display.
+      if (!request_virtual_display && session->display_preparation_client_virtual_override == false) {
+        session->virtual_display_request_resolved = true;
       }
       auto apply_framegen_refresh_policy = [&](bool uses_virtual_display) {
         const auto framegen_policy = make_framegen_policy(uses_virtual_display);
@@ -395,11 +403,10 @@ namespace webrtc_stream {
       // the prior restore before checking whether driver mutation is safe.
       const bool virtual_display_mutation_allowed =
         display_helper_integration::request_policy::supersede_restore_for_virtual_display(
-          [] {
-            (void) display_helper_integration::disarm_pending_restore();
-          },
-          [] {
-            return display_helper_integration::restore_in_progress();
+          disarm_startup_restore,
+          [disarm_deadline] {
+            return display_helper_integration::restore_in_progress({}, disarm_deadline) ||
+                   std::chrono::steady_clock::now() >= disarm_deadline;
           }
         );
       if (!virtual_display_mutation_allowed) {
@@ -675,9 +682,11 @@ namespace webrtc_stream {
             recovery_session->virtual_display_hdr_enabled = result.hdr_enabled;
             if (recovery_session->virtual_display) {
               constexpr int kMaxApplyAttempts = 5;
+              const auto preparation = proc::display_policy::effective_preparation(config::video.dd.configuration_option, *recovery_session, false, true);
+              const bool configure_display = preparation != config::video_t::dd_t::config_option_e::disabled;
               bool applied = false;
 
-              for (int attempt = 1; attempt <= kMaxApplyAttempts; ++attempt) {
+              for (int attempt = 1; configure_display && attempt <= kMaxApplyAttempts; ++attempt) {
                 if (cancelled()) {
                   return {};
                 }
@@ -730,7 +739,7 @@ namespace webrtc_stream {
                 return {};
               }
               BOOST_LOG(info) << "Virtual display recovery: requested WebRTC capture reinit to pick up recreated display"
-                              << (applied ? "." : " (apply did not succeed).");
+                              << (!configure_display || applied ? "." : " (apply did not succeed).");
             }
             std::function<void()> rollback_output_override;
             if (recovery_output_override_lease) {
@@ -3035,8 +3044,10 @@ namespace webrtc_stream {
 #endif
       }
       launch_session->client_name = requested_name.empty() ? launch_session->device_name : requested_name;
-      launch_session->client_requests_virtual_display =
-        !requested_uuid.empty() && nvhttp::get_client_always_use_virtual_display(requested_uuid);
+      if (!requested_uuid.empty()) {
+        nvhttp::apply_client_display_routing(*launch_session, requested_uuid);
+        launch_session->display_preparation_client_virtual_override = proc::display_policy::virtual_display_override(*launch_session);
+      }
       launch_session->width = options.width.value_or(kDefaultWidth);
       launch_session->height = options.height.value_or(kDefaultHeight);
       launch_session->fps = options.fps.value_or(kDefaultFps);
@@ -3116,8 +3127,12 @@ namespace webrtc_stream {
                 launch_session->dd_config_option_override = proc::display_policy::preparation_override(app_ctx->config_overrides);
               }
             }
-            if (app_ctx->output_name_override) {
+            if (!launch_session->output_name_override &&
+                !launch_session->display_preparation_client_virtual_override.value_or(false) && app_ctx->output_name_override) {
               launch_session->output_name_override = *app_ctx->output_name_override;
+            }
+            if (app_ctx->uuid == VIRTUAL_DISPLAY_UUID) {
+              launch_session->display_preparation_client_virtual_override = true;
             }
             launch_session->app_metadata = std::move(metadata);
             proc::display_policy::apply_builtin_virtual_display(*launch_session, app_ctx->uuid, config::video);
@@ -3127,12 +3142,13 @@ namespace webrtc_stream {
       }
 
       // Resolve display preparation after client and application fields.
+      const auto client_virtual = launch_session->display_preparation_client_virtual_override;
       const auto display_preparation = proc::display_policy::resolve_preparation(
         config::video.dd.configuration_option,
         launch_session->dd_config_option_override,
         options.client_uuid ? proc::display_policy::preparation_override(nvhttp::get_client_config_overrides(*options.client_uuid)) : std::nullopt,
-        false,
-        proc::display_policy::virtual_display_override(*launch_session).value_or(false)
+        client_virtual.value_or(false),
+        client_virtual.value_or(proc::display_policy::virtual_display_override(*launch_session).value_or(false))
       );
       launch_session->dd_config_option_override = display_preparation.option;
       launch_session->virtual_display_preparation_override = display_preparation.virtual_override;
@@ -3320,10 +3336,9 @@ namespace webrtc_stream {
 #endif
 
       std::unordered_map<std::string, std::string> requested_runtime_overrides;
-      if (effective_app_id > 0) {
-        if (auto app_ctx = proc::proc.resolve_app(effective_app_id)) {
-          config::merge_config_overrides(requested_runtime_overrides, app_ctx->config_overrides);
-        }
+      const auto app_ctx = proc::proc.resolve_app(effective_app_id);
+      if (app_ctx) {
+        config::merge_config_overrides(requested_runtime_overrides, app_ctx->config_overrides);
       }
       if (options.client_uuid && !options.client_uuid->empty()) {
         const auto client_overrides = nvhttp::get_client_config_overrides(*options.client_uuid);
@@ -3417,6 +3432,11 @@ namespace webrtc_stream {
       }
 #endif
 
+#ifdef _WIN32
+      auto recovery_display_guard = util::fail_guard([&] {
+        nvhttp::rollback_capture_display_recovery(launch_session);
+      });
+#endif
       std::optional<config::runtime_output_override_lease_t> pending_output_override_lease;
       auto output_override_guard = util::fail_guard([&]() {
         if (pending_output_override_lease) {
@@ -3424,11 +3444,9 @@ namespace webrtc_stream {
         }
       });
 #ifdef __linux__
-      bool linux_private_display_prepared = false;
+      platf::linux_display::prepared_display_t prepared_display;
       auto linux_private_display_guard = util::fail_guard([&]() {
-        if (linux_private_display_prepared) {
-          (void) platf::linux_display::backend().revert();
-        }
+        prepared_display.rollback(current_app_id > 0 && current_app_id == effective_app_id);
       });
 #endif
 
@@ -3460,10 +3478,27 @@ namespace webrtc_stream {
         }
 
 #ifdef _WIN32
+        // Preserve the physical restore baseline before either explicit VDD
+        // preparation or a later capture-failure recovery can add an output.
+        if (allow_display_changes && current_app_id <= 0) {
+          const auto snapshot_deadline = std::chrono::steady_clock::now() +
+                                         display_helper_integration::kStreamStartApplyVerificationTimeout;
+          const auto snapshot_cancelled = [snapshot_deadline] {
+            return mail::man->event<bool>(mail::shutdown)->peek() ||
+                   std::chrono::steady_clock::now() >= snapshot_deadline;
+          };
+          (void) display_helper_integration::snapshot_current_display_state(snapshot_cancelled, snapshot_deadline);
+        }
+        const auto disarm_deadline = std::chrono::steady_clock::now() +
+                                     display_helper_integration::kStreamStartApplyVerificationTimeout;
+        const auto disarm_startup_restore =
+          display_helper_integration::make_stream_start_restore_disarm({}, disarm_deadline);
         prepare_virtual_display_for_webrtc_session(
           launch_session,
           allow_display_changes,
-          pending_output_override_lease
+          pending_output_override_lease,
+          disarm_startup_restore,
+          disarm_deadline
         );
         if (webrtc_capture.stream_start_params) {
           webrtc_capture.stream_start_params->uses_virtual_display = launch_session->virtual_display;
@@ -3481,7 +3516,9 @@ namespace webrtc_stream {
                                                             "resume virtual-display recreation" :
                                                             "resume virtual-display refresh"))
                            << " for client '" << launch_session->client_name << "'.";
-          (void) display_helper_integration::disarm_pending_restore();
+          // Active target reuse skips driver admission. Use the same bounded
+          // startup attempt here even when this is the first DISARM.
+          disarm_startup_restore();
           auto request = display_helper_integration::helpers::build_request_from_session(config::video, *launch_session);
           if (!request) {
             BOOST_LOG(warning) << "Display helper: no display configuration request; using the existing display.";
@@ -3491,19 +3528,22 @@ namespace webrtc_stream {
           }
         }
 #elif defined(__linux__)
-        const auto prepared_display = platf::linux_display::backend().prepare_session(
+        prepared_display = platf::linux_display::backend().prepare_session(
           *launch_session,
           !capture_already_active,
           allow_display_changes
         );
         if (!prepared_display.output_name.empty()) {
           pending_output_override_lease =
-            config::set_runtime_output_name_override_with_lease(prepared_display.output_name);
+            config::set_runtime_output_name_override_with_lease(prepared_display.output_name, launch_session->exclusive_private_capture);
         }
-        if (prepared_display.owns_output) {
-          linux_private_display_prepared = true;
-        } else if (!prepared_display.error.empty()) {
+        if (!prepared_display.error.empty()) {
           return prepared_display.error;
+        }
+        if (!prepared_display.owns_output && !capture_already_active && prepared_display.output_name.empty()) {
+          if (const auto lease = config::replace_retained_private_capture(launch_session->output_name_override)) {
+            pending_output_override_lease = lease;
+          }
         }
         if (webrtc_capture.stream_start_params) {
           webrtc_capture.stream_start_params->uses_virtual_display = launch_session->virtual_display;
@@ -3522,19 +3562,6 @@ namespace webrtc_stream {
 
 #ifdef _WIN32
         if (!video::has_successful_encoder_probe()) {
-          VDISPLAY::ensure_display_result ensure_result {};
-          auto cleanup_probe_display = util::fail_guard([&ensure_result]() {
-            VDISPLAY::cleanup_ensure_display(ensure_result);
-          });
-
-          if (VDISPLAY::policy::should_ensure_probe_display(launch_session->virtual_display)) {
-            ensure_result = VDISPLAY::ensure_display();
-            if (!ensure_result.owns_temporary_probe_request() && !ensure_result.ready_for_capture()) {
-              BOOST_LOG(warning)
-                << "WebRTC could not acquire a temporary-display lease; continuing with synthetic encoder validation.";
-            }
-          }
-
           const bool probe_failed = video::probe_encoders();
           if (probe_failed) {
             return std::string {"Failed to initialize a video encoder on the selected adapter."};
@@ -3543,8 +3570,29 @@ namespace webrtc_stream {
           BOOST_LOG(debug) << "WebRTC encoder probe skipped (matching selected-GPU cache).";
         }
 #else
+#ifdef __linux__
+        if (auto capture_error = platf::linux_private_display::capture_start_error(*launch_session)) {
+          BOOST_LOG(error) << *capture_error;
+          return capture_error;
+        }
+#endif
         if (video::probe_encoders()) {
           return std::string {"Failed to initialize video capture/encoding. Is a display connected and turned on?"};
+        }
+#endif
+#ifdef _WIN32
+        if (!capture_already_active && !launch_session->input_only) {
+          if (!nvhttp::recover_capture_display_for_webrtc(launch_session, request_audio_hold)) {
+            return std::string {"Unable to initialize a capture display for this session."};
+          }
+          if (launch_session->capture_display_recovery) {
+            pending_output_override_lease = config::set_runtime_output_name_override_with_lease(
+              launch_session->virtual_display_device_id
+            );
+            if (webrtc_capture.stream_start_params) {
+              webrtc_capture.stream_start_params->uses_virtual_display = true;
+            }
+          }
         }
 #endif
       }
@@ -3558,6 +3606,7 @@ namespace webrtc_stream {
       // reflect the verified adapter rather than the pre-probe configuration.
       video_config = build_video_config(options, prefer_10bit_sdr);
       apply_rtsp_video_overrides(video_config, rtsp_config);
+      video_config.capture_qualification = launch_session->capture_qualification;
       apply_rtx_hdr_stream_policy(video_config);
 #ifdef __linux__
       if (launch_session->virtual_display_hdr_enabled == false && !rtsp_stream::rtx_hdr_conversion_requested(*launch_session, config::video)) {
@@ -3609,6 +3658,11 @@ namespace webrtc_stream {
         }
       }
 #endif
+      bool stream_audio;
+      {
+        auto _hot_apply_gate = config::acquire_apply_read_gate();
+        stream_audio = config::audio.stream;
+      }
       auto mail = std::make_shared<safe::mail_raw_t>();
       start_capture_with_audio_hold(webrtc_capture, launch_session->audio_context_guard, [&] {
         webrtc_capture.normal_display_capture = std::move(normal_display_capture);
@@ -3621,6 +3675,9 @@ namespace webrtc_stream {
           webrtc_capture.output_override_lease = pending_output_override_lease;
         }
         output_override_guard.disable();
+#ifdef _WIN32
+        recovery_display_guard.disable();
+#endif
 #ifdef __linux__
         linux_private_display_guard.disable();
 #endif
@@ -3636,8 +3693,8 @@ namespace webrtc_stream {
         webrtc_capture.video_thread = std::thread([mail, video_config]() mutable {
           video::capture(mail, video_config, nullptr);
         });
-        webrtc_capture.audio_thread = std::thread([mail, audio_config]() mutable {
-          audio::capture(mail, audio_config, nullptr);
+        webrtc_capture.audio_thread = std::thread([mail, audio_config, stream_audio]() mutable {
+          audio::capture(mail, audio_config, nullptr, stream_audio);
         });
       });
       keep_runtime_overrides = true;
@@ -3647,6 +3704,9 @@ namespace webrtc_stream {
       stream::session::arm_shared_runtime_cleanup(
         launch_session->virtual_display_guid_bytes
       );
+      if (runtime_overrides_applied && app_ctx && effective_app_id == current_app_id) {
+        proc::proc.retain_app_stream_audio_override(current_app_id, *app_ctx);
+      }
       webrtc_capture.pending_session_creations.fetch_add(1, std::memory_order_release);
       return std::nullopt;
     }
@@ -3751,7 +3811,6 @@ namespace webrtc_stream {
       teardown.join_capture();
 
       lifecycle_lock.lock();
-      bool finalized_shared_runtime = false;
       {
         std::unique_lock<std::mutex> capture_lock(webrtc_capture.mutex);
         webrtc_capture.normal_display_capture.reset();
@@ -3787,22 +3846,26 @@ namespace webrtc_stream {
           platf::frame_limiter_streaming_stop(platf::frame_limiter_owner::webrtc);
 #endif
         }
+      }
 
-        // The dedicated reservation has covered the entire unlocked join
-        // interval. Drop it only after lifecycle ownership is restored, then
-        // ignore at most the caller's still-held close reservation.
-        teardown_sessions.fetch_sub(1, std::memory_order_acq_rel);
-        capture_teardown_reserved = false;
-        const stream::session::shared_runtime_finalize_context_t finalize_context {
-          .ignore_current_webrtc_teardown = teardown_reserved && *teardown_reserved,
-          .apply_deferred_config = false,
-          .force_display_revert_when_idle = true,
-          .virtual_display_guid_bytes = teardown.virtual_display_guid_bytes,
-        };
-        finalized_shared_runtime = stream::session::finalize_shared_runtime_if_idle(
-          "webrtc_capture_stop",
-          finalize_context
-        );
+      // A deferred pause can terminate the app and release its display. Keep
+      // cleanup visible while dropping our owners, then finalize the resulting state.
+      stream::session::cleanup_reservation_t cleanup_reservation;
+      teardown_sessions.fetch_sub(1, std::memory_order_acq_rel);
+      capture_teardown_reserved = false;
+      release_webrtc_teardown_reservation(teardown_reserved);
+      stream::session::retry_deferred_last_session_pause();
+      const stream::session::shared_runtime_finalize_context_t finalize_context {
+        .apply_deferred_config = false,
+        .force_display_revert_when_idle = true,
+        .virtual_display_guid_bytes = teardown.virtual_display_guid_bytes,
+      };
+      const bool finalized_shared_runtime = stream::session::finalize_shared_runtime_if_idle(
+        "webrtc_capture_stop",
+        finalize_context
+      );
+      {
+        std::lock_guard capture_lock(webrtc_capture.mutex);
         webrtc_capture.launch_session.reset();
         if (finalized_shared_runtime) {
           // The centralized finalizer invalidates any output override lease.
@@ -3814,13 +3877,6 @@ namespace webrtc_stream {
       webrtc_capture.teardown_cv.notify_all();
 
       if (finalized_shared_runtime) {
-        // Bridge observability across the protocol-counter release without
-        // making config's activity predicate block this proven-idle apply.
-        stream::session::cleanup_reservation_t cleanup_reservation;
-        // Cleanup is complete. Release the current protocol teardown before
-        // consulting config's comprehensive activity predicate, otherwise the
-        // final owner would indefinitely defer its own pending reload.
-        release_webrtc_teardown_reservation(teardown_reserved);
         config::maybe_apply_deferred();
       }
       return finalized_shared_runtime;
@@ -5978,7 +6034,10 @@ namespace webrtc_stream {
         stream::session::teardown_sessions.load(std::memory_order_acquire) != 0;
       if (last_session &&
           !has_active_or_pending_sessions() &&
-          !rtsp_owns_runtime) {
+          !rtsp_owns_runtime && proc::proc.rtsp_pause != proc::rtsp_pause_e::terminating) {
+        if (proc::proc.rtsp_pause == proc::rtsp_pause_e::deferred) {
+          proc::proc.rtsp_pause = proc::rtsp_pause_e::ready;
+        }
         proc::proc.pause(true);
       }
       // Earlier concurrent closes see the other teardown owner and release

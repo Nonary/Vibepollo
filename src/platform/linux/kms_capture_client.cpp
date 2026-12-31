@@ -198,10 +198,10 @@ namespace platf::kms_capture {
     if (sent != sizeof(request)) return fail(sent < 0 ? errno : EIO);
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(request.timeout_ms) + 1500ms;
+    struct pollfd ready {.fd = socket_, .events = POLLIN, .revents = 0};
     for (;;) {
       const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
       if (remaining <= 0ms) return fail(ETIMEDOUT);
-      struct pollfd ready {.fd = socket_, .events = POLLIN, .revents = 0};
       const int result = poll(&ready, 1, static_cast<int>(remaining.count()));
       if (result < 0 && errno == EINTR) continue;
       if (result < 0) return fail(errno);
@@ -228,6 +228,7 @@ namespace platf::kms_capture {
       }
     }
     if (received < 0) return fail(errno);
+    if (received == 0 && (ready.revents & POLLHUP)) return fail(ECONNRESET);
     if (received != sizeof(response) || invalid_ancillary || message.msg_flags & (MSG_TRUNC | MSG_CTRUNC) ||
         response.magic != VIBESHINE_KMS_CAPTURE_MAGIC || response.version != VIBESHINE_KMS_CAPTURE_VERSION ||
         response.operation != request.operation || response.error < 0 || response.error > 4095 ||

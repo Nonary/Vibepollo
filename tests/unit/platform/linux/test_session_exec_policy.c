@@ -50,6 +50,7 @@ static int broker_fixture_execv(const char *path, char *const arguments[]) {
 }
 
 #include "test_session_display_request.h"
+#include "../../../../packaging/linux/vibepollo-session-capture-client.h"
 
 #define CHECK(expression) do { \
   if (!(expression)) { \
@@ -57,6 +58,85 @@ static int broker_fixture_execv(const char *path, char *const arguments[]) {
     return 1; \
   } \
 } while (0)
+
+static int check_kwin_capture_channel(void) {
+  CHECK(vibepollo_session_capture_mode_valid(4096, 2160, 120));
+  CHECK(vibepollo_session_capture_mode_valid(2160, 4096, 120));
+  CHECK(!vibepollo_session_capture_mode_valid(4096, 2161, 30));
+  CHECK(!vibepollo_session_capture_mode_valid(UINT32_MAX, UINT32_MAX, 1));
+  struct session_identity identity = {0};
+  strcpy(identity.backend, "kwin");
+  strcpy(identity.role, "desktop");
+  char *argv[] = {"broker", "kwin-capture", "Virtual-8", "3840", "2160", "120", NULL};
+  CHECK(kwin_capture_request(6, argv, &identity));
+  argv[2] = "DP-1";
+  CHECK(!kwin_capture_request(6, argv, &identity));
+  argv[2] = "Virtual-01";
+  CHECK(!kwin_capture_request(6, argv, &identity));
+  argv[2] = "Virtual-1";
+  argv[3] = "99999";
+  CHECK(!kwin_capture_request(6, argv, &identity));
+  argv[3] = "1920";
+  strcpy(identity.role, "greeter");
+  CHECK(!kwin_capture_request(6, argv, &identity));
+  strcpy(identity.role, "desktop");
+  strcpy(identity.backend, "hyprland-kms");
+  CHECK(!kwin_capture_request(6, argv, &identity));
+
+  int control[2], frame[2];
+  CHECK(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, control));
+  CHECK(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, frame));
+  CHECK(send_capture_channel(control[1], frame[1], 42));
+  CHECK(vibepollo_receive_capture_channel(control[0], 43) < 0);
+  int untyped[2];
+  CHECK(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, untyped));
+  CHECK(send_capture_channel(control[1], untyped[0], 42));
+  CHECK(vibepollo_receive_capture_channel(control[0], 42) < 0);
+  close(untyped[0]);
+  close(untyped[1]);
+  CHECK(send_capture_channel(control[1], frame[1], 42));
+  int received = vibepollo_receive_capture_channel(control[0], 42);
+  CHECK(received >= 0 && (fcntl(received, F_GETFD) & FD_CLOEXEC));
+  close(frame[1]);
+  char sample;
+  CHECK(write(frame[0], "F", 1) == 1 && read(received, &sample, 1) == 1 && sample == 'F');
+  CHECK(write(received, "A", 1) == 1 && read(frame[0], &sample, 1) == 1 && sample == 'A');
+  close(received);
+  close(frame[0]);
+  close(control[0]);
+  close(control[1]);
+  return 0;
+}
+
+static int check_capture_slot_resolution(void) {
+  char path[] = "/tmp/vibepollo-capture-slots-XXXXXX", slot[24];
+  CHECK(mkdtemp(path));
+  int pool = open(path, O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+  CHECK(pool >= 0 && !mkdirat(pool, "Virtual-1", 0700));
+  int name = openat(pool, "Virtual-1/drm_name", O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+  CHECK(name >= 0 && write(name, "Virtual-9\n", 10) == 10);
+  close(name);
+  CHECK(resolve_capture_slot(path, "Virtual-9", slot) && !strcmp(slot, "Virtual-1"));
+  CHECK(!resolve_capture_slot(path, "Virtual-1", slot));
+  CHECK(!mkdirat(pool, "Virtual-2", 0700));
+  name = openat(pool, "Virtual-2/drm_name", O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+  CHECK(name >= 0 && write(name, "Virtual-9\n", 10) == 10);
+  close(name);
+  CHECK(!resolve_capture_slot(path, "Virtual-9", slot));
+  int lease = openat(pool, "Virtual-1.owner", O_CREAT | O_RDONLY | O_CLOEXEC, 0600);
+  CHECK(lease >= 0 && capture_lease_current(lease));
+  CHECK(!unlinkat(pool, "Virtual-1.owner", 0));
+  int reassigned = openat(pool, "Virtual-1.owner", O_CREAT | O_RDONLY | O_CLOEXEC, 0600);
+  CHECK(reassigned >= 0 && !capture_lease_current(lease) && capture_lease_current(reassigned));
+  close(reassigned);
+  close(lease);
+  CHECK(!unlinkat(pool, "Virtual-1.owner", 0));
+  CHECK(!unlinkat(pool, "Virtual-1/drm_name", 0) && !unlinkat(pool, "Virtual-1", AT_REMOVEDIR));
+  CHECK(!unlinkat(pool, "Virtual-2/drm_name", 0) && !unlinkat(pool, "Virtual-2", AT_REMOVEDIR));
+  close(pool);
+  CHECK(!rmdir(path));
+  return 0;
+}
 
 static bool signal_test_worker(pid_t target, int signal_number) {
   return !kill(target, signal_number) || errno == ESRCH;
@@ -83,14 +163,34 @@ static int check_display_cancellation(void) {
   const uint64_t started = monotonic_milliseconds();
   CHECK(terminate_display_worker(worker, &exited, &status, signal_test_worker));
   CHECK(exited && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
-  CHECK(display_worker_completion_status(status, true, true) == VIBEPOLLO_SESSION_COMPLETION_UNKNOWN);
-  CHECK(display_worker_completion_status(status, false, true) == VIBEPOLLO_SESSION_COMPLETION_UNKNOWN);
-  CHECK(display_worker_completion_status(status, true, false) == 126);
-  CHECK(display_worker_completion_status(0, false, true) == 0);
-  CHECK(display_worker_completion_status(1 << 8, false, true) == 1);
+  CHECK(worker_completion_status(status, true, true) == VIBEPOLLO_SESSION_COMPLETION_UNKNOWN);
+  CHECK(worker_completion_status(status, false, true) == VIBEPOLLO_SESSION_COMPLETION_UNKNOWN);
+  CHECK(worker_completion_status(status, true, false) == 126);
+  CHECK(worker_completion_status(0, false, true) == 0);
+  CHECK(worker_completion_status(1 << 8, false, true) == 1);
   CHECK(monotonic_milliseconds() - started < 1000);
   errno = 0;
   CHECK(waitpid(worker, &status, WNOHANG) < 0 && errno == ECHILD);
+  return 0;
+}
+
+static int check_audio_worker_completion(void) {
+  char *assignment[] = {"broker", "audio-set-default", "sink-sunshine-stereo", NULL};
+  char *restore[] = {"broker", "audio-default-preference", "", NULL};
+  char *read[] = {"broker", "audio-default-preference", NULL};
+  char *capability[] = {"broker", "audio-restore-supported", NULL};
+  CHECK(!request_is_mutating(2, capability));
+  char *paired[] = {"broker", "audio-restore-preference", "headset", "hdmi", "usb", NULL};
+  char *timed_pair[] = {"broker", "audio-restore-preference", "headset", "hdmi", "usb", "5000", NULL};
+  CHECK(worker_completion_status(SIGTERM, false, request_is_mutating(5, paired)) == VIBEPOLLO_SESSION_COMPLETION_UNKNOWN);
+  CHECK(worker_completion_status(SIGTERM, true, request_is_mutating(6, timed_pair)) == VIBEPOLLO_SESSION_COMPLETION_UNKNOWN);
+  const bool assigning = request_is_mutating(3, assignment);
+  const bool restoring = request_is_mutating(3, restore);
+  CHECK(worker_completion_status(SIGKILL, false, assigning) == VIBEPOLLO_SESSION_COMPLETION_UNKNOWN);
+  CHECK(worker_completion_status(SIGTERM, false, restoring) == VIBEPOLLO_SESSION_COMPLETION_UNKNOWN);
+  CHECK(worker_completion_status(126 << 8, false, assigning) == 126);
+  CHECK(worker_completion_status(137 << 8, false, assigning) == 137);
+  CHECK(worker_completion_status(SIGKILL, false, request_is_mutating(2, read)) == 137);
   return 0;
 }
 
@@ -180,7 +280,8 @@ int main(void) {
     "APOLLO_CLIENT_HDR=true", "APOLLO_CLIENT_GCMAP=65535",
     "APOLLO_CLIENT_HOST_AUDIO=false", "APOLLO_CLIENT_ENABLE_SOPS=true",
     "APOLLO_CLIENT_AUDIO_CONFIGURATION=7.1", "APOLLO_CLIENT_AUDIO_SURROUND_PARAMS=85301234567",
-    "PROTON_KEEP_SONY_AUDIO_ENDPOINT_VISIBLE=1", "PROTON_SONY_WINDOWS_DEVICE_NAMES=0"
+    "PROTON_KEEP_SONY_AUDIO_ENDPOINT_VISIBLE=1", "PROTON_SONY_WINDOWS_DEVICE_NAMES=0",
+    "SUNSHINE_CLIENT_NAME=Paired Client = $HOME; $(false)"
   };
   CHECK(sizeof(stream_environment) / sizeof(stream_environment[0]) == VIBEPOLLO_STREAM_ENVIRONMENT_FIELD_COUNT);
   CHECK(vibepollo_stream_environment_is_safe(VIBEPOLLO_STREAM_ENVIRONMENT_FIELD_COUNT, stream_environment));
@@ -205,7 +306,7 @@ int main(void) {
     "SUNSHINE_CLIENT_WIDTH", "=value", "PATH=/tmp/untrusted", "HOME=/tmp/untrusted",
     "LD_PRELOAD=/tmp/untrusted.so", "BASH_ENV=/tmp/untrusted", "SYSTEMD_UNIT_PATH=/tmp/untrusted",
     "XDG_RUNTIME_DIR=/tmp/untrusted", "ENABLE_HDR_WSI=1", "SUNSHINE_UNKNOWN=value",
-    "APOLLO_APP_NAME=bad\nname", "APOLLO_CLIENT_NAME=bad\tname", "APOLLO_CLIENT_UUID=bad\177id",
+    "SUNSHINE_CLIENT_NAME=bad\nname", "APOLLO_APP_NAME=bad\nname", "APOLLO_CLIENT_NAME=bad\tname", "APOLLO_CLIENT_UUID=bad\177id",
     "APOLLO_APP_STATUS=STOPPED", "APOLLO_CLIENT_HDR=1", "SUNSHINE_CLIENT_AUDIO_CONFIGURATION=9.1",
     "SUNSHINE_CLIENT_FPS=60.0000000", "SUNSHINE_CLIENT_FPS=0.000", "SUNSHINE_CLIENT_FPS=NaN",
     "SUNSHINE_CLIENT_FPS=60.", "SUNSHINE_CLIENT_FPS=.5", "SUNSHINE_CLIENT_FPS=+60",
@@ -259,6 +360,7 @@ int main(void) {
     "test \"$APOLLO_CLIENT_RENDER_WIDTH/$APOLLO_CLIENT_RENDER_HEIGHT/$APOLLO_CLIENT_FPS\" = 1920/1080/59940 && "
     "test \"$APOLLO_CLIENT_UUID\" = unknown && test \"$APOLLO_CLIENT_NAME\" = 'Steam Deck = OLED' && "
     "test \"$SUNSHINE_APP_NAME\" = 'Literal $HOME; $(false) name=ok' && test \"$APOLLO_APP_NAME\" = \"$SUNSHINE_APP_NAME\" && "
+    "test \"$SUNSHINE_CLIENT_NAME\" = 'Paired Client = $HOME; $(false)' && "
     "test \"$APOLLO_CLIENT_AUDIO_CONFIGURATION/$APOLLO_CLIENT_AUDIO_SURROUND_PARAMS\" = 7.1/85301234567 && "
     "test \"$SUNSHINE_CLIENT_HDR/$APOLLO_CLIENT_HDR\" = true/true && "
     "test \"$PROTON_KEEP_SONY_AUDIO_ENDPOINT_VISIBLE/$PROTON_SONY_WINDOWS_DEVICE_NAMES\" = 1/0 && "
@@ -277,7 +379,10 @@ int main(void) {
   CHECK(!getenv("APOLLO_CLIENT_FPS") && !getenv("ENABLE_HDR_WSI"));
   user_service_fixture = false;
 
+  CHECK(!check_kwin_capture_channel());
+  CHECK(!check_capture_slot_resolution());
   CHECK(!check_display_cancellation());
+  CHECK(!check_audio_worker_completion());
   char *observe_request[] = {"broker", "display-observe", NULL};
   CHECK(display_observe_arguments_are_safe(2, observe_request));
   CHECK(!display_observe_arguments_are_safe(3, observe_request));
@@ -370,6 +475,12 @@ int main(void) {
   char *elevated_request[] = {"broker", "app-elevated", "", "/usr/bin/true", NULL};
   char *metadata_request[] = {"broker", "app", "", "/usr/bin/true", "APOLLO_APP_STATUS=TERMINATING", NULL};
   CHECK(application_request_is_safe(5, metadata_request));
+  struct session_identity metadata_greeter = {0};
+  strcpy(metadata_greeter.role, "greeter");
+  CHECK(execute_request(5, metadata_request, &metadata_greeter, getgid()) == 126);
+  metadata_request[1] = "app-wayland-hdr";
+  CHECK(execute_request(5, metadata_request, &metadata_greeter, getgid()) == 126);
+  metadata_request[1] = "app";
   metadata_request[4] = "LD_PRELOAD=unsafe";
   CHECK(!application_request_is_safe(5, metadata_request));
   metadata_request[1] = "app-elevated";
@@ -685,6 +796,8 @@ int main(void) {
     "output.Virtual-2.vrrpolicy.always",
     "output.Virtual-2.hdr.enable",
     "output.Virtual-2.hdr.disable",
+    "output.Virtual-2.wcg.enable",
+    "output.Virtual-2.wcg.disable",
     "output.DP-3.rotation.none",
     "output.DP-3.rotation.left",
     "output.DP-3.rotation.inverted",
@@ -711,6 +824,10 @@ int main(void) {
   }
 
   const char *invalid_display_arguments[] = {
+    "output.DP-1.wcg.enable",
+    "output.Virtual-0.wcg.enable",
+    "output.Virtual-2.wcg.toggle",
+    "output.Virtual-2.wcg.enable.extra",
     "output.Virtual-1.enable;touch /tmp/x",
     "output.Virtual-1.scale.-1",
     "output.DP-1.rotation.foo",

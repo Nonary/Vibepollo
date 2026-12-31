@@ -63,6 +63,9 @@
 #elif defined(__linux__)
   #include "src/platform/linux/capability_sanitizer.h"
   #include "src/platform/linux/maintenance_cli.h"
+  #if defined(SUNSHINE_BUILD_KWIN) && !defined(SUNSHINE_BUILD_STEAMOS)
+    #include "src/platform/linux/kwin_capture_relay.h"
+  #endif
   #include "src/platform/linux/private_display.h"
   #include "src/platform/linux/display_backend.h"
 
@@ -147,7 +150,7 @@ namespace {
       }
       std::lock_guard lock {mutex_};
       if (state_ == state_e::idle) {
-        state_ = state_e::armed;
+        arm_locked();
         cv_.notify_one();
       }
     }
@@ -176,6 +179,18 @@ namespace {
       firing,
     };
 
+    auto watchdog_interval() const {
+      // The machine host's unit allows 20 seconds for a stop; leave a margin so
+      // the forced exit lands before systemd gives up on the unit.
+      return supervised_machine_host_ ? std::chrono::seconds(15) : std::chrono::seconds(10);
+    }
+
+    void arm_locked() {
+      const auto expires = std::chrono::steady_clock::now() + watchdog_interval();
+      shutdown_phase::watchdog_deadline.store(expires, std::memory_order_release);
+      state_ = state_e::armed;
+    }
+
     void run() {
       std::unique_lock lock {mutex_};
       while (state_ == state_e::idle && (!signal_requested_ || !signal_requested_->load(std::memory_order_relaxed))) {
@@ -185,16 +200,14 @@ namespace {
         cv_.wait_for(lock, std::chrono::milliseconds(50));
       }
       if (state_ == state_e::idle) {
-        state_ = state_e::armed;
+        arm_locked();
       }
       if (state_ != state_e::armed) {
         return;
       }
 
-      // The machine host's unit allows 20 seconds for a stop; leave a margin so
-      // the forced exit lands before systemd gives up on the unit.
-      const auto deadline = supervised_machine_host_ ? std::chrono::seconds(15) : std::chrono::seconds(10);
-      if (cv_.wait_until(lock, std::chrono::steady_clock::now() + deadline, [this] {
+      const auto expires = shutdown_phase::watchdog_deadline.load(std::memory_order_acquire);
+      if (cv_.wait_until(lock, expires, [this] {
             return state_ != state_e::armed;
           })) {
         return;
@@ -209,7 +222,7 @@ namespace {
         // can be blocked by the shutdown path that this watchdog protects.
         std::_Exit(lifetime::desired_exit_code);
       }
-      BOOST_LOG(fatal) << deadline.count() << " seconds passed, yet Vibepollo's still running: Forcing shutdown; active shutdown phase: "sv
+      BOOST_LOG(fatal) << watchdog_interval().count() << " seconds passed, yet Vibepollo's still running: Forcing shutdown; active shutdown phase: "sv
                        << shutdown_phase_.current_name();
       lifetime::debug_trap();
     }
@@ -312,6 +325,16 @@ int main(int argc, char *argv[]) {
     std::fprintf(stderr, "Vibepollo: failed to sanitize Linux startup capabilities: %s\n",
                  std::strerror(error_number));
     return 1;
+  }
+  if (argc >= 2 && argv[1] == "--session-kwin-capture"sv) {
+  #if defined(SUNSHINE_BUILD_KWIN) && !defined(SUNSHINE_BUILD_STEAMOS)
+    // The session worker releases its local Wayland, PipeWire and Qt objects
+    // before returning. QtDBus retains a thread until process exit; it must
+    // not run global teardown after the dynamically loaded observer returns.
+    std::_Exit(platf::kwin_capture_relay::run_worker(argc, argv));
+  #else
+    return 2;
+  #endif
   }
   // Block termination before any worker or GPU resource can exist. Every
   // subsequently created thread inherits this mask; one dedicated sigwait()
@@ -509,8 +532,9 @@ int main(int argc, char *argv[]) {
   // Later guards drain stream/probe users first, including on startup returns.
   // Final Vulkan instance release must run before the owned deadline completes:
   // a vendor wait during static teardown would otherwise escape supervision.
-  auto pyrowave_shutdown_guard = util::fail_guard([&shutdown_deadline]() {
+  auto pyrowave_shutdown_guard = util::fail_guard([&shutdown_deadline, &shutdown_phase_state]() {
     shutdown_deadline.arm();
+    shutdown_phase_state.set(shutdown_phase::phase_e::pyrowave_host_shutdown);
     pyrowave::host::shutdown();
   });
 
@@ -754,7 +778,7 @@ int main(int argc, char *argv[]) {
 #ifndef __linux__
   // Other platforms retain their native signal/control handlers. Linux has
   // blocked these signals process-wide and consumes them synchronously above.
-  on_signal(SIGINT, [shutdown_event]() {
+  on_signal(SIGINT, [&shutdown_signal_requested = shutdown_signal_requested, shutdown_event]() {
     shutdown_signal_requested.store(true, std::memory_order_relaxed);
     BOOST_LOG(info) << "Interrupt handler called"sv;
 
@@ -770,7 +794,7 @@ int main(int argc, char *argv[]) {
   #endif
   });
 
-  on_signal(SIGTERM, [shutdown_event]() {
+  on_signal(SIGTERM, [&shutdown_signal_requested = shutdown_signal_requested, shutdown_event]() {
     shutdown_signal_requested.store(true, std::memory_order_relaxed);
     BOOST_LOG(info) << "Terminate handler called"sv;
 
@@ -827,6 +851,9 @@ int main(int argc, char *argv[]) {
     task_pool.stop();
     shutdown_phase_state.set(shutdown_phase::phase_e::task_pool_join);
     task_pool.join();
+#ifdef _WIN32
+    platf::restore_mouse_keys_on_shutdown();
+#endif
   });
 
 #ifdef _WIN32
@@ -864,12 +891,9 @@ int main(int argc, char *argv[]) {
 #endif
 
 #ifdef _WIN32
-  // Reconcile the Vulkan HDR implicit-layer registration with the configured preference. This makes
-  // the Web UI toggle authoritative over the installer's unconditional registration and self-heals
-  // when the installer's (now best-effort) registration was skipped or failed. Only attempt when
-  // running as SYSTEM, since it writes HKLM; the call short-circuits when already in the desired state.
-  if (platf::is_running_as_system()) {
-    platf::set_vulkan_hdr_layer_enabled(config::video.dd.vulkan_hdr_layer);
+  // The service owns the machine-wide registration and applies the saved preference.
+  if (platf::is_running_as_system() && !platf::set_vulkan_hdr_layer_enabled(config::video.dd.vulkan_hdr_layer)) {
+    BOOST_LOG(warning) << "Could not apply the Vulkan HDR layer setting to the Windows registry.";
   }
 #endif
 
@@ -958,7 +982,7 @@ int main(int argc, char *argv[]) {
 
       VDISPLAY::ensure_display_result encoder_probe_display_result {};
       if (config::video.virtual_display_mode != config::video_t::virtual_display_mode_e::disabled) {
-        encoder_probe_display_result = VDISPLAY::ensure_display(required_adapter_luid);
+        encoder_probe_display_result = VDISPLAY::ensure_display(required_adapter_luid, true);
       }
       auto cleanup_encoder_probe_display = util::fail_guard([&encoder_probe_display_result]() {
         VDISPLAY::cleanup_ensure_display(encoder_probe_display_result);
@@ -1283,6 +1307,9 @@ int main(int argc, char *argv[]) {
   task_pool.stop();
   shutdown_phase_state.set(shutdown_phase::phase_e::task_pool_join);
   task_pool.join();
+#ifdef _WIN32
+  platf::restore_mouse_keys_on_shutdown();
+#endif
   runtime_teardown_guard.disable();
 
   // stop system tray

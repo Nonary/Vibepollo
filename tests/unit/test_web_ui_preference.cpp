@@ -81,6 +81,14 @@ TEST(WebUiPreference, PreservesPreferenceCommentsUnknownSettingsAndCrLf) {
   EXPECT_EQ(files.preference_conf, original);
 }
 
+TEST(WebUiPreference, MissingKeyUsesExistingLineEndings) {
+  EXPECT_EQ(web_ui_preference::update_conf("# notes\r\n", "v2"), "# notes\r\nwebui = v2\r\n");
+  EXPECT_EQ(web_ui_preference::update_conf("# notes\r\nother = keep", "v2"),
+            "# notes\r\nother = keep\r\nwebui = v2\r\n");
+  EXPECT_EQ(web_ui_preference::update_conf("# notes\nother = keep", "legacy"),
+            "# notes\nother = keep\nwebui = legacy\n");
+}
+
 TEST(WebUiPreference, OnlyRecognizesExplicitWebuiSetting) {
   fake_files_t files;
   files.preference_conf = "# webui = v2\nwebui_extra = v2\n";
@@ -147,11 +155,28 @@ TEST(WebUiPreference, UnreadableExistingFileIsNeverReplaced) {
   EXPECT_EQ(files.preference_conf, original);
 }
 
+TEST(WebUiPreference, NativeReadFailureFallsBackToClassicAndSkipsWriter) {
+  // On POSIX an ifstream can open a directory, then fail on the first read.
+  bool wrote = false;
+  web_ui_preference::store_t store {
+    std::filesystem::temp_directory_path(),
+    web_ui_preference::read_conf_file,
+    [&](const std::filesystem::path &, std::string_view) {
+      wrote = true;
+      return true;
+    },
+  };
+  EXPECT_EQ(store.read(), "legacy");
+  EXPECT_FALSE(store.write("v2"));
+  EXPECT_FALSE(wrote);
+}
+
 TEST(WebUiPreference, NativeFileSavePreservesCrLfBytes) {
   const auto path = std::filesystem::temp_directory_path() /
     ("vibepollo-ui-preference-crlf-" +
      std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".conf");
   const std::string original = "# User note\r\nother = keep\r\nwebui = legacy  # important\r\n";
+  EXPECT_EQ(web_ui_preference::read_conf_file(path), std::optional<std::string> {""});
   {
     std::ofstream output(path, std::ios::binary | std::ios::trunc);
     ASSERT_TRUE(output.is_open());

@@ -8,7 +8,6 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
-#include <iterator>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -102,12 +101,14 @@ namespace web_ui_preference {
       offset = end + 1;
     }
     if (!updated) {
+      const auto last_lf = original.rfind('\n');
+      const auto newline = last_lf != std::string_view::npos && last_lf > 0 && original[last_lf - 1] == '\r' ? "\r\n" : "\n";
       if (!result.empty() && result.back() != '\n') {
-        result.push_back('\n');
+        result.append(newline);
       }
       result.append("webui = ");
       result.append(choice);
-      result.push_back('\n');
+      result.append(newline);
     }
     return result;
   }
@@ -115,18 +116,28 @@ namespace web_ui_preference {
   // Read actual bytes (including CRLF), and distinguish a missing file
   // from an existing file that cannot be read.
   inline std::optional<std::string> read_conf_file(const std::filesystem::path &path) {
-    std::ifstream input(path, std::ios::binary);
-    if (!input) {
-      std::error_code ec;
-      const auto status = std::filesystem::symlink_status(path, ec);
-      if (status.type() == std::filesystem::file_type::not_found &&
-          (!ec || ec == std::errc::no_such_file_or_directory)) {
-        return std::string {};
-      }
+    std::error_code ec;
+    const auto status = std::filesystem::symlink_status(path, ec);
+    if (status.type() == std::filesystem::file_type::not_found &&
+        (!ec || ec == std::errc::no_such_file_or_directory)) {
+      return std::string {};
+    }
+    if (ec || !std::filesystem::is_regular_file(path, ec)) {
       return std::nullopt;
     }
-    std::string content {(std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>()};
-    if (input.bad()) {
+    const auto size = std::filesystem::file_size(path, ec);
+    if (ec) {
+      return std::nullopt;
+    }
+    // Read through the stream so I/O errors set badbit instead of escaping
+    // the tray callback. Never replace a file after a short read.
+    std::ifstream input(path, std::ios::binary);
+    std::string content;
+    char buffer[4096];
+    while (input.read(buffer, sizeof(buffer)) || input.gcount()) {
+      content.append(buffer, static_cast<std::size_t>(input.gcount()));
+    }
+    if (input.bad() || !input.eof() || content.size() != size) {
       return std::nullopt;
     }
     return content;
