@@ -55,6 +55,37 @@ try {
         $device.SetValue('HardwareID', [string[]]@('Root\SunshineVirtualDisplay'), [Microsoft.Win32.RegistryValueKind]::MultiString)
         $device.CreateSubKey('Device Parameters').Dispose()
     } finally { $device.Dispose() }
+
+    # Exercise the installer's explicit-rights open on the scratch key. Only
+    # the hive changes, so Windows still enforces the production access mask.
+    & {
+        $hardwareId = 'Root\SunshineVirtualDisplay'
+        $userModeDriversSid = 'S-1-5-84-0-0-0-0-0'
+        $grant = $functions['Grant-RegistryKeyAccess'].Replace('HKLM:\', 'HKCU:\').Replace('::LocalMachine.OpenSubKey(', '::CurrentUser.OpenSubKey(')
+        if ($grant.Contains('HKLM:') -or $grant.Contains('::LocalMachine') -or !$grant.Contains('::CurrentUser.OpenSubKey(')) {
+            throw 'Explicit-rights registry open was not redirected'
+        }
+        . ([scriptblock]::Create($grant))
+        . ([scriptblock]::Create($init))
+
+        $sidType = [System.Security.Principal.SecurityIdentifier]
+        $before = Get-DriverStateRegistryAcl -Path $parameters
+        if ($before.GetAccessRules($true, $false, $sidType).IdentityReference.Value -contains $userModeDriversSid) {
+            throw 'Expected the scratch key to lack an explicit driver access rule'
+        }
+        # Recovery initializes state without passing a device instance ID.
+        Initialize-DriverStateRegistryAccess
+        $after = Get-DriverStateRegistryAcl -Path $parameters
+        $rights = [System.Security.AccessControl.RegistryRights]'ReadKey, WriteKey, CreateSubKey, SetValue'
+        $granted = @($after.GetAccessRules($true, $false, $sidType) | Where-Object {
+            $_.IdentityReference.Value -eq $userModeDriversSid -and $_.AccessControlType -eq 'Allow' -and
+            ($_.RegistryRights -band $rights) -eq $rights -and $_.InheritanceFlags -eq 'ContainerInherit' -and
+            $_.PropagationFlags -eq 'None'
+        })
+        if ($granted.Count -ne 1) { throw 'Expected one inheritable driver access rule on the scratch key' }
+        Write-Output 'PASS missing retained device registry grant'
+    }
+
     $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("$subkey\0001\Device Parameters",
         [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
         [System.Security.AccessControl.RegistryRights]'ReadPermissions, ChangePermissions')

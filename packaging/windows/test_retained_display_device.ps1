@@ -14,6 +14,7 @@ $cases = @(
     'repair-still-broken', 'repair-reports-older', 'native-reboot', 'fresh-install', 'older-upgrade',
     'validate-only', 'uninstall', 'optional-repair-failure',
     'health-timeout', 'signed-timeout', 'packages-timeout', 'post-health-timeout', 'optional-health-timeout',
+    'post-health-recovers', 'shared-post-health-recovers', 'shared-post-health-error',
     'retained-store-failure', 'missing-marker', 'duplicate-marker', 'malformed-result'
 )
 if (!$FixtureCase) {
@@ -78,9 +79,10 @@ try {
     # Unordered inventories must not choose a lower version or use INF dates.
     $null = Add-Package '1.6.3.99' 'old'
     $script:packages = @($script:packages[1],$script:packages[0])
-    $node = [pscustomobject]@{ HardwareID=@($hardwareId); DeviceID='ROOT\DISPLAY\0000'; Present=$true; ConfigManagerErrorCode=0 }
+    $node = [pscustomobject]@{ HardwareID=@($hardwareId); DeviceID='ROOT\DISPLAY\0000'; Present=$true; ConfigManagerErrorCode=0; DriverVersion=[string]$version }
     $driver = [pscustomobject]@{ HardwareID=$hardwareId; DeviceID=$node.DeviceID; DriverVersion=[string]$version }
-    if ($FixtureCase -notin @('missing-equal','missing-newer','fresh-install','native-reboot','sticky-reboot','repair-fails','repair-still-missing','repair-still-broken','repair-reports-older','untrusted-store','invalid-store-payload','unsafe-store-path','published-mismatch','unknown-store-version','inventory-failure','health-query-failure','optional-repair-failure','packages-timeout','post-health-timeout','retained-store-failure')) {
+    $postScanCases = @('post-health-timeout','post-health-recovers','shared-post-health-recovers','shared-post-health-error')
+    if ($FixtureCase -notin ($postScanCases + @('missing-equal','missing-newer','fresh-install','native-reboot','sticky-reboot','repair-fails','repair-still-missing','repair-still-broken','repair-reports-older','untrusted-store','invalid-store-payload','unsafe-store-path','published-mismatch','unknown-store-version','inventory-failure','health-query-failure','optional-repair-failure','packages-timeout','retained-store-failure'))) {
         $script:nodes=@($node); $script:signed=@($driver)
     }
     switch ($FixtureCase) {
@@ -110,6 +112,20 @@ try {
         if ($FixtureCase -eq 'inventory-failure') { throw 'Fixture bounded inventory failure' }
         return [pscustomobject]@{ Packages = @($script:packages); Devices = @($script:signed) }
     }
+    $script:postScanBudgets = @()
+    if ($FixtureCase -like 'shared-post-health-*') {
+        function Get-SharedDriverInventory {
+            param($InfName, $HardwareId, $TimeoutSeconds)
+            if ($script:calls -contains '/scan-devices') {
+                $script:postScanBudgets += $TimeoutSeconds
+                if ($FixtureCase -eq 'shared-post-health-error') { throw 'Fixture provider failed with exit code 1: provider timed out.' }
+                if ($script:postScanBudgets.Count -eq 1) { throw [TimeoutException]::new('Fixture shared inventory deadline.') }
+            } else {
+                Assert-That ($TimeoutSeconds -eq 15) 'Initial inventory must keep its 15-second budget'
+            }
+            return [pscustomobject]@{ Packages = @($script:packages); Devices = @($script:nodes) }
+        }
+    }
     function Get-CimInstance {
         param($ClassName,$ErrorAction)
         if ($FixtureCase -eq 'health-query-failure' -and $ClassName -eq 'Win32_PnPEntity') { throw 'Fixture health query failure' }
@@ -126,8 +142,15 @@ try {
     $script:childPids = @()
     function Invoke-DriverInstallSafetyQuery {
         param($ScriptText, $TimeoutSeconds)
-        Assert-That ($TimeoutSeconds -eq 15) 'Retained inventory must use the production 15-second budget'
         $state = [pscustomobject]@{ Nodes=@($script:nodes); Signed=@($script:signed); Packages=@($script:packages); PostRepair=($script:calls -contains '/scan-devices') }
+        if ($state.PostRepair) {
+            $script:postScanBudgets += $TimeoutSeconds
+            if ($FixtureCase -eq 'post-health-recovers' -and $script:postScanBudgets.Count -eq 1) {
+                throw [TimeoutException]::new('Fixture standalone inventory deadline.')
+            }
+        } else {
+            Assert-That ($TimeoutSeconds -eq 15) 'Initial inventory must keep its 15-second budget'
+        }
         $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes((ConvertTo-Json $state -Depth 8 -Compress)))
         $pidPath = Join-Path $scratch ('child-' + [guid]::NewGuid().ToString('N') + '.pid')
         $script:childPids += $pidPath
@@ -184,7 +207,7 @@ try {
         . ([scriptblock]::Create($guard[0].Extent.Text))
         $script:continued=$true
     } catch { $failure=$_ } finally {
-        $repairCases=@('missing-equal','missing-newer','phantom-newer','broken-10','broken-28','broken-31')
+        $repairCases=@('missing-equal','missing-newer','phantom-newer','broken-10','broken-28','broken-31','post-health-recovers','shared-post-health-recovers')
         $continueCases=@('fresh-install','older-upgrade','validate-only','uninstall')
         $noErrorCases=@('healthy-equal','healthy-newer','healthy-active-only','reboot-pending','sticky-reboot','native-reboot','optional-repair-failure','optional-health-timeout') + $repairCases + $continueCases
         Assert-That (($null -eq $failure) -eq ($FixtureCase -in $noErrorCases)) "Unexpected guard result: $failure"
@@ -205,7 +228,7 @@ try {
             Assert-That ($script:calls -contains 'reboot-warning') 'Reboot must stop further repair and emit the established marker'
             Assert-That (-not ($script:calls -match '^/add-driver|^/restart-device|^/scan-devices')) 'No native work may follow a reboot-required result'
             Assert-That (-not ($script:calls -contains 'registry')) 'Reboot must defer device-state mutation'
-        } elseif ($FixtureCase -notin @('repair-fails','repair-still-missing','repair-still-broken','repair-reports-older','optional-repair-failure','post-health-timeout')) {
+        } elseif ($FixtureCase -notin ($postScanCases + @('repair-fails','repair-still-missing','repair-still-broken','repair-reports-older','optional-repair-failure'))) {
             Assert-That ($script:calls.Count -eq 0) 'Healthy, rejected or bypassed paths must not mutate devices'
         }
         if ($script:calls -contains 'stop-service') {
@@ -222,6 +245,15 @@ try {
         }
         if ($FixtureCase -eq 'post-health-timeout') {
             Assert-That ($failure.Exception.Message -notmatch '(?i)driver unchanged') 'Post-repair failure must not claim earlier driver changes never happened'
+        }
+        if ($FixtureCase -in $postScanCases) {
+            $expectedBudgets = if ($FixtureCase -eq 'shared-post-health-error') { '15' } else { '15,60' }
+            Assert-That (($script:postScanBudgets -join ',') -eq $expectedBudgets) 'Only a post-scan deadline may extend the read-only inventory wait once'
+            $mutations = @($script:calls -match '^(--create-device-node|/add-driver|/scan-devices|/restart-device)(\||$)')
+            Assert-That ($mutations.Count -eq 3) 'Inventory recovery must not repeat device operations'
+            if ($FixtureCase -eq 'shared-post-health-error') {
+                Assert-That ($failure.Exception.Message -match 'Fixture provider failed' -and $script:calls -notcontains 'registry') 'A provider error must defer registry setup'
+            }
         }
         if ($FixtureCase -eq 'retained-store-failure') {
             Assert-That ($failure.Exception.Message -match 'Fixture inventory failure') 'Retained package query errors must propagate'
