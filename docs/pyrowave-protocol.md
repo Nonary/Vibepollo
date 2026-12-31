@@ -393,6 +393,10 @@ transport capacity also bounds the budget. Budgets are rounded
 down to codec words; a budget too small for the codec headers skips that attempt.
 Length-prefixed compatibility framing retains its existing overhead accounting.
 
+An input-only session (Remote Input) sends a single black frame when the stream
+starts or its capture source is reinitialized. The host then encodes nothing until
+the client requests an IDR frame, which sends the black frame again.
+
 When no new capture arrives, the host re-encodes the last image. The default
 `minimum_fps_target` is 20 FPS, capped at the negotiated frame rate. At stream
 rates of 20 FPS or higher, this gives a 50 ms capture wait. Explicitly setting
