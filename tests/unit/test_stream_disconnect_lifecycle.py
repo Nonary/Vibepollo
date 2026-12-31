@@ -147,6 +147,8 @@ def program(root, revision=None):
 
 
 CASES = (
+    "pyrowave_stall",
+    "pyrowave_sparse",
     "devices_disconnect",
     "devices_disconnect_multiple_monitors",
     "request_ownership",

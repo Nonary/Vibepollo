@@ -2,7 +2,7 @@
 """Compile production WGC waits/stop forwarding and the video join watchdog.
 
 Clock and Windows IPC/process operations are boundaries, accelerated 100x.
-Production budgets remain 15s (handle wait) and 10s (watchdog). All cancellation,
+Production budgets are 15s (handle wait), 10s (watchdog) and 12s (forced exit). All cancellation,
 ownership, connection/config checkpoints and handle-wait decisions are extracted
 unchanged. Usage: script repository [compiler] [original-source directory].
 """
@@ -53,6 +53,7 @@ for cls in ('display_wgc_ipc_vram_t','display_wgc_ipc_ram_t'):
     snapshots.append('capture_e '+cls+'::before_frame(bool cursor_visible) '+display[body:display.index(boundary,body)]+'    return capture_e::ok;\n  }')
 stream=read('src/stream.cpp');start=stream.index('    class join_deadline_t {')
 watch=stream[start:stream.index('\n  }  // namespace',start)].replace('std::chrono::seconds(10)','std::chrono::milliseconds(100)')
+watch=watch.replace('std::chrono::seconds(2)', 'std::chrono::milliseconds(100)')
 join_anchor=stream.index('void join(session_t &session')
 start=stream.index('auto hung_stage = std::make_shared<std::atomic<const char *>>("video thread");',join_anchor)
 join=stream[start:stream.index('      // Watchdog coverage ends',start)]
@@ -85,8 +86,21 @@ code=r'''
 #include "src/thread_safe.h"
 #include "src/sync.h"
 using namespace std::literals;
-#define BOOST_LOG(level) std::ostringstream{}
-std::atomic_int traps{0};namespace lifetime {void debug_trap(){++traps;}}
+std::string_view blocked;
+std::atomic_bool diagnostic_entered{false};
+void hang(){for(;;)std::this_thread::sleep_for(1s);}
+std::ostringstream log_line(std::string_view level){
+ if(level=="fatal" && blocked=="logger"){diagnostic_entered=true;hang();}
+ return {};
+}
+#define BOOST_LOG(level) log_line(#level)
+namespace logging {void log_flush(){if(blocked=="flush"){diagnostic_entered=true;hang();}}}
+std::atomic_int traps{0};namespace lifetime {void debug_trap(){++traps;if(blocked=="trap"){diagnostic_entered=true;hang();}}}
+constexpr int ERROR_PROCESS_ABORTED=1067;
+int GetCurrentProcess(){return 1;}
+void TerminateProcess(int process,int code){
+ std::_Exit(process==1 && code==ERROR_PROCESS_ABORTED && diagnostic_entered ? 73 : 74);
+}
 using HANDLE=void*;using DWORD=unsigned;constexpr DWORD WAIT_OBJECT_0=0,WAIT_TIMEOUT=258;
 struct Helper {bool live=true;HANDLE get_process_handle(){return this;}void terminate(){}};
 DWORD WaitForSingleObject(HANDLE h,int){return static_cast<Helper*>(h)->live?WAIT_TIMEOUT:WAIT_OBJECT_0;}
@@ -139,15 +153,17 @@ struct capture_thread_async_ctx_t {
  std::shared_ptr<safe::queue_t<int>> capture_ctx_queue=std::make_shared<safe::queue_t<int>>();
  sync_util::sync_t<std::weak_ptr<platf::display_t>> display_wp;std::thread capture_thread;
 };
-// WATCH
 #define _WIN32
+// WATCH
 // END
-#undef _WIN32
-struct session_t{std::thread videoThread,audioThread;safe::signal_t controlEnd;std::shared_ptr<void> audio_context_guard=std::make_shared<int>(1);};
+struct session_t{std::thread videoThread,audioThread;safe::signal_t controlEnd;std::shared_ptr<void> audio_context_guard=std::make_shared<int>(1);
+// DEADLINE
+};
 // AUDIO_JOIN
 void join_session(session_t& session){
 // JOIN
 }
+#undef _WIN32
 int failures=0;void check(bool ok,const char* s){if(!ok){++failures;std::cerr<<"FAIL: "<<s<<"\n";}}
 template<class Display> void launch(capture_thread_async_ctx_t& c,std::shared_ptr<IPC> ipc){
  auto d=std::make_shared<Display>();d->_ipc_session=ipc;c.display_wp=d;
@@ -163,7 +179,16 @@ template<class Display> void cancel(int phase){
  std::thread reaper([&]{join_session(s);});resume.set_value();reaper.join();
  check(traps==0,"WGC cancellation completes before video watchdog");check(ipc->stop_requested(),"stop targets this WGC generation");check(ipc->setups==0,"cancelled helper imports no handles");check(!s.videoThread.joinable()&&!s.audioThread.joinable(),"video and audio threads are joined");check(!s.audio_context_guard,"capture hold is released after joins");
 }
-int main(){
+int main(int argc,char**argv){
+ if(argc==2){
+  blocked=argv[1];
+  session_t s;
+  std::this_thread::sleep_for(300ms); // No deadline during live streaming.
+  if(traps!=0)return 2;
+  s.videoThread=std::thread(hang);
+  join_session(s);
+  return 3;
+ }
  for(int p=0;p<3;++p){cancel<platf::dxgi::display_wgc_ipc_vram_t>(p);cancel<platf::dxgi::display_wgc_ipc_ram_t>(p);}
  auto old=std::make_shared<IPC>();old->control_pipe->phase=3;old->request_stop();old->initialize_if_needed();check(old->control_pipe->receives==0&&!old->_initialized,"retired generation cannot reinitialize");
  auto resumed=std::make_shared<IPC>();resumed->control_pipe->phase=3;resumed->initialize_if_needed();check(resumed->_initialized&&resumed->setups==1&&!resumed->stop_requested(),"fresh resume generation initializes");
@@ -177,6 +202,7 @@ int main(){
  std::cout<<"13 production WGC stop/handshake/ownership/isolation scenarios, failures="<<failures<<"\n";return failures?1:0;
 }
 '''
+code=code.replace('// DEADLINE', '\n'.join(re.findall(r'^    std::shared_ptr<join_deadline_t> join_deadline[^\n]+',stream,re.M)))
 budgets='\n'.join(re.findall(r'^    constexpr auto kHelperHandle(?:WaitTimeout|ProgressInterval) = [^\n]+',ipc,re.M))
 if len(budgets.splitlines())!=2:raise RuntimeError('Missing production WGC helper wait budgets')
 for name,value in [('METHODS','\n'.join(methods)),('PRE',pre),('CONNECT',connect),('SEND',send),('WAIT',wait),('FORWARD','\n'.join(forward)),('SNAPSHOTS','\n'.join(snapshots)),('WATCH',watch),('END',end),('JOIN',join),('BUDGETS',budgets),('AUDIO_JOIN',audio_join)]:code=code.replace('// '+name+'\n',value+'\n')
@@ -184,3 +210,7 @@ with tempfile.TemporaryDirectory(prefix='wgc-stop-replay-') as temp:
     cpp=Path(temp)/'test.cpp';exe=Path(temp)/'test';cpp.write_text(code)
     subprocess.run([compiler,'-std=c++23','-O2','-pthread','-Wall','-Wextra',*compile_includes,str(cpp),'-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True,timeout=8)
+    for blocked in ('logger','flush','trap'):
+        result=subprocess.run([str(exe),blocked],timeout=3)
+        if result.returncode!=73:raise AssertionError(f'Failed to bound video join with blocked {blocked}: {result.returncode}')
+        print(f'PASS video join with blocked {blocked}')

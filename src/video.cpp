@@ -7129,15 +7129,23 @@ namespace video {
     params.min_parity_shards = config.pyrowave_min_parity_shards;
     params.critical_fec = params.critical_fec_percentage > 0;
 
+    const auto stage = [&](const char *name) {
+      if (config.pyrowave_progress) {
+        config.pyrowave_progress->stage.store(name, std::memory_order_relaxed);
+      }
+    };
+    stage("creating encoder");
     auto encoder = pyrowave::host::make_encoder(params, disp);
     if (!encoder) {
       BOOST_LOG(error) << "PyroWave: could not create the encoder for "sv << config.width << 'x' << config.height;
       return false;
     }
     // Serialize GPU device destruction with the other encoders' teardown.
-    auto destroy_encoder = util::fail_guard([&encoder]() {
+    auto destroy_encoder = util::fail_guard([&encoder, &stage]() {
+      stage("destroying encoder");
       std::lock_guard lg {encode_session_teardown_mutex};
       encoder.reset();
+      stage("waiting for capture reinitialization or shutdown");
     });
 
     // Independent frames recover from packet loss on the next submission. Default
@@ -7195,21 +7203,33 @@ namespace video {
       std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
       std::optional<std::chrono::steady_clock::time_point> host_processing_timestamp;
       frame_qualification_t qualification;
-      if (auto img = images->pop(max_frametime)) {
+      stage("waiting for capture");
+      auto img = pyrowave::wait_for_image(*images, max_frametime, [&] {
+        return shutdown_event->peek() || reinit_event.peek();
+      });
+      // A disconnect or display switch may have arrived while waiting. Do
+      // not submit one more synchronous GPU encode on the way out.
+      if (shutdown_event->peek() || !images->running()) {
+        return false;
+      }
+      if (reinit_event.peek()) {
+        return true;
+      }
+      if (img) {
         if (!is_placeholder_capture_image(*img)) {
           qualification = matching_qualification(config.capture_qualification, img->capture_qualification, img->capture_route);
           frame_timestamp = img->frame_timestamp;
           host_processing_timestamp = img->host_processing_timestamp;
         }
         last_img = std::move(img);
-      } else if (!images->running()) {
-        return false;
       }
       raise_touch_port_if_geometry_changed(touch_port_event, disp.get(), config);
 
+      stage("encoding");
       const auto submitted_at = std::chrono::steady_clock::now();
       encoder->on_frame(submitted_at);
       const int result = encoder->encode(*last_img, frame, critical_bytes);
+      stage("processing encoder output");
       if (result < 0) {
         BOOST_LOG(error) << "PyroWave: encoding failed; ending the video stream"sv;
         return false;
@@ -7239,9 +7259,11 @@ namespace video {
       packet->packet_enqueue_timestamp = std::chrono::steady_clock::now();
       // Replace this session's pending frame when sending falls behind, without
       // discarding frames belonging to other sessions.
+      stage("queuing video packet");
       packets->raise_latest(std::move(packet), [channel_data](const packet_t &pending) {
         return pending->channel_data == channel_data;
       });
+      stage("between frames");
       if (qualification && has_payload) qualification.encoded();
 
       // While streaming check to see if the mouse is present and enable Mouse Keys to force the cursor to appear

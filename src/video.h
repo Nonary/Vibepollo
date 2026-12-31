@@ -8,6 +8,7 @@
 #include "input.h"
 #include "platform/common.h"
 #include "pyrowave_policy.h"
+#include "pyrowave_progress.h"
 #include "video_policy.h"
 #include "video_capture_source.h"
 #include "thread_safe.h"
@@ -102,6 +103,7 @@ namespace video {
     int pyrowave_link_bitrate_limit_kbps = 0;
     // Permission for this negotiated encoder to qualify the pending display transaction.
     std::shared_ptr<platf::capture_qualification_t> capture_qualification;
+    std::shared_ptr<pyrowave::progress_t> pyrowave_progress;
   };
 
   platf::mem_type_e map_base_dev_type(AVHWDeviceType type);
