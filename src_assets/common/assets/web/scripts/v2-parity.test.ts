@@ -120,6 +120,46 @@ test('gamepad options follow the host platform', () => {
   );
 });
 
+test('shared English gamepad help scopes the Steam Controller driver to Windows', () => {
+  // The modern override editors and legacy settings also use this help on Linux.
+  for (const root of ['..', '../../web-legacy']) {
+    const { config } = JSON.parse(readFileSync(
+      new URL(`${root}/public/assets/locale/en.json`, import.meta.url), 'utf8',
+    ));
+    assert.match(
+      config.gamepad_desc,
+      /Windows-only Steam Controller \(2026\) option requires a Vibepollo driver/,
+      root,
+    );
+  }
+});
+
+test('both settings interfaces explain the Steam Controller client requirement', () => {
+  const cases = [
+    ['..', getConfigSelectOptions],
+    ['../../web-legacy', getLegacyConfigSelectOptions],
+  ] as const;
+  for (const [root, getOptions] of cases) {
+    const readConfig = (locale: string): Record<string, string> => JSON.parse(readFileSync(
+      new URL(`${root}/public/assets/locale/${locale}.json`, import.meta.url), 'utf8',
+    )).config;
+    const english = readConfig('en');
+    for (const locale of ['en', 'en_US', 'en_GB']) {
+      const config = { ...english, ...readConfig(locale) };
+      const t = (key: string) => config[key.replace(/^config\./, '')] ?? key;
+      const option = getOptions('gamepad', { t, platform: 'windows' }).find(
+        (candidate) => candidate.value === 'vhf_steam',
+      );
+      assert.ok(option, `${root} ${locale}`);
+      assert.match(option.label, /Steam Controller, requires client support/, `${root} ${locale}`);
+    }
+    assert.match(english.gamepad_desc, /driver with the Steam Controller profile/);
+    assert.match(english.gamepad_desc, /Steam Controller type and a Steam-specific capability/);
+    assert.match(english.gamepad_desc, /Other controller reports use automatic profile selection and may appear as XInput/);
+    assert.match(english.gamepad_desc, /Do not start a Steam Controller firmware update from Steam while streaming/);
+  }
+});
+
 test('both settings interfaces offer the composite DualSense on Windows and preserve saved values', () => {
   for (const getOptions of [getConfigSelectOptions, getLegacyConfigSelectOptions]) {
     const context = { t: (key: string) => key, platform: 'windows' };
