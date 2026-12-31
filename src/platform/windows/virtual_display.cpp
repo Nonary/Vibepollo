@@ -502,10 +502,10 @@ namespace VDISPLAY_SUNSHINE {
   using VDISPLAY::ensure_display_result;
 
   void closeVDisplayDevice();
-  DRIVER_STATUS openVDisplayDevice();
-  bool ensure_driver_is_ready();
-  bool startPingThread(std::function<void()> failCb);
-  void setWatchdogFeedingEnabled(bool enable);
+  DRIVER_STATUS openVDisplayDevice(std::stop_token stop_token);
+  bool ensure_driver_is_ready(std::stop_token stop_token);
+  bool startPingThread(std::function<void()> failCb, std::stop_token stop_token);
+  void setWatchdogFeedingEnabled(bool enable, std::stop_token stop_token);
   bool renderAdapterRequestProvenanceMatches(
     const GUID &guid,
     const LUID &requested_luid,
@@ -530,7 +530,8 @@ namespace VDISPLAY_SUNSHINE {
     bool allow_pending_enumeration,
     bool replace_existing,
     bool preserve_peer_displays,
-    bool requested_resolution_only
+    bool requested_resolution_only,
+    std::stop_token stop_token
   );
   void applyHdrProfileToOutput(const char *s_client_name, const char *s_hdr_profile, const char *s_device_id);
   void restorePhysicalHdrProfiles();
@@ -587,9 +588,9 @@ namespace VDISPLAY_SUDOVDA {
   using VDISPLAY::TrackedDisplayCleanupTarget;
 
   void closeVDisplayDevice();
-  DRIVER_STATUS openVDisplayDevice();
-  bool ensure_driver_is_ready();
-  bool startPingThread(std::function<void()> failCb);
+  DRIVER_STATUS openVDisplayDevice(std::stop_token stop_token);
+  bool ensure_driver_is_ready(std::stop_token stop_token);
+  bool startPingThread(std::function<void()> failCb, std::stop_token stop_token);
   void setWatchdogFeedingEnabled(bool enable);
   bool renderAdapterRequestProvenanceMatches(
     const GUID &guid,
@@ -614,7 +615,8 @@ namespace VDISPLAY_SUDOVDA {
     std::optional<bool> hdr_requested,
     bool allow_pending_enumeration,
     bool replace_existing,
-    bool preserve_peer_displays
+    bool preserve_peer_displays,
+    std::stop_token stop_token
   );
   void applyHdrProfileToOutput(const char *s_client_name, const char *s_hdr_profile, const char *s_device_id);
   void restorePhysicalHdrProfiles();
@@ -679,27 +681,27 @@ namespace VDISPLAY {
     VDISPLAY_SUDOVDA::closeVDisplayDevice();
   }
 
-  DRIVER_STATUS openVDisplayDevice() {
+  DRIVER_STATUS openVDisplayDevice(std::stop_token stop_token) {
     auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
     if (!borrowed_output_mutation) return DRIVER_STATUS::FAILED;
-    return use_sunshine_driver() ? VDISPLAY_SUNSHINE::openVDisplayDevice() : VDISPLAY_SUDOVDA::openVDisplayDevice();
+    return use_sunshine_driver() ? VDISPLAY_SUNSHINE::openVDisplayDevice(stop_token) : VDISPLAY_SUDOVDA::openVDisplayDevice(stop_token);
   }
 
-  bool ensure_driver_is_ready() {
+  bool ensure_driver_is_ready(std::stop_token stop_token) {
     auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
     if (!borrowed_output_mutation) return false;
-    return use_sunshine_driver() ? VDISPLAY_SUNSHINE::ensure_driver_is_ready() : VDISPLAY_SUDOVDA::ensure_driver_is_ready();
+    return use_sunshine_driver() ? VDISPLAY_SUNSHINE::ensure_driver_is_ready(stop_token) : VDISPLAY_SUDOVDA::ensure_driver_is_ready(stop_token);
   }
 
-  bool startPingThread(std::function<void()> failCb) {
-    return use_sunshine_driver() ? VDISPLAY_SUNSHINE::startPingThread(std::move(failCb)) : VDISPLAY_SUDOVDA::startPingThread(std::move(failCb));
+  bool startPingThread(std::function<void()> failCb, std::stop_token stop_token) {
+    return use_sunshine_driver() ? VDISPLAY_SUNSHINE::startPingThread(std::move(failCb), stop_token) : VDISPLAY_SUDOVDA::startPingThread(std::move(failCb), stop_token);
   }
 
-  void setWatchdogFeedingEnabled(bool enable) {
+  void setWatchdogFeedingEnabled(bool enable, std::stop_token stop_token) {
     auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
     if (!borrowed_output_mutation) return ;
     if (use_sunshine_driver()) {
-      VDISPLAY_SUNSHINE::setWatchdogFeedingEnabled(enable);
+      VDISPLAY_SUNSHINE::setWatchdogFeedingEnabled(enable, stop_token);
     } else {
       VDISPLAY_SUDOVDA::setWatchdogFeedingEnabled(enable);
     }
@@ -824,15 +826,16 @@ namespace VDISPLAY {
     bool allow_pending_enumeration,
     bool replace_existing,
     bool preserve_peer_displays,
-    bool requested_resolution_only
+    bool requested_resolution_only,
+    std::stop_token stop_token
   ) {
     auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
     if (!borrowed_output_mutation) return {};
     if (use_sunshine_driver()) {
-      return VDISPLAY_SUNSHINE::createVirtualDisplay(s_client_uid, s_client_name, s_hdr_profile, width, height, fps, guid, base_fps_millihz, framegen_refresh_active, framegen_refresh_multiplier, hdr_requested, allow_pending_enumeration, replace_existing, preserve_peer_displays, requested_resolution_only);
+      return VDISPLAY_SUNSHINE::createVirtualDisplay(s_client_uid, s_client_name, s_hdr_profile, width, height, fps, guid, base_fps_millihz, framegen_refresh_active, framegen_refresh_multiplier, hdr_requested, allow_pending_enumeration, replace_existing, preserve_peer_displays, requested_resolution_only, stop_token);
     }
     if (requested_resolution_only) return std::nullopt;
-    return VDISPLAY_SUDOVDA::createVirtualDisplay(s_client_uid, s_client_name, s_hdr_profile, width, height, fps, guid, base_fps_millihz, framegen_refresh_active, framegen_refresh_multiplier, hdr_requested, allow_pending_enumeration, replace_existing, preserve_peer_displays);
+    return VDISPLAY_SUDOVDA::createVirtualDisplay(s_client_uid, s_client_name, s_hdr_profile, width, height, fps, guid, base_fps_millihz, framegen_refresh_active, framegen_refresh_multiplier, hdr_requested, allow_pending_enumeration, replace_existing, preserve_peer_displays, stop_token);
   }
 
   bool hasOwnedSunshineVirtualDisplays() {

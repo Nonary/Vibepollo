@@ -31,6 +31,7 @@ def definition(marker):
 
 prefix = r'''
 #include <cassert>
+#include <chrono>
 #include <cstdint>
 #include <mutex>
 #include <optional>
@@ -63,11 +64,14 @@ struct wgc_adapter_identity_t { LUID luid; std::string output_name; };
 struct capture_output_identity_t { std::string output_name; adapter_id_t adapter_id; };
 static std::optional<wgc_adapter_identity_t> wgc;
 static int capture_tests = 0;
+static std::chrono::steady_clock::time_point capture_deadline;
 static std::optional<capture_output_identity_t> automatic;
 inline auto get_last_wgc_adapter_identity() { return wgc; }
 inline std::optional<capture_output_identity_t> resolve_automatic_capture_output(
-    mem_type_e, const std::optional<adapter_id_t> &required = std::nullopt) {
+    mem_type_e, const std::optional<adapter_id_t> &required,
+    std::chrono::steady_clock::time_point deadline) {
   ++capture_tests;
+  capture_deadline = deadline;
   if (automatic && (!required || *required == automatic->adapter_id)) return automatic;
   return std::nullopt;
 }
@@ -245,6 +249,15 @@ int main() {
   assert(!unresolved.adapter_identity_resolved && !(unresolved == hinted));
   assert(display_device::recovery_queries == recovery_queries);
   assert(platf::dxgi::capture_tests == 2);
+  // Both a cache lookup and a real startup probe can reach Automatic.
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  for (bool materialize : {false, true}) {
+    platf::dxgi::capture_deadline = {};
+    assert(resolve_probe_target(materialize, nullptr, deadline).display_name == "B");
+    assert(platf::dxgi::capture_deadline == deadline);
+    assert(!resolve_probe_target(materialize, nullptr, std::chrono::steady_clock::time_point{}).adapter_identity.resolved);
+  }
+  assert(platf::dxgi::capture_tests == 4);
 }
 '''
 with tempfile.TemporaryDirectory(prefix='encoder-probe-lookup-') as temp:

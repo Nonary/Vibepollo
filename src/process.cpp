@@ -1025,18 +1025,21 @@ namespace proc {
     VDISPLAY::closeVDisplayDevice();
   }
 
-  void initVDisplayDriver() {
+  void initVDisplayDriver(std::stop_token stop_token) {
     VDISPLAY::ensureVirtualDisplayRegistryDefaults();
     setVDisplayDriverStatus(
       VDISPLAY::DRIVER_STATUS::UNKNOWN,
       VDISPLAY::DRIVER_SELECTION::UNKNOWN
     );
-    if (!VDISPLAY::ensure_driver_is_ready()) {
+    if (!VDISPLAY::ensure_driver_is_ready(stop_token)) {
       BOOST_LOG(warning) << "Sunshine virtual display driver reported unavailable during initialization; attempting to continue.";
     }
-    const auto status = VDISPLAY::openVDisplayDevice();
+    if (stop_token.stop_requested()) {
+      return;
+    }
+    const auto status = VDISPLAY::openVDisplayDevice(stop_token);
     if (status == VDISPLAY::DRIVER_STATUS::OK) {
-      if (!VDISPLAY::startPingThread(onVDisplayWatchdogFailed)) {
+      if (!VDISPLAY::startPingThread(onVDisplayWatchdogFailed, stop_token)) {
         onVDisplayWatchdogFailed();
         return;
       }
@@ -1494,7 +1497,7 @@ namespace proc {
     // Web UI launches do not resolve the app through make_launch_session().
     // Carry app display policy into the session here so every launch path makes
     // the same physical-versus-virtual decision before creating a display.
-    if (_app.output_name_override && !launch_session->capture_display_recovery) {
+    if (_app.output_name_override && !launch_session->capture_display_recovery && !launch_session->physical_fallback_output) {
       launch_session->output_name_override = _app.output_name_override;
     }
     if (!launch_session->virtual_display_mode_override && _app.virtual_display_mode_override) {

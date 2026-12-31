@@ -254,8 +254,34 @@ namespace platf::dxgi {
     return 0;
   }
 
-  void ipc_session_t::initialize_if_needed() {
-    if (stop_requested()) {
+  bool ipc_session_t::probe_first_frame(std::chrono::steady_clock::time_point deadline, UINT expected_width, UINT expected_height) {
+    _probe_deadline = deadline;
+    initialize_if_needed(deadline);
+    const auto usable = [this] {
+      return is_initialized() && !stop_requested() && !should_reinit() && !should_swap_to_dxgi();
+    };
+    const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+    // Both snapshot paths reinitialize on a size change during helper setup.
+    D3D11_TEXTURE2D_DESC desc {};
+    if (!usable() || !peek_shared_texture_desc(desc) || desc.Width != expected_width || desc.Height != expected_height) {
+      return false;
+    }
+    // The helper can publish its first frame before the texture is mapped.
+    // In that case setup has already recorded its frame ID.
+    return remaining.count() > 0 &&
+           (_last_frame_id != 0 || wait_for_frame(remaining) == capture_e::ok) &&
+           usable() && std::chrono::steady_clock::now() < deadline;
+  }
+
+  void ipc_session_t::initialize_if_needed(std::optional<std::chrono::steady_clock::time_point> startup_deadline) {
+    auto startup_timeout_ms = [&](int timeout_ms) {
+      if (!startup_deadline) {
+        return timeout_ms;
+      }
+      const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(*startup_deadline - std::chrono::steady_clock::now());
+      return static_cast<int>(std::clamp<std::int64_t>(remaining.count(), 0, timeout_ms));
+    };
+    if (stop_requested() || !startup_timeout_ms(1)) {
       return;
     }
 
@@ -269,7 +295,7 @@ namespace platf::dxgi {
     if (!_initializing.compare_exchange_strong(expected, true)) {
       // Another thread is initializing; wait until it finishes (either success or failure)
       while (_initializing) {
-        if (stop_requested()) {
+        if (stop_requested() || !startup_timeout_ms(1)) {
           return;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -380,7 +406,9 @@ namespace platf::dxgi {
       return;
     }
 
-    control_pipe->wait_for_client_connection(5000);
+    if (const auto timeout_ms = startup_timeout_ms(5000); timeout_ms > 0) {
+      control_pipe->wait_for_client_connection(timeout_ms);
+    }
     if (stop_requested()) {
       return;
     }
@@ -435,7 +463,8 @@ namespace platf::dxgi {
     if (stop_requested()) {
       return;
     }
-    if (!control_pipe->send(config_span, 5000)) {
+    const auto send_timeout_ms = startup_timeout_ms(5000);
+    if (send_timeout_ms == 0 || !control_pipe->send(config_span, send_timeout_ms)) {
       if (stop_requested()) {
         return;
       }
@@ -450,6 +479,9 @@ namespace platf::dxgi {
 
     const auto handle_wait_start = std::chrono::steady_clock::now();
     auto deadline = handle_wait_start + kHelperHandleWaitTimeout;
+    if (startup_deadline) {
+      deadline = std::min(deadline, *startup_deadline);
+    }
     auto next_progress_log = handle_wait_start + kHelperHandleProgressInterval;
     std::array<uint8_t, sizeof(shared_handle_data_t)> control_buffer {};
     bool handle_received = false;
@@ -1003,8 +1035,13 @@ namespace platf::dxgi {
 
     DWORD exit_code = 0;
     _process_helper->terminate();  // best effort
-    if (!_process_helper->wait_for(exit_code, wgc_policy::helper_stop_timeout_ms)) {
-      BOOST_LOG(warning) << "WGC helper did not exit within " << wgc_policy::helper_stop_timeout_ms
+    auto timeout_ms = wgc_policy::helper_stop_timeout_ms;
+    if (_probe_deadline) {
+      const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(*_probe_deadline - std::chrono::steady_clock::now());
+      timeout_ms = static_cast<std::uint32_t>(std::clamp<std::int64_t>(remaining.count(), 0, timeout_ms));
+    }
+    if (!_process_helper->wait_for(exit_code, timeout_ms)) {
+      BOOST_LOG(warning) << "WGC helper did not exit within " << timeout_ms
                          << "ms after termination request; continuing teardown.";
       _process_helper = std::make_unique<ProcessHandler>();
     }

@@ -8,6 +8,7 @@
 // clang-format off
 // standard includes
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -78,7 +79,8 @@ namespace platf::dxgi {
    */
   std::optional<capture_output_identity_t> resolve_automatic_capture_output(
     mem_type_e hwdevice_type,
-    const std::optional<adapter_id_t> &required_adapter = std::nullopt
+    const std::optional<adapter_id_t> &required_adapter = std::nullopt,
+    std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max()
   );
 
   // Read the exact output's effective DXGI capture color state. Unknown or
@@ -491,6 +493,7 @@ namespace platf::dxgi {
      */
     ~display_wgc_ipc_vram_t() override;
     void request_capture_stop() noexcept override;
+    bool probe_first_frame(std::chrono::steady_clock::time_point deadline);
 
     /**
      * @brief Factory method to create a WGC IPC VRAM display instance or fallback.
@@ -594,6 +597,7 @@ namespace platf::dxgi {
      */
     ~display_wgc_ipc_ram_t() override;
     void request_capture_stop() noexcept override;
+    bool probe_first_frame(std::chrono::steady_clock::time_point deadline);
 
     /**
      * @brief Factory method to create a WGC IPC RAM display instance or fallback.

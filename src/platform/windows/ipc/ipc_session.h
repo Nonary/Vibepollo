@@ -110,7 +110,9 @@ namespace platf::dxgi {
      * @brief Start the helper process and set up IPC connection if not already initialized.
      * Performs a no-op if already initialized.
      */
-    void initialize_if_needed();
+    void initialize_if_needed(std::optional<std::chrono::steady_clock::time_point> startup_deadline = std::nullopt);
+
+    bool probe_first_frame(std::chrono::steady_clock::time_point deadline, UINT expected_width, UINT expected_height);
 
     // Called by the capture owner before initialization and each snapshot.
     // The desired state survives helper restarts; a failed live write requires
@@ -310,6 +312,7 @@ namespace platf::dxgi {
     std::optional<bool> _sent_cursor_visible;  ///< Last state sent to this helper generation.
     std::atomic<int> _activity_admission_fps {0};  ///< Latest desired helper admission rate, retained across helper restarts.
     std::chrono::steady_clock::time_point _last_helper_stop {};  ///< Last time we tore down the helper.
+    std::optional<std::chrono::steady_clock::time_point> _probe_deadline;  ///< Only set on disposable preflight sessions.
   };
 
 }  // namespace platf::dxgi

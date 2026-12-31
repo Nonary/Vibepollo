@@ -65,7 +65,7 @@ namespace proc {
   vdisplay_driver_status_snapshot_t vDisplayDriverStatusSnapshot();
   void setVDisplayDriverStatus(VDISPLAY::DRIVER_STATUS status);
   void setVDisplayDriverStatus(VDISPLAY::DRIVER_STATUS status, VDISPLAY::DRIVER_SELECTION selection);
-  void initVDisplayDriver();
+  void initVDisplayDriver(std::stop_token stop_token = {});
 #endif
 
   struct active_session_guard_t {

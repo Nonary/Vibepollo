@@ -118,7 +118,7 @@ namespace video {
     return std::make_shared<platf::display_t>();
   }
   int validate_config(const std::shared_ptr<platf::display_t> &, const encoder_t &, const config_t &config, safe::signal_t *shutdown,
-                      const encoder_t::codec_flags_t &, bool &) {
+                      const encoder_t::codec_flags_t &, bool &, std::optional<std::chrono::steady_clock::time_point>) {
     if (shutdown && shutdown->peek()) return -1;
     ++codec_attempts;
     if (shutdown) shutdown->stopped = true;

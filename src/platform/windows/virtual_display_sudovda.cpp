@@ -89,9 +89,9 @@ namespace VDISPLAY_SUDOVDA {
   using SudaVDADisplayInfo = VDISPLAY::VirtualDisplayInfo;
   inline constexpr const char *VIRTUAL_DISPLAY_SELECTION = VDISPLAY::VIRTUAL_DISPLAY_SELECTION;
   void closeVDisplayDevice();
-  DRIVER_STATUS openVDisplayDevice();
-  bool ensure_driver_is_ready();
-  bool startPingThread(std::function<void()> failCb);
+  DRIVER_STATUS openVDisplayDevice(std::stop_token stop_token);
+  bool ensure_driver_is_ready(std::stop_token stop_token);
+  bool startPingThread(std::function<void()> failCb, std::stop_token stop_token);
   void setWatchdogFeedingEnabled(bool enable);
   bool setRenderAdapterByLuid(const LUID &adapter_luid, const std::wstring &adapter_name, std::uint64_t dedicated_video_memory, std::uint64_t shared_system_memory);
   bool setRenderAdapterByName(const std::wstring &adapterName);
@@ -116,7 +116,8 @@ namespace VDISPLAY_SUDOVDA {
     std::optional<bool> hdr_requested = std::nullopt,
     bool allow_pending_enumeration = false,
     bool replace_existing = true,
-    bool preserve_peer_displays = false
+    bool preserve_peer_displays = false,
+    std::stop_token stop_token = {}
   );
   bool removeVirtualDisplay(const GUID &guid);
   static bool remove_virtual_display_impl(
@@ -3340,10 +3341,10 @@ namespace VDISPLAY_SUDOVDA {
     return status;
   }
 
-  DRIVER_STATUS openVDisplayDevice() {
+  DRIVER_STATUS openVDisplayDevice(std::stop_token stop_token) {
     auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
     if (!borrowed_output_mutation) return DRIVER_STATUS::FAILED;
-    return open_vdisplay_device_with_status({});
+    return open_vdisplay_device_with_status(stop_token, !stop_token.stop_possible());
   }
 
   static bool ensure_driver_is_ready_impl(
@@ -3472,10 +3473,11 @@ namespace VDISPLAY_SUDOVDA {
     return false;
   }
 
-  bool ensure_driver_is_ready() {
+  bool ensure_driver_is_ready(std::stop_token stop_token) {
     auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
     if (!borrowed_output_mutation) return false;
-    return ensure_driver_is_ready_impl(RestartCooldownBehavior::skip);
+    // The installer can block for 30 seconds and cannot observe cancellation.
+    return ensure_driver_is_ready_impl(RestartCooldownBehavior::skip, stop_token, !stop_token.stop_possible());
   }
 
   static bool start_ping_thread_impl(std::function<void()> failCb, std::stop_token stop_token) {
@@ -3544,15 +3546,17 @@ namespace VDISPLAY_SUDOVDA {
     const auto interval_ms = std::max<long long>(static_cast<long long>(watchdogOut.Timeout) * 1000ll / 3ll, 100ll);
     const auto sleep_duration = std::chrono::milliseconds(interval_ms);
 
-    std::thread ping_thread([sleep_duration, failure_cb = std::move(failure_cb), ping_handle, stop_token] {
+    // The request token bounds setup. Once started, the watchdog belongs to
+    // the open driver, which can be reused after a timed-out display creation.
+    std::thread ping_thread([sleep_duration, failure_cb = std::move(failure_cb), ping_handle] {
       auto close_ping_handle = [ping_handle]() {
         if (ping_handle != INVALID_HANDLE_VALUE) {
           CloseHandle(ping_handle);
         }
       };
-      const auto wait_for_watchdog_stop = [stop_token](std::chrono::steady_clock::duration duration) {
+      const auto wait_for_watchdog_stop = [](std::chrono::steady_clock::duration duration) {
         const auto deadline = std::chrono::steady_clock::now() + std::max(duration, std::chrono::steady_clock::duration::zero());
-        while (!stop_token.stop_requested() && !g_watchdog_stop_requested.load(std::memory_order_acquire)) {
+        while (!g_watchdog_stop_requested.load(std::memory_order_acquire)) {
           const auto now = std::chrono::steady_clock::now();
           if (now >= deadline) {
             return false;
@@ -3568,7 +3572,7 @@ namespace VDISPLAY_SUDOVDA {
       };
       uint8_t fail_count = 0;
       for (;;) {
-        if (stop_token.stop_requested() || g_watchdog_stop_requested.load(std::memory_order_acquire)) {
+        if (g_watchdog_stop_requested.load(std::memory_order_acquire)) {
           close_ping_handle();
           return;
         }
@@ -3591,7 +3595,7 @@ namespace VDISPLAY_SUDOVDA {
           fail_count += 1;
           if (fail_count > 3) {
             close_ping_handle();
-            if (!stop_token.stop_requested()) {
+            if (!g_watchdog_stop_requested.load(std::memory_order_acquire)) {
               BOOST_LOG(error) << "SudoVDA watchdog ping failed repeatedly; dispatching failure recovery.";
               dispatch_watchdog_fail_cb(failure_cb);
             }
@@ -3616,8 +3620,8 @@ namespace VDISPLAY_SUDOVDA {
     return true;
   }
 
-  bool startPingThread(std::function<void()> failCb) {
-    return start_ping_thread_impl(std::move(failCb), {});
+  bool startPingThread(std::function<void()> failCb, std::stop_token stop_token) {
+    return start_ping_thread_impl(std::move(failCb), stop_token);
   }
 
   void setWatchdogFeedingEnabled(bool enable) {
@@ -4639,11 +4643,12 @@ namespace VDISPLAY_SUDOVDA {
     std::optional<bool> hdr_requested,
     bool allow_pending_enumeration,
     bool replace_existing,
-    bool preserve_peer_displays
+    bool preserve_peer_displays,
+    std::stop_token stop_token
   ) {
     auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
     if (!borrowed_output_mutation) return {};
-    if (!release_retained_ensure_display_for_stream(s_client_uid)) {
+    if (!release_retained_ensure_display_for_stream(s_client_uid, stop_token)) {
       return std::nullopt;
     }
     return create_virtual_display_with_stop(
@@ -4661,8 +4666,8 @@ namespace VDISPLAY_SUDOVDA {
       allow_pending_enumeration,
       replace_existing,
       preserve_peer_displays,
-      true,
-      {}
+      !stop_token.stop_possible(),
+      stop_token
     );
   }
 

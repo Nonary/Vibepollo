@@ -127,10 +127,10 @@ namespace VDISPLAY {
   extern HANDLE VIRTUAL_DISPLAY_DRIVER_HANDLE;
 
   void closeVDisplayDevice();
-  DRIVER_STATUS openVDisplayDevice();
-  bool ensure_driver_is_ready();
-  bool startPingThread(std::function<void()> failCb);
-  void setWatchdogFeedingEnabled(bool enable);
+  DRIVER_STATUS openVDisplayDevice(std::stop_token stop_token = {});
+  bool ensure_driver_is_ready(std::stop_token stop_token = {});
+  bool startPingThread(std::function<void()> failCb, std::stop_token stop_token = {});
+  void setWatchdogFeedingEnabled(bool enable, std::stop_token stop_token = {});
   bool setRenderAdapterByLuid(
     const LUID &adapter_luid,
     const std::wstring &adapter_name,
@@ -214,7 +214,8 @@ namespace VDISPLAY {
     bool allow_pending_enumeration = false,
     bool replace_existing = true,
     bool preserve_peer_displays = false,
-    bool requested_resolution_only = false
+    bool requested_resolution_only = false,
+    std::stop_token stop_token = {}
   );
 
   // Apply an HDR color profile to a physical output (best-effort).

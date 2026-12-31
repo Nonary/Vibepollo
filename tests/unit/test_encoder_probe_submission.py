@@ -143,6 +143,13 @@ int main() {
           "Other encoders keep their existing deadlines");
   require(run(amdvce_experimental, {1, 1}) == -1 && setups == 1 && submissions == 0,
           "AMF setup and retries remain subject to the original deadline");
+  clock_now = {};
+  setups = submissions = 0;
+  safe::signal_t shutdown;
+  bool amf_retry = false;
+  require(validate_config(display, nvenc, {1, 1}, &shutdown, {}, amf_retry, clock_now + 5s) == -1 &&
+          setups == 1 && submissions == 0,
+          "Main10 must not reset the stream startup budget after slow setup");
   cancel_after_setup = true;
   require(run(nvenc, {1, 1}) == -1 && setups == 1 && submissions == 0,
           "A shutdown during Main10 setup cancels the probe before it submits a frame");

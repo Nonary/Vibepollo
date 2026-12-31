@@ -193,7 +193,7 @@ namespace platf::dxgi {
           syncThreadDesktop();
 
           status = output5->DuplicateOutput1((IUnknown *) display->device.get(), 0, supported_formats.size(), supported_formats.data(), &dup);
-          if (SUCCEEDED(status)) {
+          if (SUCCEEDED(status) || std::chrono::steady_clock::now() + 200ms >= config.capture_probe_deadline) {
             break;
           }
           std::this_thread::sleep_for(200ms);
@@ -221,7 +221,7 @@ namespace platf::dxgi {
           syncThreadDesktop();
 
           status = output1->DuplicateOutput((IUnknown *) display->device.get(), &dup);
-          if (SUCCEEDED(status)) {
+          if (SUCCEEDED(status) || std::chrono::steady_clock::now() + 200ms >= config.capture_probe_deadline) {
             break;
           }
           std::this_thread::sleep_for(200ms);
@@ -686,7 +686,10 @@ namespace platf::dxgi {
    * @param output The DXGI output to capture.
    * @param enumeration_only Specifies whether this test is occurring for display enumeration.
    */
-  bool test_dxgi_duplication(adapter_t &adapter, output_t &output, bool enumeration_only) {
+  bool test_dxgi_duplication(
+    adapter_t &adapter, output_t &output, bool enumeration_only,
+    std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max()
+  ) {
     capture_initialization_display_unavailable = false;
     D3D_FEATURE_LEVEL featureLevels[] {
       D3D_FEATURE_LEVEL_11_1,
@@ -741,7 +744,7 @@ namespace platf::dxgi {
 
       // If we're not resyncing the thread desktop and we don't have permission to
       // capture the current desktop, just bail immediately. Retrying won't help.
-      if (enumeration_only && status == E_ACCESSDENIED) {
+      if ((enumeration_only && status == E_ACCESSDENIED) || std::chrono::steady_clock::now() + 200ms >= deadline) {
         break;
       } else {
         std::this_thread::sleep_for(200ms);
@@ -944,7 +947,7 @@ namespace platf::dxgi {
           if (desc.AttachedToDesktop) {
             matched_attached_output = true;
           }
-          if (desc.AttachedToDesktop && (skip_dd_test || test_dxgi_duplication(adapter_tmp, output_tmp, false))) {
+          if (desc.AttachedToDesktop && (skip_dd_test || test_dxgi_duplication(adapter_tmp, output_tmp, false, config.capture_probe_deadline))) {
             output = std::move(output_tmp);
             captured_output_desc = desc;
 
@@ -984,6 +987,9 @@ namespace platf::dxgi {
 
       // If we made it here without finding an output, try to power on the display and retry.
       if (tries == 0) {
+        if (std::chrono::steady_clock::now() + 500ms >= config.capture_probe_deadline) {
+          break;
+        }
         SetThreadExecutionState(ES_DISPLAY_REQUIRED);
         Sleep(500);
       }
@@ -1473,7 +1479,8 @@ namespace platf {
     std::vector<dxgi::capture_output_identity_t> enumerate_capture_outputs(
       const bool log_details,
       const bool stop_after_first,
-      const std::optional<adapter_id_t> &required_adapter
+      const std::optional<adapter_id_t> &required_adapter,
+      const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max()
     ) {
       std::vector<dxgi::capture_output_identity_t> outputs;
 
@@ -1499,6 +1506,7 @@ namespace platf {
 
       dxgi::adapter_t::pointer adapter_p;
       for (int x = 0;; ++x) {
+        if (std::chrono::steady_clock::now() >= deadline) return {};
         adapter_p = nullptr;
         const auto adapter_status = factory->EnumAdapters1(x, &adapter_p);
         if (adapter_status == DXGI_ERROR_NOT_FOUND) {
@@ -1575,7 +1583,8 @@ namespace platf {
           }
 
           // Don't include the display in the list if we can't actually capture it.
-          if (desc.AttachedToDesktop && dxgi::test_dxgi_duplication(adapter, output, true)) {
+          if (std::chrono::steady_clock::now() >= deadline) return {};
+          if (desc.AttachedToDesktop && dxgi::test_dxgi_duplication(adapter, output, true, deadline)) {
             outputs.emplace_back(dxgi::capture_output_identity_t {
               .output_name = std::move(device_name),
               .adapter_id = adapter_id,
@@ -1593,9 +1602,10 @@ namespace platf {
 
   std::optional<dxgi::capture_output_identity_t> dxgi::resolve_automatic_capture_output(
     mem_type_e,
-    const std::optional<adapter_id_t> &required_adapter
+    const std::optional<adapter_id_t> &required_adapter,
+    std::chrono::steady_clock::time_point deadline
   ) {
-    auto outputs = enumerate_capture_outputs(false, true, required_adapter);
+    auto outputs = enumerate_capture_outputs(false, true, required_adapter, deadline);
     if (outputs.empty()) {
       return std::nullopt;
     }

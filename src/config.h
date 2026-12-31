@@ -20,6 +20,7 @@
 #include "config_display_transition.h"
 #include "hardware_metrics_config.h"
 #include "input_session_config.h"
+#include "jthread.h"
 #include "nvenc/nvenc_config.h"
 
 namespace config {
@@ -624,6 +625,9 @@ namespace config {
   bool clear_runtime_output_name_override_if_lease(runtime_output_override_lease_t lease);
 
 #ifdef _WIN32
+  runtime_output_override_lease_t publish_recovered_output(std::string output_name, util::stop_token stop_token);
+  bool is_virtual_output_override_deferred(const std::string &output_name);
+
   // The lock-screen virtual-output retry worker is owned work.  Main stops
   // and joins it before configuration, display-helper, and mail teardown.
   void request_deferred_virtual_output_reapply_shutdown();
