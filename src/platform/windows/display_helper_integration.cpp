@@ -2322,10 +2322,11 @@ namespace {
   // the helper, which may have already exited after restoring the displays.
   static bool watchdog_should_stop(std::stop_token st) {
     if (!st.stop_requested() && !g_failed_revert.pending() && !stream_is_active_or_pending()) {
-      // Keep the heartbeat for a paused app or a launch that has not registered a stream yet.
+      // A Remote Monitor or protected output can outlive both capture and
+      // the app. Match the shared runtime's ownership check before teardown.
       std::unique_lock lifecycle_lock(nvhttp::stream_lifecycle_mutex(), std::try_to_lock);
       if (lifecycle_lock.owns_lock() &&
-          !stream::session::has_capture_runtime_owner() &&
+          !stream::session::has_shared_runtime_owner() &&
           proc::proc.current_app_id() <= 0) {
         // Recheck the slot under the watchdog mutex in case another REVERT missed.
         display_helper_integration::stop_watchdog();
@@ -2397,9 +2398,10 @@ namespace {
       // across the polling interval.
       std::shared_lock config_lock(config::apply_gate_mutex(), std::try_to_lock);
       if (!config_lock.owns_lock()) {
-        // A live stream still needs its heartbeat. Ping uses only transport
-        // state. Reconnect and retry can wait for the settings write to end.
-        if (helper_ready && stream_is_active_or_pending()) {
+        // Keep feeding an established helper through launch and pause.
+        // The ping reports transport ownership separately. Helper startup
+        // and REVERT replay still wait for the settings write to finish.
+        if (helper_ready) {
           (void) ping_with_stream_owner();
         }
         return kActiveInterval;

@@ -363,6 +363,9 @@ namespace stream::session {
   bool has_capture_runtime_owner() {
     return integration_fake::stream_active || integration_fake::rtsp_pending || integration_fake::webrtc_capture;
   }
+  bool has_shared_runtime_owner() {
+    return has_capture_runtime_owner() || !integration_fake::cleanup_allowed;
+  }
 }
 namespace platf::virtual_display_cleanup {
   bool in_progress() { return false; }
@@ -1125,20 +1128,30 @@ namespace platf::display_helper_client {
 }
 
 #if HAS_REPLAY
-static void test_settings_write_keeps_live_stream_heartbeat() {
+static void test_settings_write_keeps_watchdog_heartbeat() {
   using namespace integration_fake;
-  reset(); stream_active = true;
-  during_first_interval = [] {
-    config::apply_gate_mutex().writing = true;
-    ping_wire_fake::last_payload.clear();
-  };
-  during_second_interval = [] {
-    assert(ping_wire_fake::last_payload == std::vector<std::uint8_t>{1});
-    config::apply_gate_mutex().writing = false;
-    stream_active = false;
-  };
-  watchdog_proc(worker_stop.get_token());
-  assert(sleeps == 100 && helper_starts == 1 && revert_sends == 0);
+  for (std::string_view owner : {"stream", "launch", "paused", "monitor"}) {
+    reset(); stream_active = true;
+    during_first_interval = [owner] {
+      config::apply_gate_mutex().writing = true;
+      stream_active = owner == "stream";
+      rtsp_pending = owner == "launch";
+      if (owner == "paused") app_id = 5;
+      cleanup_allowed = owner != "monitor";
+      ping_wire_fake::last_payload.clear();
+    };
+    during_second_interval = [owner] {
+      // Only live or starting transports can claim ownership in the ping.
+      const std::uint8_t stream_owner = owner == "stream" || owner == "launch";
+      assert(ping_wire_fake::last_payload == std::vector<std::uint8_t>{stream_owner});
+      config::apply_gate_mutex().writing = false;
+      stream_active = rtsp_pending = false;
+      app_id = -1;
+      cleanup_allowed = true;
+    };
+    watchdog_proc(worker_stop.get_token());
+    assert(sleeps == 100 && helper_starts == 1 && revert_sends == 0);
+  }
 }
 #endif
 
@@ -1186,7 +1199,7 @@ int main() {
   test_clearing_runtime_overrides_keeps_the_session_restore();
   test_idle_settings_save_retries_in_the_watchdog_loop();
   test_settings_write_supersedes_retry_before_dispatch();
-  test_settings_write_keeps_live_stream_heartbeat();
+  test_settings_write_keeps_watchdog_heartbeat();
   test_ordinary_replay_cannot_override_disabled_configuration();
   test_replay_is_retained_until_dispatch_and_preserves_cleanup_policy();
   test_drained_launch_cannot_renew_missed_removal_authority();

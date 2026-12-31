@@ -68,7 +68,9 @@ namespace rtsp_stream {
 
 namespace stream::session {
   std::atomic_uint cleanup_reservations = 0;
+  std::atomic<bool> managed_display = false;
   bool has_capture_runtime_owner();
+  bool has_shared_runtime_owner() { return has_capture_runtime_owner() || managed_display; }
 }
 
 namespace platf::virtual_display_cleanup {
@@ -265,6 +267,19 @@ namespace {
           "the empty retry slot keeps the watchdog while a stream, launch or paused app needs it");
   }
 
+  void retained_monitor_keeps_watchdog_after_app_exit() {
+    reset();
+    stream::session::managed_display = true;
+    proc::proc.app_id = 5;
+    display_helper_integration::start_watchdog();
+    const bool paused = tick() && watchdog_running();
+    proc::proc.app_id = 0;
+    const bool retained = tick() && watchdog_running();
+    stream::session::managed_display = false;
+    check(paused && retained && tick() && !watchdog_running(),
+          "a retained monitor keeps the watchdog until ownership drains");
+  }
+
   void retry_waits_for_idle_and_does_not_race_display_operations() {
     reset();
     miss_revert_on_another_thread(true);
@@ -342,6 +357,7 @@ int main() {
   revert_missed_after_the_worker_stopped_itself();
   settings_revert_retires_the_idle_watchdog();
   empty_retry_slot_keeps_the_watchdog_for_stream_or_app();
+  retained_monitor_keeps_watchdog_after_app_exit();
   stream_end_keeps_the_watchdog_for_a_missed_revert();
   retry_waits_for_idle_and_does_not_race_display_operations();
   forced_stop_abandons_a_missed_revert();
