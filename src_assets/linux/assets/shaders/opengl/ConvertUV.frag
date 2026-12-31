@@ -6,6 +6,7 @@ precision highp float;
 
 uniform sampler2D image;
 uniform sampler2D output_lut;
+uniform vec2 chroma_scale;
 
 layout(shared) uniform ColorMatrix {
   vec4 color_vec_y;
@@ -28,8 +29,9 @@ float output_lut_coordinate(float value)
 // Pixel Shader
 //--------------------------------------------------------------------------------------
 void main() {
-  vec3 rgb_left  = texture(image, uuv.xz).rgb;
-  vec3 rgb_right = texture(image, uuv.yz).rgb;
+  vec2 offset = uuv.yz * (chroma_scale - vec2(1.0));
+  vec3 rgb_left  = texture(image, uuv.xz + offset).rgb;
+  vec3 rgb_right = texture(image, uuv.yz + offset).rgb;
   rgb_left = vec3(
     texture(output_lut, vec2(output_lut_coordinate(rgb_left.r), 0.5)).r,
     texture(output_lut, vec2(output_lut_coordinate(rgb_left.g), 0.5)).g,

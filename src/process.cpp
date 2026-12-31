@@ -171,6 +171,7 @@ namespace proc {
     constexpr const char *ENV_LOSSLESS_ANIME4K_VRS = "SUNSHINE_LOSSLESS_SCALING_ANIME4K_VRS";
     constexpr const char *ENV_LOSSLESS_LAUNCH_DELAY = "SUNSHINE_LOSSLESS_SCALING_LAUNCH_DELAY";
     constexpr const char *ENV_LOSSLESS_LEGACY_AUTO_DETECT = "SUNSHINE_LOSSLESS_SCALING_LEGACY_AUTO_DETECT";
+
 #if defined(_WIN32) || defined(__linux__)  // RTX Video HDR runs on Windows and Linux
     constexpr std::array<std::string_view, 6> RTX_HDR_LIVE_KEYS {
       "rtx_hdr"sv,
@@ -1064,8 +1065,8 @@ namespace proc {
       _steam_tracker(std::move(other._steam_tracker)),
       _steam_process_controller(std::move(other._steam_process_controller)),
       _steam_tracking_active(other._steam_tracking_active),
-      _steam_tracking_associated(other._steam_tracking_associated),
       _steam_tracking_deadline(other._steam_tracking_deadline),
+      _steam_reassociation_deadline(other._steam_reassociation_deadline),
       _steam_last_tracking_poll(other._steam_last_tracking_poll),
       _process(std::move(other._process)),
       _process_group(std::move(other._process_group)),
@@ -1087,6 +1088,7 @@ namespace proc {
       _lossless_last_exe_path(std::move(other._lossless_last_exe_path))
 #endif
   {
+    _app_metadata.take_from(other._app_metadata);
 #ifdef _WIN32
     _lossless_stop_requested.store(other._lossless_stop_requested.load(std::memory_order_acquire), std::memory_order_release);
     _deferred_launch = other._deferred_launch.load(std::memory_order_acquire);
@@ -1102,6 +1104,7 @@ namespace proc {
       stop_lossless_scaling_support();
 #endif
       catalog::move_state(catalog_state(), other.catalog_state());
+      _app_metadata.take_from(other._app_metadata);
       rtsp_pause = std::exchange(other.rtsp_pause, rtsp_pause_e::unstreamed);
       _app_launch_time = other._app_launch_time;
       _active_client_uuid = std::move(other._active_client_uuid);
@@ -1115,8 +1118,8 @@ namespace proc {
       _steam_tracker = std::move(other._steam_tracker);
       _steam_process_controller = std::move(other._steam_process_controller);
       _steam_tracking_active = other._steam_tracking_active;
-      _steam_tracking_associated = other._steam_tracking_associated;
       _steam_tracking_deadline = other._steam_tracking_deadline;
+      _steam_reassociation_deadline = other._steam_reassociation_deadline;
       _steam_last_tracking_poll = other._steam_last_tracking_poll;
       _process = std::move(other._process);
       _process_group = std::move(other._process_group);
@@ -1289,7 +1292,7 @@ namespace proc {
     }
 
     ~deinit_t() {
-      paused_app_monitor_.stop();
+      app_monitor_.stop();
       proc.terminate();
     }
 
@@ -1297,17 +1300,22 @@ namespace proc {
 #ifdef _WIN32
     std::unique_ptr<platf::deinit_t> playnite_integration_;
 #endif
-    paused_app_monitor_t paused_app_monitor_ {
-      [] {
+    paused_app_monitor_t app_monitor_ {
+      [next_paused_poll = std::chrono::steady_clock::now() + 3s]() mutable {
+        const auto now = std::chrono::steady_clock::now();
+        const bool include_paused = now >= next_paused_poll;
+        if (include_paused) {
+          next_paused_poll = now + 3s;
+        }
         try {
-          proc.poll_paused_app();
+          proc.poll_background_app(include_paused);
         } catch (const std::exception &e) {
-          BOOST_LOG(error) << "Paused app monitor: liveness check failed: " << e.what();
+          BOOST_LOG(error) << "App monitor: liveness check failed: " << e.what();
         } catch (...) {
-          BOOST_LOG(error) << "Paused app monitor: liveness check failed.";
+          BOOST_LOG(error) << "App monitor: liveness check failed.";
         }
       },
-      3s,
+      100ms,
     };
   };
 
@@ -1404,6 +1412,7 @@ namespace proc {
     _app_id = input_only_app_id;
     _app_name = "Remote Input";
     _app.uuid = REMOTE_INPUT_UUID;
+    publish_app_instance();
     _app.terminate_on_pause = true;
     allow_client_commands = false;
     placebo = true;
@@ -1462,6 +1471,8 @@ namespace proc {
     rtsp_pause = initial_rtsp_pause_state();
     _app = app;
     _app_id = util::from_view(app.id);
+    _app_name = app.name;
+    publish_app_instance();
     audio::app_started();
 #ifdef _WIN32
     platf::dualsense_usbip_gamepad::set_application_active(true);
@@ -1469,7 +1480,6 @@ namespace proc {
     // restore deferred by the previous app must not fire at this session's end.
     clear_deferred_display_revert();
 #endif
-    _app_name = app.name;
     _launch_session = launch_session;
     _active_client_uuid = launch_session ? launch_session->client_uuid : std::string();
     _active_client_vdd_identity_token = launch_session ? launch_session->normal_vdd_identity_token : 0;
@@ -2830,8 +2840,8 @@ namespace proc {
       if (!provider_id.empty() && !provider_directory.empty()) {
         _steam_tracker.clear();
         _steam_tracking_active = _steam_tracker.begin(provider_directory);
-        _steam_tracking_associated = false;
         _steam_tracking_deadline = std::chrono::steady_clock::now() + 15s;
+        _steam_reassociation_deadline = {};
         _steam_last_tracking_poll = {};
         if (!_steam_tracking_active) {
           BOOST_LOG(warning) << provider_name << " app " << provider_id
@@ -2893,26 +2903,38 @@ namespace proc {
   }
 
   int proc_t::running() {
-    return observe_app(false);
+    return observe_app(observation_e::caller);
   }
 
-  void proc_t::poll_paused_app() {
-    (void) observe_app(true);
+  void proc_t::poll_background_app(bool include_paused) {
+    if (current_app_id() > 0) {
+      (void) observe_app(include_paused ? observation_e::rtsp_or_paused : observation_e::rtsp);
+      return;
+    }
+
+#ifndef _WIN32
+    // Processless RTSP peers can still launch detached client commands.
+    // Collect their children without entering app liveness or cleanup.
+    if (stream::session::running_sessions.load(std::memory_order_acquire) > 0) {
+      bp::child::reap_detached();
+    }
+#endif
   }
 
-  int proc_t::observe_app(bool paused_only) {
+  int proc_t::observe_app(observation_e observation) {
     host_stream_control::activity_guard_t activity;
     if (!activity) return current_app_id();
     return observe_app_liveness(
       nvhttp::stream_lifecycle_mutex(),
       [this] { return current_app_id(); },
-      [this, paused_only] {
-        if (!paused_only) return true;
-        // Never start a login/controller-deferred app without a client. Check
-        // under the same gate as execute(), not before acquiring that gate.
-        if (current_app_id() <= 0) return false;
-        return paused_app_poll_allowed(current_app_id(), is_launch_deferred(),
-                                       stream::session::has_capture_runtime_owner());
+      [this, observation] {
+        if (observation == observation_e::caller) return true;
+        const int app_id = current_app_id();
+        if (app_id <= 0) return false;
+        // Check eligibility under the same gate as launch and session join.
+        if (stream::session::running_sessions.load(std::memory_order_acquire) > 0) return true;
+        return observation == observation_e::rtsp_or_paused &&
+               paused_app_poll_allowed(app_id, is_launch_deferred(), stream::session::has_capture_runtime_owner());
       },
       [this] { return running_locked(); }
     );
@@ -3017,46 +3039,71 @@ namespace proc {
     }
 #endif
 
+    constexpr auto auto_detach_window = 5s;
     if (_steam_tracking_active) {
       const auto now = std::chrono::steady_clock::now();
+      const bool previously_associated = _steam_tracker.has_ever_associated();
+      // An install-path match can be a launcher. Keep polling through an
+      // early gap so the tracker can pick up the game when it starts.
       constexpr auto tracking_poll_interval = 100ms;
+      std::optional<platf::steam::lifecycle::association_result> polled;
       if (_steam_last_tracking_poll.time_since_epoch().count() == 0 || now - _steam_last_tracking_poll >= tracking_poll_interval) {
         _steam_last_tracking_poll = now;
-        const auto tracking = _steam_tracker.finish();
-        if (tracking.associated()) {
-          if (!_steam_tracking_associated) {
-            const auto provider_name = !_app.steam_id.empty() ? "Steam" : "Lutris";
-            const auto provider_id = !_app.steam_id.empty() ? _app.steam_id : _app.lutris_id;
-            BOOST_LOG(info) << provider_name << " app " << provider_id
-                            << " associated with " << tracking.tree.processes.size()
-                            << " tracked process(es).";
-          }
-          _steam_tracking_associated = true;
-          placebo = false;
-        } else if (_steam_tracking_associated && tracking.reason.find("unavailable") == std::string::npos) {
-          // A complete snapshot with no retained PID means the tracked game
-          // tree has exited. Let the normal cleanup path run below.
-          _steam_tracking_associated = false;
-          _steam_tracking_active = false;
+        polled = _steam_tracker.finish();
+        const auto startup_deadline = _app_launch_time + auto_detach_window;
+        if (polled->associated()) {
+          _steam_reassociation_deadline = {};
+        } else if (previously_associated && polled->snapshot_complete && _app.auto_detach &&
+                   now < startup_deadline && _steam_reassociation_deadline == std::chrono::steady_clock::time_point {}) {
+          // Allow at least a second for a successor first observed near the deadline.
+          _steam_reassociation_deadline = std::max(startup_deadline, now + 1s);
         }
       }
+      const bool allow_launcher_handoff = now < _steam_reassociation_deadline;
+      const auto provider_name = !_app.steam_id.empty() ? "Steam" : "Lutris";
+      const auto provider_id = !_app.steam_id.empty() ? _app.steam_id : _app.lutris_id;
+      using platf::steam::lifecycle::launch_poll_action;
+      switch (platf::steam::lifecycle::decide_launch_poll(
+        previously_associated, polled, now < _steam_tracking_deadline, allow_launcher_handoff
+      )) {
+        case launch_poll_action::game_running:
+          if (!previously_associated && polled) {
+            BOOST_LOG(info) << provider_name << " app " << provider_id
+                            << " associated with " << polled->tree.processes.size()
+                            << " tracked process(es).";
+          }
+          placebo = false;
+          return _app_id;
+        case launch_poll_action::keep_waiting:
+          return _app_id;
+        case launch_poll_action::detach:
+          BOOST_LOG(warning) << provider_name << " app " << provider_id
+                             << " process tree remained untrackable after the 15 second launch window."
+                             << " Keeping the stream open in detached mode.";
+          _steam_tracking_active = false;
+          placebo = true;
+          return _app_id;
+        case launch_poll_action::game_exited:
+          BOOST_LOG(info) << provider_name << " app " << provider_id << " tracked process tree exited.";
+          _steam_tracking_active = false;
+          break;
+      }
+    }
 
-      if (_steam_tracking_associated) {
+    // An associated tree has exited once active tracking ends. Retain that
+    // result while a wait-all launch still owns a live child or group.
+    if (_steam_tracker.has_ever_associated()) {
+      if (_app.wait_all && (_process.running() ||
+                            (_process_group && platf::process_group_running((std::uintptr_t) _process_group.native_handle())))) {
         return _app_id;
       }
-      if (now < _steam_tracking_deadline) {
-        // Keep the stream alive while Steam is still starting the game. This
-        // preserves the existing detached/placebo behavior if association
-        // eventually fails, without turning polling into a blocking wait.
-        return _app_id;
-      }
-
-      BOOST_LOG(warning) << "Steam app " << _app.steam_id
-                         << " process tree remained untrackable after the 15 second launch window;"
-                            " retaining detached streaming behavior.";
-      _steam_tracking_active = false;
-      placebo = true;
-      return _app_id;
+      auto clear_exiting = util::fail_guard([this] {
+        _tracked_app_exiting.store(false, std::memory_order_release);
+      });
+      _tracked_app_exiting.store(true, std::memory_order_release);
+      stream::session::notify_tracked_game_exit();
+      terminate(false, true, false, true);
+      return 0;
     }
 
     if (placebo) {
@@ -3068,7 +3115,8 @@ namespace proc {
     } else if (_app.wait_all && _process_group && platf::process_group_running((std::uintptr_t) _process_group.native_handle())) {
       // A launcher may exit before the game processes in its group.
       return _app_id;
-    } else if (_app.auto_detach && std::chrono::steady_clock::now() - _app_launch_time < 5s) {
+    } else if (_app.auto_detach && !_steam_tracker.has_ever_associated() &&
+               std::chrono::steady_clock::now() - _app_launch_time < auto_detach_window) {
       BOOST_LOG(info) << "App exited with code ["sv << _process.native_exit_code() << "] within 5 seconds of launch. Treating the app as a detached command."sv;
       BOOST_LOG(info) << "Adjust this behavior in the Applications tab or apps.json if this is not what you want."sv;
       BOOST_LOG(info) << "Playnite launch path complete; treating app as placebo (status-driven).";
@@ -3096,6 +3144,10 @@ namespace proc {
 
   int proc_t::current_app_id() const {
     return _app_id.load(std::memory_order_acquire);
+  }
+
+  bool proc_t::tracked_app_exiting() const {
+    return _tracked_app_exiting.load(std::memory_order_acquire);
   }
 
   void proc_t::resume() {
@@ -3308,8 +3360,34 @@ namespace proc {
 #ifdef _WIN32
     return _app_id > 0 && !placebo && (_process || _process_group);
 #else
-    return _app_id > 0 && !placebo && (_steam_tracking_associated || static_cast<bool>(_process));
+    return _app_id > 0 && !placebo &&
+           ((_steam_tracking_active && !_steam_tracker.tree().empty()) || static_cast<bool>(_process));
 #endif
+  }
+
+  void proc_t::publish_app_instance() {
+    static std::atomic_uint64_t next_instance {1};
+    _app_metadata.publish(std::make_shared<const app_metadata_t>(_app_id.load(), _app_name, _app.uuid),
+                          next_instance.fetch_add(1, std::memory_order_relaxed));
+  }
+
+  std::shared_ptr<const app_metadata_t> proc_t::current_app_metadata() const {
+    return _app_metadata.load();
+  }
+
+  std::uint64_t proc_t::current_app_instance() const {
+    return _app_metadata.current_instance();
+  }
+
+  bool proc_t::terminate_if_current(std::uint64_t instance) {
+    host_stream_control::activity_guard_t activity;
+    if (!activity) return false;
+    std::lock_guard lock {nvhttp::stream_lifecycle_mutex()};
+    if (current_app_instance() != instance) return false;
+    if (instance != 0) {
+      terminate(false, true, false, true);
+    }
+    return true;
   }
 
   void proc_t::terminate(
@@ -3332,6 +3410,13 @@ namespace proc {
         std::unique_lock<std::mutex> {nvhttp::stream_lifecycle_mutex()};
     }
 
+    _app_metadata.begin_teardown();
+#ifdef _WIN32
+    // Explicit RTSP teardown (/cancel or replacement) owns its finalization.
+    // A failed launch holding the config read gate cannot run the finalizer,
+    // which applies configuration under the write gate.
+    const bool can_finalize_runtime = rtsp_pause != rtsp_pause_e::terminating && !config_read_gate_held;
+#endif
     rtsp_pause = rtsp_pause_e::terminating;
 
     // Stop launch-time focus work before tearing down the application.
@@ -3422,8 +3507,8 @@ namespace proc {
     }
     _steam_tracker.clear();
     _steam_tracking_active = false;
-    _steam_tracking_associated = false;
     _steam_tracking_deadline = {};
+    _steam_reassociation_deadline = {};
     _steam_last_tracking_poll = {};
 
     // Regardless, ensure process group is terminated (graceful then forceful with remaining timeout)
@@ -3521,7 +3606,7 @@ namespace proc {
 
     // A draining normal capture or retained Remote Monitor keeps cleanup and
     // REVERT pending until the final capture reference has been released.
-    const bool other_streaming_session_active =
+    bool other_streaming_session_active =
       stream::session::has_shared_runtime_owner();
 
 #ifdef _WIN32
@@ -3575,36 +3660,35 @@ namespace proc {
       clear_deferred_display_revert();
       BOOST_LOG(info) << "Skipping display revert during app replacement because the new session owns startup display setup.";
 #endif
-    } else if (should_dispatch_revert && !other_streaming_session_active) {
+    } else if (should_dispatch_revert) {
 #ifdef _WIN32
-      clear_deferred_display_revert();
-      const bool reverted = display_helper_integration::revert();
-      if (reverted && rtsp_stream::session_count_no_cleanup() == 0) {
-        BOOST_LOG(debug) << "Display helper: stopping watchdog after app termination.";
-        display_helper_integration::stop_watchdog();
-      }
-#elif defined(__linux__)
-      platf::linux_display::backend().cancel_scheduled_revert();
-      if (config::video.dd.config_revert_delay.count() > 0) {
-        platf::linux_display::backend().schedule_revert(
-          config::video.dd.config_revert_delay,
-          "app-end delay"
-        );
-      } else {
-        (void) display_helper_integration::revert();
-      }
-#endif
-    } else if (should_dispatch_revert && other_streaming_session_active) {
-#ifdef _WIN32
+      // Use one app-owned request for immediate and deferred finalization.
+      // A replacement can cancel it if startup takes ownership in between.
       defer_display_revert();
 #endif
-      BOOST_LOG(info) << "Deferring display revert after app termination because another streaming session is still active.";
+      if (other_streaming_session_active) {
+        BOOST_LOG(info) << "Deferring display revert after app termination because another streaming session is still active.";
+      }
+#ifdef __linux__
+      else {
+        platf::linux_display::backend().cancel_scheduled_revert();
+        if (config::video.dd.config_revert_delay.count() > 0) {
+          platf::linux_display::backend().schedule_revert(
+            config::video.dd.config_revert_delay,
+            "app-end delay"
+          );
+        } else {
+          (void) display_helper_integration::revert();
+        }
+      }
+#endif
     }
 
     _active_client_uuid.clear();
     _active_client_vdd_identity_token = 0;
     _app_launch_time = {};
     _app_id = -1;
+    _app_metadata.publish(nullptr, 0);
 #ifdef _WIN32
     // A suspended application owns its limiter independently of RTSP/WebRTC.
     // Drop that lifetime under the stream lifecycle gate before restoring config;
@@ -3635,6 +3719,41 @@ namespace proc {
           task_pool.pushDelayed(std::move(retry), delay);
         });
     }
+
+#ifdef _WIN32
+    if (should_dispatch_revert && !skip_display_revert) {
+      // A paused game's display reservation can outlive the last transport.
+      // Let the shared finalizer own both the app-end REVERT and config reset.
+      if (can_finalize_runtime && !stream::session::has_capture_runtime_owner() &&
+          stream::session::finalize_shared_runtime_if_idle("app_exit")) {
+        return;
+      }
+
+      // A queued startup can reserve the runtime before acquiring lifecycle.
+      // The finalizer returns false for both deferred and unarmed cleanup.
+      other_streaming_session_active = stream::session::has_shared_runtime_owner();
+      bool app_restore_dispatched = false;
+      if (!other_streaming_session_active && consume_deferred_display_revert()) {
+        app_restore_dispatched = display_helper_integration::revert();
+        // A pause may already have released platform scheduling. Even if
+        // REVERT failed, only a new owner needs the retained worker.
+        other_streaming_session_active = stream::session::has_shared_runtime_owner();
+        if (!other_streaming_session_active) {
+          BOOST_LOG(debug) << "Display helper: stopping watchdog after app termination.";
+          display_helper_integration::stop_watchdog();
+        } else if (!app_restore_dispatched) {
+          // A queued startup prevented retirement of the Resume generation.
+          // Keep the app request cancellable until the next idle boundary.
+          defer_display_revert();
+        }
+      }
+      if (other_streaming_session_active && can_finalize_runtime) {
+        // If startup aborts, finish watchdog and config cleanup without
+        // disturbing a restore the helper has already accepted.
+        stream::session::arm_shared_runtime_cleanup(std::nullopt, app_restore_dispatched);
+      }
+    }
+#endif
 
     // Clear any per-app runtime config overrides now that the app is terminating.
     // If we can safely hot-apply immediately, restore global config now; otherwise defer.
@@ -3707,12 +3826,36 @@ namespace proc {
     return _app;
   }
 
+  std::optional<std::string> proc_t::active_app_config_override(int app_id, const std::string &key) const {
+    std::scoped_lock lk(_apps_mutex);
+    if (app_id > 0 && _app_id == app_id) {
+      if (const auto it = _app.config_overrides.find(key); it != _app.config_overrides.end()) {
+        return it->second;
+      }
+    }
+    return std::nullopt;
+  }
+
+  void proc_t::retain_app_stream_audio_override(int app_id, const ctx_t &app) {
+    std::scoped_lock lk(_apps_mutex);
+    if (app_id <= 0 || _app_id != app_id) {
+      return;
+    }
+    if (const auto it = app.config_overrides.find("stream_audio"); it != app.config_overrides.end()) {
+      _app.config_overrides.insert_or_assign(it->first, it->second);
+    } else {
+      _app.config_overrides.erase("stream_audio");
+    }
+  }
+
   std::string proc_t::get_last_run_app_name() {
-    return _app_name;
+    auto app = current_app_metadata();
+    return app ? app->name : std::string {};
   }
 
   std::string proc_t::get_running_app_uuid() {
-    return _app.uuid;
+    auto app = current_app_metadata();
+    return app ? app->uuid : std::string {};
   }
 
   bp::environment proc_t::get_env() {

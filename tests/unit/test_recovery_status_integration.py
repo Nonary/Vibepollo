@@ -111,6 +111,7 @@ namespace display_helper::v2 {
     std::optional<int> active_mutation_worker_ {1}, recovery_baseline_present_devices_;
     bool recovery_armed_ = true, display_changes_pending_recovery_ = true;
     bool unconfirmed_cancelled_mutation_ = false, restore_task_created_ = true;
+    bool preserve_reconnect_baseline_ = true;
     bool staged_state_prepared_ = false, exit_after_staged_state_reset_ = false;
     std::optional<bool> recovery_staged_state_reset_succeeded_;
     std::optional<std::chrono::steady_clock::time_point> recovery_event_feedback_quiet_until_;
@@ -226,16 +227,19 @@ namespace display_helper::v2 {
     };
     machine.handle_message(Message{RecoveryValidationCompleted{true, 1}});
     assert(machine.results.front().status == RecoveryStatus::restored);
+    assert(!machine.preserve_reconnect_baseline_);
     assert(machine.system_.generation == 2);
 
     StateMachine failed;
     initialize_machine(failed);
     failed.handle_message(Message{RecoveryValidationCompleted{false, 1}});
     assert(failed.results.back().status == RecoveryStatus::failed);
+    assert(failed.preserve_reconnect_baseline_);
     StateMachine stale;
     initialize_machine(stale);
     stale.handle_message(Message{RecoveryValidationCompleted{true, 2}});
     assert(stale.results.back().status != RecoveryStatus::restored);
+    assert(stale.preserve_reconnect_baseline_);
   }
 
   void test_message_dispatch_publishes_status_notification() {

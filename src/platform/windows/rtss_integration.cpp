@@ -2168,7 +2168,7 @@ namespace platf {
     }
   }  // namespace
 
-  rtss_recovery_audit_result rtss_audit_pending_recovery() {
+  rtss_recovery_audit_result rtss_audit_pending_recovery(bool verify_live_limit) {
     std::scoped_lock lock {g_rtss_lifecycle_mutex};
     auto retain_exclusive = []() {
       g_limit_active = true;
@@ -2201,7 +2201,7 @@ namespace platf {
       if (recovery != recovery_result_t::resolved) {
         return retain_exclusive();
       }
-      if (!resolved_mutation) {
+      if (!resolved_mutation && !verify_live_limit) {
         // Nothing was owned and nothing needed restoring, so Sunshine has no outstanding
         // mutation of its own. It owes no exclusivity here: probing the user's live RTSS
         // would hand their own unrelated Global limit the provider slot, and the probe's

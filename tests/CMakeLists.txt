@@ -208,35 +208,13 @@ include("${SUNSHINE_TEST_REPOSITORY_ROOT}/cmake/dependencies/nlohmann_json.cmake
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SQLITE3 REQUIRED IMPORTED_TARGET sqlite3)
-set(_sunshine_test_boost_components
-    algorithm
-    asio
-    crc
-    format
-    function
-    log
-    log_setup
-    property_tree
-    regex
-    system
-    uuid)
-if(SUNSHINE_TEST_ENABLE_COMPONENT)
-    list(APPEND _sunshine_test_boost_components process)
-    if(UNIX)
-        list(APPEND _sunshine_test_boost_components filesystem program_options)
-    endif()
-endif()
-set(_sunshine_test_missing_boost_target FALSE)
-foreach(_sunshine_test_boost_component IN LISTS _sunshine_test_boost_components)
-    if(NOT TARGET "Boost::${_sunshine_test_boost_component}")
-        set(_sunshine_test_missing_boost_target TRUE)
-        break()
-    endif()
-endforeach()
-if(_sunshine_test_missing_boost_target)
-    find_package(Boost CONFIG REQUIRED COMPONENTS
-        ${_sunshine_test_boost_components})
-endif()
+# Reuse the repository's pinned system-first Boost discovery and FetchContent
+# fallback. The standalone entry point has no top-level BUILD_TESTS option,
+# so enable the same test component set while loading the shared dependency.
+set(_sunshine_test_previous_build_tests "${BUILD_TESTS}")
+set(BUILD_TESTS ON)
+include("${SUNSHINE_TEST_REPOSITORY_ROOT}/cmake/dependencies/Boost_Sunshine.cmake")
+set(BUILD_TESTS "${_sunshine_test_previous_build_tests}")
 find_package(OpenSSL REQUIRED)
 
 set(SUNSHINE_TEST_SOCKET_LIBRARIES "")
@@ -309,6 +287,13 @@ if(SUNSHINE_TEST_PYTHON_EXECUTABLE AND NOT WIN32)
             "${CMAKE_CURRENT_LIST_DIR}/unit/platform/windows/test_pyrowave_pre_copy.py"
             "${SUNSHINE_TEST_REPOSITORY_ROOT}" "${CMAKE_CXX_COMPILER}")
     set_tests_properties(test_component_pyrowave_pre_copy PROPERTIES LABELS "component" TIMEOUT 60)
+    # Source-text pin: the D3D12 conversion is the default, HIGH priority, with
+    # session-start fallback reporting.
+    add_test(NAME test_component_pyrowave_d3d12_default
+        COMMAND "${SUNSHINE_TEST_PYTHON_EXECUTABLE}"
+            "${CMAKE_CURRENT_LIST_DIR}/unit/platform/windows/test_pyrowave_d3d12_default.py"
+            "${SUNSHINE_TEST_REPOSITORY_ROOT}")
+    set_tests_properties(test_component_pyrowave_d3d12_default PROPERTIES LABELS "component" TIMEOUT 30)
     add_test(NAME test_component_windows_input_desktop
         COMMAND "${SUNSHINE_TEST_PYTHON_EXECUTABLE}"
             "${SUNSHINE_TEST_REPOSITORY_ROOT}/tools/tests/test_input_desktop.py"
@@ -833,6 +818,8 @@ sunshine_register_component(NAME test_component_legacy_restore_event_policy TEST
 sunshine_register_component(NAME test_component_recovery_status_policy TEST_SOURCE unit/test_recovery_status_policy.cpp)
 sunshine_register_component(NAME test_component_wake_recovery_cleanup_policy
     TEST_SOURCE unit/platform/windows/test_wake_recovery_cleanup_policy.cpp)
+sunshine_register_component(NAME test_component_frame_limiter_nvcp_recovery_policy
+    TEST_SOURCE unit/platform/windows/test_frame_limiter_nvcp_recovery_policy.cpp)
 sunshine_register_component(NAME test_component_http_auth TEST_SOURCE unit/test_http_auth.cpp
     EXTRA_TEST_SOURCES "${CMAKE_CURRENT_LIST_DIR}/unit/test_confighttp.cpp"
     PRODUCT_SOURCES
@@ -884,7 +871,10 @@ sunshine_register_component(NAME test_component_hardware_metrics TEST_SOURCE uni
 sunshine_register_component(NAME test_component_host_stats TEST_SOURCE unit/test_host_stats.cpp
     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/host_stats_service.cpp")
 sunshine_register_component(NAME test_component_audio_policy TEST_SOURCE unit/test_audio.cpp
-    PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/audio_policy.cpp")
+    PRODUCT_SOURCES
+        "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/audio_policy.cpp"
+        "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/crypto.cpp"
+    LINK_LIBRARIES OpenSSL::Crypto nlohmann_json::nlohmann_json)
 sunshine_register_component(NAME test_component_mouse_policy TEST_SOURCE unit/test_mouse.cpp
     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/mouse_input.cpp")
 sunshine_register_component(NAME test_component_platform_common TEST_SOURCE unit/platform/test_common.cpp
@@ -1365,10 +1355,13 @@ endif()
 if(NOT WIN32)
     sunshine_register_component(NAME test_component_windows_display_recovery
         TEST_SOURCE unit/test_display_helper_v2_state_machine.cpp
-        EXTRA_TEST_SOURCES "${CMAKE_CURRENT_LIST_DIR}/unit/test_display_helper_v2_restore_engine.cpp"
+        EXTRA_TEST_SOURCES
+            "${CMAKE_CURRENT_LIST_DIR}/unit/test_display_helper_v2_restore_engine.cpp"
+            "${CMAKE_CURRENT_LIST_DIR}/unit/test_display_helper_v2_topology_transition.cpp"
         DEFINITIONS SUNSHINE_TEST_PORTABLE_WINDOWS_TYPES
         INCLUDE_DIRECTORIES "${CMAKE_CURRENT_LIST_DIR}/support/display_helper_core"
         PRODUCT_SOURCES
+            "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/platform/windows/display_helper_request_policy.cpp"
             "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/platform/windows/display_helper_v2/diagnostics.cpp"
             "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/platform/windows/display_helper_v2/text_storage.cpp"
             "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/platform/windows/display_helper_v2/topology_policy.cpp"
@@ -1770,6 +1763,16 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND SUNSHINE_TEST_ENABLE_COMPONENT)
                 "${SUNSHINE_TEST_REPOSITORY_ROOT}" "${CMAKE_CXX_COMPILER}"
                 "$<TARGET_PROPERTY:nlohmann_json::nlohmann_json,INTERFACE_INCLUDE_DIRECTORIES>")
         set_tests_properties(test_component_linux_kms_encoder_tiers PROPERTIES LABELS "component" TIMEOUT 45)
+        add_test(NAME test_component_linux_vaapi_chroma_geometry
+            COMMAND "${CMAKE_COMMAND}" -E env "CXX=${CMAKE_CXX_COMPILER}"
+                "${SUNSHINE_TEST_PYTHON_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_LIST_DIR}/unit/platform/linux/test_vaapi_chroma_geometry.py" -v)
+        set_tests_properties(test_component_linux_vaapi_chroma_geometry PROPERTIES LABELS "component" TIMEOUT 45)
+        add_test(NAME test_component_linux_vaapi_persistent_failure_recovery
+            COMMAND "${CMAKE_COMMAND}" -E env "CXX=${CMAKE_CXX_COMPILER}"
+                "${SUNSHINE_TEST_PYTHON_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_LIST_DIR}/unit/platform/linux/test_vaapi_persistent_failure_recovery.py" -v)
+        set_tests_properties(test_component_linux_vaapi_persistent_failure_recovery PROPERTIES LABELS "component" TIMEOUT 45)
         add_test(NAME test_component_linux_kwin_relay_fallback
             COMMAND "${SUNSHINE_TEST_PYTHON_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/platform/linux/test_kwin_relay_fallback.py"
                 "${SUNSHINE_TEST_REPOSITORY_ROOT}" "${CMAKE_CXX_COMPILER}")
@@ -2381,13 +2384,13 @@ if(WIN32 AND TARGET pyrowave::capi)
     target_compile_definitions(test_pyrowave_windows_gpu PRIVATE
         "PYROWAVE_TEST_SHADER_PATH=L\"${SUNSHINE_TEST_REPOSITORY_ROOT}/src_assets/windows/assets/shaders/directx/convert_pyrowave_cs.hlsl\"")
     target_link_libraries(test_pyrowave_windows_gpu PRIVATE pyrowave::capi d3d11 dxgi d3dcompiler nlohmann_json::nlohmann_json)
-    if(SUNSHINE_EXPERIMENTAL_PYROWAVE_D3D12)
+    if(SUNSHINE_PYROWAVE_D3D12_CONVERSION)
         target_sources(test_pyrowave_windows_gpu PRIVATE
             "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/platform/windows/pyrowave_d3d12_conversion.cpp")
-        target_compile_definitions(test_pyrowave_windows_gpu PRIVATE SUNSHINE_EXPERIMENTAL_PYROWAVE_D3D12=1)
+        target_compile_definitions(test_pyrowave_windows_gpu PRIVATE SUNSHINE_PYROWAVE_D3D12_CONVERSION=1)
         target_link_libraries(test_pyrowave_windows_gpu PRIVATE d3d12)
         add_test(NAME pyrowave_windows_d3d12_gpu COMMAND test_pyrowave_windows_gpu 0 d3d12)
-        set_tests_properties(pyrowave_windows_d3d12_gpu PROPERTIES SKIP_RETURN_CODE 77 LABELS "integration;gpu;experimental")
+        set_tests_properties(pyrowave_windows_d3d12_gpu PROPERTIES SKIP_RETURN_CODE 77 LABELS "integration;gpu")
     endif()
     add_test(NAME pyrowave_windows_gpu COMMAND test_pyrowave_windows_gpu)
     add_test(NAME pyrowave_windows_missing_adapter COMMAND test_pyrowave_windows_gpu --missing-adapter)

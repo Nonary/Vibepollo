@@ -255,12 +255,17 @@ namespace platf::dxgi {
   }
 
   bool ipc_session_t::probe_first_frame(std::chrono::steady_clock::time_point deadline) {
+    _probe_deadline = deadline;
     initialize_if_needed(deadline);
+    const auto usable = [this] {
+      return is_initialized() && !stop_requested() && !should_reinit() && !should_swap_to_dxgi();
+    };
     const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
     // The helper can publish its first frame before the texture is mapped.
     // In that case setup has already recorded its frame ID.
-    return is_initialized() && remaining.count() > 0 &&
-           (_last_frame_id != 0 || wait_for_frame(remaining) == capture_e::ok);
+    return usable() && remaining.count() > 0 &&
+           (_last_frame_id != 0 || wait_for_frame(remaining) == capture_e::ok) &&
+           usable() && std::chrono::steady_clock::now() < deadline;
   }
 
   void ipc_session_t::initialize_if_needed(std::optional<std::chrono::steady_clock::time_point> startup_deadline) {
@@ -1025,8 +1030,13 @@ namespace platf::dxgi {
 
     DWORD exit_code = 0;
     _process_helper->terminate();  // best effort
-    if (!_process_helper->wait_for(exit_code, wgc_policy::helper_stop_timeout_ms)) {
-      BOOST_LOG(warning) << "WGC helper did not exit within " << wgc_policy::helper_stop_timeout_ms
+    auto timeout_ms = wgc_policy::helper_stop_timeout_ms;
+    if (_probe_deadline) {
+      const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(*_probe_deadline - std::chrono::steady_clock::now());
+      timeout_ms = static_cast<std::uint32_t>(std::clamp<std::int64_t>(remaining.count(), 0, timeout_ms));
+    }
+    if (!_process_helper->wait_for(exit_code, timeout_ms)) {
+      BOOST_LOG(warning) << "WGC helper did not exit within " << timeout_ms
                          << "ms after termination request; continuing teardown.";
       _process_helper = std::make_unique<ProcessHandler>();
     }

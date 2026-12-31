@@ -312,6 +312,7 @@ namespace platf::dxgi {
     std::optional<bool> _sent_cursor_visible;  ///< Last state sent to this helper generation.
     std::atomic<int> _activity_admission_fps {0};  ///< Latest desired helper admission rate, retained across helper restarts.
     std::chrono::steady_clock::time_point _last_helper_stop {};  ///< Last time we tore down the helper.
+    std::optional<std::chrono::steady_clock::time_point> _probe_deadline;  ///< Only set on disposable preflight sessions.
   };
 
 }  // namespace platf::dxgi

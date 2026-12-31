@@ -20,6 +20,7 @@ end = source.index("\n  }", start) + len("\n  }")
 handler = source[start:end]
 
 prefix = r'''#include <cassert>
+#include <memory>
 #include <string>
 #include <nlohmann/json.hpp>
 
@@ -42,9 +43,15 @@ namespace rtsp_stream {
 }
 namespace webrtc_stream { int active_session_count() { return 1; } }
 struct process_t {
-  int current_app_id() { ++current_app_queries; return 44; }
-  int running() { ++destructive_app_queries; return 1; }
-  std::string get_last_run_app_name() { return "Example"; }
+  struct metadata_t { int id; std::string name; };
+  std::shared_ptr<metadata_t> current_app_metadata() {
+    ++current_app_queries;
+    return std::make_shared<metadata_t>(44, "Example");
+  }
+  std::shared_ptr<metadata_t> running() {
+    ++destructive_app_queries;
+    return current_app_metadata();
+  }
 };
 static process_t proc_instance;
 namespace proc { process_t &proc = proc_instance; }
@@ -98,7 +105,7 @@ def run(handler_text: str, should_pass: bool) -> None:
 
 run(handler, should_pass=True)
 mutated = handler.replace("session_count_no_cleanup()", "session_count()")
-mutated = mutated.replace("current_app_id()", "running()")
+mutated = mutated.replace("current_app_metadata()", "running()")
 if mutated == handler:
     raise AssertionError("expected destructive-query mutation did not apply")
 run(mutated, should_pass=False)

@@ -1123,10 +1123,18 @@ private:
   uint64_t _last_diagnostics_slow_hold = 0;
   uint64_t _last_diagnostics_slow_copy = 0;
   uint64_t _last_diagnostics_activity_rate_limited = 0;
+  // Serialize pool reads and publication decisions with the delayed tail.
+  // Lock order is frame -> delivery -> D3D. Never wait for IPC ownership here.
+  std::mutex _frame_mutex;
+  Direct3D11CaptureFrame _deferred_frame = nullptr;
+  bool _deferred_pool_pressure = false;
+  uint64_t _deferred_qpc = 0;
   uint32_t _activity_admission_generation = 0;
   platf::dxgi::wgc_policy::source_admission_t _activity_admission;
   std::mutex _delivery_mutex;
   std::condition_variable _delivery_cv;
+  std::optional<std::chrono::steady_clock::time_point> _deferred_due;  // Protected by _delivery_mutex.
+  std::atomic<bool> _delivery_failed {false};
   std::jthread _delivery_thread;
   std::optional<delivery_frame_t> _pending_delivery_frame;
   bool _delivery_stop = false;
@@ -1177,7 +1185,16 @@ public:
     _last_diagnostics_log_us = std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count();
 
     _delivery_thread = std::jthread([this](std::stop_token stop_token) {
+      // The idle-tail path can now access a WinRT frame on this worker.
+      try {
+        winrt::init_apartment(winrt::apartment_type::multi_threaded);
+      } catch (const winrt::hresult_error &ex) {
+        BOOST_LOG(error) << "Failed to initialize WGC delivery thread: " << ex.code();
+        _delivery_failed.store(true, std::memory_order_release);
+        return;
+      }
       delivery_thread_proc(stop_token);
+      winrt::uninit_apartment();
     });
   }
 
@@ -1188,6 +1205,10 @@ public:
    */
   ~WgcCaptureManager() noexcept {
     shutdown();
+  }
+
+  bool delivery_failed() const noexcept {
+    return _delivery_failed.load(std::memory_order_acquire);
   }
 
   void shutdown() noexcept {
@@ -1219,9 +1240,10 @@ public:
       callback_state->owner = nullptr;
     }
 
+    stop_delivery_thread();
+    _deferred_frame = nullptr;
     cleanup_capture_session();
     cleanup_frame_pool();
-    stop_delivery_thread();
   }
 
 private:
@@ -1350,6 +1372,10 @@ public:
    * @param sender The frame pool that triggered the event.
    */
   void process_frame(Direct3D11CaptureFramePool const &sender) {
+    std::lock_guard frame_lock(_frame_mutex);
+    if (_shutting_down.load(std::memory_order_acquire)) {
+      return;
+    }
     // Track callback invocations
     static std::atomic<uint64_t> callback_count {0};
     auto cc = ++callback_count;
@@ -1391,8 +1417,6 @@ public:
     } else {
       // Frame successfully retrieved
       try {
-        auto surface = frame.Surface();
-
         // Get frame timing information from the WGC frame. The consumer treats
         // it as QPC ticks, so convert from the TimeSpan's 100 ns units.
         static const int64_t qpc_frequency = [] {
@@ -1406,9 +1430,7 @@ public:
           qpc_frequency
         );
         record_frame_arrival(drained_frames);
-        if (admit_activity_frame(source_time_100ns)) {
-          queue_frame_for_delivery(std::move(frame), surface, frame_qpc);
-        }
+        schedule_activity_frame(std::move(frame), source_time_100ns, frame_qpc);
       } catch (const winrt::hresult_error &ex) {
         // Log error
         BOOST_LOG(error) << "WinRT error in frame processing: " << ex.code() << " - " << winrt::to_string(ex.message());
@@ -1534,6 +1556,7 @@ private:
                       << " publish_fps=" << (static_cast<double>(published_delta) / interval_s)
                       << " direct_published=" << direct_published_delta
                       << " drained=" << drained_delta
+                      << " admission_fps=" << g_activity_admission_fps.load(std::memory_order_relaxed)
                       << " activity_rate_limited=" << activity_rate_limited_delta
                       << " empty_drops=" << empty_drop_delta
                       << " delivery_replaced=" << replaced_delta
@@ -1546,7 +1569,7 @@ private:
     }
   }
 
-  bool admit_activity_frame(int64_t source_time_100ns) {
+  void schedule_activity_frame(Direct3D11CaptureFrame frame, int64_t source_time_100ns, uint64_t frame_qpc) {
     uint32_t generation;
     int32_t admission_fps;
     for (;;) {
@@ -1565,16 +1588,63 @@ private:
       _activity_admission = {};
     }
 
-    if (!_activity_admission.admit(
-          admission_fps,
-          source_time_100ns,
-          std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
-        )) {
+    const auto now = std::chrono::steady_clock::now();
+    const auto delay = _activity_admission.reserve(
+      admission_fps, source_time_100ns, std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch())
+    );
+    const bool replacing = static_cast<bool>(_deferred_frame);
+    if (replacing) {
+      // Only a superseded frame was actually lost. Never replay an older
+      // deferred frame behind a newer immediate publication or rate change.
+      _deferred_frame = nullptr;
       _activity_rate_limited_frames.fetch_add(1, std::memory_order_relaxed);
-      return false;
+    }
+    if (delay > std::chrono::nanoseconds::zero()) {
+      _deferred_frame = std::move(frame);
+      _deferred_qpc = frame_qpc;
+      // A checked-out frame occupies a pool slot. Allow another update to
+      // replace it on adaptive sessions, respecting the single-slot VRR limit.
+      _deferred_pool_pressure = true;
+      record_frame_pool_pressure(now);
+      {
+        std::lock_guard lock(_delivery_mutex);
+        const auto due = now + std::chrono::ceil<std::chrono::steady_clock::duration>(delay);
+        if (!_deferred_due || due < *_deferred_due) {
+          _deferred_due = due;
+        }
+      }
+      _delivery_cv.notify_one();
+      return;
     }
 
-    return true;
+    if (replacing) {
+      std::lock_guard lock(_delivery_mutex);
+      _deferred_due.reset();
+    }
+    auto surface = frame.Surface();
+    queue_frame_for_delivery(std::move(frame), surface, frame_qpc);
+  }
+
+  // A final desktop change must reach the host even if WGC goes idle. The
+  // delivery worker drops its lock before entering here. Recheck the deadline
+  // in case a newer callback ran between the timeout and acquiring _frame_mutex.
+  void flush_deferred_frame() {
+    std::lock_guard frame_lock(_frame_mutex);
+    {
+      std::lock_guard lock(_delivery_mutex);
+      if (!_deferred_due || std::chrono::steady_clock::now() < *_deferred_due ||
+          _shutting_down.load(std::memory_order_acquire)) {
+        return;
+      }
+      _deferred_due.reset();
+    }
+    {
+      auto frame = std::exchange(_deferred_frame, nullptr);
+      auto surface = frame.Surface();
+      _activity_admission.commit();
+      queue_frame_for_delivery(std::move(frame), surface, _deferred_qpc);
+    }
+    check_and_adjust_frame_buffer();
   }
 
   /**
@@ -1593,9 +1663,11 @@ private:
    * @return true if buffer was increased, false otherwise.
    */
   bool try_increase_buffer_size(const std::chrono::steady_clock::time_point &now) {
-    if (_drop_timestamps.size() >= 2 && _current_buffer_size < _max_buffer_size) {
+    const bool needs_spare = std::exchange(_deferred_pool_pressure, false) && _current_buffer_size == 1;
+    if ((needs_spare || _drop_timestamps.size() >= 2) && _current_buffer_size < _max_buffer_size) {
       uint32_t new_buffer_size = _current_buffer_size + 1;
-      BOOST_LOG(info) << "Detected " << _drop_timestamps.size() << " frame drops in 5s window, increasing buffer from "
+      BOOST_LOG(info) << "WGC frame pool pressure (empty=" << _drop_timestamps.size()
+                      << ", deferred=" << needs_spare << "), increasing buffer from "
                       << _current_buffer_size << " to " << new_buffer_size
                       << " (approx_extra_pool_latency_ms=" << approximate_extra_pool_latency_ms(new_buffer_size) << ")";
       create_or_adjust_frame_pool(new_buffer_size);
@@ -1889,20 +1961,40 @@ private:
     }
 
     for (;;) {
+      bool flush = false;
       {
         std::unique_lock lock(_delivery_mutex);
-        _delivery_cv.wait(lock, [&]() {
-          return _delivery_stop || stop_token.stop_requested() || _shutting_down.load(std::memory_order_acquire) ||
-                 _pending_delivery_frame.has_value();
-        });
-
-        if (_delivery_stop || stop_token.stop_requested() || _shutting_down.load(std::memory_order_acquire)) {
+        const auto stopping = [&] {
+          return _delivery_stop || stop_token.stop_requested() || _shutting_down.load(std::memory_order_acquire);
+        };
+        while (!stopping()) {
+          if (_deferred_due && std::chrono::steady_clock::now() >= *_deferred_due) {
+            flush = true;
+            break;
+          }
+          if (_pending_delivery_frame) {
+            break;
+          }
+          if (_deferred_due) {
+            const auto due = *_deferred_due;
+            _delivery_cv.wait_until(lock, due);
+          } else {
+            _delivery_cv.wait(lock, [&] {
+              return stopping() || _pending_delivery_frame || _deferred_due;
+            });
+          }
+        }
+        if (stopping()) {
           break;
         }
       }
 
       try {
-        copy_pending_frame_to_shared_texture();
+        if (flush) {
+          flush_deferred_frame();
+        } else {
+          copy_pending_frame_to_shared_texture();
+        }
       } catch (const winrt::hresult_error &ex) {
         BOOST_LOG(error) << "WinRT error in WGC delivery thread: " << ex.code() << " - " << winrt::to_string(ex.message());
       } catch (...) {
@@ -1999,6 +2091,11 @@ private:
     });
 
     if (_delivery_stop || _shutting_down.load(std::memory_order_acquire) || !_pending_delivery_frame) {
+      return;
+    }
+    // A newer frame may have become eligible during AcquireSync. Return
+    // ownership before letting it replace the obsolete scratch copy.
+    if (_deferred_due && shared_mutex_hold_start >= *_deferred_due) {
       return;
     }
     auto frame = std::move(*_pending_delivery_frame);
@@ -2201,6 +2298,11 @@ private:
       return;
     }
 
+    // Recreate invalidates checked-out pool surfaces. Retry after the
+    // deferred frame is replaced or published, even if WGC goes idle.
+    if (_deferred_frame) {
+      return;
+    }
     _last_buffer_check = now;
 
     // 1) Prune old drop timestamps (older than 5 seconds)
@@ -2701,6 +2803,10 @@ int main(int argc, char *argv[]) {
       break;
     }
 
+    if (wgc_capture_manager.delivery_failed()) {
+      pipe_shared->stop();
+      return 1;
+    }
     poll_pending_secure_desktop_transition();
     wgc_capture_manager.update_cursor_capture();
 

@@ -6822,7 +6822,8 @@ namespace VDISPLAY_SUNSHINE {
       const std::uint64_t display_id,
       const std::uint32_t width,
       const std::uint32_t height,
-      const std::uint32_t requested_refresh_millihz
+      const std::uint32_t requested_refresh_millihz,
+      const bool require_descriptor_size = false
     ) {
       if (requested_refresh_millihz == 0) {
         return false;
@@ -6833,17 +6834,24 @@ namespace VDISPLAY_SUNSHINE {
       // the session APPLY fail with ERROR_GEN_FAILURE (black stream). Treat a
       // descriptor with a different size as unsupported so it is recreated.
       const auto state = client.query_display_state();
+      const sunshine_driver::DisplayStateEntry *descriptor = nullptr;
       if (state.ok()) {
-        for (std::uint32_t index = 0;
-             index < state.value.entry_count && index < sunshine_driver::kMaxDisplayStateEntries;
-             ++index) {
+        if (state.value.entry_count > sunshine_driver::kMaxDisplayStateEntries) {
+          return false;
+        }
+        for (std::uint32_t index = 0; index < state.value.entry_count; ++index) {
           const auto &entry = state.value.entries[index];
-          if (entry.kind == sunshine_driver::kDisplayStateKindTemporary &&
-              entry.display_id == display_id &&
-              (entry.width != width || entry.height != height)) {
+          if (entry.kind != sunshine_driver::kDisplayStateKindTemporary || entry.display_id != display_id) {
+            continue;
+          }
+          if (descriptor || entry.width != width || entry.height != height) {
             return false;
           }
+          descriptor = &entry;
         }
+      }
+      if (require_descriptor_size && !descriptor) {
+        return false;
       }
       const auto devices = platf::display_helper::Coordinator::instance().enumerate_devices(
         display_device::DeviceEnumerationDetail::Full
@@ -6886,18 +6894,7 @@ namespace VDISPLAY_SUNSHINE {
         log_control_failure("Sunshine virtual display mode descriptor query", state.status, state.native_error);
         return false;
       }
-      for (std::uint32_t index = 0;
-           index < state.value.entry_count && index < sunshine_driver::kMaxDisplayStateEntries;
-           ++index) {
-        const auto &entry = state.value.entries[index];
-        if (entry.kind == sunshine_driver::kDisplayStateKindTemporary &&
-            entry.display_id == display_id &&
-            entry.width == width && entry.height == height &&
-            entry.refresh_rate_millihz == requested_refresh_millihz) {
-          return true;
-        }
-      }
-      return false;
+      return descriptor && descriptor->refresh_rate_millihz == requested_refresh_millihz;
     }
 
     bool is_virtual_display_present(
@@ -7154,34 +7151,24 @@ namespace VDISPLAY_SUNSHINE {
                 "securely reclaimed Sunshine virtual display"
               );
             const auto existing_presence = existing_virtual_display_presence(display_id);
-            // REVERT can leave the retained target present but inactive. Departing
-            // that PnP monitor and immediately arriving the same stable connector
-            // is precisely the Windows enumeration wedge reproduced by #397.
-            // Reclaim it in place and let the session APPLY reactivate it. Its
-            // driver display_id, EDID product/serial, and connector stay stable;
-            // the helper still applies the new session resolution and refresh.
+            // DISARM can interrupt REVERT before the retained output goes
+            // inactive. Avoid a same-connector PnP depart/arrive cycle in
+            // either state. For an active full catalog, a Windows refresh
+            // match alone cannot prove the descriptor has the requested size.
             const bool requested_refresh_available =
-              (existing_presence == ExistingVirtualDisplayPresence::inactive || requested_resolution_only) &&
-              existing_virtual_display_supports_refresh(client, display_id, width, height, requested_fps);
-            const bool resurrect_inactive =
               replace_existing &&
-              existing_presence == ExistingVirtualDisplayPresence::inactive &&
-              requested_refresh_available;
+              (existing_presence != ExistingVirtualDisplayPresence::missing || requested_resolution_only) &&
+              existing_virtual_display_supports_refresh(
+                client, display_id, width, height, requested_fps,
+                existing_presence == ExistingVirtualDisplayPresence::active && !requested_resolution_only
+              );
             const auto reclaimed_plan =
               VDISPLAY::policy::reclaimed_display_plan_for_session(
-                replace_existing && (!requested_resolution_only || !requested_refresh_available),
+                replace_existing,
                 existing_presence == ExistingVirtualDisplayPresence::inactive,
                 requested_refresh_available,
                 reusable_with_current_provenance
               );
-            if (replace_existing &&
-                existing_presence == ExistingVirtualDisplayPresence::inactive &&
-                !requested_refresh_available) {
-              BOOST_LOG(info) << "Inactive Sunshine virtual display does not advertise the requested "
-                              << requested_fps << " mHz refresh; recreating its mode descriptor"
-                              << " (guid=" << requested_uuid.string()
-                              << ", display_id=" << display_id << ").";
-            }
             if (reclaimed_plan.action == VDISPLAY::policy::reclaimed_display_action::recreate) {
               BOOST_LOG(info)
                 << "Securely releasing the prior owned virtual display before "
@@ -7202,8 +7189,8 @@ namespace VDISPLAY_SUNSHINE {
               // the replacement create on the final transport.
               return std::nullopt;
             } else {
-              if (resurrect_inactive) {
-                BOOST_LOG(info) << "Securely reclaimed inactive Sunshine virtual display in place for session reactivation"
+              if (reclaimed_plan.activation_apply_required) {
+                BOOST_LOG(info) << "Securely reclaimed Sunshine virtual display in place for session APPLY"
                                 << " (guid=" << requested_uuid.string()
                                 << ", display_id=" << display_id << ").";
               }

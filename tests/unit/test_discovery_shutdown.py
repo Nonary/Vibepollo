@@ -175,7 +175,7 @@ CACHE_LOOKUP = r"""
 STAGED_VALIDATION = r"""
   bool validate_encoder(encoder_t &encoder, bool, const std::optional<int> &,
                         std::optional<int> *observed, const std::string &, int, int, safe::signal_t *,
-                        encoder_probe_flags_t &flags, bool &amf_retry) {
+                        encoder_probe_flags_t &flags, bool &amf_retry, std::optional<std::chrono::steady_clock::time_point>) {
     ++validations;
     const bool usable = active_adapter == 7 ? &encoder == &second : &encoder == &first;
     flags.h264.set(encoder_t::PASSED, usable);
@@ -467,7 +467,7 @@ void captureThread(std::shared_ptr<safe::queue_t<capture_ctx_t>>,
             PREFIX, cache, CACHE_LOOKUP, cache_policy,
             "  void log_probe_cache_miss(const probe_cache_key_t &) {}",
             "  std::atomic<std::int64_t> last_negative_hdr_advertisement_probe_ns {0};",
-            "  std::mutex encoder_probe_mutex;",
+            "  std::timed_mutex encoder_probe_mutex;",
             status, signature,
             "  advertised_encoder_capabilities_t advertised_encoder_capabilities(bool, bool *, std::string *);",
             advertised, staged, probe, black_source, HTTP_STUBS,

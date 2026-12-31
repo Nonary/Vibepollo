@@ -220,10 +220,14 @@ TEST(SunshineVirtualDisplay, InactiveRetainedDisplayRecreatesMissingSessionMode)
   EXPECT_FALSE(plan.activation_apply_required);
 }
 
-TEST(SunshineVirtualDisplay, ActiveReplacementStillRecreatesModeDescriptor) {
+TEST(SunshineVirtualDisplay, ActiveRetainedDisplayReusesCompatibleModeAndReapplies) {
   using action = VDISPLAY::policy::reclaimed_display_action;
+  const auto plan = VDISPLAY::policy::reclaimed_display_plan_for_session(true, false, true, true);
+  EXPECT_EQ(plan.action, action::reuse);
+  EXPECT_TRUE(plan.preserve_device_identity);
+  EXPECT_TRUE(plan.activation_apply_required);
   EXPECT_EQ(
-    VDISPLAY::policy::reclaimed_display_plan_for_session(true, false, true, true).action,
+    VDISPLAY::policy::reclaimed_display_plan_for_session(true, false, false, true).action,
     action::recreate
   );
 }

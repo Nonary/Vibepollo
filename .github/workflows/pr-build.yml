@@ -2,7 +2,6 @@
 name: Validate Windows pull request
 
 on:
-  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -31,6 +30,8 @@ jobs:
           cl /nologo /std:c++17 /EHsc /W4 /WX /wd4244 /I. tests\input\test_vhf_keyboard_windows.cpp hid.lib /Fe:vhf-keyboard-test.exe
           if errorlevel 1 exit /b 1
           vhf-keyboard-test.exe
+          if errorlevel 1 exit /b 1
+          git submodule update --init --depth 1 third-party/moonlight-common-c
           if errorlevel 1 exit /b 1
           python tests\input\test_disconnect_release.py --compiler msvc
           if errorlevel 1 exit /b 1

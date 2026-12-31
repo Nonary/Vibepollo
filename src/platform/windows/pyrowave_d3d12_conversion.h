@@ -1,5 +1,6 @@
-// Experimental conversion-only backend. Capture and the Vulkan encoder keep
-// their D3D11 texture contracts; no native AMF DX12 input is provided here.
+// Conversion-only D3D12 backend, the default PyroWave conversion path on
+// Windows. Capture and the Vulkan encoder keep their D3D11 texture contracts;
+// no native AMF DX12 input is provided here.
 #pragma once
 
 #include "pyrowave_d3d11_core.h"
@@ -14,7 +15,6 @@ namespace pyrowave::d3d11 {
   public:
     enum class capture_e {
       ready,  // The exact source lease is pinned before AcquireSync.
-      busy,  // Another source conversion owns this full-LUID frame gate.
       failed,  // The requested keyed source cannot be retained safely.
     };
 
@@ -36,9 +36,9 @@ namespace pyrowave::d3d11 {
 
     ~d3d12_conversion_t();
 
-    // Create the retention sink before acquisition. This pins and validates the
-    // complete caller lease, then moves the exact unarmed mutex interface into
-    // the sink. arm_capture() is called only after AcquireSync returns S_OK.
+    // Wait for the adapter frame gate before staging the caller's lease in the
+    // retention sink. The sink takes the exact unarmed mutex interface before
+    // AcquireSync. arm_capture() is called only after AcquireSync returns S_OK.
     capture_e prepare_capture(const source_t &source, capture_mutex_guard_t &pin);
     [[nodiscard]] IDXGIKeyedMutex *capture_mutex() const noexcept;
     void arm_capture() noexcept;

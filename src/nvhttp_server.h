@@ -4,6 +4,10 @@
  */
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
+#include <optional>
+
 #include "nvhttp_pending_peer.h"
 
 #include <Simple-Web-Server/server_https.hpp>
@@ -26,17 +30,83 @@ namespace nvhttp {
       // Try to send close_notify without waiting for the peer. This destructor
       // can run on the only HTTPS I/O thread after a response has been sent.
       SimpleWeb::error_code ec;
-#if defined(__linux__) && !defined(_WIN32)
       lowest_layer().non_blocking(true, ec);
-#endif
       if (!ec) shutdown(ec);
     }
   };
 
-  class SunshineHTTPSServer: public SimpleWeb::ServerBase<SunshineHTTPS> {
+}  // namespace nvhttp
+
+namespace SimpleWeb {
+  // ServerBase grants the server specialization access to the request's transport.
+  template<>
+  class Server<nvhttp::SunshineHTTPS>: public ServerBase<nvhttp::SunshineHTTPS> {
+  public:
+    using ServerBase::ServerBase;
+
+    // Called on the HTTPS I/O thread. Check the deadline even if the timer callback has yet to run.
+    static bool request_content_expired(const Request &request) {
+      const auto connection = request.connection.lock();
+      return !connection || (connection->timer && connection->timer->expiry() <= asio::steady_timer::clock_type::now());
+    }
+
+    // The HTTPS I/O thread still owns the pending response, so no HTTP read or write is in flight.
+    // An empty result means the probe filled its slice. Yield before inspecting more.
+    static std::optional<bool> request_transport_available(const Request &request) {
+      const auto connection = request.connection.lock();
+      if (!connection) {
+        return false;
+      }
+
+      auto &next_request = *request.streambuf;
+      if (next_request.size() == next_request.max_size()) {
+        return false;
+      }
+      // Bound the amount of pipelined input inspected on the HTTPS thread.
+      constexpr std::size_t probe_limit = 64 * 1024;
+      asio::mutable_buffer buffer = next_request.prepare(std::min(probe_limit, next_request.max_size() - next_request.size()));
+
+      auto &tls = *connection->socket;
+      auto &socket = tls.next_layer();
+      const bool was_nonblocking = socket.non_blocking();
+      error_code ec;
+      if (!was_nonblocking) {
+        socket.non_blocking(true, ec);
+        if (ec) {
+          return false;
+        }
+      }
+
+      // Application data may precede close_notify. Read until TLS needs more
+      // input or reports closure, retaining plaintext for the next HTTP request.
+      std::size_t prefetched = 0;
+      while (buffer.size() != 0) {
+        const auto received = tls.read_some(buffer, ec);
+        prefetched += received;
+        if (ec || received == 0) {
+          break;
+        }
+        buffer += received;
+      }
+      next_request.commit(prefetched);
+      error_code restore_ec;
+      if (!was_nonblocking) {
+        socket.non_blocking(false, restore_ec);
+      }
+      if (!restore_ec && !ec && buffer.size() == 0) {
+        return std::nullopt;
+      }
+      return !restore_ec && (ec == asio::error::would_block || ec == asio::error::try_again);
+    }
+  };
+}  // namespace SimpleWeb
+
+namespace nvhttp {
+
+  class SunshineHTTPSServer: public SimpleWeb::Server<SunshineHTTPS> {
   public:
     SunshineHTTPSServer(const std::string &certification_file, const std::string &private_key_file):
-        ServerBase<SunshineHTTPS>::ServerBase(443),
+        SimpleWeb::Server<SunshineHTTPS>(443),
         context(boost::asio::ssl::context::tls_server) {
       // Disabling TLS 1.0 and 1.1 (see RFC 8996)
       context.set_options(boost::asio::ssl::context::no_tlsv1);

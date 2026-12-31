@@ -13,12 +13,14 @@
 // standard includes
 #include <atomic>
 #include <chrono>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 // lib includes
@@ -90,6 +92,53 @@ namespace proc {
 
   enum class rtsp_pause_e { unstreamed, ready, deferred, terminating };
 
+  struct app_metadata_t {
+    int id;
+    std::string name;
+    std::string uuid;
+  };
+
+  // Keep status and the close token on the same publication boundary, including
+  // on Apple libc++ versions without atomic<shared_ptr<T>>. No lifecycle lock
+  // or application cleanup is needed to read the immutable snapshot.
+  class app_metadata_snapshot_t {
+  public:
+    void publish(std::shared_ptr<const app_metadata_t> next, std::uint64_t token) {
+      std::lock_guard lock {mutex};
+      value.swap(next);
+      instance = token;
+    }
+
+    std::shared_ptr<const app_metadata_t> load() const {
+      std::lock_guard lock {mutex};
+      return value;
+    }
+
+    std::uint64_t current_instance() const {
+      std::lock_guard lock {mutex};
+      return instance;
+    }
+
+    void begin_teardown() {
+      // Invalidate queued close requests before cleanup, retaining status until it ends.
+      std::lock_guard lock {mutex};
+      instance = 0;
+    }
+
+    void take_from(app_metadata_snapshot_t &other) {
+      if (this == &other) return;
+      std::scoped_lock lock {mutex, other.mutex};
+      value = std::move(other.value);
+      instance = other.instance;
+      other.instance = 0;
+    }
+
+  private:
+    mutable std::mutex mutex;
+    std::shared_ptr<const app_metadata_t> value;
+    std::uint64_t instance {0};
+  };
+
   class proc_t {
   public:
     proc_t() = default;
@@ -125,14 +174,17 @@ namespace proc {
     // current logical owner without inspecting mutable process state.
     int running();
 
-    // Background observation never advances a deferred launch or polls a
-    // session with live, pending or draining capture owners.
-    void poll_paused_app();
+    // Observe active RTSP apps off the control thread. The slower paused poll
+    // still skips deferred launches and apps with capture owners.
+    void poll_background_app(bool include_paused);
 
     /**
      * @return A side-effect-free snapshot of the current application ID.
      */
     int current_app_id() const;
+
+    // The tracked app still owns its cleanup state while exit is announced.
+    bool tracked_app_exiting() const;
 
     ~proc_t();
 
@@ -143,6 +195,12 @@ namespace proc {
     std::optional<ctx_t> resolve_app(const std::string &appid, const std::string &appuuid = "") const;
     std::optional<ctx_t> resolve_app(int app_id) const;
     std::optional<ctx_t> active_app_snapshot() const;
+    // Published independently of the lifecycle lock for status polling.
+    std::shared_ptr<const app_metadata_t> current_app_metadata() const;
+    // Caller holds the stream lifecycle lock.
+    std::optional<std::string> active_app_config_override(int app_id, const std::string &key) const;
+    // Caller holds the stream lifecycle lock and has committed the app's resume.
+    void retain_app_stream_audio_override(int app_id, const ctx_t &app);
     std::string get_last_run_app_name();
     std::string get_running_app_uuid();
     bp::environment get_env();
@@ -155,6 +213,9 @@ namespace proc {
       bool stream_lifecycle_lock_held = false,
       bool config_read_gate_held = false
     );
+    // A snapshot for queued closes, validated under the lifecycle lock.
+    std::uint64_t current_app_instance() const;
+    bool terminate_if_current(std::uint64_t instance);
     bool last_run_app_frame_gen_limiter_fix() const;
     bool is_launch_deferred() const;
     bool has_trackable_running_app() const;
@@ -179,7 +240,8 @@ namespace proc {
     bp::environment release_env();
 
   private:
-    int observe_app(bool paused_only);
+    enum class observation_e { caller, rtsp, rtsp_or_paused };
+    int observe_app(observation_e observation);
     int running_locked();
     friend void refresh(const std::string &file_name, bool needs_terminate);
     catalog::state_view_t catalog_state();
@@ -188,7 +250,11 @@ namespace proc {
     void run_steam_big_picture(platf::steam::stream_ui::action action);
 #endif
 
+    void publish_app_instance();
+
     std::atomic<int> _app_id {0};
+    app_metadata_snapshot_t _app_metadata;
+    std::atomic_bool _tracked_app_exiting {false};
     std::string _app_name;
 
     bp::environment _env;
@@ -218,8 +284,8 @@ namespace proc {
     platf::steam::lifecycle::tracker _steam_tracker;
     std::shared_ptr<platf::steam::lifecycle::process_controller> _steam_process_controller;
     bool _steam_tracking_active {false};
-    bool _steam_tracking_associated {false};
     std::chrono::steady_clock::time_point _steam_tracking_deadline {};
+    std::chrono::steady_clock::time_point _steam_reassociation_deadline {};
     std::chrono::steady_clock::time_point _steam_last_tracking_poll {};
 
 #ifdef _WIN32
