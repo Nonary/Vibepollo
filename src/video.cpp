@@ -7233,7 +7233,9 @@ namespace video {
       }
       if (result > 0) {
         // Only the capture wait paces retries, and input-only sessions skip it.
-        if (config.input_only) std::this_thread::sleep_for(max_frametime);
+        if (config.input_only) {
+          std::this_thread::sleep_for(max_frametime);
+        }
         continue;
       }
 

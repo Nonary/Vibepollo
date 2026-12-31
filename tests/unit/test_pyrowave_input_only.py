@@ -137,7 +137,8 @@ namespace video {
     packet_raw_generic(std::vector<std::uint8_t> &&, int index, bool): frame_index {index} {}
     int frame_index; void *channel_data = nullptr; std::size_t pyrowave_critical_bytes = 0;
     int pyrowave_detail_fec_percentage = 0, pyrowave_frame_wire_budget = 0;
-    std::optional<std::chrono::steady_clock::time_point> frame_timestamp, host_processing_timestamp, packet_enqueue_timestamp;
+    std::optional<std::chrono::steady_clock::time_point> frame_timestamp, host_processing_timestamp;
+    std::optional<std::chrono::steady_clock::time_point> packet_enqueue_timestamp;
   };
   using packet_t = std::unique_ptr<packet_raw_generic>;
   struct config_t {
@@ -167,7 +168,8 @@ struct packets_t {
 };
 namespace mail {
   enum shutdown_e { shutdown }; enum idr_e { idr }; enum bitrate_e { dynamic_bitrate };
-  enum touch_e { touch_port }; enum hdr_e { hdr }; enum rfi_e { invalidate_ref_frames }; enum packets_e { video_packets };
+  enum touch_e { touch_port }; enum hdr_e { hdr };
+  enum rfi_e { invalidate_ref_frames }; enum packets_e { video_packets };
 }
 struct mailbox_t {
   mail_t raw;
