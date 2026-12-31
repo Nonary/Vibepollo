@@ -459,6 +459,15 @@ namespace {
     EXPECT_EQ(*completion, boost::asio::error::operation_aborted);
   }
 
+  TEST(SunshineHttpsStartup, RetryWithMatchingPairAfterIncompleteRestore) {
+    const auto &host = first_credentials();
+    std::optional<SunshineHTTPSServer> server;
+    EXPECT_THROW(server.emplace(boost::asio::buffer(host.x509), boost::asio::buffer(second_credentials().pkey)),
+                 boost::system::system_error);
+    EXPECT_FALSE(server);
+    EXPECT_NO_THROW(server.emplace(boost::asio::buffer(host.x509), boost::asio::buffer(host.pkey)));
+  }
+
   TEST(SunshineHttpsShutdown, SilentPeerDoesNotBlockRequestsOrServerStop) {
     temporary_directory_t scratch;
     const auto &host = unknown_credentials();

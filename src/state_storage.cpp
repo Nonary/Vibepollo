@@ -8,6 +8,7 @@
 #include "file_handler.h"
 #include "logging.h"
 #include "utility.h"
+#include "uuid.h"
 
 #include <algorithm>
 #include <atomic>
@@ -699,9 +700,26 @@ namespace statefile {
         throw std::runtime_error("atomic paired state write verification failed");
       }
     }
+
+    // Another instance may finish first-run setup after our last selection.
+    // Publish each absent snapshot only if its name is still free.
+    void create_pairing_snapshot(const std::string &path, const nlohmann::json &tree) {
+      const auto staged = path + ".bootstrap-" + uuid_util::uuid_t::generate().string();
+      auto cleanup = util::fail_guard([&] {
+        std::error_code ignored;
+        fs::remove(staged, ignored);
+      });
+      write_json_atomic_direct(staged, tree);
+      if (path == sunshine_state_path() && fs::exists(fs::symlink_status(sunshine_state_backup_path()))) {
+        throw std::runtime_error("recovery snapshot appeared while staging the first pairing identity");
+      }
+      if (const auto ec = file_handler::publish_no_replace(staged, path)) {
+        throw fs::filesystem_error("Could not create pairing snapshot", path, ec);
+      }
+    }
   }
 
-  void write_sunshine_state_atomic(const nlohmann::json &tree) {
+  static void write_primary_json(const nlohmann::json &tree, bool create_only) {
     if (!nvhttp::state_policy::valid_primary_json(tree.dump())) {
       throw std::runtime_error("refusing to replace primary state with invalid client field types");
     }
@@ -713,12 +731,23 @@ namespace statefile {
     if (!policy::primary_write_allowed(candidate, backup_status, backup, valid_primary_snapshot)) {
       throw std::runtime_error("refusing to replace primary state with an invalid or partial snapshot");
     }
-    write_json_atomic_direct(sunshine_state_path(), tree);
+    if (create_only && backup_status != policy::load_result_e::missing) {
+      throw std::runtime_error("recovery snapshot appeared during pairing initialization");
+    }
+    const auto write = [&](const std::string &path) {
+      if (create_only) create_pairing_snapshot(path, tree);
+      else write_json_atomic_direct(path, tree);
+    };
+    write(sunshine_state_path());
     try {
-      write_json_atomic_direct(sunshine_state_backup_path(), tree);
+      write(sunshine_state_backup_path());
     } catch (const std::exception &e) {
       BOOST_LOG(error) << "statefile: failed to refresh Vibepollo paired state backup: " << e.what();
     }
+  }
+
+  void write_sunshine_state_atomic(const nlohmann::json &tree) {
+    write_primary_json(tree, false);
   }
 
   void write_json_atomic(const std::string &path, const nlohmann::json &tree) {
@@ -748,10 +777,50 @@ namespace statefile {
     // The selector restored/validated the canonical file while the caller
     // holds state_mutex(). Re-read those bytes to preserve Apollo JSON types.
     const auto loaded = load_json(sunshine_state_path(), tree);
-    if (loaded == json_load_result_e::loaded && tree.contains("root") && tree["root"] == "") {
+    // Only the selector can conclude that both snapshots are absent. A file
+    // lost during readback is a failed selection, even if a retry may recover it.
+    if (loaded != json_load_result_e::loaded) return json_load_result_e::failed;
+    if (tree.contains("root") && tree["root"] == "") {
       tree["root"] = nlohmann::json::object();  // Historical empty ptree bootstrap.
     }
     return loaded;
+  }
+
+  pairing_initialization_e initialize_pairing_state(bool (*tls_material_present)()) {
+    std::lock_guard lock(state_mutex());
+    nlohmann::json tree;
+    const auto status = load_primary_state(tree);
+    if (status != json_load_result_e::missing && status != json_load_result_e::loaded) {
+      return pairing_initialization_e::selection_failed;
+    }
+    try {
+      if (const auto root = tree.find("root"); root != tree.end() && root->contains("uniqueid")) {
+        return pairing_initialization_e::already_initialized;
+      }
+      auto candidate = tree;
+      if (!nvhttp::state_policy::initialize_pairing_snapshot(candidate, uuid_util::uuid_t::generate().string())) {
+        return pairing_initialization_e::selection_failed;
+      }
+      if (tls_material_present && tls_material_present()) {
+        return pairing_initialization_e::tls_present;
+      }
+      // A restore outside this process does not take state_mutex(). Discard
+      // the candidate if either snapshot changed the selection during setup.
+      nlohmann::json current;
+      const auto current_status = load_primary_state(current);
+      if (tls_material_present && tls_material_present()) {
+        return pairing_initialization_e::tls_present;
+      }
+      if (current_status != status || current != tree) {
+        BOOST_LOG(warning) << "Pairing state changed during initialization. Keeping the current profile.";
+        return pairing_initialization_e::selection_failed;
+      }
+      write_primary_json(candidate, status == json_load_result_e::missing);
+      return pairing_initialization_e::initialized;
+    } catch (const std::exception &e) {
+      BOOST_LOG(error) << "Couldn't initialize durable Vibepollo pairing state: " << e.what();
+      return pairing_initialization_e::write_failed;
+    }
   }
 
   bool load_json_for_update(const std::string &path, pt::ptree &tree) {

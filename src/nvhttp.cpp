@@ -62,6 +62,7 @@
 #include "hardware_metrics.h"
 #include "hdr_request_policy.h"
 #include "httpcommon.h"
+#include "https_listener_startup.h"
 #include "http_pairing_policy.h"
 #include "tls_client_identity_native.h"
 #include "hdr_request_policy.h"
@@ -2450,6 +2451,8 @@ namespace nvhttp {
     // Serialize layout writes with pairing removal through coordinator updates.
     std::mutex display_layout_mutex;
     std::atomic_bool authorization_state_ready {false};
+    enum class pairing_recovery_e { unavailable, awaiting_confirmation, retry_requested };
+    std::atomic<pairing_recovery_e> pairing_recovery {pairing_recovery_e::unavailable};
     std::atomic<uint32_t> session_id_counter;
 
 
@@ -2578,17 +2581,7 @@ namespace nvhttp {
       *views, certificate_identities, records, parsed_certificates);
   }
 
-    bool primary_bootstrap(statefile::json_load_result_e status, const nlohmann::json &snapshot) {
-      if (status == statefile::json_load_result_e::missing) return true;
-      if (status != statefile::json_load_result_e::loaded || !snapshot.is_object() ||
-          (snapshot.contains("root") && !snapshot["root"].is_object())) return false;
-      pt::ptree tree;
-      std::istringstream input(snapshot.dump());
-      pt::read_json(input, tree);
-      return statefile::policy::valid_primary_state(tree, true) && !statefile::policy::valid_primary_state(tree, false);
-    }
-
-    bool save_state_snapshot_locked(const client_t &client, bool allow_missing_state = false) {
+    bool save_state_snapshot_locked(const client_t &client) {
       if (!authorization_state_ready.load(std::memory_order_acquire)) return false;
       const auto &vibeshine_path = statefile::vibeshine_state_path();
       const bool share_state_file = statefile::share_state_file();
@@ -2597,8 +2590,7 @@ namespace nvhttp {
       // This selector is authoritative. A refusal must never be bypassed by
       // independently choosing an older paired backup over changed credentials.
       const auto primary = statefile::load_primary_state(root);
-      if (primary != statefile::json_load_result_e::loaded &&
-          !(allow_missing_state && primary == statefile::json_load_result_e::missing)) {
+      if (primary != statefile::json_load_result_e::loaded) {
         BOOST_LOG(error) << "Refusing to replace unavailable Vibepollo pairing state.";
         return false;
       }
@@ -2850,21 +2842,19 @@ namespace nvhttp {
       };
       nlohmann::json tree;
       const auto primary = statefile::load_primary_state(tree);
+      pairing_recovery = pairing_recovery_e::unavailable;
       if (primary == statefile::json_load_result_e::failed) return false;
+      // The configuration UI is already running during normal startup. Only
+      // offer recovery after selection rules out a previous pairing identity.
+      if (primary == statefile::json_load_result_e::missing ||
+          (primary == statefile::json_load_result_e::loaded && state_policy::can_initialize_pairing_snapshot(tree))) {
+        pairing_recovery = pairing_recovery_e::awaiting_confirmation;
+        BOOST_LOG(error) << "Missing pairing identity. If no client has ever paired, open /v2/devices in the Web UI to initialize pairing.";
+        return false;
+      }
       const auto original_tree = tree;
       auto parsed = primary == statefile::json_load_result_e::loaded ? parse_state(tree) : std::nullopt;
       if (!parsed) {
-        if (primary_bootstrap(primary, tree) && http::credentials_created_this_run) {
-          http::uuid = uuid_util::uuid_t::generate();
-          http::unique_id = http::uuid.string();
-          authorization_state_ready.store(true, std::memory_order_release);
-          if (!save_state_snapshot_locked(client_t {}, true)) {
-            authorization_state_ready.store(false, std::memory_order_release);
-            return false;
-          }
-          update::notification::apply(update::state, {});
-          return true;
-        }
         BOOST_LOG(error) << "No valid Vibepollo pairing snapshot; refusing to create a replacement identity.";
         return false;
       }
@@ -5064,6 +5054,17 @@ namespace nvhttp {
       }
     }
 
+    // Reject before changing an app, display, or input owner. The RTSP
+    // registry checks again at admission in case shutdown races preparation.
+    bool require_rtsp_listener(pt::ptree &tree) {
+      if (rtsp_stream::listener_ready()) return true;
+      tree.put("root.resume", 0);
+      tree.put("root.gamesession", 0);
+      tree.put("root.<xmlattr>.status_code", 409);
+      tree.put("root.<xmlattr>.status_message", "RTSP listener is unavailable");
+      return false;
+    }
+
     void resume(bool &host_audio, resp_https_t response, req_https_t request, int current_appid, bool normal_app_transition = true, bool launched_from_applist = false, std::uint64_t trace_id = 0);
     void cancel(resp_https_t response, req_https_t request);
 
@@ -5346,6 +5347,7 @@ namespace nvhttp {
           return;
         }
 
+        if (!require_rtsp_listener(tree)) return;
         std::unique_lock normal_transition_lock {normal_http_app_transition_mutex};
         if (synthetic_control == remote_session::control_e::input) {
           // A cached tile or a retry can arrive before the old input transport
@@ -5688,21 +5690,19 @@ namespace nvhttp {
 
         return;
       }
+      // Explicit termination remains available even when RTSP cannot listen.
+      if (!is_input_only &&
+          ((appid == proc::terminate_app_id && proc::terminate_app_id > 0) || appuuid_str == TERMINATE_APP_UUID)) {
+        proc::proc.terminate(false, true, false, true);
+        tree.put("root.resume", 0);
+        tree.put("root.<xmlattr>.status_code", 410);
+        tree.put("root.<xmlattr>.status_message", "App terminated.");
+        return;
+      }
+
+      if (!require_rtsp_listener(tree)) return;
+
       if (!is_input_only) {
-        // Special handling for the "terminate" app
-        if (
-          (appid == proc::terminate_app_id && proc::terminate_app_id > 0) || appuuid_str == TERMINATE_APP_UUID
-        ) {
-          proc::proc.terminate(false, true, false, true);
-
-          tree.put("root.resume", 0);
-          tree.put("root.<xmlattr>.status_code", 410);
-          tree.put("root.<xmlattr>.status_message", "App terminated.");
-
-
-          return;
-        }
-
         if (
           current_appid > 0 && current_appid != proc::input_only_app_id && ((appid > 0 && appid != current_appid) || (!appuuid_str.empty() && appuuid_str != current_app_uuid))
         ) {
@@ -6413,6 +6413,7 @@ namespace nvhttp {
       return;
     }
 
+    if (!require_rtsp_listener(tree)) return;
     std::unique_lock normal_transition_lock {normal_http_app_transition_mutex, std::defer_lock};
     if (normal_app_transition) {
       normal_transition_lock.lock();
@@ -7990,6 +7991,23 @@ namespace nvhttp {
     conf_intern.servercert = cert;
   }
 
+  bool pairing_state_ready() {
+    return authorization_state_ready.load(std::memory_order_acquire);
+  }
+
+  bool pairing_initialization_available() {
+    return pairing_recovery == pairing_recovery_e::awaiting_confirmation;
+  }
+
+  bool initialize_pairing() {
+    // The writer repeats selection under the state lock in case the profile
+    // changed since the UI fetched the client list.
+    if (!pairing_initialization_available() ||
+        statefile::initialize_pairing_state() != statefile::pairing_initialization_e::initialized) return false;
+    pairing_recovery = pairing_recovery_e::retry_requested;
+    return true;
+  }
+
   void start() {
     platf::set_thread_name("nvhttp");
 #if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
@@ -7998,6 +8016,13 @@ namespace nvhttp {
     register_remote_monitor_runtime();
 #endif
     auto shutdown_event = mail::man->event<bool>(mail::shutdown);
+
+    if (http::pairing_bootstrap_pending() && !startup::retry(*shutdown_event, [] {
+      if (http::finish_pairing_bootstrap()) return true;
+      BOOST_LOG(error) << "Persistent pairing initialization is pending; retrying in "sv
+                       << startup::retry_delay.count() << " seconds."sv;
+      return false;
+    })) return;
 
     auto port_http = net::map_port(PORT_HTTP);
     auto port_https = net::map_port(PORT_HTTPS);
@@ -8014,8 +8039,15 @@ namespace nvhttp {
       while (!load_state()) {
         BOOST_LOG(error) << "Pairing and streaming are unavailable because durable pairing state could not be loaded; retrying in "sv
                          << retry_delay.count() << " seconds."sv;
-        if (shutdown_event->view(retry_delay)) {
-          return;
+        // Preserve disk retry backoff, but notice a confirmed Web UI repair
+        // within a second even when the next automatic retry is minutes away.
+        auto remaining = retry_delay;
+        while (remaining > 0s) {
+          const auto recovery = pairing_recovery.load();
+          if (recovery == pairing_recovery_e::retry_requested) break;
+          const auto delay = recovery == pairing_recovery_e::awaiting_confirmation ? 1s : remaining;
+          if (shutdown_event->view(delay)) return;
+          remaining -= delay;
         }
         retry_delay = std::min<std::chrono::seconds>(retry_delay * 2, 5min);
       }
@@ -8025,15 +8057,28 @@ namespace nvhttp {
       authorization_state_ready.store(true, std::memory_order_release);
     }
 
-    auto pkey = file_handler::read_file(config::nvhttp.pkey.c_str());
-    auto cert = file_handler::read_file(config::nvhttp.cert.c_str());
-    setup(pkey, cert);
+    // State recovery can take minutes. Read TLS again and give pairing and
+    // the listener the same bytes, even if a restore is still in progress.
+    std::optional<https_server_t> server;
+    if (!startup::retry(*shutdown_event, [&] {
+      try {
+        const auto pkey = file_handler::read_file(config::nvhttp.pkey.c_str());
+        const auto cert = file_handler::read_file(config::nvhttp.cert.c_str());
+        server.emplace(boost::asio::buffer(cert), boost::asio::buffer(pkey));
+        setup(pkey, cert);
+        return true;
+      } catch (const std::exception &err) {
+        BOOST_LOG(error) << "NVHTTP TLS credentials unavailable: "sv << err.what()
+                         << "; retrying in "sv << startup::retry_delay.count() << " seconds."sv;
+        return false;
+      }
+    })) return;
+    auto &https_server = *server;
 
     // resume doesn't always get the parameter "localAudioPlayMode"
     // launch will store it in host_audio
     bool host_audio {};
 
-    https_server_t https_server {config::nvhttp.cert, config::nvhttp.pkey};
     http_server_t http_server;
     thread_pool_util::ThreadPool blocking_route_pool;
     blocking_route_pool.start(1);
@@ -8420,21 +8465,14 @@ namespace nvhttp {
     http_server.config.address = net::get_bind_address(address_family);
     http_server.config.port = port_http;
 
-    auto accept_and_run = [&](auto *http_server) {
-      try {
-        std::string name = "nvhttp::" + std::to_string(http_server->config.port);
-        platf::set_thread_name(name);
-        http_server->start();
-      } catch (boost::system::system_error &err) {
-        // It's possible the exception gets thrown after calling http_server->stop() from a different thread
-        if (shutdown_event->peek()) {
-          return;
-        }
-
-        BOOST_LOG(fatal) << "Couldn't start http server on ports ["sv << port_https << ", "sv << port_https << "]: "sv << err.what();
-        shutdown_event->raise(true);
-        return;
-      }
+    https_server.io_service = std::make_shared<SimpleWeb::io_context>();
+    http_server.io_service = std::make_shared<SimpleWeb::io_context>();
+    auto accept_and_run = [&](auto *listener) {
+      platf::set_thread_name("nvhttp::" + std::to_string(listener->config.port));
+      confighttp::run_https_listener(*listener, *shutdown_event, nullptr, [](unsigned short port, const boost::system::system_error &err) {
+        BOOST_LOG(error) << "NVHTTP server unavailable on port ["sv << port << "]: "sv
+                         << err.what() << "; retrying in "sv << startup::retry_delay.count() << " seconds."sv;
+      });
     };
 #ifdef _WIN32
     platf::hotkey::start_end_stream_hotkey();
@@ -8459,6 +8497,8 @@ namespace nvhttp {
 
     // Wait for any event
     shutdown_event->view();
+    https_server.io_service->stop();
+    http_server.io_service->stop();
 
 #if defined(__linux__) && !defined(_WIN32)
     linux_handoff->stop();
@@ -8477,6 +8517,11 @@ namespace nvhttp {
     pairing_expiry_worker.request_stop();
     pairing_expiry_worker.join();
 
+    // An in-flight /pair handler can still retain its PIN response after
+    // io_service->stop(). Drain the handlers before releasing those responses
+    // while the servers and their connection state are still alive.
+    ssl.join();
+    tcp.join();
     {
       std::lock_guard pairing_lock {pairing_sessions_mutex};
       map_id_sess.clear();
@@ -8484,8 +8529,6 @@ namespace nvhttp {
     https_server.stop();
     http_server.stop();
 
-    ssl.join();
-    tcp.join();
     blocking_route_pool.stop();
     blocking_route_pool.join();
     discovery_route_pool.stop();

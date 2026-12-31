@@ -5,6 +5,7 @@
 #define BOOST_BIND_GLOBAL_PLACEHOLDERS
 
 // standard includes
+#include <atomic>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -206,8 +207,109 @@ namespace http {
 
   std::string unique_id;
   uuid_util::uuid_t uuid;
-  bool credentials_created_this_run = false;
   net::net_e origin_web_ui_allowed;
+
+  static int write_creds(const std::string &pkey, const std::string &cert, const crypto::creds_t &creds);
+
+  namespace {
+    enum class bootstrap_phase_e { initializing, awaiting_tls, ready };
+    std::atomic<bootstrap_phase_e> bootstrap_phase {bootstrap_phase_e::ready};
+
+    bool pairing_state_committed(statefile::pairing_initialization_e result) {
+      return result == statefile::pairing_initialization_e::initialized ||
+             result == statefile::pairing_initialization_e::already_initialized;
+    }
+
+    bool configured_tls_material_present() {
+      // A dangling link may also be part of a profile being restored.
+      return fs::exists(fs::symlink_status(config::nvhttp.pkey)) ||
+             fs::exists(fs::symlink_status(config::nvhttp.cert));
+    }
+
+    bool valid_tls_pair(const std::string &key, const std::string &cert) {
+      boost::asio::ssl::context tls {boost::asio::ssl::context::tls_server};
+      tls.use_certificate_chain_file(cert);
+      tls.use_private_key_file(key, boost::asio::ssl::context::pem);
+      return SSL_CTX_check_private_key(tls.native_handle()) == 1;
+    }
+
+    crypto::creds_t generate_creds() {
+      return crypto::gen_creds("Sunshine Gamestream Host"sv, 2048);
+    }
+
+    struct bootstrap_files_t {
+      explicit bootstrap_files_t(const std::string &key):
+          key_hash(crypto::hash(key)),
+          staged_key(config::nvhttp.pkey + suffix()),
+          staged_cert(config::nvhttp.cert + suffix()) {}
+
+      std::string suffix() const {
+        return ".bootstrap-" + util::hex(key_hash).to_string().substr(0, 32);
+      }
+
+      const crypto::sha256_t key_hash;
+      const std::string staged_key;
+      const std::string staged_cert;
+      std::string certificate;
+    };
+
+    void discard_bootstrap_files(std::optional<bootstrap_files_t> &pending) {
+      if (!pending) return;
+      std::error_code ec;
+      fs::remove(pending->staged_key, ec);
+      fs::remove(pending->staged_cert, ec);
+      pending.reset();
+    }
+
+    void recover_bootstrap_files(std::optional<bootstrap_files_t> &pending) {
+      // An exclusive move consumes the staged key. Locate its certificate by
+      // the published key's digest and verify the pair before resuming.
+      const auto &key = config::nvhttp.pkey;
+      if (!fs::is_regular_file(fs::symlink_status(key))) return;
+      const auto key_bytes = file_handler::read_file(key.c_str());
+      if (key_bytes.empty()) return;
+      bootstrap_files_t files(key_bytes);
+      if (!fs::is_regular_file(fs::symlink_status(files.staged_cert)) || !valid_tls_pair(key, files.staged_cert)) return;
+      files.certificate = file_handler::read_file(files.staged_cert.c_str());
+      if (!files.certificate.empty()) pending.emplace(std::move(files));
+    }
+
+    bool publish_bootstrap_credentials(std::optional<bootstrap_files_t> &pending) {
+      const auto &key = config::nvhttp.pkey;
+      const auto &cert = config::nvhttp.cert;
+      // Finish both files before making either visible. Both publication
+      // methods preserve a restore that races the last presence check.
+      const auto publish = [](const std::string &source, const std::string &target) {
+        const auto ec = file_handler::publish_no_replace(source, target);
+        if (ec && ec != std::errc::file_exists) {
+          throw fs::filesystem_error("Could not publish bootstrap credentials", target, ec);
+        }
+        return !ec;
+      };
+      if (!pending) {
+        auto creds = generate_creds();
+        auto &files = pending.emplace(creds.pkey);
+        auto discard = util::fail_guard([&] { discard_bootstrap_files(pending); });
+        if (write_creds(files.staged_key, files.staged_cert, creds)) return false;
+        if (file_handler::read_file(files.staged_key.c_str()) != creds.pkey ||
+            file_handler::read_file(files.staged_cert.c_str()) != creds.x509) return false;
+        files.certificate = std::move(creds.x509);
+        if (configured_tls_material_present() || !publish(files.staged_key, key)) return true;
+        discard.disable();
+      } else if (file_handler::read_file(pending->staged_cert.c_str()) != pending->certificate) {
+        if (file_handler::write_file(pending->staged_cert.c_str(), pending->certificate)) return false;
+        fs::permissions(pending->staged_cert, fs::perms::owner_read | fs::perms::owner_write);
+      }
+
+      // If the directory became read-only after publishing the key, resume
+      // only for that unchanged key. A competing certificate goes through
+      // the same TLS validation as one we published ourselves.
+      if (!fs::is_regular_file(fs::symlink_status(key)) ||
+          crypto::hash(file_handler::read_file(key.c_str())) != pending->key_hash) return false;
+      publish(pending->staged_cert, cert);
+      return true;
+    }
+  }
 
 #ifdef _WIN32
   namespace { std::mutex shared_guid_mutex; std::string shared_virtual_display_guid; }
@@ -236,13 +338,6 @@ namespace http {
       config::nvhttp.pkey = (dir / ("pkey-"s + unique_id)).string();
     }
 
-    const bool had_credential_material = fs::exists(config::nvhttp.pkey) || fs::exists(config::nvhttp.cert);
-    if ((!fs::exists(config::nvhttp.pkey) || !fs::exists(config::nvhttp.cert))) {
-      if (create_creds(config::nvhttp.pkey, config::nvhttp.cert)) {
-        return -1;
-      }
-      credentials_created_this_run = !had_credential_material;
-    }
     // Credential inspection precedes nvhttp pairing-state startup. Restore its
     // snapshot here, before malformed state could abort startup or enable setup.
     if (!clean_slate && !statefile::recover_credentials(config::sunshine.credentials_file)) {
@@ -268,7 +363,59 @@ namespace http {
                          << config::sunshine.credentials_file;
         return -1;
     }
+
+    if (clean_slate) {
+      return create_creds(config::nvhttp.pkey, config::nvhttp.cert);
+    }
+
+    // Use the same state selection and no-replace publication on the first
+    // attempt as on retries. Finish before either listener can start, or let
+    // NVHTTP resume the pending work while the configuration UI stays up.
+    bootstrap_phase = bootstrap_phase_e::initializing;
+    if (!finish_pairing_bootstrap()) {
+      BOOST_LOG(error) << "Persistent pairing initialization is pending; NVHTTP will retry."sv;
+    }
     return 0;
+  }
+
+  bool pairing_bootstrap_pending() {
+    return bootstrap_phase != bootstrap_phase_e::ready;
+  }
+
+  bool finish_pairing_bootstrap() {
+    static std::optional<bootstrap_files_t> pending;
+    try {
+      // Once we see existing TLS material, a gap between restore operations
+      // must not turn the next retry into an automatic first installation.
+      if (bootstrap_phase == bootstrap_phase_e::initializing && !configured_tls_material_present()) {
+        discard_bootstrap_files(pending);
+        const auto result = statefile::initialize_pairing_state(configured_tls_material_present);
+        if (pairing_state_committed(result)) {
+          if (!configured_tls_material_present() && !publish_bootstrap_credentials(pending)) return false;
+        } else if (result != statefile::pairing_initialization_e::tls_present) {
+          return false;
+        }
+      }
+
+      bootstrap_phase = bootstrap_phase_e::awaiting_tls;
+      if (!fs::exists(fs::symlink_status(config::nvhttp.cert))) {
+        if (!pending) recover_bootstrap_files(pending);
+        if (!pending || !publish_bootstrap_credentials(pending)) return false;
+      }
+
+      // Publish only a usable pair. Missing or inconsistent material can be
+      // repaired before the next attempt without overwriting either file.
+      if (!valid_tls_pair(config::nvhttp.pkey, config::nvhttp.cert)) {
+        BOOST_LOG(error) << "Persistent TLS private key does not match the certificate.";
+        return false;
+      }
+      discard_bootstrap_files(pending);
+      bootstrap_phase = bootstrap_phase_e::ready;
+      return true;
+    } catch (const std::exception &err) {
+      BOOST_LOG(error) << "Persistent TLS credentials unavailable: "sv << err.what();
+      return false;
+    }
   }
 
   void refresh_origin_acl() {
@@ -368,11 +515,10 @@ namespace http {
     return 0;
   }
 
-  int create_creds(const std::string &pkey, const std::string &cert) {
+  static int write_creds(const std::string &pkey, const std::string &cert, const crypto::creds_t &creds) {
     fs::path pkey_path = pkey;
     fs::path cert_path = cert;
 
-    auto creds = crypto::gen_creds("Sunshine Gamestream Host"sv, 2048);
     if (creds.x509.empty() || creds.pkey.empty()) {
       BOOST_LOG(error) << "Couldn't generate host credentials"sv;
       return -1;
@@ -433,6 +579,10 @@ namespace http {
     }
 
     return 0;
+  }
+
+  int create_creds(const std::string &pkey, const std::string &cert) {
+    return write_creds(pkey, cert, generate_creds());
   }
 
   bool download_file(const std::string &url, const std::string &file, long ssl_version) {

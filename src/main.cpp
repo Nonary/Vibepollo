@@ -241,6 +241,18 @@ std::map<std::string_view, std::function<int(const char *name, int argc, char **
   {"creds"sv, [](const char *name, int argc, char **argv) {
      return args::creds(name, argc, argv);
    }},
+  {"initialize-pairing-state"sv, [](const char *, int argc, char **argv) {
+     if (argc != 1 || argv[0] != "--confirm-no-paired-clients"sv) {
+       std::cerr << "Stop the host and use --initialize-pairing-state --confirm-no-paired-clients.\n";
+       return 2;
+     }
+     if (statefile::initialize_pairing_state() != statefile::pairing_initialization_e::initialized) {
+       std::cerr << "Could not initialize an empty pairing profile. Check the state and recovery snapshots.\n";
+       return 2;
+     }
+     std::cout << "Pairing state initialized. Start the host to use it.\n";
+     return 0;
+   }},
   {"help"sv, [](const char *name, int argc, char **argv) {
      return args::help(name);
    }},

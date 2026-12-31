@@ -217,6 +217,7 @@ struct LockedState {std::mutex mutex;SessionState state;auto lock(){return std::
 struct client_disconnect_result_t {bool disconnected=false;std::vector<remote_session::role_e> pending_roles;std::vector<std::uint64_t> pending_generations;};
 struct rtsp_server_t {
  LockedState _session_state;Pool startup_pool,io_context;host_stream_control::startup_dispatch_t startup_tasks;std::atomic_bool stopping=false;
+ std::atomic_bool listening{true};
  using pending_launches_t = rtsp_stream::launch_registry_t<launch_session_t>;
  std::mutex _launch_sessions_mutex;pending_launches_t _launch_sessions;
  std::string plaintext_route_warning;

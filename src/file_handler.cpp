@@ -19,6 +19,7 @@
 #else
   #include <cerrno>
   #include <fcntl.h>
+  #include <stdio.h>
   #include <sys/stat.h>
   #include <unistd.h>
 #endif
@@ -197,6 +198,27 @@ namespace file_handler {
 
   std::string read_file(const char *path) {
     return default_handler().read_file(path);
+  }
+
+  std::error_code publish_no_replace(const std::filesystem::path &source, const std::filesystem::path &target) {
+    std::error_code ec;
+    std::filesystem::create_hard_link(source, target, ec);
+    if (!ec || ec == std::errc::file_exists) return ec;
+
+    // Some filesystems do not support hard links. An exclusive rename also
+    // publishes complete bytes without overwriting a concurrent restore.
+#ifdef _WIN32
+    if (MoveFileExW(source.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH)) return {};
+    return {static_cast<int>(GetLastError()), std::system_category()};
+#elif defined(__linux__) && defined(RENAME_NOREPLACE)
+    if (::renameat2(AT_FDCWD, source.c_str(), AT_FDCWD, target.c_str(), RENAME_NOREPLACE) == 0) return {};
+    return {errno, std::generic_category()};
+#elif defined(__APPLE__) && defined(RENAME_EXCL)
+    if (::renamex_np(source.c_str(), target.c_str(), RENAME_EXCL) == 0) return {};
+    return {errno, std::generic_category()};
+#else
+    return ec;
+#endif
   }
 
   int write_file(const char *path, const std::string_view &contents) {

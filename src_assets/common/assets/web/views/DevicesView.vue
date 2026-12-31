@@ -53,6 +53,8 @@ interface PairedDevice {
 
 interface ClientsResponse {
   named_certs?: unknown[];
+  pairing_state_ready?: boolean;
+  pairing_initialization_available?: boolean;
   status?: boolean;
   platform?: string;
 }
@@ -94,6 +96,32 @@ async function unpairAll(): Promise<void> {
 }
 
 const devices = ref<PairedDevice[]>([]);
+const pairingStateUnavailable = ref(false);
+const canInitializePairing = ref(false);
+const initializePairingOpen = ref(false);
+const initializePairingBusy = ref(false);
+
+async function initializePairing(): Promise<void> {
+  if (initializePairingBusy.value) return;
+  initializePairingBusy.value = true;
+  error.value = '';
+  try {
+    const response = await apiPost<MutationResponse>('/api/clients/initialize-pairing', {
+      confirm_no_paired_clients: true,
+    });
+    if (response.status !== true) throw new Error('pairing-initialization-rejected');
+    initializePairingOpen.value = false;
+    canInitializePairing.value = false;
+    notice.value = t('ui.devices.initialize_pairing.success');
+    await loadDevices(true, true);
+  } catch {
+    initializePairingOpen.value = false;
+    error.value = t('ui.devices.initialize_pairing.error');
+  } finally {
+    initializePairingBusy.value = false;
+  }
+}
+
 const drafts = ref<Record<string, ClientDeviceDraft>>({});
 const draftOrigins = ref<Record<string, ClientDeviceDraft>>({});
 const commonSettings = ref<Record<string, unknown>>({});
@@ -513,6 +541,10 @@ async function loadDevices(silent = false, force = false): Promise<void> {
     const response = await apiGet<ClientsResponse>('/api/clients/list');
     if (revision !== devicesLoadRevision) return;
     if (response.status === false) throw new Error(t('ui.devices.error.list_rejected'));
+    pairingStateUnavailable.value = response.pairing_state_ready === false;
+    canInitializePairing.value =
+      pairingStateUnavailable.value && response.pairing_initialization_available === true;
+    if (!canInitializePairing.value) initializePairingOpen.value = false;
     const incoming = Array.isArray(response.named_certs)
       ? response.named_certs.map((device, index) => normalizeDevice(device, index))
       : [];
@@ -876,7 +908,7 @@ onBeforeUnmount(() => {
           :busy-label="t('ui.devices.action.refreshing')"
           @click="loadDevices()"
         />
-        <RouterLink class="vs-button vs-button--primary" to="/pair">
+        <RouterLink v-if="!pairingStateUnavailable" class="vs-button vs-button--primary" to="/pair">
           <UiIcon name="plus" aria-hidden="true" />
           <span>{{ t('ui.devices.action.pair') }}</span>
         </RouterLink>
@@ -967,12 +999,25 @@ onBeforeUnmount(() => {
 
       <EmptyState
         v-else-if="!devices.length"
-        :title="t('ui.devices.empty.title')"
-        :description="t('ui.devices.empty.description')"
+        :title="t(pairingStateUnavailable ? 'ui.devices.initialize_pairing.unavailable' : 'ui.devices.empty.title')"
+        :description="
+          t(
+            canInitializePairing
+              ? 'ui.devices.initialize_pairing.description'
+              : pairingStateUnavailable
+                ? 'ui.devices.initialize_pairing.pending'
+                : 'ui.devices.empty.description',
+          )
+        "
         icon="devices"
       >
         <template #actions>
-          <RouterLink class="vs-button vs-button--primary" to="/pair">
+          <AppButton
+            v-if="canInitializePairing"
+            :label="t('ui.devices.initialize_pairing.action')"
+            @click="initializePairingOpen = true"
+          />
+          <RouterLink v-else-if="!pairingStateUnavailable" class="vs-button vs-button--primary" to="/pair">
             {{ t('ui.devices.action.pair_indefinite') }}
           </RouterLink>
         </template>
@@ -1105,6 +1150,15 @@ onBeforeUnmount(() => {
         @click="unpairAllOpen = true"
       />
     </section>
+    <ConfirmDialog
+      v-model:open="initializePairingOpen"
+      :title="t('ui.devices.initialize_pairing.title')"
+      :description="t('ui.devices.initialize_pairing.confirmation')"
+      :confirm-label="t('ui.devices.initialize_pairing.confirm')"
+      :busy="initializePairingBusy"
+      @confirm="initializePairing"
+    />
+
     <ConfirmDialog
       v-model:open="unpairAllOpen"
       :title="t('ui.devices.unpair_all.title')"

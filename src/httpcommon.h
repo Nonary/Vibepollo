@@ -18,6 +18,9 @@ namespace http {
   using creds_state = policy::creds_state;
 
   int init();
+  // Set by init() and cleared by NVHTTP once persistent TLS can be loaded.
+  bool pairing_bootstrap_pending();
+  bool finish_pairing_bootstrap();
   int create_creds(const std::string &pkey, const std::string &cert);
   int save_user_creds(
     const std::string &file,
@@ -37,10 +40,6 @@ namespace http {
 
   extern std::string unique_id;
   extern uuid_util::uuid_t uuid;
-  // Set only when this process had to create both host credential files. It
-  // lets state startup distinguish first-run initialization from an existing
-  // profile whose pairing snapshots have disappeared.
-  extern bool credentials_created_this_run;
   extern net::net_e origin_web_ui_allowed;
 
 #ifdef _WIN32

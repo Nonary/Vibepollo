@@ -2244,6 +2244,12 @@ if(Python3_Interpreter_FOUND AND SUNSHINE_TEST_GXX)
     add_test(NAME regression_rtsp_startup_gate
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_rtsp_startup_gate.py"
             --compiler "${CMAKE_CXX_COMPILER}")
+    add_test(NAME regression_listener_recovery
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_listener_recovery.py"
+            --compiler "${CMAKE_CXX_COMPILER}"
+            --boost-include "$<TARGET_PROPERTY:Boost::system,INTERFACE_INCLUDE_DIRECTORIES>"
+            --json-include "$<TARGET_PROPERTY:nlohmann_json::nlohmann_json,INTERFACE_INCLUDE_DIRECTORIES>")
+    set_tests_properties(regression_listener_recovery PROPERTIES LABELS "component" TIMEOUT 120)
     add_test(NAME regression_display_helper_pipe_authority
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/test_display_helper_pipe_authority.py"
             --compiler "${CMAKE_CXX_COMPILER}")

@@ -380,6 +380,40 @@ for (const width of [390, 768, 1100, 1440]) {
   });
 }
 
+test('pairing initialization requires an eligible profile and confirmation', async ({ page }) => {
+  await host(page);
+  let available = false;
+  const requests: unknown[] = [];
+  await localRoute(page, '**/api/clients/list', async (route) => {
+    await route.fulfill({
+      json: {
+        status: true,
+        named_certs: [],
+        pairing_state_ready: requests.length > 0,
+        pairing_initialization_available: available,
+      },
+    });
+  });
+  await localRoute(page, '**/api/clients/initialize-pairing', async (route) => {
+    requests.push(route.request().postDataJSON());
+    available = false;
+    await route.fulfill({ json: { status: true } });
+  });
+
+  await page.goto('/v2/devices');
+  const initialize = page.getByRole('button', { name: 'Initialize pairing', exact: true });
+  await expect(page.getByText(/Waiting for the host to load pairing state/)).toBeVisible();
+  await expect(initialize).toHaveCount(0);
+  available = true;
+  await page.reload();
+  await initialize.click();
+  expect(requests).toHaveLength(0);
+  await page.getByRole('dialog').getByRole('button', { name: 'No device has ever paired' }).click();
+  await expect(page.getByRole('link', { name: 'Pair a device', exact: true })).toBeVisible();
+  await expect(initialize).toHaveCount(0);
+  expect(requests).toEqual([{ confirm_no_paired_clients: true }]);
+});
+
 test('bulk unpair requires a confirmation and calls the existing endpoint', async ({ page }) => {
   await host(page);
   let calls = 0;

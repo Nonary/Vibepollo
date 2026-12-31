@@ -73,6 +73,18 @@ namespace statefile {
   json_load_result_e load_primary_state(boost::property_tree::ptree &tree);
   json_load_result_e load_primary_state(nlohmann::json &tree);
 
+  enum class pairing_initialization_e {
+    initialized,
+    already_initialized,
+    tls_present,
+    selection_failed,
+    write_failed,
+  };
+
+  // Recheck automatic eligibility under state_mutex(). Explicitly confirmed
+  // recovery may initialize a profile that already has TLS material.
+  pairing_initialization_e initialize_pairing_state(bool (*tls_material_present)() = nullptr);
+
   /**
    * @brief Load an existing JSON file before a read/modify/write update.
    *

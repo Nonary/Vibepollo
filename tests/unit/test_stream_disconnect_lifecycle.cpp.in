@@ -456,6 +456,7 @@ namespace rtsp_stream {
     asio::io_context io_context;
     host_stream_control::startup_dispatch_t startup_tasks;
     std::atomic_bool stopping {false};
+    std::atomic_bool listening {true};
     struct timer_t {
       std::optional<time_point> deadline;
       std::function<void(const boost::system::error_code &)> callback;
