@@ -276,6 +276,29 @@ namespace {
            applied && property_order == std::vector<int> {104, 201, 301};
   }
 
+  bool preanalysis_is_suppressed_only_for_reported_cbr_modes() {
+    using amf::lifecycle::resolve_preanalysis;
+    // Plain CBR is 1 in AVC and 3 in HEVC. Those values are latency
+    // constrained VBR in the opposite codec.
+    const auto h264_cbr = resolve_preanalysis(1, 1, false, 0);
+    const auto hevc_cbr = resolve_preanalysis(3, 1, false, 1);
+    const auto h264_latency_vbr = resolve_preanalysis(3, 1, false, 0);
+    const auto hevc_latency_vbr = resolve_preanalysis(1, 1, false, 1);
+    const auto hevc_peak_vbr = resolve_preanalysis(2, 1, false, 1);
+    const auto av1_cbr = resolve_preanalysis(3, 1, false, 2);
+    const auto default_pa = resolve_preanalysis(3, std::nullopt, false, 1);
+    const auto hevc_hqcbr = resolve_preanalysis(6, 0, false, 1);
+    const auto hevc_hqcbr_10bit = resolve_preanalysis(6, 1, true, 1);
+
+    return h264_cbr.suppressed_for_cbr && !h264_cbr.enabled && h264_cbr.lookahead_depth == 0 &&
+           hevc_cbr.suppressed_for_cbr && !hevc_cbr.enabled && hevc_cbr.lookahead_depth == 0 &&
+           h264_latency_vbr.enabled && hevc_latency_vbr.enabled && hevc_peak_vbr.enabled && av1_cbr.enabled &&
+           !default_pa.enabled && !default_pa.suppressed_for_cbr &&
+           hevc_hqcbr.enabled && hevc_hqcbr.enabled_for_rate_control &&
+           !hevc_hqcbr_10bit.enabled && !hevc_hqcbr_10bit.suppressed_for_cbr &&
+           amf::lifecycle::effective_rate_control(6, true) == 2;
+  }
+
   bool preanalysis_pipeline_primes_and_drains_in_order() {
     struct fake_delayed_encoder_t {
       explicit fake_delayed_encoder_t(int depth):
@@ -926,6 +949,7 @@ int main() {
     {"exhausted_backpressure_reinitializes_without_owned_surfaces", exhausted_backpressure_reinitializes_without_owned_surfaces},
     {"recovery_state_changes_only_after_accepted_input", recovery_state_changes_only_after_accepted_input},
     {"preanalysis_dependent_rate_control_is_planned_natively", preanalysis_dependent_rate_control_is_planned_natively},
+    {"preanalysis_is_suppressed_only_for_reported_cbr_modes", preanalysis_is_suppressed_only_for_reported_cbr_modes},
     {"preanalysis_pipeline_primes_and_drains_in_order", preanalysis_pipeline_primes_and_drains_in_order},
     {"automatic_h264_coder_preserves_driver_default", automatic_h264_coder_preserves_driver_default},
     {"automatic_prefers_native_and_explicit_choices_are_strict", automatic_prefers_native_and_explicit_choices_are_strict},
@@ -1035,6 +1059,10 @@ TEST(SunshineNativeAmfReview, RecoveryStateChangesOnlyAfterAcceptance) {
 
 TEST(SunshineNativeAmfReview, PreAnalysisDependentRateControlIsPlannedNatively) {
   EXPECT_TRUE(preanalysis_dependent_rate_control_is_planned_natively());
+}
+
+TEST(SunshineNativeAmfReview, PreAnalysisIsSuppressedOnlyForReportedCbrModes) {
+  EXPECT_TRUE(preanalysis_is_suppressed_only_for_reported_cbr_modes());
 }
 
 TEST(SunshineNativeAmfReview, PreAnalysisPipelinePrimesAndDrainsInOrder) {

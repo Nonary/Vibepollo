@@ -217,6 +217,8 @@ namespace amf {
     max_ltr_frames = 0;
     rfi_enabled = false;
     preanalysis_enabled = false;
+    preanalysis_readback = preanalysis_readback_e::none;
+    preanalysis_uses_peak_vbr_preset = false;
     preanalysis_lookahead_depth = 0;
     configured_rate_control_mode.reset();
     skip_frame_control_verified = false;
@@ -230,8 +232,7 @@ namespace amf {
     }
     // QVBR/HQVBR/HQCBR are documented as supported only while PreAnalysis is
     // enabled, so disabling PA alone still leaves Init returning
-    // AMF_NOT_SUPPORTED on a 10-bit session. Demote the mode as well; SDR is
-    // untouched because the suppression only triggers at bit_depth == 10.
+    // AMF_NOT_SUPPORTED on a 10-bit session. Demote the mode as well.
     const auto effective_rc_mode = lifecycle::effective_rate_control(
       config.rc_mode,
       suppress_preanalysis_for_10bit);
@@ -244,7 +245,8 @@ namespace amf {
     const auto preanalysis_plan = lifecycle::resolve_preanalysis(
       config.rc_mode,
       config.preanalysis,
-      suppress_preanalysis_for_10bit);
+      suppress_preanalysis_for_10bit,
+      video_format);
     // PreAnalysis needs shader-readable inputs and lookahead surface headroom,
     // not a deeper submission queue, so the user's low-latency queue choice is
     // used as-is; the surface pool expands on its own if a runtime retains more.
@@ -264,10 +266,12 @@ namespace amf {
                                             video_format == 1 ? AMF_VIDEO_ENCODER_HEVC_CAP_PRE_ANALYSIS :
                                                                 AMF_VIDEO_ENCODER_AV1_CAP_PRE_ANALYSIS;
 
-    if (preanalysis_plan.enabled && encoder_caps) {
+    bool preanalysis_supported = true;
+    if ((preanalysis_plan.enabled || preanalysis_plan.suppressed_for_cbr) && encoder_caps) {
       amf_bool supported = false;
       const auto capability_result = encoder_caps->GetProperty(preanalysis_capability, &supported);
-      if (capability_result == AMF_OK && !supported) {
+      preanalysis_supported = capability_result != AMF_OK || supported;
+      if (preanalysis_plan.enabled && !preanalysis_supported) {
         BOOST_LOG(warning) << "AMF: PreAnalysis is required by the requested configuration but unsupported by this encoder";
         return false;
       }
@@ -290,25 +294,35 @@ namespace amf {
       unavailable,
       failed,
     };
+    enum class property_fallback_e {
+      reject,
+      driver_default,
+      caller_decides,
+    };
     auto is_definitely_unavailable = [](AMF_RESULT result) {
       return result == AMF_ACCESS_DENIED || result == AMF_NOT_IMPLEMENTED ||
              result == AMF_NOT_SUPPORTED || result == AMF_NOT_FOUND;
     };
-    auto set_optional_property = [&](const wchar_t *property, auto requested, const char *label, bool invalid_arg_can_mean_unavailable) {
+    auto set_encoder_property = [&](const wchar_t *property, auto requested, const char *label,
+                                    property_fallback_e fallback,
+                                    std::optional<decltype(requested)> *readback = nullptr) {
       const auto set_result = encoder->SetProperty(property, requested);
       decltype(requested) applied {};
       const auto get_result = encoder->GetProperty(property, &applied);
+      if (readback) {
+        *readback = get_result == AMF_OK ? std::optional {applied} : std::nullopt;
+      }
       // INVALID_ARG is ambiguous, so only classify it as an unavailable optional
       // property when both operations reject the property identically. This is
       // the old-VCE signature from the affected RX 580, not a blanket exemption
       // for bad values, types, modes, or lifecycle ordering.
-      const bool invalid_arg_means_unavailable = invalid_arg_can_mean_unavailable &&
-                                                 set_result == AMF_INVALID_ARG &&
+      const bool invalid_arg_means_unavailable = set_result == AMF_INVALID_ARG &&
                                                  get_result == AMF_INVALID_ARG;
-      if (is_definitely_unavailable(set_result) || invalid_arg_means_unavailable) {
+      if (fallback != property_fallback_e::reject &&
+          (is_definitely_unavailable(set_result) || invalid_arg_means_unavailable)) {
         BOOST_LOG(info) << "AMF: " << label << " is unavailable on this runtime"
-                        << " (set=" << set_result << ", get=" << get_result
-                        << "); continuing with the driver default";
+                        << " (set=" << set_result << ", get=" << get_result << ')'
+                        << (fallback == property_fallback_e::driver_default ? "; continuing with the driver default" : "");
         return optional_property_result_e::unavailable;
       }
       if (set_result != AMF_OK || get_result != AMF_OK || applied != requested) {
@@ -572,11 +586,11 @@ namespace amf {
 
       // High motion quality boost
       if (config.high_motion_quality_boost_enable) {
-        const auto result = set_optional_property(
+        const auto result = set_encoder_property(
           AMF_VIDEO_ENCODER_HIGH_MOTION_QUALITY_BOOST_ENABLE,
           static_cast<amf_bool>(*config.high_motion_quality_boost_enable),
           "H.264 high-motion quality boost",
-          true
+          property_fallback_e::driver_default
         );
         if (result == optional_property_result_e::failed) {
           return false;
@@ -673,11 +687,11 @@ namespace amf {
 
       // High motion quality boost
       if (config.high_motion_quality_boost_enable) {
-        const auto result = set_optional_property(
+        const auto result = set_encoder_property(
           AMF_VIDEO_ENCODER_HEVC_HIGH_MOTION_QUALITY_BOOST_ENABLE,
           static_cast<amf_bool>(*config.high_motion_quality_boost_enable),
           "HEVC high-motion quality boost",
-          true
+          property_fallback_e::driver_default
         );
         if (result == optional_property_result_e::failed) {
           return false;
@@ -751,11 +765,11 @@ namespace amf {
 
       // AV1 high motion quality boost
       if (config.high_motion_quality_boost_enable) {
-        const auto result = set_optional_property(
+        const auto result = set_encoder_property(
           AMF_VIDEO_ENCODER_AV1_HIGH_MOTION_QUALITY_BOOST,
           static_cast<amf_bool>(*config.high_motion_quality_boost_enable),
           "AV1 high-motion quality boost",
-          true
+          property_fallback_e::driver_default
         );
         if (result == optional_property_result_e::failed) {
           return false;
@@ -820,17 +834,18 @@ namespace amf {
     // PA property application can otherwise fail. Keep that dependency ordering.
     // Older VCE runtimes can deny the default latency-constrained mode even though
     // their usage preset provides a working streaming rate control. In that case,
-    // leave this optional override unset and verify only modes the runtime accepted.
-    const int requested_depth = preanalysis_plan.enabled ?
-                                  std::max(1, config.pa_lookahead_depth.value_or(preanalysis_plan.lookahead_depth)) :
-                                  0;
+    // leave this optional override unset. Only a readable peak VBR preset is
+    // sufficient to lift the CBR guard.
+    bool use_peak_vbr_preset = false;
     if (effective_rc_mode) {
       const auto requested_mode = *effective_rc_mode;
-      const auto result = set_optional_property(
+      std::optional<amf_int64> applied_rate_control;
+      const auto result = set_encoder_property(
         rate_control_property,
         static_cast<amf_int64>(requested_mode),
         "rate-control mode",
-        true
+        property_fallback_e::caller_decides,
+        &applied_rate_control
       );
       if (result == optional_property_result_e::failed) {
         return false;
@@ -844,25 +859,58 @@ namespace amf {
           return false;
         }
         user_configured_rate_control = false;
+        use_peak_vbr_preset = preanalysis_plan.suppressed_for_cbr && preanalysis_supported &&
+                             applied_rate_control == lifecycle::peak_constrained_vbr_rate_control;
         BOOST_LOG(warning) << "AMF: rate-control mode " << requested_mode
                            << " is unavailable; using the encoder usage-preset default";
       } else {
         configured_rate_control_mode = requested_mode;
       }
     }
-    if (preanalysis_plan.enabled) {
-      if (!set_verified_bool(preanalysis_property, true, "PreAnalysis")) {
+    std::optional<amf_bool> applied_preanalysis;
+    if (preanalysis_plan.enabled || use_peak_vbr_preset) {
+      const auto requested_depth = std::max(1, config.pa_lookahead_depth.value_or(lifecycle::low_latency_preanalysis_lookahead_depth));
+      const auto fallback = use_peak_vbr_preset ? property_fallback_e::caller_decides : property_fallback_e::reject;
+      auto result = set_encoder_property(
+        preanalysis_property, static_cast<amf_bool>(true), "PreAnalysis", fallback, &applied_preanalysis
+      );
+      if (result == optional_property_result_e::applied) {
+        result = set_encoder_property(
+          AMF_PA_LOOKAHEAD_BUFFER_DEPTH, static_cast<amf_int64>(requested_depth), "PreAnalysis lookahead depth", fallback
+        );
+      }
+      if (result == optional_property_result_e::failed) {
         return false;
       }
-      if (!set_verified_int64(
-            AMF_PA_LOOKAHEAD_BUFFER_DEPTH,
-            requested_depth,
-            "PreAnalysis lookahead depth"
-          )) {
+      if (result == optional_property_result_e::applied) {
+        preanalysis_enabled = true;
+        preanalysis_lookahead_depth = requested_depth;
+        preanalysis_readback = preanalysis_readback_e::required;
+        preanalysis_uses_peak_vbr_preset = use_peak_vbr_preset;
+      }
+    }
+    if (preanalysis_plan.suppressed_for_cbr && !preanalysis_enabled) {
+      if (use_peak_vbr_preset) {
+        BOOST_LOG(warning) << "AMF: disabling PreAnalysis because its controls are unavailable on the peak VBR preset";
+      } else {
+        BOOST_LOG(warning) << "AMF: disabling PreAnalysis with H.264/HEVC CBR to avoid corrupted SDR video";
+      }
+      std::optional<amf_bool> applied_disable;
+      const auto result = set_encoder_property(
+        preanalysis_property,
+        static_cast<amf_bool>(false),
+        "PreAnalysis",
+        property_fallback_e::caller_decides,
+        &applied_disable
+      );
+      if (result == optional_property_result_e::failed) {
         return false;
       }
-      preanalysis_enabled = true;
-      preanalysis_lookahead_depth = requested_depth;
+      // Read-only properties may become private during Init. Require an off
+      // readback if we applied the disable or last observed PreAnalysis on.
+      preanalysis_readback = result == optional_property_result_e::applied ||
+                             applied_disable.value_or(applied_preanalysis.value_or(false)) ?
+                               preanalysis_readback_e::required : preanalysis_readback_e::if_readable;
     }
 
     // Sunshine's legacy AMF path explicitly disables rate-control frame skipping.
@@ -871,11 +919,11 @@ namespace amf {
     const wchar_t *skip_frame_property = video_format == 0 ? AMF_VIDEO_ENCODER_RATE_CONTROL_SKIP_FRAME_ENABLE :
                                            video_format == 1 ? AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_SKIP_FRAME_ENABLE :
                                                                AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_SKIP_FRAME;
-    const auto skip_frame_result = set_optional_property(
+    const auto skip_frame_result = set_encoder_property(
       skip_frame_property,
       static_cast<amf_bool>(false),
       "rate-control frame skipping",
-      true
+      property_fallback_e::driver_default
     );
     if (skip_frame_result == optional_property_result_e::failed) {
       return false;
@@ -1182,22 +1230,24 @@ namespace amf {
     }
 
     // Some runtimes accept a property before Init but substitute a different
-    // value while constructing the hardware pipeline. Verify only properties
-    // that configure_encoder() successfully applied; unavailable old-VCE
-    // controls were deliberately left at their usage-preset defaults.
-    if (preanalysis_enabled) {
+    // value while constructing the hardware pipeline. Unavailable old-VCE
+    // controls without evidence of PreAnalysis being on may remain unreadable.
+    if (preanalysis_readback != preanalysis_readback_e::none) {
       const wchar_t *preanalysis_property = video_format == 0 ? AMF_VIDEO_ENCODER_PRE_ANALYSIS_ENABLE :
                                             video_format == 1 ? AMF_VIDEO_ENCODER_HEVC_PRE_ANALYSIS_ENABLE :
                                                                 AMF_VIDEO_ENCODER_AV1_PRE_ANALYSIS_ENABLE;
       amf_bool applied_preanalysis = false;
       const auto preanalysis_result = encoder->GetProperty(preanalysis_property, &applied_preanalysis);
-      if (preanalysis_result != AMF_OK || !static_cast<bool>(applied_preanalysis)) {
+      if ((preanalysis_result == AMF_OK && static_cast<bool>(applied_preanalysis) != preanalysis_enabled) ||
+          (preanalysis_result != AMF_OK && preanalysis_readback == preanalysis_readback_e::required)) {
         BOOST_LOG(error) << "AMF: driver changed the requested PreAnalysis state after Init"
-                         << " (requested=true"
+                         << " (requested=" << preanalysis_enabled
                          << ", applied=" << static_cast<bool>(applied_preanalysis)
                          << ", result=" << preanalysis_result << ')';
         return false;
       }
+    }
+    if (preanalysis_enabled) {
       // PAEngineType is optional and defaults to automatic selection. Older
       // AMF runtimes do not expose it through the integrated encoder and
       // return AMF_INVALID_ARG when it is set or queried. Do not turn an
@@ -1220,15 +1270,17 @@ namespace amf {
       }
     }
 
-    if (configured_rate_control_mode) {
+    const auto expected_rate_control_mode = preanalysis_uses_peak_vbr_preset ?
+      std::optional {lifecycle::peak_constrained_vbr_rate_control} : configured_rate_control_mode;
+    if (expected_rate_control_mode) {
       const wchar_t *rate_control_property = video_format == 0 ? AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD :
                                              video_format == 1 ? AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD :
                                                                  AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD;
       amf_int64 applied_rate_control = -1;
       const auto rate_control_result = encoder->GetProperty(rate_control_property, &applied_rate_control);
-      if (rate_control_result != AMF_OK || applied_rate_control != *configured_rate_control_mode) {
-        BOOST_LOG(error) << "AMF: driver changed the requested rate-control mode after Init"
-                         << " (requested=" << *configured_rate_control_mode << ", applied=" << applied_rate_control
+      if (rate_control_result != AMF_OK || applied_rate_control != *expected_rate_control_mode) {
+        BOOST_LOG(error) << "AMF: could not verify the expected rate-control mode after Init"
+                         << " (expected=" << *expected_rate_control_mode << ", applied=" << applied_rate_control
                          << ", result=" << rate_control_result << ')';
         return false;
       }
@@ -1519,6 +1571,8 @@ namespace amf {
     last_output_progress = {};
     submit_backpressure_started = {};
     preanalysis_enabled = false;
+    preanalysis_readback = preanalysis_readback_e::none;
+    preanalysis_uses_peak_vbr_preset = false;
     preanalysis_lookahead_depth = 0;
     query_timeout_supported = false;
     configured_rate_control_mode.reset();

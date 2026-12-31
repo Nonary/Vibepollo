@@ -2282,6 +2282,12 @@ if(Python3_Interpreter_FOUND AND SUNSHINE_TEST_AMF_CXX)
         COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_LIST_DIR}/unit/platform/windows/test_amf_output_first_retry.py"
             "${SUNSHINE_TEST_REPOSITORY_ROOT}" --compiler "${SUNSHINE_TEST_AMF_CXX}")
+    if(NOT WIN32 AND EXISTS "${SUNSHINE_TEST_REPOSITORY_ROOT}/third-party/build-deps/third-party/FFmpeg/AMF/amf/public/include/components/VideoEncoderVCE.h")
+        add_test(NAME regression_amf_preanalysis
+            COMMAND "${CMAKE_COMMAND}" -E env "CXX=${SUNSHINE_TEST_AMF_CXX}"
+                "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/unit/platform/windows/test_amf_preanalysis.py" -v)
+        set_tests_properties(regression_amf_preanalysis PROPERTIES LABELS "component" TIMEOUT 60)
+    endif()
 endif()
 
 find_program(SUNSHINE_TEST_POWERSHELL NAMES pwsh powershell)

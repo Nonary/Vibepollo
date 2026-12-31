@@ -382,7 +382,7 @@ namespace amf::lifecycle {
   // require a per-codec map. PEAK_CONSTRAINED_VBR is also the mode AMD's own
   // PRE_ANALYSIS_ENABLE documentation names as PA's companion, so every runtime
   // that implements PA implements this mode too.
-  inline constexpr int preanalysis_free_rate_control = 2;
+  inline constexpr int peak_constrained_vbr_rate_control = 2;
 
   // AMD documents QVBR/HQVBR/HQCBR as legal only while PreAnalysis is enabled
   // (AMF_Video_Encode_API.md:1082, AMF_Video_Encode_HEVC_API.md:950 and
@@ -402,7 +402,7 @@ namespace amf::lifecycle {
         !rate_control_requires_preanalysis(*rate_control)) {
       return std::nullopt;
     }
-    return preanalysis_free_rate_control;
+    return peak_constrained_vbr_rate_control;
   }
 
   // The single source of truth for the rate-control mode actually written to the
@@ -535,11 +535,13 @@ namespace amf::lifecycle {
     bool enabled = false;
     int lookahead_depth = 0;
     bool enabled_for_rate_control = false;
+    bool suppressed_for_cbr = false;
   };
 
   inline preanalysis_plan_t resolve_preanalysis(const std::optional<int> &rate_control,
                                                 const std::optional<int> &explicit_preanalysis,
-                                                bool suppress_preanalysis = false) noexcept {
+                                                bool suppress_preanalysis = false,
+                                                int video_format = -1) noexcept {
     const bool required_by_rate_control = rate_control && rate_control_requires_preanalysis(*rate_control);
     // AMF cannot run PreAnalysis on a 10-bit pipeline: the PA component consumes
     // NV12 (AMF_Video_PreAnalysis_API.md:71). Force PA off regardless of whether
@@ -551,6 +553,14 @@ namespace amf::lifecycle {
       return {};
     }
     const bool explicitly_enabled = explicit_preanalysis && *explicit_preanalysis != 0;
+    // The AMF AVC and HEVC headers document peak-constrained VBR for optional PA.
+    // Plain CBR with PA can produce pink video on native D3D11 (#820).
+    constexpr int h264_cbr = 1;  // AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_CBR
+    constexpr int hevc_cbr = 3;  // AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_CBR
+    if (explicitly_enabled && ((video_format == 0 && rate_control == h264_cbr) ||
+                               (video_format == 1 && rate_control == hevc_cbr))) {
+      return {.suppressed_for_cbr = true};
+    }
     const bool enabled = required_by_rate_control || explicitly_enabled;
     return {
       enabled,
