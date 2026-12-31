@@ -578,6 +578,7 @@ namespace confighttp {
   // Forward declaration for error helper implemented later
   void bad_request(resp_https_t response, req_https_t request, const std::string &error_message);
   void getAppCover(resp_https_t response, req_https_t request);
+  void persist_config(const std::string &contents, bool reconcile_vulkan_hdr_layer);
 
 #if defined(_WIN32) || defined(__linux__)
   // Platform-neutral frame limiter status (RTSS/NVCP on Windows, MangoHUD on Linux).
@@ -2698,20 +2699,19 @@ namespace confighttp {
       }
 #ifdef _WIN32
       if (disable_fullscreen) {
-        try {
-          {
-            const std::lock_guard lock {config_write_mutex};
-            auto current_cfg = config::parse_config(file_handler::read_file(config::sunshine.config_file.c_str()));
-            current_cfg["playnite_fullscreen_entry_enabled"] = "false";
-            std::stringstream config_stream;
-            for (const auto &kv : current_cfg) {
-              config_stream << kv.first << " = " << kv.second << std::endl;
-            }
-            file_handler::write_file(config::sunshine.config_file.c_str(), config_stream.str());
+        // Leave the app in place for retry if the preference cannot be saved.
+        {
+          const std::lock_guard lock {config_write_mutex};
+          auto current_cfg = config::read_config_file();
+          current_cfg["playnite_fullscreen_entry_enabled"] = "false";
+          std::stringstream config_stream;
+          for (const auto &kv : current_cfg) {
+            config_stream << kv.first << " = " << kv.second << std::endl;
           }
-          config::apply_config_now();
-          disabled_fullscreen_flag = true;
-        } catch (...) {}
+          persist_config(config_stream.str(), false);
+        }
+        config::apply_config_now();
+        disabled_fullscreen_flag = true;
       }
 #endif
 
@@ -3279,9 +3279,13 @@ namespace confighttp {
 #ifdef _WIN32
     output_tree["vdisplayStatus"] = static_cast<int>(proc::vDisplayDriverStatus.load(std::memory_order_acquire));
 #endif
-    auto vars = config::parse_config(file_handler::read_file(config::sunshine.config_file.c_str()));
-    for (auto &[name, value] : vars) {
-      output_tree[name] = value;
+    try {
+      for (const auto &[name, value] : config::read_config_file()) {
+        output_tree[name] = value;
+      }
+    } catch (const std::ios_base::failure &e) {
+      service_unavailable(response, e.what());
+      return;
     }
     send_response(response, output_tree);
   }
@@ -3678,9 +3682,7 @@ namespace confighttp {
       std::unique_lock vulkan_lock {config_write_mutex};
 #endif
       // Load existing config into a map
-      std::unordered_map<std::string, std::string> current = config::parse_config(
-        file_handler::read_file(config::sunshine.config_file.c_str())
-      );
+      auto current = config::read_config_file();
 
       // Track which keys are being modified to detect restart requirements
       std::set<std::string> changed_keys;

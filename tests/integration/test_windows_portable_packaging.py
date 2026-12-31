@@ -145,7 +145,7 @@ include(CPack)
                 config = zipped.read(prefix + "config/sunshine.conf").decode()
                 settings = dict(line.split(" = ", 1) for line in config.splitlines() if " = " in line)
                 assert settings == {"virtual_display_mode": "disabled", "dd_configuration_option": "disabled",
-                                    "install_steam_audio_drivers": "false"}
+                                    "install_steam_audio_drivers": "false", "pyrowave_legacy_protocol": "disabled"}
                 assert not any("credentials" in name or "private-key" in name for name in contents)
 
         run(package)

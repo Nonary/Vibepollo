@@ -34,8 +34,8 @@ requirements.
 
 ### `/serverinfo`
 
-The host ORs these bits into `ServerCodecModeSupport` when PyroWave encoding works
-on the capture adapter:
+When PyroWave encoding works on the capture adapter, the host adds the PyroWave
+profile bits below to `ServerCodecModeSupport`.
 
 For a paired HTTPS `/serverinfo` request, a capable host also returns
 `PyroWaveHostLinkMbps` (zero if its outbound route is not a known physical wired
@@ -63,12 +63,22 @@ host-to-client throughput estimate. It does not prove that live UDP bursts will
 avoid packet loss, so calibration remains a recommendation rather than a stream
 quality guarantee.
 
-| Bit | Value | Meaning |
-|---|---|---|
-| `SCM_PYROWAVE` | `0x00800000` | 8-bit 4:2:0 |
-| `SCM_PYROWAVE_444` | `0x01000000` | 8-bit 4:4:4 |
-| `SCM_PYROWAVE_HDR10` | `0x02000000` | 10-bit 4:2:0 (HDR10 when the display is HDR) |
-| `SCM_PYROWAVE_HDR10_444` | `0x04000000` | 10-bit 4:4:4 |
+| Bit | Reserved value | Legacy value | Meaning |
+|---|---|---|---|
+| `SCM_PYROWAVE` | `0x08000000` | `0x00800000` | 8-bit 4:2:0 |
+| `SCM_PYROWAVE_444` | `0x10000000` | `0x01000000` | 8-bit 4:4:4 |
+| `SCM_PYROWAVE_HDR10` | `0x20000000` | `0x02000000` | 10-bit 4:2:0 (HDR10 when the display is HDR) |
+| `SCM_PYROWAVE_HDR10_444` | `0x40000000` | `0x04000000` | 10-bit 4:4:4 |
+
+The reserved values come from [common-c #179](https://github.com/moonlight-stream/moonlight-common-c/pull/179).
+The host advertises them when PyroWave is available and keeps bit 31 clear for
+clients that parse the mask as a signed 32-bit integer. When an existing
+configuration omits `pyrowave_legacy_protocol`, the host also advertises the
+legacy bits and accepts ANNOUNCE format `3`. The host sets
+`pyrowave_legacy_protocol = disabled` when it creates a new configuration file.
+The legacy bits overlap MPEG-2 and H.263+ capability bits, and legacy ANNOUNCE
+format `3` overlaps MPEG-2. Set `disabled` for deployments with peers using
+those upstream allocations.
 
 `SCM_MASK_10BIT` gains the two HDR10 bits and `SCM_MASK_YUV444` the two 4:4:4 bits.
 
@@ -76,13 +86,13 @@ Client-local format constants (moonlight-common-c `Limelight.h`, never on the wi
 
 | Constant | Value |
 |---|---|
-| `VIDEO_FORMAT_PYROWAVE` | `0x010000` |
-| `VIDEO_FORMAT_PYROWAVE_444` | `0x020000` |
-| `VIDEO_FORMAT_PYROWAVE_HDR10` | `0x040000` |
-| `VIDEO_FORMAT_PYROWAVE_HDR10_444` | `0x080000` |
-| `VIDEO_FORMAT_MASK_PYROWAVE` | `0x0F0000` |
-| `VIDEO_FORMAT_MASK_10BIT` | `0xCAA00` (adds `0x40000 \| 0x80000`) |
-| `VIDEO_FORMAT_MASK_YUV444` | `0xACC04` (adds `0x20000 \| 0x80000`) |
+| `VIDEO_FORMAT_PYROWAVE` | `0x01000000` |
+| `VIDEO_FORMAT_PYROWAVE_444` | `0x02000000` |
+| `VIDEO_FORMAT_PYROWAVE_HDR10` | `0x04000000` |
+| `VIDEO_FORMAT_PYROWAVE_HDR10_444` | `0x08000000` |
+| `VIDEO_FORMAT_MASK_PYROWAVE` | `0x0F000000` |
+| `VIDEO_FORMAT_MASK_10BIT` | add `0x04000000 \| 0x08000000` |
+| `VIDEO_FORMAT_MASK_YUV444` | add `0x02000000 \| 0x08000000` |
 
 Extending the two masks makes the existing SDP and `/launch` code emit
 `chromaSamplingType=1`, `dynamicRangeMode=1` and `hdrMode=1` for the matching
@@ -100,12 +110,16 @@ The VRR Moonlight Client selects PyroWave only when the user chose the
 PyroWave codec and `ServerCodecModeSupport` has `SCM_PYROWAVE`. It picks the best
 mutual profile: HDR10 4:4:4, HDR10, 4:4:4, then 8-bit 4:2:0. PyroWave is never
 chosen automatically, since it needs a wired link with hundreds of Mbps to spare.
+An updated client uses the reserved bits and sends ANNOUNCE format `100`.
+When falling back to the legacy bits for an older host, it must confirm both
+the PyroWave RTP map and the matching bitstream ID in DESCRIBE before sending
+format `3`.
 
 ### RTSP ANNOUNCE (client to host)
 
 | Attribute | Value |
 |---|---|
-| `x-nv-vqos[0].bitStreamFormat` | `3` (PyroWave; 0/1/2 are H.264/HEVC/AV1) |
+| `x-nv-vqos[0].bitStreamFormat` | `100` for PyroWave, or `3` with legacy compatibility enabled |
 | `x-ss-video[0].chromaSamplingType` | `1` for 4:4:4, else `0` (stock attribute) |
 | `x-nv-video[0].dynamicRangeMode` | `1` for 10-bit, else `0` (stock attribute) |
 | `x-ss-video[0].pyrowaveAdaptiveFec` | `0` (its presence selects record framing) |
@@ -122,8 +136,9 @@ chosen automatically, since it needs a wired link with hundreds of Mbps to spare
 record-framed frames use the partial-recovery layout when the negotiated packet size supports
 record alignment (see "Record framing"), and Vibepollo ignores `0x2`.
 
-The host rejects `bitStreamFormat=3` with `400 BAD REQUEST` when PyroWave is
-unavailable, like HEVC/AV1. The former compression and Hybrid transports are
+The host rejects a PyroWave ANNOUNCE with `400 BAD REQUEST` when PyroWave is
+unavailable. It also rejects format `3` when the legacy setting is disabled.
+The former compression and Hybrid transports are
 retired: the host no longer advertises `PyroWaveCompressionVersion`, and explicit
 nonzero `pyrowaveCompression` or `pyrowaveHybrid` requests are rejected. Clients
 must use native PyroWave framing. The former feature bits `0x4` and `0x8` do not
@@ -427,6 +442,11 @@ estimated packet size for the route. Calibration also checks the capacity of
 the connection and decoder. Manual and calibrated rates already include overhead.
 
 ## Compatibility
+
+Clients that only recognize the legacy PyroWave IDs need legacy compatibility
+on the host. An existing file with the option omitted keeps it enabled. To
+enable it on a newly configured host, set `pyrowave_legacy_protocol = enabled`.
+The table assumes the host and client share a set of PyroWave IDs.
 
 | Client connecting to Vibepollo | Result |
 |---|---|

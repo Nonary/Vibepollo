@@ -11,24 +11,53 @@ import argparse
 import re
 from pathlib import Path
 import subprocess
+import tempfile
 p = argparse.ArgumentParser()
 p.add_argument('--source', type=Path, required=True)
 p.add_argument('--build-dir', type=Path, required=True)
 p.add_argument('--json-include', default='')
 p.add_argument('--compiler', default='g++')
 p.add_argument('--boost-include', default='')
+p.add_argument('--codec-check', choices=('upgrade', 'control', 'boundary', 'limit', 'limit-control', 'limit-boundary', 'limit-interrupted'))
 a = p.parse_args()
 root=a.source.resolve(); out=a.build_dir.resolve(); out.mkdir(parents=True, exist_ok=True)
 rtsp=(root/'src/rtsp.cpp').read_text(); nv=(root/'src/nvhttp.cpp').read_text(); web=(root/'src/webrtc_stream.cpp').read_text()
 stream=(root/'src/stream.cpp').read_text()
+config=(root/'src/config.cpp').read_text()
+utility=(root/'src/utility.h').read_text()
 audio_header=(root/'src/audio.h').read_text(); audio_codec_header=(root/'src/audio_codec.h').read_text(); audio_policy=(root/'src/rtsp_audio_policy.h').read_text(); audio_source=(root/'src/audio.cpp').read_text()
+def between(s, start, end):
+    first = s.index(start)
+    return s[first:s.index(end, first)]
 def body(s, signature, indent):
     start=s.index(signature); end=s.index('\n'+indent+'}',start)+len('\n'+indent+'}')
     return s[start:end]
 def constants(header, names):
     source=(root/header).read_text()
     return '\n'.join(re.search(r'constexpr int '+name+r'\s*=\s*-?\d+;', source).group() for name in names)
+codec_start = nv.index('      uint32_t codec_mode_flags = SCM_H264;')
+codec_end = nv.index('      tree.put("root.ServerCodecModeSupport", codec_mode_flags);', codec_start)
 fragments={
+'SERVERINFO_CODECS':nv[codec_start:nv.index('\n', codec_end)],
+'CONFIG_PARSER_MACROS':'\n\n'.join(between(utility, '#define '+name+'(', '\n\n') for name in ('KITTY_WHILE_LOOP', 'TUPLE_2D')),
+'CONFIG_PARSER':between(config, '  bool endline(', '\n  template<typename T, typename F>'),
+'CONFIG_BOOL':body(config, '  bool to_bool(', '  ')+'\n'+body(config, '  void bool_f(', '  '),
+'CONFIG_CODEC_STATE':between(config, '    std::atomic<bool> g_pyrowave_legacy_protocol', '\n'),
+'CONFIG_CODEC_GETTER':body(config, '  bool get_pyrowave_legacy_protocol()', '  '),
+'CONFIG_CODEC_OPTION':between(config, '    bool pyrowave_legacy_protocol =', '    int_f(vars, "min_threads",'),
+'CONFIG_CODEC_PUBLISH':between(config, '    g_pyrowave_legacy_protocol.store(', '\n'),
+'CONFIG_READER':between(config, next(line for line in config.splitlines() if 'std::string> read_config_file(' in line), '  int parse(int argc,'),
+'CONFIG_APPLIED_STATE':'\n'.join(line for line in config.splitlines()
+                                 if line.endswith((' last_applied_base_config;', ' last_applied_runtime_overrides;'))),
+'CONFIG_STARTUP':between(config, '      // Seed a new configuration', '      config_loaded = true;'),
+'CONFIG_RELOAD':between(config, '      const auto prev_realtime_stats_poll_interval_ms', '      // Track old logging params').split('\n', 1)[1],
+'CONFIG_RELOAD_INSTALL':between(config, '      auto install_effective_configuration = [&] {',
+                                '        if (sunshine.session_history_enabled').split('\n', 1)[1],
+'CONFIG_MERGE':body(config, '  void merge_config_overrides(', '  '),
+'CONFIG_BITRATE_OPTION':next(line for line in config.splitlines() if 'int_f(vars, "max_bitrate", video.max_bitrate)' in line),
+'CONFIG_PATH':between(config, '  void path_f(', '  void int_f('),
+'CONFIG_LOG_OPTION':next(line for line in config.splitlines() if 'path_f(vars, "log_path",' in line),
+'CONFIG_INT':body(config, '  void int_f(std::unordered_map<std::string, std::string> &vars, const std::string &name, int &input)', '  '),
 'INITIAL_PAUSE':body((root/'src/process.cpp').read_text(),'  static rtsp_pause_e initial_rtsp_pause_state()','  '),
 'PACKET_CONSTANTS':constants('src/config.h',('PACKETSIZE_MIN','PACKETSIZE_MAX','PACKETSIZE_SMALL','PACKETSIZE_LARGE')),
 'PACING_RESULT':constants('src/stream.h',('START_PACING_REJECTED',)),
@@ -91,5 +120,7 @@ exe=out/'production-terminal-composition'
 cmd=[a.compiler,'-std=c++23','-Wall','-Wextra','-Werror','-Wno-sign-compare','-Wno-missing-field-initializers','-pthread','-I',str(root)]
 for inc in (a.json_include+';'+a.boost_include).split(';'):
     if inc: cmd+=['-I',str(Path(inc).resolve())]
-subprocess.run(cmd+[str(cpp),str(root/'src/remote_display_topology.cpp'),str(root/'src/rtsp_pending_policy.cpp'),'-o',str(exe)],check=True)
-subprocess.run([str(exe)],check=True,timeout=20)
+subprocess.run(cmd+[str(cpp),str(root/'src/remote_display_topology.cpp'),str(root/'src/rtsp_pending_policy.cpp'),
+                    str(root/'src/pyrowave_policy.cpp'),'-o',str(exe)],check=True)
+with tempfile.TemporaryDirectory(dir=out) as config_dir:
+    subprocess.run([str(exe), config_dir, a.codec_check or 'all'], check=True, timeout=20)

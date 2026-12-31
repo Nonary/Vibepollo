@@ -66,7 +66,7 @@ namespace config {
 
     int hevc_mode;
     int av1_mode;
-    bool pyrowave;  ///< Advertise PyroWave (bitStreamFormat 3) when the capture GPU can encode it.
+    bool pyrowave;  ///< Advertise PyroWave when the capture GPU can encode it.
 
     int min_threads;  // Minimum number of threads/slices for CPU encoding
 
@@ -542,6 +542,8 @@ namespace config {
   std::chrono::milliseconds get_control_peer_timeout();
   // Last completed apply, sampled when a PyroWave session creates its encoder.
   bool get_pyrowave_high_priority();
+  // Last completed apply, used for legacy PyroWave discovery and ANNOUNCE.
+  bool get_pyrowave_legacy_protocol();
   extern nvhttp_t nvhttp;
   extern input_t input;
   extern frame_limiter_t frame_limiter;
@@ -552,8 +554,14 @@ namespace config {
   // Only the last completed apply_config publishes this lock-free snapshot.
   hardware_metrics_settings_t get_hardware_metrics_settings();
 
+#ifdef _WIN32
+  inline constexpr std::string_view nvprefs_undo_command = "restore-nvprefs-undo";
+#endif
+  // Zero continues startup or command dispatch, positive means handled, negative means failure.
   int parse(int argc, char *argv[]);
   std::unordered_map<std::string, std::string> parse_config(const std::string_view &file_content);
+  // A readable empty profile is valid. Throw std::ios_base::failure on an incomplete read.
+  std::unordered_map<std::string, std::string> read_config_file();
 #ifdef _WIN32
   bool vulkan_hdr_layer_preference(std::string_view file_content);
 #endif

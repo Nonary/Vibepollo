@@ -66,7 +66,8 @@ function Set-SunshineConfigOption {
 
     $line = '{0} = {1}' -f $Name, $Value
     if (-not (Test-Path -LiteralPath $ConfigPath)) {
-        Write-Utf8TextFile -Path $ConfigPath -Value ($line + [Environment]::NewLine)
+        # Match the host's fresh profile. Existing profiles without this key support legacy clients.
+        Write-Utf8TextFile -Path $ConfigPath -Value ($line + [Environment]::NewLine + 'pyrowave_legacy_protocol = disabled' + [Environment]::NewLine)
         return $true
     }
 

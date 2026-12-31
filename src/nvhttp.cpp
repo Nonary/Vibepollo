@@ -4662,7 +4662,10 @@ namespace nvhttp {
         }
       }
       if (advertised_video.pyrowave_mode >= 2) {
-        codec_mode_flags |= pyrowave::protocol::SCM_MASK_PYROWAVE;
+        codec_mode_flags |= pyrowave::protocol::SERVER_CODEC_MODE_MASK;
+        if (config::get_pyrowave_legacy_protocol()) {
+          codec_mode_flags |= pyrowave::protocol::LEGACY_SERVER_CODEC_MODE_MASK;
+        }
       }
       tree.put("root.ServerCodecModeSupport", codec_mode_flags);
 

@@ -394,6 +394,8 @@ function deepEqual<T>(a: T, b: T): boolean {
 export const useConfigStore = defineStore('config', () => {
   const tabs = ref(defaultGroups); // keep existing export shape
   const _data = ref<ConfigData | null>(null); // only user/server values
+  // Defaults and local edits can populate _data even when the server could not load the file.
+  let configLoaded = false;
   // Single meta object kept completely separate from user config
   const metadata = ref<MetaInfo>({});
   const config = ref<ConfigState>(buildWrapper()); // wrapper with getters/setters for UI binding
@@ -984,9 +986,13 @@ export const useConfigStore = defineStore('config', () => {
         const ok = await flushPatchQueue();
         if (!ok) return false;
       }
+      const body = configLoaded ? serialize() : null;
+      if (!body) {
+        savingState.value = 'error';
+        return false;
+      }
       savingState.value = 'saving';
-      const body = serialize();
-      const res = await http.post('/api/config', body || {}, {
+      const res = await http.post('/api/config', body, {
         headers: { 'Content-Type': 'application/json' },
         validateStatus: () => true,
       });
@@ -1030,7 +1036,8 @@ export const useConfigStore = defineStore('config', () => {
   }
 
   async function fetchConfig(force = false) {
-    if (_data.value && !force) return config.value;
+    if (configLoaded && !force) return config.value;
+    configLoaded = false;
     loading.value = true;
     error.value = null;
     try {
@@ -1056,6 +1063,7 @@ export const useConfigStore = defineStore('config', () => {
       }
       // keep settings and metadata separate
       setConfig(r.data);
+      configLoaded = true;
       return config.value;
     } catch (e: any) {
       console.error('fetchConfig failed', e);

@@ -15,6 +15,7 @@
 #include <functional>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stop_token>
@@ -1141,6 +1142,7 @@ namespace config {
     // reads the mutable/reset-in-progress configuration objects.
     std::atomic<std::uint32_t> g_control_peer_timeout_ms {0};
     std::atomic<bool> g_pyrowave_high_priority {true};
+    std::atomic<bool> g_pyrowave_legacy_protocol {false};
 
     hardware_metrics_config_t g_hardware_metrics_config;
 
@@ -1156,6 +1158,10 @@ namespace config {
 
     std::unordered_map<std::string, std::string> command_line_overrides;
     std::bitset<flag::FLAG_SIZE> command_line_flag_toggles;
+
+    // Initialized at startup, then accessed under the hot-apply locks.
+    std::optional<std::unordered_map<std::string, std::string>> last_applied_base_config;
+    std::optional<std::unordered_map<std::string, std::string>> last_applied_runtime_overrides;
 
     void reset_runtime_config_to_defaults() {
       const auto preserved_username = sunshine.username;
@@ -1187,6 +1193,10 @@ namespace config {
 
   bool get_pyrowave_high_priority() {
     return g_pyrowave_high_priority.load(std::memory_order_acquire);
+  }
+
+  bool get_pyrowave_legacy_protocol() {
+    return g_pyrowave_legacy_protocol.load(std::memory_order_acquire);
   }
 
   hardware_metrics_settings_t get_hardware_metrics_settings() {
@@ -1827,6 +1837,9 @@ namespace config {
     bool_f(vars, "pyrowave", video.pyrowave);
     bool pyrowave_high_priority = true;
     bool_f(vars, "pyrowave_high_priority", pyrowave_high_priority);
+    // Existing files predate this option. New files explicitly opt out below.
+    bool pyrowave_legacy_protocol = true;
+    bool_f(vars, "pyrowave_legacy_protocol", pyrowave_legacy_protocol);
     int_f(vars, "min_threads", video.min_threads);
     string_f(vars, "sw_preset", video.sw.sw_preset);
     if (!video.sw.sw_preset.empty()) {
@@ -2489,6 +2502,7 @@ namespace config {
     // A pending CONNECT can keep using the last completed policy during apply.
     g_control_peer_timeout_ms.store(static_cast<std::uint32_t>(control_peer_timeout.count()), std::memory_order_release);
     g_pyrowave_high_priority.store(pyrowave_high_priority, std::memory_order_release);
+    g_pyrowave_legacy_protocol.store(pyrowave_legacy_protocol, std::memory_order_release);
 
     // Publish only after parsing and apply_config side effects succeed. Reset
     // and failed applies leave the preceding completed settings visible.
@@ -2496,6 +2510,38 @@ namespace config {
 #ifdef __linux__
     platf::rtx_hdr::notify_live_settings_changed();
 #endif
+  }
+
+  static std::unordered_map<std::string, std::string> read_config_file(const fs::path &path) {
+    std::ifstream file {path};
+    std::string contents;
+    std::array<char, 4096> buffer;
+    while (file) {
+      file.read(buffer.data(), buffer.size());
+      contents.append(buffer.data(), file.gcount());
+    }
+    if (file.bad() || !file.eof()) {
+      throw std::ios_base::failure("Could not read the configuration file.");
+    }
+    return parse_config(contents);
+  }
+
+  std::unordered_map<std::string, std::string> read_config_file() {
+    return read_config_file(fs::path {sunshine.config_file});
+  }
+
+  static std::unordered_map<std::string, std::string> read_startup_config(const fs::path &path) {
+#ifdef _WIN32
+    try {
+      return read_config_file(path);
+    } catch (const std::ios_base::failure &) {
+      // Other state paths can only be resolved after the profile is read.
+      if (path != fs::path {default_sunshine.config_file} || !statefile::repair_config_file_permissions(path)) {
+        throw;
+      }
+    }
+#endif
+    return read_config_file(path);
   }
 
   int parse(int argc, char *argv[]) {
@@ -2557,21 +2603,41 @@ namespace config {
       }
     }
 
+#ifdef _WIN32
+    if (sunshine.cmd.name == nvprefs_undo_command && !shortcut_launch && !service_admin_launch) {
+      // RTSS recovery may need this override even though undo skips profile initialization.
+      string_f(cmd_vars, "rtss_install_path", rtss.install_path);
+      return 0;
+    }
+#endif
+
     bool config_loaded = false;
     try {
       // Create appdata folder if it does not exist
       file_handler::make_directory(platf::appdata().string());
 
-      // Create empty config file if it does not exist
-      if (!fs::exists(sunshine.config_file)) {
-        auto cfg_file = std::ofstream {sunshine.config_file};
+      // Seed a new configuration with reserved-only PyroWave negotiation.
+      const fs::path config_path {sunshine.config_file};
+      if (!fs::exists(config_path)) {
+        std::ofstream cfg_file {config_path, std::ios::noreplace};
+        if (!cfg_file) {
+          throw std::ios_base::failure("Could not create the configuration file.");
+        }
+        cfg_file << "pyrowave_legacy_protocol = disabled\n";
 #ifdef _WIN32
         cfg_file << "server_cmd = [{\"name\":\"Bubbles\",\"cmd\":\"bubbles.scr\",\"elevated\":false}]\n";
 #endif
+        cfg_file.close();
+        if (!cfg_file) {
+          // Don't leave a failed seed looking like a legacy profile on retry.
+          std::error_code ec;
+          fs::remove(config_path, ec);
+          throw std::ios_base::failure("Could not save the new configuration file.");
+        }
       }
 
       // Read config file
-      auto vars = parse_config(file_handler::read_file(sunshine.config_file.c_str()));
+      auto vars = read_startup_config(config_path);
 
       command_line_overrides = cmd_vars;
       command_line_flag_toggles = cli_flag_toggles;
@@ -2584,7 +2650,9 @@ namespace config {
       // Apply the config. Note: This will try to create any paths
       // referenced in the config, so we may receive exceptions if
       // the path is incorrect or inaccessible.
-      apply_config(std::move(vars));
+      apply_config(std::unordered_map {vars});
+      last_applied_base_config = std::move(vars);
+      last_applied_runtime_overrides.emplace();
       g_base_stream_audio.store(base_stream_audio);
       config_loaded = true;
 
@@ -2594,6 +2662,8 @@ namespace config {
       // Persist the resolved config (including custom files and command-line overrides)
       // so recovery at next logon does not require a live host/IPC connection.
       statefile::save_display_restore_preference(video.dd.always_restore_from_golden);
+    } catch (const std::ios_base::failure &err) {
+      BOOST_LOG(fatal) << "Failed to load config: "sv << err.what();
     } catch (const std::filesystem::filesystem_error &err) {
       BOOST_LOG(fatal) << "Failed to apply config: "sv << err.what();
     } catch (const boost::filesystem::filesystem_error &err) {
@@ -3403,15 +3473,29 @@ namespace config {
       const auto prev_realtime_stats_enabled = sunshine.realtime_stats_enabled;
       const auto prev_realtime_stats_poll_interval_ms = sunshine.realtime_stats_poll_interval_ms;
 
-      auto vars = parse_config(file_handler::read_file(sunshine.config_file.c_str()));
-      merge_config_overrides(vars, command_line_overrides);
+      auto runtime_overrides = runtime_overrides_snapshot();
+      std::unordered_map<std::string, std::string> base_vars;
+      try {
+        base_vars = read_config_file();
+        merge_config_overrides(base_vars, command_line_overrides);
+      } catch (const std::ios_base::failure &e) {
+        if (!last_applied_base_config || runtime_overrides == last_applied_runtime_overrides) {
+          throw;
+        }
+        BOOST_LOG(warning) << "Applying session overrides to the last loaded configuration: "sv << e.what();
+        base_vars = *last_applied_base_config;
+      }
+
+      auto vars = base_vars;
+      // Installation mutates live settings before it can throw. Until it finishes,
+      // even an unchanged override map must rebuild from the last good base.
+      last_applied_runtime_overrides.reset();
       update_base_adapter_config_snapshot(vars);
       update_base_session_input_config_snapshot(vars);
 
       const auto base_stream_audio = stream_audio_from_vars(vars, default_audio.stream);
       // Apply runtime overrides (per-app) on top of file values so hot-apply and deferred reloads
       // keep the effective config consistent while an app is running.
-      const auto runtime_overrides = runtime_overrides_snapshot();
       merge_config_overrides(vars, runtime_overrides);
       // Track old logging params to adjust sinks if needed
       const int old_min_level = sunshine.min_log_level;
@@ -3420,6 +3504,8 @@ namespace config {
       auto install_effective_configuration = [&] {
         apply_config(std::move(vars));
         g_base_stream_audio.store(base_stream_audio);
+        last_applied_base_config = std::move(base_vars);
+        last_applied_runtime_overrides = std::move(runtime_overrides);
         if (sunshine.session_history_enabled != prev_session_history_enabled && has_active_stream_sessions()) {
           BOOST_LOG(info) << "Hot-apply: deferring session history enablement change until active sessions end.";
           sunshine.session_history_enabled = prev_session_history_enabled;
@@ -3480,7 +3566,7 @@ namespace config {
                                        (prev_virtual_display_outputs != video.dd.virtual_display_outputs) ||
                                        (prev_dd_snapshot_exclude_devices != video.dd.snapshot_exclude_devices) ||
                                        (prev_dd_dummy_plug != video.dd.wa.dummy_plug_hdr10);
-        return display_transition::state_t {dd_config_changed, runtime_overrides.empty(), dd_was_enabled, dd_disabled_now};
+        return display_transition::state_t {dd_config_changed, last_applied_runtime_overrides->empty(), dd_was_enabled, dd_disabled_now};
       };
       auto revert_after_configuration = [&](const display_transition::state_t &state) {
         stream::session::cleanup_reservation_t cleanup_reservation;

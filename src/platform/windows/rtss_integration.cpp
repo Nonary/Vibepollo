@@ -1205,8 +1205,19 @@ namespace platf {
     };
 
     recovery_result_t restore_from_snapshot(const recovery_snapshot_t &snapshot) {
-      fs::path root = resolve_rtss_root();
-      if (!ensure_rtss_running(root)) {
+      fs::path root;
+      try {
+        // NVIDIA undo skips normal startup. The snapshot has no path, so an
+        // unreadable profile must never select the default installation.
+        if (config::sunshine.cmd.name == config::nvprefs_undo_command && config::rtss.install_path.empty()) {
+          config::rtss.install_path = config::read_config_file()["rtss_install_path"];
+        }
+        root = resolve_rtss_root();
+      } catch (const std::exception &e) {
+        BOOST_LOG(warning) << "RTSS overrides: deferring recovery because the installation could not be resolved: " << e.what();
+        return recovery_result_t::unresolved;
+      }
+      if (root.empty() || !ensure_rtss_running(root)) {
         BOOST_LOG(warning) << "RTSS overrides: unable to establish a trusted RTSS process for recovery";
         // Trust is checked before the launch path looks for a running process.
         // A rejected or moved installation can still have a cap in effect.
@@ -2156,6 +2167,10 @@ namespace platf {
         }
         if (trusted) {
           return *trusted;
+        }
+        if (config::sunshine.cmd.name == config::nvprefs_undo_command) {
+          BOOST_LOG(warning) << "RTSS overrides: cannot verify the configured recovery directory.";
+          return {};
         }
         BOOST_LOG(warning) << "Configured RTSS install path is outside a trusted, non-reparse Program Files directory; using the default installation path instead."sv;
       }
