@@ -261,10 +261,13 @@ namespace stream {
       void complete() {
         {
           std::lock_guard lock {mutex_};
-          if (state_ != state_e::firing) {
-            state_ = state_e::completed;
+          if (state_ == state_e::armed) {
+            // Cancel the diagnostic, but keep the Windows deadline active
+            // through worker_.join(). DLL initialization or detach can block
+            // this worker even when all the media threads have returned.
+            state_ = state_e::joining_worker;
+            cv_.notify_all();
           }
-          cv_.notify_all();
         }
 
         // join() is always called by session cleanup, never by this worker.
@@ -273,6 +276,13 @@ namespace stream {
           worker_.join();
         }
 #ifdef _WIN32
+        {
+          std::lock_guard lock {mutex_};
+          if (state_ != state_e::firing) {
+            state_ = state_e::completed;
+            cv_.notify_all();
+          }
+        }
         if (backstop_.joinable()) {
           backstop_.join();
         }
@@ -283,6 +293,7 @@ namespace stream {
       enum class state_e {
         idle,
         armed,
+        joining_worker,
         completed,
         firing,
       };
