@@ -8,6 +8,7 @@
 #include <map>
 #include <nlohmann/json.hpp>
 #include <src/input_geometry_policy.h>
+#include <src/platform/linux/private_display_configuration_policy.h>
 #include <src/platform/linux/private_display_encoded_frame.h>
 #include <src/platform/linux/private_display_input_geometry.h>
 #include <src/platform/linux/private_display_restore_policy.h>
@@ -778,6 +779,33 @@ TEST(LinuxPrivateDisplayRestorePolicy, DoesNotPreserveUncapturablePrivateConnect
 }
 
 namespace snapshot_policy = platf::linux_private_display::snapshot_policy;
+
+TEST(LinuxPrivateDisplaySnapshot, CapturesKScreenOutputsWithOmittedEnabledFlags) {
+  auto current = external_desktop();
+  current["outputs"][1].erase("enabled");
+  current["outputs"].push_back({{"name", "DP-2"}, {"connected", false}});
+  EXPECT_FALSE(snapshot_policy::valid(current));
+
+  platf::linux_private_display::configuration_policy::normalize_kscreen_outputs(current["outputs"]);
+  EXPECT_EQ(current["outputs"][0]["enabled"], false);
+  EXPECT_EQ(current["outputs"][1]["enabled"], true);
+  EXPECT_EQ(current["outputs"][2]["enabled"], false);
+  std::optional<json> snapshot;
+  ASSERT_TRUE(snapshot_policy::capture(snapshot, current, {}, false, [](const json &) { return true; }));
+  ASSERT_TRUE(snapshot);
+  EXPECT_EQ(*snapshot, current);
+}
+
+TEST(LinuxPrivateDisplaySnapshot, KScreenFallbackPreservesInvalidFlagsForValidation) {
+  auto current = external_desktop();
+  current["outputs"][0]["enabled"] = nullptr;
+  current["outputs"][1].erase("enabled");
+  current["outputs"][1]["connected"] = "yes";
+  platf::linux_private_display::configuration_policy::normalize_kscreen_outputs(current["outputs"]);
+  EXPECT_TRUE(current["outputs"][0]["enabled"].is_null());
+  EXPECT_FALSE(current["outputs"][1].contains("enabled"));
+  EXPECT_FALSE(snapshot_policy::valid(current));
+}
 
 TEST(LinuxPrivateDisplaySnapshot, CaptureExcludesActiveAndDormantVirtualOutputs) {
   for (const bool physical_enabled : {false, true}) {

@@ -317,6 +317,7 @@ namespace platf::linux_private_display {
         if (!value.contains("outputs") || !value["outputs"].is_array()) {
           throw std::runtime_error("KScreen response has no outputs array");
         }
+        configuration_policy::normalize_kscreen_outputs(value["outputs"]);
         return value;
       } catch (const std::exception &error) {
         BOOST_LOG(warning) << "Linux private display: invalid KScreen JSON: " << error.what();
