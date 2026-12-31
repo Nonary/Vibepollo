@@ -193,7 +193,7 @@ namespace display_helper_integration {
               FinalRestoreDisplayPolicy retention = FinalRestoreDisplayPolicy::Retain) {
     last_retention_policy = retention;
     ++fake::dispatches;
-    if (fake::queue_startup_on_revert) fake::rtsp_pending = true;
+    if (std::exchange(fake::queue_startup_on_revert, false)) fake::rtsp_pending = true;
     assert(remote_display_topology::topology.identities == 0 ||
            policy == RevertOwnershipPolicy::RetainPausedNormalGame);
     return fake::dispatch_ok;
@@ -489,23 +489,42 @@ int main() {
   proc::proc.terminate();
   assert(fake::dispatches == 1 && fake::config_applies == 1 && !fake::watchdog);
 
-  // A pause that released scheduling leaves only the watchdog alive.
-  // A failed app-end REVERT must not keep that idle worker running.
-  for (bool queued : {false, true}) {
+  // Resume can apply a new display generation before admission. If helper
+  // startup fails while an RTSP worker queues, that generation stays live
+  // until the worker drains and the pending app restore can run again.
+  for (std::string_view scenario : {"idle", "queued", "rearmed", "owner-release", "replacement"}) {
     reset();
     proc::proc._active_client_vdd_identity_token = 0;
     remote_display_topology::topology.identities = 0;
     config::video.dd.config_revert_on_disconnect = false;
     assert(finalize_shared_runtime_if_idle("pause"));
     assert(fake::watchdog && !shared_runtime_cleanup_armed && !fake::dispatches);
+    if (scenario != "idle" && scenario != "queued") arm_shared_runtime_cleanup();
+    const bool queued = scenario != "idle";
     fake::dispatch_ok = false;
     fake::queue_startup_on_revert = queued;
-    proc::proc.terminate();
+    if (scenario == "owner-release") {
+      fake::webrtc_capture = true;
+      proc::proc.terminate();
+      fake::webrtc_capture = false;
+      nvhttp::cleanup_virtual_display_if_idle_locked();
+      assert(fake::removals == 0);
+    } else {
+      proc::proc.terminate();
+    }
     assert(fake::watchdog == queued && fake::dispatches == 1 && fake::platform_stops == 1);
     assert(fake::config_applies == int(!queued));
     if (queued) {
+      assert(shared_runtime_cleanup_armed && fake::deferred_revert);
+      assert(!finalize_shared_runtime_if_idle("startup-pending"));
+      assert(fake::dispatches == 1);
+      if (scenario == "replacement") proc::clear_deferred_display_revert();
       fake::rtsp_pending = false;
+      // The helper can remain offline. Once idle, even that failed retry
+      // retires the abandoned generation and permits the watchdog to stop.
+      fake::dispatch_ok = scenario != "queued";
       assert(finalize_shared_runtime_if_idle("startup-aborted"));
+      assert(!fake::deferred_revert && fake::dispatches == (scenario == "replacement" ? 1 : 2));
       assert(!fake::watchdog && fake::platform_stops == 1 && fake::config_applies == 1);
     }
   }

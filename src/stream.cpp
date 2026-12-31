@@ -4085,6 +4085,12 @@ namespace stream {
               true, false, false, nullptr,
               display_helper_integration::RevertOwnershipPolicy::AllOwnersMustRelease,
               retention_policy)) {
+          // An RTSP worker queued during REVERT can keep the Resume
+          // generation alive. Retry the failed app restore when it drains.
+          if (deferred_app_revert && has_capture_runtime_owner(context)) {
+            proc::defer_display_revert();
+            return false;
+          }
           BOOST_LOG(debug) << "Display helper: restore dispatch failed after final stream; virtual display remains active.";
         }
       } else {

@@ -1228,9 +1228,11 @@ namespace nvhttp {
         // The shared finalizer also retries configured physical restoration
         // for a paused normal owner without granting generic display cleanup.
         // Re-run it after each owner release so the final release consumes a
-        // queued app REVERT exactly once. If no shared finalization is armed,
-        // fall back to the bounded cancel cleanup path.
-        if (stream::session::finalize_shared_runtime_if_idle("managed_display_owner_release")) {
+        // queued app REVERT exactly once. A startup can queue while the
+        // finalizer waits for the helper. Recheck before falling back to
+        // cancel cleanup so that it cannot consume a deferred app restore.
+        if (stream::session::finalize_shared_runtime_if_idle("managed_display_owner_release") ||
+            has_stream_session_activity_or_display_cleanup()) {
           return;
         }
         if (!remote_display_topology::instance().generic_virtual_display_cleanup_allowed()) {

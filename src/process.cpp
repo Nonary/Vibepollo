@@ -3733,13 +3733,17 @@ namespace proc {
       // The finalizer returns false for both deferred and unarmed cleanup.
       other_streaming_session_active = stream::session::has_shared_runtime_owner();
       if (!other_streaming_session_active && consume_deferred_display_revert()) {
-        (void) display_helper_integration::revert();
+        const bool reverted = display_helper_integration::revert();
         // A pause may already have released platform scheduling. Even if
         // REVERT failed, only a new owner needs the retained worker.
         other_streaming_session_active = stream::session::has_shared_runtime_owner();
         if (!other_streaming_session_active) {
           BOOST_LOG(debug) << "Display helper: stopping watchdog after app termination.";
           display_helper_integration::stop_watchdog();
+        } else if (!reverted) {
+          // A queued startup prevented retirement of the Resume generation.
+          // Keep the app request cancellable until the next idle boundary.
+          defer_display_revert();
         }
       }
       if (other_streaming_session_active && can_finalize_runtime) {
