@@ -894,8 +894,8 @@ namespace {
   static std::optional<session_dd_fields_t> g_active_session_dd;
   static std::uint64_t g_next_active_session_generation = 0;
 
-  // Tracks whether we've recently requested a helper REVERT and therefore expect a restore loop to be active.
-  // Used to avoid spamming DISARM frames and to enable a kill-switch if IPC is wedged.
+  // A host REVERT or a possible helper-owned disconnect restore bars driver
+  // mutation until the helper is quiescent or exits.
   static std::atomic<bool> g_restore_expected {false};
 
   static bool use_legacy_helper_engine() {
@@ -1477,6 +1477,13 @@ namespace {
       return false;
     }
 
+    // A broken pipe can arm v2 recovery without a host REVERT. Give that
+    // possibility its own generation under the execution lock so an earlier
+    // DISARM cannot admit this stream or revive an old cleanup ticket.
+    if (reconnect_for_stream_start && !legacy_engine && !g_restore_expected.load(std::memory_order_acquire)) {
+      g_restore_generation.fetch_add(1, std::memory_order_acq_rel);
+      g_restore_expected.store(true, std::memory_order_release);
+    }
     const bool restore_expected = g_restore_expected.load(std::memory_order_relaxed);
     const auto now_us = now_steady_us();
     const auto last_revert_us = g_last_revert_us.load(std::memory_order_relaxed);

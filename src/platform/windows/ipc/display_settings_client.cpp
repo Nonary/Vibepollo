@@ -636,19 +636,20 @@ namespace platf::display_helper_client {
       }
 
       const char *label = result_type == MsgType::DisarmResult ? "DISARM" : "SNAPSHOT_CURRENT";
+      const auto matches = [result_type, expected_request_id](std::span<const uint8_t> bytes) {
+        // Only a complete v2 acknowledgement may release the mutation guard.
+        if (result_type == MsgType::DisarmResult && (bytes.size() != 10 || bytes[1] > 1)) {
+          return false;
+        }
+        return response_request_id(bytes) == expected_request_id;
+      };
       const auto deadline = steady_clock::now() + milliseconds(timeout_ms);
       std::array<uint8_t, 65536> buffer {};
       while (steady_clock::now() < deadline) {
         if (cancellation_predicate && cancellation_predicate()) {
           return std::nullopt;
         }
-        if (auto buffered = take_buffered_response(
-              session,
-              result_type,
-              [expected_request_id](std::span<const uint8_t> bytes) {
-                const auto response_id = response_request_id(bytes);
-                return bytes.size() >= 2 && response_id && *response_id == expected_request_id;
-              })) {
+        if (auto buffered = take_buffered_response(session, result_type, matches)) {
           if (cancellation_predicate && cancellation_predicate()) {
             return std::nullopt;
           }
@@ -679,14 +680,13 @@ namespace platf::display_helper_client {
         const auto msg_type = buffer[0];
         if (msg_type == static_cast<uint8_t>(result_type)) {
           const std::span<const uint8_t> frame(buffer.data(), bytes_read);
-          const auto response_id = response_request_id(frame);
-          if (bytes_read >= 2 && response_id && *response_id == expected_request_id) {
+          if (matches(frame)) {
             return buffer[1] != 0;
           }
-          if (response_id) {
+          if (const auto id = response_request_id(frame); id && *id != expected_request_id) {
             buffer_response(session, frame);
           } else {
-            BOOST_LOG(debug) << "Display helper IPC: ignoring uncorrelated legacy " << label << " result.";
+            BOOST_LOG(debug) << "Display helper IPC: ignoring invalid " << label << " result.";
           }
           continue;
         }

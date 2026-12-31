@@ -174,7 +174,6 @@ TEST(DisplayHelperV2TopologyTransition, CancellationAtMutationBoundaryStopsBefor
 }
 
 TEST(DisplayHelperV2TopologyTransition, RepeatedFailuresBackOffStackResetsUntilTopologyIsReady) {
-  using namespace std::chrono_literals;
   FakeClock clock;
   FakeDisplaySettings display;
   TopologyTransition transition(display, clock);
@@ -188,12 +187,13 @@ TEST(DisplayHelperV2TopologyTransition, RepeatedFailuresBackOffStackResetsUntilT
   EXPECT_EQ(restore(), ApplyStatus::Retryable);
   EXPECT_EQ(display.recover_calls, 1);
   int resets = 1;
-  for (const auto cooldown : {15s, 30s, 60s, 60s}) {
-    EXPECT_EQ(restore(), ApplyStatus::Retryable);
-    EXPECT_EQ(display.recover_calls, resets);
-    // Two 5s polls and a 500ms settle per failed transition, including
-    // the remaining poll and settle after the previous stack reset.
-    clock.sleep_for(cooldown - 15s);
+  // Reset opportunities are 10.5s apart (two 5s polls and a 500ms settle).
+  // The first eligible retry at 15s, 30s, 60s and the 60s cap must advance.
+  for (const int attempts_until_reset : {2, 3, 6, 6}) {
+    for (int attempt = 1; attempt < attempts_until_reset; ++attempt) {
+      EXPECT_EQ(restore(), ApplyStatus::Retryable);
+      EXPECT_EQ(display.recover_calls, resets);
+    }
     EXPECT_EQ(restore(), ApplyStatus::Retryable);
     ++resets;
     EXPECT_EQ(display.recover_calls, resets);

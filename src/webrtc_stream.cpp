@@ -201,7 +201,8 @@ namespace webrtc_stream {
     void prepare_virtual_display_for_webrtc_session(
       const std::shared_ptr<rtsp_stream::launch_session_t> &session,
       bool allow_display_changes,
-      std::optional<config::runtime_output_override_lease_t> &output_override_lease
+      std::optional<config::runtime_output_override_lease_t> &output_override_lease,
+      bool &restore_disarm_attempted
     ) {
       if (!session) {
         return;
@@ -399,13 +400,17 @@ namespace webrtc_stream {
 
       // Match the normal stream path: a new virtual-display session supersedes
       // the prior restore before checking whether driver mutation is safe.
+      const auto disarm_deadline = std::chrono::steady_clock::now() +
+                                   display_helper_integration::kStreamStartApplyVerificationTimeout;
       const bool virtual_display_mutation_allowed =
         display_helper_integration::request_policy::supersede_restore_for_virtual_display(
-          [] {
-            (void) display_helper_integration::disarm_pending_restore();
+          [disarm_deadline, &restore_disarm_attempted] {
+            restore_disarm_attempted = true;
+            (void) display_helper_integration::disarm_pending_restore({}, disarm_deadline, true);
           },
-          [] {
-            return display_helper_integration::restore_in_progress();
+          [disarm_deadline] {
+            return display_helper_integration::restore_in_progress({}, disarm_deadline) ||
+                   std::chrono::steady_clock::now() >= disarm_deadline;
           }
         );
       if (!virtual_display_mutation_allowed) {
@@ -3488,10 +3493,12 @@ namespace webrtc_stream {
           };
           (void) display_helper_integration::snapshot_current_display_state(snapshot_cancelled, snapshot_deadline);
         }
+        bool restore_disarm_attempted = false;
         prepare_virtual_display_for_webrtc_session(
           launch_session,
           allow_display_changes,
-          pending_output_override_lease
+          pending_output_override_lease,
+          restore_disarm_attempted
         );
         if (webrtc_capture.stream_start_params) {
           webrtc_capture.stream_start_params->uses_virtual_display = launch_session->virtual_display;
@@ -3509,7 +3516,11 @@ namespace webrtc_stream {
                                                             "resume virtual-display recreation" :
                                                             "resume virtual-display refresh"))
                            << " for client '" << launch_session->client_name << "'.";
-          (void) display_helper_integration::disarm_pending_restore();
+          // A timed-out admission must not fall through to the background
+          // DISARM path, which can terminate a still-restoring helper.
+          if (!restore_disarm_attempted) {
+            (void) display_helper_integration::disarm_pending_restore();
+          }
           auto request = display_helper_integration::helpers::build_request_from_session(config::video, *launch_session);
           if (!request) {
             BOOST_LOG(warning) << "Display helper: no display configuration request; using the existing display.";

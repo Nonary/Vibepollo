@@ -86,6 +86,11 @@ def admission(preflight=False):
     start = nvhttp.index('const bool virtual_display_mutation_allowed =')
     end = nvhttp.index('        if (!virtual_display_mutation_allowed)', start)
     admission_block = nvhttp[start:end].replace('std::chrono::steady_clock::now()', 'clock_now()')
+    webrtc = (root / 'src/webrtc_stream.cpp').read_text()
+    webrtc_start = webrtc.index('const auto disarm_deadline =')
+    webrtc_end = webrtc.index('if (!virtual_display_mutation_allowed)', webrtc_start)
+    webrtc_block = webrtc[webrtc_start:webrtc_end].replace('std::chrono::steady_clock::now()', 'clock_now()')
+    webrtc_preapply = function(webrtc, 'if (!restore_disarm_attempted)')
     mutation_gate_start = nvhttp.rfind('if (request_virtual_display) {', 0, start)
     mutation_gate = function(nvhttp[mutation_gate_start:], 'if (request_virtual_display)')
     mutation_call = statement(nvhttp, 'apply_virtual_display_request(', end)
@@ -297,6 +302,7 @@ namespace platf::display_helper_client {
 }
 ''' + startup_predicate_functions + '\n' + functions + r'''
 namespace display_helper_integration {
+  constexpr auto kStreamStartApplyVerificationTimeout = 2s;
   bool disarm_pending_restore(std::function<bool()> = {}, Time = Time::max(), bool = false);
   bool restore_in_progress(std::function<bool()> = {}, Time = Time::max());
 ''' + public_functions + r'''
@@ -304,6 +310,11 @@ namespace display_helper_integration {
 ''' + disarm_factory + '\n' + (root / 'src/audio_display_transition.h').read_text().replace('#pragma once', '') + '\n' + ordered_wrappers + '\n' + function((root / 'src/platform/windows/display_helper_request_policy.cpp').read_text(), 'bool virtual_display_mutation_allowed(') + '\n' + function((root / 'src/platform/windows/display_helper_request_policy.cpp').read_text(), 'bool supersede_restore_for_virtual_display(') + r'''
 namespace display_helper_integration::request_policy {
   using ::supersede_restore_for_virtual_display;
+}
+bool admit_webrtc() {
+  bool restore_disarm_attempted = false;
+''' + webrtc_block + webrtc_preapply + r'''
+  return virtual_display_mutation_allowed;
 }
 namespace VDISPLAY { bool monitor_off = true; bool should_auto_enable_virtual_display() { return monitor_off; } }
 namespace config { void set_runtime_output_name_override(std::optional<std::string>) {} }
@@ -355,6 +366,16 @@ int main() {
   }
   reset(); first_send_ok = true; drain_delay = 325;
   const auto started = fake_now;
+  require(admit_webrtc() && fake_now >= started + 325ms && !g_restore_expected,
+          "WebRTC did not wait for the restoring helper to drain");
+  reset(); g_restore_expected = false; first_send_ok = true; drain_delay = 3000;
+  require(!admit_webrtc() && g_restore_expected && fast_calls == 1,
+          "WebRTC bypassed or retried an unconfirmed helper-owned restore");
+  reset(); first_send_ok = true; second_send_ok = false; drain_delay = 3000;
+  g_last_revert_us = now_steady_us();
+  require(!admit_webrtc() && g_restore_expected && killed == 0 && fast_calls == 1,
+          "WebRTC pre-APPLY retried DISARM or terminated a restoring helper");
+  reset(); first_send_ok = true; drain_delay = 325;
   require(admit(started + 2s, [] { return false; }) && fake_now >= started + 325ms && !g_restore_expected,
           "pipe write admitted a reconnect while REVERT was still mutating the display");
   reset(); first_send_ok = true; drain_delay = 3000;
@@ -367,6 +388,18 @@ int main() {
           "reconnected DISARM renewed its deadline while waiting for the worker");
   reset(); legacy_helper = true; first_send_ok = true; drain_delay = 3000;
   require(admit(fake_now + 2s, [] { return false; }), "legacy helper required a v2 reply");
+  // A pipe disconnect can start REVERT in the helper without a host ticket.
+  // The last successful DISARM belongs to the previous connection.
+  for (bool cached : {true, false}) {
+    reset(); first_send_ok = cached; drain_delay = 3000;
+    g_restore_expected = false; g_disarm_generation_sent = g_restore_generation.load();
+    require(!admit(fake_now + 2s, [] { return false; }) && g_restore_expected &&
+            reset_calls == (cached ? 0 : 1) && killed == 0,
+            "autonomous restore admitted driver mutation before DISARM completion");
+    first_send_ok = true; drain_delay = 25;
+    require(admit(fake_now + 2s, [] { return false; }) && !g_restore_expected,
+            "unconfirmed autonomous restore blocked the next acknowledged reconnect");
+  }
   reset(); ping_ok = false; g_last_revert_us = now_steady_us();
   require(!admit(fake_now + 2s, [] { return false; }) && g_restore_expected && killed == 0,
           "failed admission erased guard or killed a restoring helper");
@@ -897,7 +930,6 @@ std::shared_ptr<rtsp_stream::launch_session_t> make_launch_session_from_snapshot
   return session;
 }
 namespace display_helper_integration {
-  constexpr auto kStreamStartApplyVerificationTimeout = 2s;
   enum class ApplyRetryPolicy { StreamStart };
   namespace helpers {
     std::optional<int> build_request_from_session(int, const rtsp_stream::launch_session_t &, bool) {
