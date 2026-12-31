@@ -62,7 +62,7 @@ settlement_signatures = (
 has_settlement = all(signature in legacy_source for signature in settlement_signatures)
 # APPLY and MISC retain weak caller guards because their full paths depend on the
 # display controller and asynchronous pipe. REVERT is exercised as an actual handler below.
-handle_apply = function(legacy_source, "bool handle_apply(ServiceState &state, std::span<const uint8_t> payload, std::string &error_msg)")
+handle_apply = function(legacy_source, "bool handle_apply(ServiceState &state, std::span<const uint8_t> payload, std::string &error_msg")
 assert "state.stop_restore_polling();" in handle_apply, "APPLY caller must stop restore polling"
 handle_revert = function(legacy_source, "void handle_revert(ServiceState &state, std::atomic<bool> &running, std::span<const uint8_t> payload)")
 if has_settlement:
@@ -75,6 +75,16 @@ has_preserve = preserve_signature in legacy_source
 preserve_settlement = function(legacy_source, preserve_signature) if has_preserve else ""
 clear_settlement = function(legacy_source, "void clear_disconnect_settlement()") if "void clear_disconnect_settlement()" in legacy_source else ""
 stop_restore_polling = function(legacy_source, "void stop_restore_polling()")
+disconnect_restore_methods = "\n".join(
+    function(legacy_source, signature)
+    for signature in (
+        "bool completed_restore_cleanup_pending_locked() const",
+        "bool handle_disconnect_after_restore_locked(uint64_t epoch)",
+        "bool handle_disconnect_after_restore(uint64_t epoch)",
+        "bool request_disconnect_restore(uint64_t epoch)",
+    )
+    if signature in legacy_source
+)
 ping_send = function(ipc_path.read_text(), "bool send_ping(std::optional<bool> stream_owner_active)")
 config_source = (root / "src/config.cpp").read_text()
 # The caller sits inside native apply_config_now; retain its wiring guard while the
@@ -122,6 +132,7 @@ program = r'''
 #include <chrono>
 #include <cstdint>
 #include <iostream>
+#include <condition_variable>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -374,6 +385,17 @@ struct ServiceState {
   std::atomic<bool> disconnect_settlement_pending {false};
   std::atomic<long long> disconnect_settlement_deadline_ms {0};
   std::mutex disconnect_settlement_mutex;
+  std::mutex restore_event_mutex;
+  std::condition_variable restore_event_cv;
+  struct RestoreExit {
+    std::uint64_t generation, epoch;
+    bool exit_cancelled = false, cleanup_pending = true;
+    std::optional<uint64_t> passive_epoch;
+  };
+  struct ShellRefresh { bool idle() const { return true; } } shell_refresh;
+  std::optional<RestoreExit> pending_restore_exit;
+  std::optional<uint64_t> restore_exit_origin_epoch;
+  bool restore_event_flag = false;
   std::mutex recovery_status_mutex;
   struct RecoveryStatus {
     std::uint64_t ticket = 0, generation = 0, epoch = 0;
@@ -420,6 +442,7 @@ struct ServiceState {
     if (!disconnect_settlement_pending.load()) ++polling_starts;
   }
 ''' + heartbeat_ping + r'''
+''' + disconnect_restore_methods + r'''
 ''' + clear_settlement + r'''
 ''' + stop_restore_polling + r'''
 ''' + settlement_methods + r'''
