@@ -104,15 +104,25 @@ namespace SimpleWeb {
 namespace nvhttp {
 
   class SunshineHTTPSServer: public SimpleWeb::Server<SunshineHTTPS> {
-  public:
-    SunshineHTTPSServer(const std::string &certification_file, const std::string &private_key_file):
+    SunshineHTTPSServer():
         SimpleWeb::Server<SunshineHTTPS>(443),
         context(boost::asio::ssl::context::tls_server) {
       // Disabling TLS 1.0 and 1.1 (see RFC 8996)
       context.set_options(boost::asio::ssl::context::no_tlsv1);
       context.set_options(boost::asio::ssl::context::no_tlsv1_1);
+    }
+
+  public:
+    SunshineHTTPSServer(const std::string &certification_file, const std::string &private_key_file):
+        SunshineHTTPSServer() {
       context.use_certificate_chain_file(certification_file);
       context.use_private_key_file(private_key_file, boost::asio::ssl::context::pem);
+    }
+
+    SunshineHTTPSServer(boost::asio::const_buffer certificate, boost::asio::const_buffer private_key):
+        SunshineHTTPSServer() {
+      context.use_certificate_chain(certificate);
+      context.use_private_key(private_key, boost::asio::ssl::context::pem);
     }
 
     std::function<bool(std::shared_ptr<Request>, SSL *, pending_peer_factory_t)> verify;

@@ -167,6 +167,7 @@ namespace crypto {
 
 namespace http {
   int create_creds(const std::string &, const std::string &);
+  bool finish_pairing_bootstrap();
   @HTTP_PRIVATE@
   int init() {
     const bool clean_slate = false;
@@ -214,6 +215,51 @@ int main(int argc, char **argv) {
   const std::string_view test = argv[1];
   using namespace statefile;
   fs::create_directory("credentials");
+  if (test == "RestartAfterKeyPublication") {
+    if (!fs::exists(config::nvhttp.pkey)) {
+      deny_after_key = true;
+      assert(http::init() == 0 && http::pairing_bootstrap_pending());
+      assert(writes == 1 && fs::exists(config::nvhttp.pkey) && !fs::exists(config::nvhttp.cert));
+    } else {
+      identity = "new-host";
+      assert(http::init() == 0 && !http::pairing_bootstrap_pending());
+      assert(read(config::nvhttp.cert) == "generated" && writes == 0 && http::generated == 0);
+      assert(std::distance(fs::directory_iterator("credentials"), fs::directory_iterator{}) == 2);
+    }
+    return 0;
+  }
+  if (test == "FirstTlsWriteFailure") {
+    file_handler::fail_cert_once = true;
+    assert(http::init() == 0 && http::pairing_bootstrap_pending());
+    assert(writes == 1 && !fs::exists(config::nvhttp.pkey) && !fs::exists(config::nvhttp.cert));
+    assert(http::finish_pairing_bootstrap() && !http::pairing_bootstrap_pending());
+    assert(writes == 1 && http::generated == 2);
+    return 0;
+  }
+  if (test == "RestoreDuringFirstSelection") {
+    before_lock = [] { write_pair("restored"); };
+    assert(http::init() == 0 && !http::pairing_bootstrap_pending());
+    assert(identity.empty() && writes == 0 && http::generated == 0);
+    assert(read(config::nvhttp.cert) == "restored" && read(config::nvhttp.pkey) == "restored");
+    return 0;
+  }
+  if (test == "ExistingTlsNoIdentity") {
+    write_pair("existing");
+    assert(http::init() == 0 && !http::pairing_bootstrap_pending());
+    assert(identity.empty() && writes == 0 && http::generated == 0);
+    assert(initialize_pairing_state() == pairing_initialization_e::initialized);
+    assert(http::init() == 0 && writes == 1 && http::generated == 0);
+    return 0;
+  }
+  if (test == "IncompleteTlsOnEntry") {
+    std::ofstream(config::nvhttp.pkey) << "existing";
+    assert(http::init() == 0 && http::pairing_bootstrap_pending());
+    assert(read(config::nvhttp.pkey) == "existing" && !fs::exists(config::nvhttp.cert));
+    std::ofstream(config::nvhttp.cert) << "existing";
+    assert(http::finish_pairing_bootstrap());
+    assert(identity.empty() && writes == 0 && http::generated == 0);
+    return 0;
+  }
   if (test == "ExistingTlsOnEntry") {
     identity = "existing-host";
     write_pair("existing");
@@ -380,6 +426,16 @@ struct Tree {
   void put(const char *key, int value) { values[key] = value; }
   void put(const char *, const char *) {}
 };
+namespace pt { using ptree = Tree; }
+@REQUIRE_LISTENER@
+void prepare_remote(Tree &tree) {
+@REMOTE_GATE@
+  tree.put("prepared", 1);
+}
+void prepare_resume(Tree &tree) {
+@RESUME_GATE@
+  tree.put("prepared", 1);
+}
 constexpr std::string_view TERMINATE_APP_UUID = "terminate";
 void launch(Tree &tree, int appid) {
   const std::string appuuid_str;
@@ -397,7 +453,16 @@ int main(int argc, char **argv) {
   assert(argc == 2);
   const std::string_view test = argv[1];
   Tree response;
-  if (test == "ExplicitTeardown") {
+  if (test == "RemoteAdmission" || test == "ResumeAdmission") {
+    const auto prepare = test == "RemoteAdmission" ? prepare_remote : prepare_resume;
+    prepare(response);
+    assert(!response.values.contains("prepared"));
+    assert(response.values.at("root.<xmlattr>.status_code") == 409);
+    assert(response.values.at("root.resume") == 0);
+    listening = true;
+    prepare(response);
+    assert(response.values.at("prepared") == 1);
+  } else if (test == "ExplicitTeardown") {
     launch(response, proc::terminate_app_id);
     assert(response.values.at("root.<xmlattr>.status_code") == 410);
     assert(!executions && !detached && terminations == 1 && !admitted);
@@ -421,13 +486,16 @@ int main(int argc, char **argv) {
 
 
 TLS_CASES = (
+    "RestartAfterKeyPublication",
+    "FirstTlsWriteFailure", "RestoreDuringFirstSelection", "ExistingTlsNoIdentity", "IncompleteTlsOnEntry",
     "ExistingTlsOnEntry", "HealthyWithoutTemp", "NoTempAfterRecovery", "TemporaryWhilePending", "ShutdownBeforeRecovery",
     "DelayedWrite", "SelectionRetry", "BackupReturnsWithTls", "PrimaryAndTlsReturn", "OnlyTlsReturns",
     "IncompleteTls", "FailedTlsWriteRecovers",
     "TlsDuringStateWait", "RestoreDuringGeneration", "RestoreBeforePublication", "RestoreBeforeCertificate",
     "DeniedCleanup", "ReplacedKeyAfterFailure", "RestoredAfterFailure", "LostStagedCertificate",
 )
-LAUNCH_CASES = ("BlockedLaunch", "ListeningLaunch", "StoppedBeforeAdmission", "ExplicitTeardown")
+LAUNCH_CASES = ("BlockedLaunch", "ListeningLaunch", "StoppedBeforeAdmission", "ExplicitTeardown",
+                "RemoteAdmission", "ResumeAdmission")
 
 
 def make_program(read_source, group):
@@ -438,7 +506,7 @@ def make_program(read_source, group):
                 .replace("@STATE_DECL@", section(read_source("state_storage.h"), "  enum class pairing_initialization_e", "\n  /**"))
                 .replace("@STATE_INIT@", section(read_source("state_storage.cpp"), "  pairing_initialization_e initialize_pairing_state(", "  bool load_json_for_update("))
                 .replace("@HTTP_PRIVATE@", section(http, "  namespace {\n", "\n#ifdef _WIN32", http.index("namespace http {")))
-                .replace("@HTTP_INIT@", section(http, "    const bool has_key", "\n  }", http.index("  int init()")))
+                .replace("@HTTP_INIT@", section(http, "\n\n", "\n  }", http.index("    switch (user_creds_state")))
                 .replace("@HTTP_FINISH@", section(http, "  bool pairing_bootstrap_pending", "  void refresh_origin_acl"))
                 .replace("@TLS_GENERATE@", section(http, "  int create_creds(", "  bool download_file("))
                 .replace("@CONFIG_RETRY@", section(config, "\n\n", "    configure_https_listener_diagnostics(", config.index("    auto address_family =", config.index("  void start() {")))))
@@ -450,7 +518,13 @@ def make_program(read_source, group):
     admission = nvhttp.rindex("      if (!rtsp_stream::launch_session_raise(launch_session)) {")
     listening_accessor = section(rtsp, "    bool is_listening() const {", "\n\n") if "    bool is_listening() const {" in rtsp else ""
     listener_ready = section(rtsp, "  bool listener_ready() {", "\n\n") if "  bool listener_ready() {" in rtsp else ""
+    require_listener = section(nvhttp, "    bool require_rtsp_listener(", "\n\n") if "    bool require_rtsp_listener(" in nvhttp else ""
+    remote = nvhttp.index("Unsupported remote session control")
+    resume = nvhttp.index("// Keep the resume gate explicit")
     return (LAUNCH_PROGRAM
+            .replace("@REQUIRE_LISTENER@", require_listener)
+            .replace("@REMOTE_GATE@", section(nvhttp, "\n\n", "        std::unique_lock normal_transition_lock", remote))
+            .replace("@RESUME_GATE@", section(nvhttp, "\n\n", "    std::unique_lock normal_transition_lock", resume))
             .replace("@LISTENING_ACCESSOR@", listening_accessor)
             .replace("@LISTENER_READY@", listener_ready)
             .replace("@SESSION_GATE@", section(rtsp, "        if (!listening.load", "        const auto now", rtsp.index("    bool session_raise(")))
@@ -490,6 +564,8 @@ def main():
                 work = build / case
                 work.mkdir()
                 subprocess.run([str(binary), case], cwd=work, check=True)
+                if case == "RestartAfterKeyPublication":
+                    subprocess.run([str(binary), case], cwd=work, check=True)
                 print(f"PASS: {case}", flush=True)
 
 

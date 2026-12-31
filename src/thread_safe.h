@@ -234,6 +234,15 @@ namespace safe {
       _cv.notify_all();
     }
 
+    // Drop the payload while preserving stop state and publication history.
+    void discard() {
+      std::lock_guard lg {_lock};
+      _status = util::false_v<status_t>;
+      if (_poll_state.running()) {
+        _poll_state.set_ready(false);
+      }
+    }
+
     void reset() {
       std::lock_guard lg {_lock};
 

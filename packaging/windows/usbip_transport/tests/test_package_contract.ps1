@@ -63,6 +63,57 @@ try {
         $tokens = $null; $errors = $null
         $ast = [System.Management.Automation.Language.Parser]::ParseFile($file, [ref]$tokens, [ref]$errors)
         if ($errors.Count -gt 0) { throw "$file has PowerShell syntax errors: $($errors.Message -join '; ')" }
+        if ($file.EndsWith('download_usbip_transport.ps1')) {
+            # Exercise the real downloader without starting the installer extraction.
+            $download = $ast.Find({ param($node)
+                $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-VerifiedFile'
+            }, $true)
+            . ([scriptblock]::Create($download.Extent.Text))
+            function Invoke-WebRequest {
+                param([switch]$UseBasicParsing, $Uri, $OutFile, $Headers, $TimeoutSec)
+                $calls.Add($Uri)
+                if ($Uri -eq 'api' -and $Headers.Accept -ne $expectedHeader) { throw 'Missing asset header' }
+                [IO.File]::WriteAllText($OutFile, 'abc')
+                if ($Uri -eq 'primary' -or $failApi) {
+                    $errorResponse = [Exception]::new("HTTP $statusCode")
+                    $errorResponse | Add-Member NoteProperty Response ([pscustomobject]@{StatusCode=$statusCode})
+                    throw $errorResponse
+                }
+            }
+            $calls = [Collections.Generic.List[string]]::new()
+            $path = Join-Path $fixture 'download'
+            $good = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'
+            $expectedHeader = 'application/octet-stream'
+            $statusCode = 503
+            $failApi = $false
+            $fetch = { Get-VerifiedFile 'primary' $path $good 'api' 'application/octet-stream' }
+            & $fetch
+            & $fetch  # A verified cache hit makes no additional request.
+            if (($calls -join ',') -ne 'primary,api') { throw 'Unexpected fallback or cache behavior' }
+            Remove-Item -LiteralPath $path
+            $expectedHeader = 'application/vnd.github.raw+json'
+            foreach ($statusCode in 502, 504) {
+                $calls.Clear()
+                Get-VerifiedFile 'primary' $path $good 'api' $expectedHeader
+                if (($calls -join ',') -ne 'primary,api') { throw "Missing fallback for HTTP $statusCode" }
+                Remove-Item -LiteralPath $path
+            }
+            $expectedHeader = 'application/octet-stream'
+            $calls.Clear()
+            $statusCode = 403
+            Expect-Failure $fetch 'HTTP 403'
+            if ($calls.Count -ne 1) { throw 'Access denial must not retry' }
+            $calls.Clear()
+            $statusCode = 503
+            $failApi = $true
+            Expect-Failure $fetch 'HTTP 503'
+            if ($calls.Count -ne 2) { throw 'Gateway retry must be bounded' }
+            $failApi = $false
+            Expect-Failure { Get-VerifiedFile 'primary' $path 'bad' 'api' 'application/octet-stream' } 'SHA-256 verification'
+            $calls.Clear()
+            Expect-Failure { Get-VerifiedFile 'direct' $path 'bad' 'api' 'application/octet-stream' } 'SHA-256 verification'
+            if ($calls.Count -ne 1 -or (Test-Path $path) -or (Test-Path "$path.partial")) { throw 'Bad download was retried or retained' }
+        }
         if ($file.EndsWith('install.ps1')) {
             $command = $ast.Find({param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Add-DriverInteropType'}, $true)
             Add-Type -TypeDefinition $command.CommandElements[2].Value

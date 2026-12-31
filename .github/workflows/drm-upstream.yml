@@ -3,11 +3,6 @@ on:
   schedule:
     - cron: '23 5 * * *'
   workflow_dispatch:
-  pull_request:
-    paths:
-      - third-party/libvirtualdisplay-linux
-      - scripts/check-drm-upstream.sh
-      - .github/workflows/drm-upstream.yml
   push:
     branches: [canary]
     paths:

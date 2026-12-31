@@ -1229,9 +1229,11 @@ namespace nvhttp {
         // The shared finalizer also retries configured physical restoration
         // for a paused normal owner without granting generic display cleanup.
         // Re-run it after each owner release so the final release consumes a
-        // queued app REVERT exactly once. If no shared finalization is armed,
-        // fall back to the bounded cancel cleanup path.
-        if (stream::session::finalize_shared_runtime_if_idle("managed_display_owner_release")) {
+        // queued app REVERT exactly once. A startup can queue while the
+        // finalizer waits for the helper. Recheck before falling back to
+        // cancel cleanup so that it cannot consume a deferred app restore.
+        if (stream::session::finalize_shared_runtime_if_idle("managed_display_owner_release") ||
+            has_stream_session_activity_or_display_cleanup()) {
           return;
         }
         if (!remote_display_topology::instance().generic_virtual_display_cleanup_allowed()) {
@@ -1576,21 +1578,7 @@ namespace nvhttp {
       });
     }
 
-    std::function<void()> make_stream_start_restore_disarm(
-      std::function<bool()> cancelled,
-      const std::chrono::steady_clock::time_point deadline
-    ) {
-      // Preflight, VDD admission and pre-APPLY share one attempt. A failed
-      // preflight must neither fall through to legacy helper termination nor
-      // gain a fresh reconnect budget at the next display boundary.
-      return [cancelled = std::move(cancelled), deadline, attempted = false]() mutable {
-        if (attempted) {
-          return;
-        }
-        attempted = true;
-        (void) display_helper_integration::disarm_pending_restore(cancelled, deadline, true);
-      };
-    }
+    using display_helper_integration::make_stream_start_restore_disarm;
 
     void prepare_virtual_display_for_session(
       const std::shared_ptr<rtsp_stream::launch_session_t> &launch_session,
@@ -5055,6 +5043,17 @@ namespace nvhttp {
       }
     }
 
+    // Reject before changing an app, display, or input owner. The RTSP
+    // registry checks again at admission in case shutdown races preparation.
+    bool require_rtsp_listener(pt::ptree &tree) {
+      if (rtsp_stream::listener_ready()) return true;
+      tree.put("root.resume", 0);
+      tree.put("root.gamesession", 0);
+      tree.put("root.<xmlattr>.status_code", 409);
+      tree.put("root.<xmlattr>.status_message", "RTSP listener is unavailable");
+      return false;
+    }
+
     void resume(bool &host_audio, resp_https_t response, req_https_t request, int current_appid, bool normal_app_transition = true, bool launched_from_applist = false, std::uint64_t trace_id = 0);
     void cancel(resp_https_t response, req_https_t request);
 
@@ -5337,6 +5336,7 @@ namespace nvhttp {
           return;
         }
 
+        if (!require_rtsp_listener(tree)) return;
         std::unique_lock normal_transition_lock {normal_http_app_transition_mutex};
         if (synthetic_control == remote_session::control_e::input) {
           // A cached tile or a retry can arrive before the old input transport
@@ -5689,13 +5689,7 @@ namespace nvhttp {
         return;
       }
 
-      if (!rtsp_stream::listener_ready()) {
-        tree.put("root.resume", 0);
-        tree.put("root.gamesession", 0);
-        tree.put("root.<xmlattr>.status_code", 409);
-        tree.put("root.<xmlattr>.status_message", "RTSP listener is unavailable");
-        return;
-      }
+      if (!require_rtsp_listener(tree)) return;
 
       if (!is_input_only) {
         if (
@@ -6408,6 +6402,7 @@ namespace nvhttp {
       return;
     }
 
+    if (!require_rtsp_listener(tree)) return;
     std::unique_lock normal_transition_lock {normal_http_app_transition_mutex, std::defer_lock};
     if (normal_app_transition) {
       normal_transition_lock.lock();
@@ -7087,12 +7082,8 @@ namespace nvhttp {
     }
 #ifdef _WIN32
     const bool retained_recovery_pending = retained_resume_recovery_rearm.pending();
-    const bool session_admitted = retained_resume_recovery_rearm.admit_and_commit([&] {
-      return rtsp_stream::launch_session_raise(launch_session);
-    });
-#else
-    const bool session_admitted = rtsp_stream::launch_session_raise(launch_session);
 #endif
+    const bool session_admitted = rtsp_stream::launch_session_raise(launch_session);
     if (!session_admitted) {
       tree.put("root.resume", 0);
       tree.put("root.<xmlattr>.status_code", 409);
@@ -7108,7 +7099,21 @@ namespace nvhttp {
       // finishes through pending RTSP publication and this recovery handoff.
       // An idle finalizer therefore cannot cancel the replacement worker in
       // between admission and publication.
-      BOOST_LOG(info) << "Rearmed retained normal virtual-display recovery after RTSP Resume admission.";
+      const bool rearmed = retained_resume_recovery_rearm.admit_and_commit([&] {
+        // A capture-ready owner can join without preparation or APPLY while
+        // the paused game's REVERT is still in grace. Drain it before the
+        // monitor can mistake a restore for loss of the retained display.
+        if (allow_display_changes &&
+            retained_resume_recovery_rearm.path() == VDISPLAY::policy::retained_resume_reuse_path_e::capture_ready_output) {
+          request_audio_hold.before(disarm_startup_restore);
+        }
+        return !display_helper_integration::restore_in_progress(display_startup_cancelled, display_startup_deadline);
+      });
+      if (rearmed) {
+        BOOST_LOG(info) << "Rearmed retained normal virtual-display recovery after RTSP Resume admission.";
+      } else {
+        BOOST_LOG(warning) << "Skipping retained virtual-display recovery because helper quiescence was not confirmed.";
+      }
     }
 #endif
 #if defined(_WIN32) || defined(__linux__)
@@ -8021,15 +8026,28 @@ namespace nvhttp {
       authorization_state_ready.store(true, std::memory_order_release);
     }
 
-    auto pkey = file_handler::read_file(config::nvhttp.pkey.c_str());
-    auto cert = file_handler::read_file(config::nvhttp.cert.c_str());
-    setup(pkey, cert);
+    // State recovery can take minutes. Read TLS again and give pairing and
+    // the listener the same bytes, even if a restore is still in progress.
+    std::optional<https_server_t> server;
+    if (!startup::retry(*shutdown_event, [&] {
+      try {
+        const auto pkey = file_handler::read_file(config::nvhttp.pkey.c_str());
+        const auto cert = file_handler::read_file(config::nvhttp.cert.c_str());
+        server.emplace(boost::asio::buffer(cert), boost::asio::buffer(pkey));
+        setup(pkey, cert);
+        return true;
+      } catch (const std::exception &err) {
+        BOOST_LOG(error) << "NVHTTP TLS credentials unavailable: "sv << err.what()
+                         << "; retrying in "sv << startup::retry_delay.count() << " seconds."sv;
+        return false;
+      }
+    })) return;
+    auto &https_server = *server;
 
     // resume doesn't always get the parameter "localAudioPlayMode"
     // launch will store it in host_audio
     bool host_audio {};
 
-    https_server_t https_server {config::nvhttp.cert, config::nvhttp.pkey};
     http_server_t http_server;
     thread_pool_util::ThreadPool blocking_route_pool;
     blocking_route_pool.start(1);

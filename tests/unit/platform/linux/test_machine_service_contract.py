@@ -826,8 +826,11 @@ require(load_body, "statefile::load_primary_state(tree)", "authoritative pairing
 require(load_body, "sunshine_state_backup_path", "durable pairing-state recovery")
 require(load_body, "primary == statefile::json_load_result_e::failed", "pairing recovery refusal")
 require(load_body, "refusing to create a replacement identity", "durable pairing-state recovery")
-http_init_body = (root / "src/httpcommon.cpp").read_text().split("int init()", 1)[1].split("void refresh_origin_acl()", 1)[0]
-if not http_init_body.index("statefile::initialize_pairing_state()") < http_init_body.index("create_creds("):
+http_common = (root / "src/httpcommon.cpp").read_text()
+http_init_body = http_common.split("int init()", 1)[1].split("bool pairing_bootstrap_pending()", 1)[0]
+require(http_init_body, "if (!finish_pairing_bootstrap())", "first-run pairing bootstrap")
+bootstrap = http_common.split("bool finish_pairing_bootstrap()", 1)[1].split("void refresh_origin_acl()", 1)[0]
+if not bootstrap.index("statefile::initialize_pairing_state(configured_tls_material_present)") < bootstrap.index("publish_bootstrap_credentials("):
     raise AssertionError("new pairing identity must be persisted before TLS files are created")
 require(state_storage, "const auto old_load_result = load_tree_for_update", "validated primary-state migration")
 primary_update_body = state_storage.split("policy_load_result_e load_tree_for_update", 1)[1].split("bool load_tree_if_exists", 1)[0]

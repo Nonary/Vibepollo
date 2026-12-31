@@ -47,6 +47,7 @@ using req_https_t=std::shared_ptr<request_t>;
 namespace config {struct stream_t {std::string file_apps="controlled-apps.json";} stream;
 struct nvhttp_t {std::string sunshine_name="controlled-host";} nvhttp;}
 namespace http {const std::string unique_id="controlled-host-uuid";}
+namespace nvhttp {bool pairing_state_ready(){return true;}}
 namespace file_handler {
 std::string read_file(const char*) { fixture_events.push_back("read"); return fixture_disk_text; }
 void write_file(const char*,const std::string& text) { fixture_events.push_back("write"); fixture_writes.push_back(json::parse(text)); fixture_disk_text=text; }

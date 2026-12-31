@@ -223,21 +223,53 @@ namespace http {
              fs::exists(fs::symlink_status(config::nvhttp.cert));
     }
 
-    // Owned by the bootstrap worker until both files are published or a
-    // restored pair takes their place. Only remove our private staging names.
+    bool valid_tls_pair(const std::string &key, const std::string &cert) {
+      boost::asio::ssl::context tls {boost::asio::ssl::context::tls_server};
+      tls.use_certificate_chain_file(cert);
+      tls.use_private_key_file(key, boost::asio::ssl::context::pem);
+      return SSL_CTX_check_private_key(tls.native_handle()) == 1;
+    }
+
     struct bootstrap_files_t {
-      const std::string suffix = ".bootstrap-" + uuid_util::uuid_t::generate().string();
-      const std::string staged_key = config::nvhttp.pkey + suffix;
-      const std::string staged_cert = config::nvhttp.cert + suffix;
+      explicit bootstrap_files_t(const std::string &suffix = ".bootstrap-" + uuid_util::uuid_t::generate().string()):
+          staged_key(config::nvhttp.pkey + suffix), staged_cert(config::nvhttp.cert + suffix) {}
+
+      const std::string staged_key;
+      const std::string staged_cert;
       crypto::sha256_t key_hash {};
       std::string certificate;
-
-      ~bootstrap_files_t() {
-        std::error_code ec;
-        fs::remove(staged_key, ec);
-        fs::remove(staged_cert, ec);
-      }
     };
+
+    // Keep both staging names across shutdown if publication stopped after
+    // the key. The surviving hard link identifies our own unfinished pair.
+    void discard_bootstrap_files(std::optional<bootstrap_files_t> &pending) {
+      if (!pending) return;
+      std::error_code ec;
+      fs::remove(pending->staged_key, ec);
+      fs::remove(pending->staged_cert, ec);
+      pending.reset();
+    }
+
+    void recover_bootstrap_files(std::optional<bootstrap_files_t> &pending) {
+      const fs::path key = config::nvhttp.pkey;
+      if (!fs::is_regular_file(fs::symlink_status(key)) || fs::hard_link_count(key) < 2) return;
+      const auto name = key.filename().string();
+      for (const auto &entry : fs::directory_iterator(key.parent_path())) {
+        const auto candidate = entry.path().filename().string();
+        if (!candidate.starts_with(name + ".bootstrap-") || !fs::is_regular_file(entry.symlink_status()) ||
+            !fs::equivalent(entry.path(), key)) continue;
+        const auto suffix = candidate.substr(name.size());
+        const auto cert = config::nvhttp.cert + suffix;
+        if (!fs::is_regular_file(fs::symlink_status(cert)) || !valid_tls_pair(config::nvhttp.pkey, cert)) continue;
+        const auto key_bytes = file_handler::read_file(config::nvhttp.pkey.c_str());
+        const auto certificate = file_handler::read_file(cert.c_str());
+        if (key_bytes.empty() || certificate.empty()) return;
+        auto &files = pending.emplace(suffix);
+        files.key_hash = crypto::hash(key_bytes);
+        files.certificate = certificate;
+        return;
+      }
+    }
 
     bool publish_bootstrap_credentials(std::optional<bootstrap_files_t> &pending) {
       const auto &key = config::nvhttp.pkey;
@@ -255,7 +287,7 @@ namespace http {
       };
       if (!pending) {
         auto &files = pending.emplace();
-        auto discard = util::fail_guard([&] { pending.reset(); });
+        auto discard = util::fail_guard([&] { discard_bootstrap_files(pending); });
         if (create_creds(files.staged_key, files.staged_cert)) return false;
         const auto key_bytes = file_handler::read_file(files.staged_key.c_str());
         files.certificate = file_handler::read_file(files.staged_cert.c_str());
@@ -331,17 +363,16 @@ namespace http {
         return -1;
     }
 
-    const bool has_key = fs::exists(config::nvhttp.pkey);
-    const bool has_cert = fs::exists(config::nvhttp.cert);
-    // Commit the identity before creating either TLS file. An interrupted
-    // first launch can then reuse it when credential generation is retried.
-    if (!clean_slate && !has_key && !has_cert &&
-        !pairing_state_committed(statefile::initialize_pairing_state())) {
-      pending_pairing_bootstrap.store(true, std::memory_order_release);
-      return 0;
+    if (clean_slate) {
+      return create_creds(config::nvhttp.pkey, config::nvhttp.cert);
     }
-    if ((!has_key || !has_cert) && create_creds(config::nvhttp.pkey, config::nvhttp.cert)) {
-      return -1;
+
+    // Use the same state selection and no-replace publication on the first
+    // attempt as on retries. Finish before either listener can start, or let
+    // NVHTTP resume the pending work while the configuration UI stays up.
+    if (!finish_pairing_bootstrap()) {
+      pending_pairing_bootstrap.store(true, std::memory_order_release);
+      BOOST_LOG(error) << "Persistent pairing initialization is pending; NVHTTP will retry."sv;
     }
     return 0;
   }
@@ -357,27 +388,25 @@ namespace http {
       // authoritative snapshot and keep confirmed recovery available through
       // the Web UI if the snapshot is missing.
       if (!configured_tls_material_present()) {
-        pending.reset();
+        discard_bootstrap_files(pending);
         const auto result = statefile::initialize_pairing_state(configured_tls_material_present);
         if (pairing_state_committed(result)) {
           if (!configured_tls_material_present() && !publish_bootstrap_credentials(pending)) return false;
         } else if (result != statefile::pairing_initialization_e::tls_present) {
           return false;
         }
-      } else if (pending && !fs::exists(fs::symlink_status(config::nvhttp.cert))) {
-        if (!publish_bootstrap_credentials(pending)) return false;
+      } else if (!fs::exists(fs::symlink_status(config::nvhttp.cert))) {
+        if (!pending) recover_bootstrap_files(pending);
+        if (!pending || !publish_bootstrap_credentials(pending)) return false;
       }
 
       // Publish only a usable pair. Missing or inconsistent material can be
       // repaired before the next attempt without overwriting either file.
-      boost::asio::ssl::context tls {boost::asio::ssl::context::tls_server};
-      tls.use_certificate_chain_file(config::nvhttp.cert);
-      tls.use_private_key_file(config::nvhttp.pkey, boost::asio::ssl::context::pem);
-      if (SSL_CTX_check_private_key(tls.native_handle()) != 1) {
+      if (!valid_tls_pair(config::nvhttp.pkey, config::nvhttp.cert)) {
         BOOST_LOG(error) << "Persistent TLS private key does not match the certificate.";
         return false;
       }
-      pending.reset();
+      discard_bootstrap_files(pending);
       pending_pairing_bootstrap.store(false, std::memory_order_release);
       return true;
     } catch (const std::exception &err) {

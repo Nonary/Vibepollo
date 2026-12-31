@@ -37,6 +37,11 @@ namespace display_helper::v2 {
 
     TopologyTransition(IDisplaySettings &display, IClock &clock);
 
+    void reset_recovery_backoff() {
+      next_recovery_.reset();
+      recovery_delay_ = kInitialRecoveryDelay;
+    }
+
     TopologyTransitionOutcome run(
       const ActiveTopology &topology,
       const CancellationToken &token,
@@ -59,6 +64,13 @@ namespace display_helper::v2 {
     static constexpr std::chrono::milliseconds kActivationTimeout {5000};
     static constexpr std::chrono::milliseconds kActivationPollInterval {100};
     static constexpr std::chrono::milliseconds kRecoverySettleDelay {500};
+
+    // The serialized recovery worker reuses this transition across snapshot
+    // tiers and display events. Neither should restart the stack reset budget.
+    static constexpr std::chrono::seconds kInitialRecoveryDelay {15};
+    static constexpr std::chrono::seconds kMaxRecoveryDelay {60};
+    std::chrono::seconds recovery_delay_ {kInitialRecoveryDelay};
+    std::optional<std::chrono::steady_clock::time_point> next_recovery_;
   };
 
   struct ApplyOutcome {

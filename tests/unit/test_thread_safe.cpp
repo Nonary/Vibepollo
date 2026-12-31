@@ -478,6 +478,30 @@ TEST(ThreadSafeEventTests, NonblockingDrainCannotWaitAfterAnotherConsumerWins) {
   EXPECT_LT(std::chrono::steady_clock::now() - drain_started, 50ms);
 }
 
+TEST(ThreadSafeEventTests, DiscardKeepsStopStateAndPublicationHistory) {
+  using namespace std::chrono_literals;
+  safe::event_t<int> event;
+  const auto is_older = [](int value, int latest) { return value < latest; };
+  ASSERT_TRUE(event.raise_monotonic(7, is_older));
+  const auto generation = event.generation();
+
+  event.discard();
+  EXPECT_TRUE(event.running());
+  EXPECT_FALSE(event.peek());
+  EXPECT_EQ(event.generation(), generation);
+  EXPECT_FALSE(event.raise_monotonic(6, is_older));
+  ASSERT_TRUE(event.raise_monotonic(8, is_older));
+  EXPECT_EQ(event.pop(0ms), 8);
+
+  event.raise(9);
+  event.stop();
+  event.discard();
+  EXPECT_FALSE(event.running());
+  EXPECT_FALSE(event.peek());
+  event.raise(10);
+  EXPECT_FALSE(event.pop(0ms));
+}
+
 TEST(ThreadSafeEventTests, GenerationViewsBroadcastOncePerObserver) {
   safe::event_t<int> event;
   std::uint64_t first_observer {};

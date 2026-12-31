@@ -155,8 +155,17 @@ namespace display_helper::v2 {
     if (token.is_cancelled()) {
       return false;
     }
-    if (!display_.recover_display_stack()) {
-      BOOST_LOG(warning) << "Display helper v2: display-stack recovery failed during topology transition.";
+    // Keep ordinary topology retries available during backoff. Windows can
+    // accept a stack reset while enumeration remains wedged, so only actual
+    // readiness or a confirmed baseline clears the delay.
+    if (!next_recovery_ || clock_.now() >= *next_recovery_) {
+      if (!display_.recover_display_stack()) {
+        BOOST_LOG(warning) << "Display helper v2: display-stack recovery failed during topology transition.";
+      }
+      next_recovery_ = clock_.now() + recovery_delay_;
+      recovery_delay_ = std::min(recovery_delay_ * 2, kMaxRecoveryDelay);
+    } else {
+      BOOST_LOG(debug) << "Display helper v2: skipping display-stack recovery during backoff.";
     }
     return wait_with_cancel(kRecoverySettleDelay, token);
   }
@@ -223,6 +232,7 @@ namespace display_helper::v2 {
       // Snapshot restoration requires the exact saved topology and every
       // restored path to become enumerable before settings are replayed.
       if (auto applied_topology = wait_until_ready(topology, token)) {
+        reset_recovery_backoff();
         BOOST_LOG(info) << "Display helper v2: restored topology is active and all devices are enumerable.";
         outcome.status = ApplyStatus::Ok;
         outcome.applied_topology = std::move(applied_topology);
@@ -855,6 +865,7 @@ namespace display_helper::v2 {
     const bool layout_ok = !loaded.has_layout_data || display_.current_layout_matches(loaded.layout_rotations);
     const bool ok = !token.is_cancelled() && state_ok && layout_ok;
     if (ok) {
+      topology_transition_.reset_recovery_backoff();
       BOOST_LOG(info) << "Restore (" << label << "): current state already matches baseline; skipping apply.";
     }
     return ok;

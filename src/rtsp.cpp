@@ -855,7 +855,8 @@ namespace rtsp_stream {
       if (ec) {
         BOOST_LOG(error) << "Couldn't accept incoming connections: "sv << ec.message();
 
-        // Stop server
+        // No further accept is queued on this path.
+        stop_admission();
         clear();
         return;
       }
@@ -1652,10 +1653,7 @@ namespace rtsp_stream {
      * @brief Stop the RTSP server.
      */
     void stop_startup_pool() {
-      {
-        std::lock_guard lock(_launch_sessions_mutex);
-        listening.store(false, std::memory_order_release);
-      }
+      stop_admission();
       stopping.store(true, std::memory_order_release);
       boost::system::error_code ec;
       acceptor.close(ec);
@@ -1715,6 +1713,11 @@ namespace rtsp_stream {
     }
 
   private:
+    void stop_admission() {
+      std::lock_guard lock(_launch_sessions_mutex);
+      listening.store(false, std::memory_order_release);
+    }
+
     using pending_launches_t = launch_registry_t<launch_session_t>;
 
     static void note_virtual_display_guid(

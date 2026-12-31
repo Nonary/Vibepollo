@@ -91,6 +91,8 @@ namespace platf::virtual_display_cleanup {
  Result terminate_all(const char*){++physical_calls;if(physical_endpoint)physical_endpoint();return {};}
 }
 namespace nvhttp {
+ bool pairing_ready=true;
+ bool pairing_state_ready(){return pairing_ready;}
  std::mutex launch_request_mutex;
  std::mutex &stream_lifecycle_mutex(){if(lifecycle_request)lifecycle_request();return lifecycle;}
  [[maybe_unused]] std::shared_ptr<rtsp_stream::launch_session_t> make_launch_session(bool,bool,const std::map<std::string,std::string>&,const crypto::named_cert_t*){++launch_sessions;return std::make_shared<rtsp_stream::launch_session_t>();}
@@ -224,6 +226,10 @@ void web_registered(){
  auto handler=routes.at("^/api/apps/launch$");
  auto denied=request();denied->authenticated=false;auto d=response();handler(d,denied);
  check(d->status==401&&blocking_route_pool.tasks.empty(),"registered Web app route keeps authentication before queue admission");
+ nvhttp::pairing_ready=false;
+ auto pending=response();handler(pending,request());blocking_route_pool.run();
+ check(pending->status==503&&launch_sessions==0&&proc::proc.executions==0,"Web launch waits for the host identity");
+ nvhttp::pairing_ready=true;
  auto old=response();handler(old,request());
  check(!old->ok&&blocking_route_pool.tasks.size()==1,"actual Web app registration queues startup through counted adapter");
  nvhttp::terminate_all_streams_from_host([]{return true;});blocking_route_pool.run();

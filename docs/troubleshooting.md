@@ -52,6 +52,10 @@ Can't access the web UI?
 4. If the correct HTTPS URL still cannot connect, check that Vibepollo is running,
    that its bind address and `origin_web_ui_allowed` permit the intended LAN access,
    and that firewall rules allow the configured Web UI port on the intended network.
+5. If the log reports `Configuration HTTPS server unavailable on port [47990]`,
+   check for another process using the port or an OS port reservation. The host
+   keeps running and retries every 15 seconds. After the conflict clears, wait
+   for `Configuration UI available at` before opening the Web UI.
 
 ### Damaged auxiliary state prevents crash dismissal or token saves
 
@@ -120,6 +124,10 @@ exist with neither a pairing snapshot nor a recovery copy. If you have verified
 that no client has ever paired, sign in to the Web UI, open **Devices**, and
 choose **Initialize pairing**. After confirmation, the host saves a new
 identity and loads it on its next retry.
+
+If only one TLS file is present, restore the matching pair from the same host.
+The host retries incomplete or mismatched TLS files without replacing them.
+Initializing the pairing identity alone cannot repair an incomplete TLS pair.
 
 For offline recovery, stop the host or service and run the following using the
 same configuration and file permissions as the host. Pass the active

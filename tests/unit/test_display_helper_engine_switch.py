@@ -14,8 +14,8 @@ def main():
     path = 'src/platform/windows/display_helper_integration.cpp'
     text = (subprocess.check_output(['git', '-C', str(root), 'show', f'{args.revision}:{path}'], text=True)
             if args.revision else (root / path).read_text())
-    start = text.index('        if (!engine_matches) {')
-    end = text.index('\n      } else {\n        // Process exited', start)
+    start = text.rindex('      DWORD wait = WaitForSingleObject(h, 0);', 0, text.index('if (!engine_matches)'))
+    end = text.index('\n    }\n    if (shutting_down ||', start)
     branch = text[start:end]
     program = r'''
 #include <chrono>
@@ -23,6 +23,7 @@ def main():
 #include <functional>
 #include <iostream>
 #include <optional>
+#include <string>
 using namespace std::literals;
 using DWORD = unsigned long;
 constexpr DWORD WAIT_OBJECT_0=0, WAIT_TIMEOUT=258, WAIT_FAILED=0xffffffff;
@@ -30,7 +31,9 @@ constexpr int kHelperForceKillWaitMs=100, kShutdownHelperPingTimeoutMs=5, kHelpe
 std::optional<bool> g_running_helper_legacy;
 int terminations, fast_pings, launches, failures;
 bool cancelled, reset_ok, wait_ok, sleep_ok, ping_ok;
-DWORD wait_status;
+DWORD process_status, wait_status;
+DWORD WaitForSingleObject(int, int) { return process_status; }
+DWORD GetProcessId(int) { return 2; }
 struct logger_t { template<class T> logger_t &operator<<(const T &) { return *this; } } logger;
 #define BOOST_LOG(level) logger
 void note_helper_start_failure(const char *) { ++failures; }
@@ -44,14 +47,17 @@ bool wait_for_process_with_cancellation(auto, auto, auto, DWORD &result, auto) {
 void GetExitCodeProcess(auto, DWORD *code) { *code=0; }
 DWORD GetLastError() { return 6; }
 namespace platf::display_helper_client {
+  void set_expected_helper_process_id(DWORD) {}
+  void set_private_control_pipe_name(std::string) {}
   bool reset_connection_cancellable(auto, auto) { return reset_ok; }
   bool send_ping_fast(auto, auto) { ++fast_pings; return ping_ok; }
   bool send_ping_cancellable(auto, auto, auto) { return ping_ok; }
   bool send_ping() { return ping_ok; }
 }
-bool existing_helper(bool engine_matches, bool force_restart) {
+bool existing_helper(bool matching_engine, bool force_restart) {
   const bool legacy_engine=false, shutdown_class_caller=false;
-  int h=1, pid=2;
+  int h=1;
+  g_running_helper_legacy = matching_engine ? legacy_engine : !legacy_engine;
   std::function<bool()> cancellation_predicate;
   auto operation_deadline=std::chrono::steady_clock::time_point::max();
 @BRANCH@
@@ -64,9 +70,15 @@ void check(bool result, const char *message) {
 void reset() {
   terminations=fast_pings=launches=failures=0;
   cancelled=false; reset_ok=wait_ok=sleep_ok=ping_ok=true;
-  wait_status=WAIT_OBJECT_0; g_running_helper_legacy=true;
+  process_status=WAIT_TIMEOUT; wait_status=WAIT_OBJECT_0; g_running_helper_legacy=true;
 }
 int main() {
+  reset(); process_status=WAIT_FAILED;
+  check(!existing_helper(true,false) && launches==0 && terminations==0 &&
+        g_running_helper_legacy==false, "failed process probe must preserve the restoring helper");
+  reset(); process_status=WAIT_OBJECT_0;
+  check(existing_helper(true,false) && launches==1 && !g_running_helper_legacy,
+        "confirmed helper exit should allow relaunch");
   for (auto status : {WAIT_TIMEOUT,WAIT_FAILED}) {
     reset(); wait_status=status;
     check(!existing_helper(false,true),"failed engine termination must fail closed");

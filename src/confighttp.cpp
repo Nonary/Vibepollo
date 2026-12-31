@@ -1917,7 +1917,8 @@ namespace confighttp {
 
       // Host state is response-only and must be attached after persistence.
       file_tree["current_app"] = proc::proc.get_running_app_uuid();
-      file_tree["host_uuid"] = http::unique_id;
+      // NVHTTP may still be loading the identity after a recovery request.
+      file_tree["host_uuid"] = nvhttp::pairing_state_ready() ? http::unique_id : std::string {};
       file_tree["host_name"] = config::nvhttp.sunshine_name;
 
       // Add computed app ids for UI clients only after normalized records are
@@ -6109,6 +6110,10 @@ namespace confighttp {
    */
   void launchApp(resp_https_t response, req_https_t request, host_stream_control::ticket_t ticket = host_stream_control::request_ticket()) {
     if (!validateContentType(response, request, "application/json") || !authenticate(response, request)) {
+      return;
+    }
+    if (!nvhttp::pairing_state_ready()) {
+      service_unavailable(response, "The host pairing identity is unavailable.");
       return;
     }
 
