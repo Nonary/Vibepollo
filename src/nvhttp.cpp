@@ -1575,21 +1575,7 @@ namespace nvhttp {
       });
     }
 
-    std::function<void()> make_stream_start_restore_disarm(
-      std::function<bool()> cancelled,
-      const std::chrono::steady_clock::time_point deadline
-    ) {
-      // Preflight, VDD admission and pre-APPLY share one attempt. A failed
-      // preflight must neither fall through to legacy helper termination nor
-      // gain a fresh reconnect budget at the next display boundary.
-      return [cancelled = std::move(cancelled), deadline, attempted = false]() mutable {
-        if (attempted) {
-          return;
-        }
-        attempted = true;
-        (void) display_helper_integration::disarm_pending_restore(cancelled, deadline, true);
-      };
-    }
+    using display_helper_integration::make_stream_start_restore_disarm;
 
     void prepare_virtual_display_for_session(
       const std::shared_ptr<rtsp_stream::launch_session_t> &launch_session,

@@ -87,10 +87,13 @@ def admission(preflight=False):
     end = nvhttp.index('        if (!virtual_display_mutation_allowed)', start)
     admission_block = nvhttp[start:end].replace('std::chrono::steady_clock::now()', 'clock_now()')
     webrtc = (root / 'src/webrtc_stream.cpp').read_text()
-    webrtc_start = webrtc.index('const auto disarm_deadline =')
+    webrtc_start = webrtc.index('const bool virtual_display_mutation_allowed =')
     webrtc_end = webrtc.index('if (!virtual_display_mutation_allowed)', webrtc_start)
     webrtc_block = webrtc[webrtc_start:webrtc_end].replace('std::chrono::steady_clock::now()', 'clock_now()')
-    webrtc_preapply = function(webrtc, 'if (!restore_disarm_attempted)')
+    setup_start = webrtc.index('const auto disarm_deadline =', webrtc_end)
+    setup_end = webrtc.index('prepare_virtual_display_for_webrtc_session(', setup_start)
+    webrtc_setup = webrtc[setup_start:setup_end].replace('std::chrono::steady_clock::now()', 'clock_now()')
+    webrtc_preapply = statement(webrtc, 'disarm_startup_restore(', webrtc.index('Display helper: applying WebRTC display request'))
     mutation_gate_start = nvhttp.rfind('if (request_virtual_display) {', 0, start)
     mutation_gate = function(nvhttp[mutation_gate_start:], 'if (request_virtual_display)')
     mutation_call = statement(nvhttp, 'apply_virtual_display_request(', end)
@@ -106,23 +109,22 @@ def admission(preflight=False):
     # production failure boundary is executed in test_capture_launch_recovery.py.
     assert 'should_auto_enable_virtual_display()' not in nvhttp
     tv_block = ''
+    declarations = '\n'.join(re.search(pattern, integration).group() for pattern in (
+        r'enum class HelperProcessState\s*\{[^}]+\};',
+        r'constexpr std::chrono::milliseconds kDisarmRestoreBudget\b[^;]*;',
+        r'constexpr std::chrono::milliseconds kDisarmCompletionBudget\b[^;]*;',
+        r'constexpr std::chrono::milliseconds kDisarmRetryThrottle\b[^;]*;',
+        r'constexpr std::chrono::milliseconds kStreamStartDisarmReconnectBudget\b[^;]*;',
+    ))
     functions = '\n'.join(function(integration, signature) for signature in [
+        'std::chrono::milliseconds operation_wait_slice(', 'HelperProcessState helper_process_state(',
         'bool restore_expected_with_live_helper(', 'bool disarm_helper_restore_if_running(',
         'static void invalidate_apply_verification(',
     ])
     public_functions = '\n'.join(function(integration, signature) for signature in [
         'bool disarm_pending_restore(', 'bool restore_in_progress(',
+        'std::function<void()> make_stream_start_restore_disarm(',
     ])
-    factory_signature = 'std::function<void()> make_stream_start_restore_disarm('
-    if factory_signature in nvhttp:
-        disarm_factory = function(nvhttp, factory_signature)
-    else:
-        # Allow the new ordered-caller regression to execute against frozen v2.
-        # Its real preflight/admission statements below still come from v2.
-        disarm_factory = '''std::function<void()> make_stream_start_restore_disarm(
-          std::function<bool()> cancelled, Time deadline) {
-          return [=] { (void) display_helper_integration::disarm_pending_restore(cancelled, deadline, true); };
-        }'''
     ordered_wrappers = ''
     for index in range(2):
         # New comments differ, so find the actual .before boundary relative to
@@ -220,9 +222,7 @@ def admission(preflight=False):
 std::atomic<bool> g_restore_expected {true};
 std::atomic<long long> g_last_revert_us {0}, g_last_disarm_attempt_us {0}, g_last_disarm_success_us {0};
 std::atomic<unsigned long long> g_restore_generation {1}, g_disarm_generation_sent {0}, g_last_apply_generation {0};
-constexpr auto kDisarmRestoreBudget = 150ms;
-constexpr auto kDisarmRetryThrottle = 150ms;
-constexpr auto kStreamStartDisarmReconnectBudget = 750ms;
+''' + declarations + r'''
 bool shutting_down = false, helper_live = true, cancelled_by_probe = false;
 int helper_probe_calls = 0, interrupt_on_probe = 0;
 bool interrupted_probe_live = false;
@@ -237,20 +237,22 @@ long long now_steady_us() { return std::chrono::duration_cast<std::chrono::micro
 bool shutdown_requested() { return shutting_down; }
 bool cancellation_requested(const std::function<bool()> &cancelled) { return cancelled && cancelled(); }
 bool operation_deadline_expired(Time deadline) { return fake_now >= deadline; }
-bool legacy_helper = false;
+std::optional<bool> g_running_helper_legacy = false;
+bool probe_failed = false;
 int drain_delay = 0;
-bool helper_process_running(const std::function<bool()> &, Time deadline, bool *legacy = nullptr) {
-  if (legacy) *legacy = legacy_helper;
+using HANDLE = int;
+constexpr int WAIT_TIMEOUT = 258, WAIT_OBJECT_0 = 0, WAIT_FAILED = -1;
+int WaitForSingleObject(HANDLE, int) {
   advance(probe_delay);
   if (++helper_probe_calls == interrupt_on_probe) {
     helper_live = interrupted_probe_live;
     switch (interruption) {
       case Interruption::Shutdown: shutting_down = true; break;
       case Interruption::Cancel: cancelled_by_probe = true; break;
-      case Interruption::Deadline: fake_now = deadline; break;
+      case Interruption::Deadline: advance(2000); break;
     }
   }
-  return helper_live;
+  return probe_failed ? WAIT_FAILED : (helper_live ? WAIT_TIMEOUT : WAIT_OBJECT_0);
 }
 namespace mail {
   constexpr int shutdown = 1;
@@ -261,7 +263,7 @@ namespace mail {
   Manager *man = &manager;
 }
 std::mutex &helper_mutex() { static std::mutex m; return m; }
-struct Process { void terminate() { ++killed; } } process;
+struct Process { HANDLE get_process_handle() { return 1; } void terminate() { ++killed; } } process;
 Process &helper_proc() { return process; }
 void terminate_helper_process() { helper_proc().terminate(); }
 bool sleep_with_cancellation(std::chrono::milliseconds wait, const std::function<bool()> &c, Time d) {
@@ -284,7 +286,7 @@ namespace platf::display_helper_client {
                                         const std::function<bool()> &cancelled) {
     if (!send_disarm_restore_fast(timeout, deadline)) return DisarmStatus::SendFailed;
     if (!wait_for_completion) return DisarmStatus::Success;
-    require(!legacy_helper && g_restore_expected, "unexpected acknowledgement request");
+    require(!g_running_helper_legacy.value_or(false) && g_restore_expected, "unexpected acknowledgement request");
     const auto drained = fake_now + std::chrono::milliseconds(drain_delay);
     fake_now = std::min(drained, deadline);
     return cancelled() || fake_now < drained ? DisarmStatus::Unconfirmed : DisarmStatus::Success;
@@ -307,14 +309,20 @@ namespace display_helper_integration {
   bool restore_in_progress(std::function<bool()> = {}, Time = Time::max());
 ''' + public_functions + r'''
 }
-''' + disarm_factory + '\n' + (root / 'src/audio_display_transition.h').read_text().replace('#pragma once', '') + '\n' + ordered_wrappers + '\n' + function((root / 'src/platform/windows/display_helper_request_policy.cpp').read_text(), 'bool virtual_display_mutation_allowed(') + '\n' + function((root / 'src/platform/windows/display_helper_request_policy.cpp').read_text(), 'bool supersede_restore_for_virtual_display(') + r'''
+using display_helper_integration::make_stream_start_restore_disarm;
+''' + (root / 'src/audio_display_transition.h').read_text().replace('#pragma once', '') + '\n' + ordered_wrappers + '\n' + function((root / 'src/platform/windows/display_helper_request_policy.cpp').read_text(), 'bool virtual_display_mutation_allowed(') + '\n' + function((root / 'src/platform/windows/display_helper_request_policy.cpp').read_text(), 'bool supersede_restore_for_virtual_display(') + r'''
 namespace display_helper_integration::request_policy {
   using ::supersede_restore_for_virtual_display;
 }
-bool admit_webrtc() {
-  bool restore_disarm_attempted = false;
-''' + webrtc_block + webrtc_preapply + r'''
-  return virtual_display_mutation_allowed;
+bool admit_webrtc(bool reuse_active = false) {
+''' + webrtc_setup + r'''
+  bool allowed = false;
+  if (!reuse_active) {
+''' + webrtc_block + r'''
+    allowed = virtual_display_mutation_allowed;
+  }
+''' + webrtc_preapply + r'''
+  return allowed;
 }
 namespace VDISPLAY { bool monitor_off = true; bool should_auto_enable_virtual_display() { return monitor_off; } }
 namespace config { void set_runtime_output_name_override(std::optional<std::string>) {} }
@@ -347,7 +355,7 @@ bool first_launch_tv_off(Time deadline) {
   return request_virtual_display && admit(deadline, [=] { return fake_now >= deadline; });
 }
 void reset() {
-  legacy_helper = false; drain_delay = 0;
+  g_running_helper_legacy = false; probe_failed = false; drain_delay = 0;
   fake_now = Time{} + 100s; g_restore_expected = true; g_restore_generation = 1;
   g_last_revert_us = 0; g_last_disarm_attempt_us = 0; g_last_disarm_success_us = 0;
   g_disarm_generation_sent = 0; g_last_apply_generation = 0; fast_calls = reset_calls = ping_calls = killed = 0;
@@ -386,7 +394,7 @@ int main() {
   reset(); drain_delay = 900;
   require(!admit(fake_now + 2s, [] { return false; }) && g_restore_expected && reset_calls == 1,
           "reconnected DISARM renewed its deadline while waiting for the worker");
-  reset(); legacy_helper = true; first_send_ok = true; drain_delay = 3000;
+  reset(); g_running_helper_legacy = true; first_send_ok = true; drain_delay = 3000;
   require(admit(fake_now + 2s, [] { return false; }), "legacy helper required a v2 reply");
   // A pipe disconnect can start REVERT in the helper without a host ticket.
   // The last successful DISARM belongs to the previous connection.
@@ -438,6 +446,22 @@ int main() {
   reset(); helper_live = false;
   require(admit(fake_now + 2s, [] { return false; }) && !g_restore_expected && reset_calls == 0,
           "dead helper unnecessarily blocked admission");
+  for (bool expected : {false, true}) {
+    reset(); probe_failed = true; g_restore_expected = expected;
+    require(!admit(fake_now + 2s, [] { return false; }) && g_restore_expected && killed == 0,
+            "a failed process wait was mistaken for a stopped helper");
+  }
+  reset(); g_running_helper_legacy.reset(); first_send_ok = true;
+  require(!admit(fake_now + 2s, [] { return false; }) && g_restore_expected && fast_calls == 0,
+          "unknown helper engine permitted dispatch-only admission");
+  reset(); g_last_revert_us = now_steady_us(); ping_ok = false;
+  (void) admit_webrtc(true);
+  require(killed == 0 && reset_calls == 1 && g_restore_expected,
+          "active WebRTC resume terminated the restoring helper on a stale pipe");
+  reset(); g_last_revert_us = now_steady_us(); drain_delay = 325;
+  (void) admit_webrtc(true);
+  require(!g_restore_expected && killed == 0 && reset_calls == 1 && fake_now >= started + 325ms,
+          "active WebRTC resume missed bounded reconnect and completion");
   reset(); (void) display_helper_integration::disarm_pending_restore({}, fake_now + 2s);
   require(reset_calls == 0 && ping_calls == 0, "background recovery reconnected");
   reset(); g_last_disarm_attempt_us = now_steady_us();

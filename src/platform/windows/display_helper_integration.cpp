@@ -271,11 +271,10 @@ namespace {
   constexpr std::chrono::milliseconds kHelperIpcReadyTimeout {5000};
   constexpr std::chrono::milliseconds kHelperIpcReadyPoll {100};
 
-  // Stream-start requirement: stop very recent helper restore activity quickly.
-  // Once the helper has had time to begin an actual restore, do not kill/overwrite
-  // that in-flight restore from a later stream-start probe; the helper will either
-  // finish restoring or an explicit APPLY will supersede it.
+  // Bound the write separately from the v2 worker drain. A stale pipe gets
+  // one shorter reconnect attempt inside the completion budget.
   constexpr std::chrono::milliseconds kDisarmRestoreBudget {150};
+  constexpr std::chrono::milliseconds kDisarmCompletionBudget {1500};
   constexpr std::chrono::milliseconds kStreamStartDisarmReconnectBudget {750};
   constexpr std::chrono::milliseconds kDisarmRetryThrottle {150};
   constexpr std::chrono::milliseconds kDeferredApplyInitialDelay {2000};
@@ -323,37 +322,40 @@ namespace {
     bool shutdown_class_caller = false);
   const char *virtual_layout_to_string(const display_helper_integration::VirtualDisplayArrangement layout);
 
-  bool helper_process_running(
-    const std::function<bool()> &cancellation_predicate = {},
-    const std::chrono::steady_clock::time_point operation_deadline =
-      std::chrono::steady_clock::time_point::max(),
-    bool *legacy_engine = nullptr) {
+  enum class HelperProcessState { Unknown, Stopped, Legacy, V2 };
+
+  HelperProcessState helper_process_state(
+    const std::function<bool()> &cancellation_predicate,
+    const std::chrono::steady_clock::time_point operation_deadline) {
     std::unique_lock<std::mutex> lg(helper_mutex(), std::defer_lock);
     while (!lg.try_lock()) {
       if ((cancellation_predicate && cancellation_predicate()) ||
           operation_deadline_expired(operation_deadline)) {
-        return false;
+        return HelperProcessState::Unknown;
       }
       const auto wait = operation_wait_slice(
         std::chrono::milliseconds(25),
         operation_deadline
       );
       if (wait <= std::chrono::milliseconds::zero()) {
-        return false;
+        return HelperProcessState::Unknown;
       }
       std::this_thread::sleep_for(wait);
     }
     if ((cancellation_predicate && cancellation_predicate()) ||
         operation_deadline_expired(operation_deadline)) {
-      return false;
+      return HelperProcessState::Unknown;
     }
     if (HANDLE h = helper_proc().get_process_handle()) {
-      if (legacy_engine) {
-        *legacy_engine = g_running_helper_legacy.value_or(false);
+      const auto wait = WaitForSingleObject(h, 0);
+      if (wait == WAIT_TIMEOUT && g_running_helper_legacy.has_value()) {
+        return *g_running_helper_legacy ? HelperProcessState::Legacy : HelperProcessState::V2;
       }
-      return WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+      if (wait != WAIT_OBJECT_0) {
+        return HelperProcessState::Unknown;
+      }
     }
-    return false;
+    return HelperProcessState::Stopped;
   }
 
   bool restore_expected_with_live_helper(
@@ -1401,14 +1403,14 @@ namespace {
     if (!g_restore_expected.load(std::memory_order_relaxed)) {
       return false;
     }
-    const bool helper_running = helper_process_running(cancellation_predicate, operation_deadline);
+    const auto helper = helper_process_state(cancellation_predicate, operation_deadline);
     if (shutdown_requested() ||
         cancellation_requested(cancellation_predicate) ||
         operation_deadline_expired(operation_deadline)) {
       // An interrupted liveness probe cannot prove restoration has stopped.
       return true;
     }
-    if (helper_running) {
+    if (helper != HelperProcessState::Stopped) {
       return true;
     }
     g_restore_expected.store(false, std::memory_order_relaxed);
@@ -1461,18 +1463,13 @@ namespace {
       return false;
     }
 
-    bool legacy_engine = false;
-    const bool helper_running = helper_process_running(
-      cancellation_predicate,
-      operation_deadline,
-      &legacy_engine
-    );
+    const auto helper = helper_process_state(cancellation_predicate, operation_deadline);
     if (shutdown_requested() ||
         cancellation_requested(cancellation_predicate) ||
         operation_deadline_expired(operation_deadline)) {
       return false;
     }
-    if (!helper_running) {
+    if (helper == HelperProcessState::Stopped) {
       g_restore_expected.store(false, std::memory_order_relaxed);
       return false;
     }
@@ -1480,9 +1477,15 @@ namespace {
     // A broken pipe can arm v2 recovery without a host REVERT. Give that
     // possibility its own generation under the execution lock so an earlier
     // DISARM cannot admit this stream or revive an old cleanup ticket.
-    if (reconnect_for_stream_start && !legacy_engine && !g_restore_expected.load(std::memory_order_acquire)) {
+    if (reconnect_for_stream_start && helper != HelperProcessState::Legacy &&
+        !g_restore_expected.load(std::memory_order_acquire)) {
       g_restore_generation.fetch_add(1, std::memory_order_acq_rel);
       g_restore_expected.store(true, std::memory_order_release);
+    }
+    if (helper == HelperProcessState::Unknown) {
+      // Neither a failed process wait nor a missing engine identity proves
+      // the worker has stopped or permits a dispatch-only DISARM.
+      return false;
     }
     const bool restore_expected = g_restore_expected.load(std::memory_order_relaxed);
     const auto now_us = now_steady_us();
@@ -1520,10 +1523,10 @@ namespace {
     // A v2 REVERT may be sleeping in grace or already inside Windows. Its
     // forced DISARM must drain the worker before VDD admission. Use the
     // running engine even on a fresh pipe with no previous APPLY reply.
-    const bool wait_for_completion = restore_expected && !legacy_engine;
+    const bool wait_for_completion = restore_expected && helper == HelperProcessState::V2;
     auto disarm_deadline = std::min(
       operation_deadline,
-      std::chrono::steady_clock::now() + std::chrono::milliseconds(1500)
+      std::chrono::steady_clock::now() + kDisarmCompletionBudget
     );
     const auto dispatch = [&] {
       return platf::display_helper_client::send_disarm_restore_fast(
@@ -1533,12 +1536,14 @@ namespace {
     auto status = dispatch();
     if (status == DisarmStatus::SendFailed && reconnect_for_stream_start && restore_expected && !operation_cancelled()) {
       BOOST_LOG(info) << "Display helper: reconnecting restore IPC before virtual display startup.";
-      const auto reconnect_deadline = std::min(
+      disarm_deadline = std::min(
         disarm_deadline,
         std::chrono::steady_clock::now() + kStreamStartDisarmReconnectBudget
       );
-      disarm_deadline = reconnect_deadline;
-      if (platf::display_helper_client::reset_connection_cancellable(operation_cancelled, reconnect_deadline) && platf::display_helper_client::send_ping_cancellable(static_cast<int>(kStreamStartDisarmReconnectBudget.count()), operation_cancelled, reconnect_deadline) && !operation_cancelled() && !operation_deadline_expired(reconnect_deadline)) {
+      if (platf::display_helper_client::reset_connection_cancellable(operation_cancelled, disarm_deadline) &&
+          platf::display_helper_client::send_ping_cancellable(
+            static_cast<int>(kStreamStartDisarmReconnectBudget.count()), operation_cancelled, disarm_deadline) &&
+          !operation_cancelled() && !operation_deadline_expired(disarm_deadline)) {
         status = dispatch();
       }
     }
@@ -2968,6 +2973,18 @@ namespace display_helper_integration {
       operation_deadline,
       reconnect_for_stream_start
     );
+  }
+
+  std::function<void()> make_stream_start_restore_disarm(
+    std::function<bool()> cancelled,
+    const std::chrono::steady_clock::time_point deadline
+  ) {
+    return [cancelled = std::move(cancelled), deadline, attempted = false]() mutable {
+      if (!attempted) {
+        attempted = true;
+        (void) disarm_pending_restore(cancelled, deadline, true);
+      }
+    };
   }
 
   bool restore_in_progress(

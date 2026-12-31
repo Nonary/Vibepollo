@@ -139,6 +139,13 @@ namespace display_helper_integration {
     bool reconnect_for_stream_start = false
   );
 
+  // Pass the returned operation by reference through preflight, virtual
+  // display admission and pre-APPLY so they share one reconnect attempt.
+  std::function<void()> make_stream_start_restore_disarm(
+    std::function<bool()> cancelled,
+    std::chrono::steady_clock::time_point deadline
+  );
+
   // A missing v2 completion keeps the restore guard set. Legacy DISARM is
   // dispatch-only. Interrupted liveness probes retain a known restore.
   bool restore_in_progress(
