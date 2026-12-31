@@ -357,6 +357,7 @@ namespace rtsp_stream {
    * @param expire_pending False requests a conservative snapshot without expiry callbacks.
    */
   bool has_pending_launch_or_startup(bool expire_pending = true);
+  bool has_display_owner();
 
   /**
    * @brief Publish whether an HDR stream launch is pending before the RTSP session is active.

@@ -1157,6 +1157,23 @@ namespace rtsp_stream {
       return has_pending_launch || startup_count() > 0;
     }
 
+    bool has_display_owner() {
+      {
+        std::lock_guard lock {_launch_sessions_mutex};
+        const auto now = std::chrono::steady_clock::now();
+        if (std::ranges::any_of(_launch_sessions, [&](const auto &entry) {
+              return entry.session && entry.expires_at > now &&
+                     !entry.session->input_only && remote_session::input_uses_display_or_audio(entry.session->role);
+            })) {
+          return true;
+        }
+      }
+      auto lock = _session_state.lock();
+      return std::ranges::any_of(_session_state->sessions, [](const auto &session) {
+        return stream::session::has_running_video(*session);
+      });
+    }
+
     bool has_launch_session(uint32_t id, std::string_view unique_id) {
       std::lock_guard<std::mutex> lock(_launch_sessions_mutex);
       const auto now = std::chrono::steady_clock::now();
@@ -1948,6 +1965,10 @@ namespace rtsp_stream {
 
   bool has_pending_launch_or_startup(bool expire_pending) {
     return server.has_pending_launch_or_startup(expire_pending);
+  }
+
+  bool has_display_owner() {
+    return server.has_display_owner();
   }
 
   void set_vulkan_hdr_layer_pending_stream(bool active) {

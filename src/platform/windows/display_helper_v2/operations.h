@@ -83,6 +83,11 @@ namespace display_helper::v2 {
     /// Original topology retained for Exclusive rollback after apply or gate failure.
     std::optional<ActiveTopology> exclusive_pre_apply_topology;
     bool exclusive_rollback_only = false;
+    std::optional<ActiveTopology> physical_return_topology;
+    bool physical_return_already_active = false;
+    // A topology read failed before staging. Keep only returns not yet seen
+    // active. A replacement has no physical devices to admit.
+    std::optional<std::set<std::string>> topology_resample;
   };
 
   struct RecoveryOutcome {
@@ -178,8 +183,10 @@ namespace display_helper::v2 {
     bool reset_staged_apply_state();
 
   private:
-    void apply_monitor_positions(const ApplyRequest &request, const CancellationToken &token);
-    void apply_refresh_rate_overrides(const ApplyRequest &request, const CancellationToken &token);
+    void repair_recovered_virtual_settings(
+      const SingleDisplayConfiguration &config, const std::function<bool()> &cancelled, ApplyOutcome &outcome);
+    void apply_monitor_positions(const ApplyRequest &request, const std::function<bool()> &cancelled);
+    void apply_refresh_rate_overrides(const ApplyRequest &request, const std::function<bool()> &cancelled);
 
     IDisplaySettings &display_;
     IClock &clock_;
@@ -194,7 +201,10 @@ namespace display_helper::v2 {
       const ApplyRequest &request,
       const std::optional<ActiveTopology> &expected_topology,
       const std::optional<ResolvedConfigurationTarget> &resolved_target,
-      const CancellationToken &token);
+      const CancellationToken &token,
+      std::optional<ActiveTopology> *verified_topology = nullptr,
+      std::set<std::string> *healthy_returns = nullptr,
+      bool *virtual_settings_mismatch = nullptr);
 
   private:
     IDisplaySettings &display_;

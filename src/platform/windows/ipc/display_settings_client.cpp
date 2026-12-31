@@ -2226,6 +2226,27 @@ namespace platf::display_helper_client {
     return send_serialized(session, MsgType::Ping, payload);
   }
 
+  bool send_stream_owner_ping(bool active, std::uint64_t sample, std::optional<int> cached_timeout_ms) {
+    // Publish the idle boundary before contending for the writer. A newer
+    // active ping must carry it even if this bounded send never reaches IPC.
+    static std::atomic<std::uint64_t> last_idle_sample {0};
+    auto idle = last_idle_sample.load();
+    if (!active) {
+      while (idle < sample && !last_idle_sample.compare_exchange_weak(idle, sample)) {
+      }
+    }
+    std::vector<uint8_t> payload {static_cast<uint8_t>(active)};
+    append_u64_le(payload, sample);
+    if (active && idle != 0 && idle < sample) {
+      append_u64_le(payload, idle);
+    }
+    if (cached_timeout_ms) {
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(*cached_timeout_ms);
+      return send_serialized_within(cached_connected_session_within(deadline), MsgType::Ping, payload, deadline);
+    }
+    return send_serialized(connected_session(), MsgType::Ping, payload);
+  }
+
   bool send_ping_cancellable(
     int timeout_ms,
     std::function<bool()> cancellation_predicate,
@@ -2257,7 +2278,8 @@ namespace platf::display_helper_client {
 
   bool send_ping_fast(
     int timeout_ms,
-    const std::chrono::steady_clock::time_point operation_deadline) {
+    const std::chrono::steady_clock::time_point operation_deadline,
+    std::optional<bool> stream_owner_active) {
     if (timeout_ms <= 0) {
       return false;
     }
@@ -2267,6 +2289,9 @@ namespace platf::display_helper_client {
     );
     const auto session = cached_connected_session_within(deadline);
     std::vector<uint8_t> payload;
+    if (stream_owner_active.has_value()) {
+      payload.push_back(*stream_owner_active ? 1u : 0u);
+    }
     return send_serialized_within(session, MsgType::Ping, payload, deadline);
   }
   namespace {

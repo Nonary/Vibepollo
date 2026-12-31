@@ -2267,6 +2267,14 @@ namespace {
     return j.dump();
   }
 
+  // Reserve an order before reading stream ownership or waiting on the pipe.
+  static std::atomic<std::uint64_t> stream_owner_sample {0};
+  static std::atomic_bool watchdog_owner_refresh_requested {false};
+
+  static bool stream_owns_display() {
+    return rtsp_stream::has_display_owner() || webrtc_stream::has_active_or_pending_sessions();
+  }
+
   static void watchdog_proc(std::stop_token st) {
     using namespace std::chrono_literals;
     constexpr auto kActiveInterval = 5s;
@@ -2275,6 +2283,9 @@ namespace {
 
     auto sleep_interruptible = [&st](std::chrono::milliseconds interval) {
       for (auto slept = 0ms; slept < interval && !st.stop_requested(); slept += 100ms) {
+        if (watchdog_owner_refresh_requested.exchange(false, std::memory_order_acq_rel)) {
+          break;
+        }
         std::this_thread::sleep_for(100ms);
       }
     };
@@ -2287,9 +2298,10 @@ namespace {
     auto ping_with_stream_owner = []() {
       // Helper IPC liveness alone must not retain an orphaned display
       // mutation. Count transports, rather than an app left paused for resume.
-      return platf::display_helper_client::send_ping(
-        stream_is_active_or_pending() || rtsp_stream::has_pending_launch_or_startup()
-      );
+      const auto sample = stream_owner_sample.fetch_add(1, std::memory_order_relaxed) + 1;
+      return use_legacy_helper_engine() ?
+               platf::display_helper_client::send_ping(stream_is_active_or_pending() || rtsp_stream::has_pending_launch_or_startup()) :
+               platf::display_helper_client::send_stream_owner_ping(stream_owns_display(), sample);
     };
 
     while (!st.stop_requested()) {
@@ -3647,6 +3659,19 @@ namespace display_helper_integration {
     return display_device::toJson(*devices);
   }
 
+  void notify_stream_owner_idle() {
+    const auto sample = stream_owner_sample.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (!use_legacy_helper_engine() && !stream_owns_display()) {
+      if (!platf::display_helper_client::send_stream_owner_ping(false, sample, 100)) {
+        refresh_watchdog_owner();
+      }
+    }
+  }
+
+  void refresh_watchdog_owner() {
+    watchdog_owner_refresh_requested.store(true, std::memory_order_release);
+  }
+
   void start_watchdog() {
     std::uint64_t stop_epoch_at_start = 0;
     {
@@ -3668,6 +3693,7 @@ namespace display_helper_integration {
             g_watchdog_session_generation = active_generation;
             g_watchdog_teardown_completed = false;
           }
+          refresh_watchdog_owner();
           return;
         }
 

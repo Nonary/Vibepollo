@@ -11,6 +11,14 @@
 #include <thread>
 
 namespace display_helper::v2 {
+  struct VerificationOutcome {
+    VerificationOutcome(bool verified = false) : success(verified) {}
+    bool success;
+    std::optional<ActiveTopology> topology;
+    std::set<std::string> healthy_returns;
+    bool virtual_settings_mismatch = false;
+  };
+
   class IAsyncDispatcher {
   public:
     virtual ~IAsyncDispatcher() = default;
@@ -27,7 +35,7 @@ namespace display_helper::v2 {
       const std::optional<ActiveTopology> &expected_topology,
       const std::optional<ResolvedConfigurationTarget> &resolved_target,
       const CancellationToken &token,
-      std::function<void(bool)> completion) = 0;
+      std::function<void(VerificationOutcome)> completion) = 0;
 
     /// Queue a delayed health verification without blocking the state-machine
     /// thread. Simple test dispatchers can use the default immediate behavior.
@@ -37,7 +45,7 @@ namespace display_helper::v2 {
       const std::optional<ResolvedConfigurationTarget> &resolved_target,
       const CancellationToken &token,
       std::chrono::milliseconds delay,
-      std::function<void(bool)> completion) {
+      std::function<void(VerificationOutcome)> completion) {
       (void) delay;
       dispatch_verification(request, expected_topology, resolved_target, token, std::move(completion));
     }
@@ -94,7 +102,7 @@ namespace display_helper::v2 {
       const std::optional<ActiveTopology> &expected_topology,
       const std::optional<ResolvedConfigurationTarget> &resolved_target,
       const CancellationToken &token,
-      std::function<void(bool)> completion) override;
+      std::function<void(VerificationOutcome)> completion) override;
 
     void dispatch_verification_after(
       const ApplyRequest &request,
@@ -102,7 +110,7 @@ namespace display_helper::v2 {
       const std::optional<ResolvedConfigurationTarget> &resolved_target,
       const CancellationToken &token,
       std::chrono::milliseconds delay,
-      std::function<void(bool)> completion) override;
+      std::function<void(VerificationOutcome)> completion) override;
 
     void dispatch_reset_staged_apply_state(
       std::function<void(bool)> completion) override;

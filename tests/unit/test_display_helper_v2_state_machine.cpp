@@ -16,6 +16,8 @@
 
   #include <algorithm>
   #include <array>
+  #include <cmath>
+  #include <display_device/windows/display_mode_resolution.h>
   #include <deque>
   #include <map>
   #include <set>
@@ -30,7 +32,12 @@ namespace {
 
     void sleep_for(std::chrono::milliseconds duration) override {
       now_ += duration;
+      if (on_sleep) {
+        on_sleep();
+      }
     }
+
+    std::function<void()> on_sleep;
 
     void advance(std::chrono::milliseconds duration) {
       now_ += duration;
@@ -60,7 +67,7 @@ namespace {
       const std::optional<display_helper::v2::ActiveTopology> &expected_topology,
       const std::optional<display_helper::v2::ResolvedConfigurationTarget> &resolved_target,
       const display_helper::v2::CancellationToken &,
-      std::function<void(bool)> completion) override {
+      std::function<void(display_helper::v2::VerificationOutcome)> completion) override {
       verification_delay = std::chrono::milliseconds(0);
       verification_request = request;
       verification_topology = expected_topology;
@@ -75,7 +82,7 @@ namespace {
       const std::optional<display_helper::v2::ResolvedConfigurationTarget> &resolved_target,
       const display_helper::v2::CancellationToken &token,
       std::chrono::milliseconds delay,
-      std::function<void(bool)> completion) override {
+      std::function<void(display_helper::v2::VerificationOutcome)> completion) override {
       dispatch_verification(request, expected_topology, resolved_target, token, std::move(completion));
       verification_delay = delay;
     }
@@ -128,7 +135,7 @@ namespace {
     std::optional<display_helper::v2::ResolvedConfigurationTarget> verification_target;
     std::chrono::milliseconds verification_delay {0};
     int verification_dispatch_count = 0;
-    std::function<void(bool)> verification_completion;
+    std::function<void(display_helper::v2::VerificationOutcome)> verification_completion;
 
     int recovery_dispatch_count = 0;
     std::chrono::milliseconds recovery_delay {0};
@@ -219,11 +226,36 @@ namespace {
 
   class FakeDisplaySettings final : public display_helper::v2::IDisplaySettings {
   public:
-    display_helper::v2::ApplyStatus apply(const display_device::SingleDisplayConfiguration &) override {
+    display_helper::v2::ApplyStatus apply(const display_device::SingleDisplayConfiguration &config) override {
+      using namespace display_helper::v2;
+      ++configuration_writes;
+      last_configured_device = config.m_device_id;
+      if (track_virtual_settings && config.m_resolution) {
+        snapshot.m_modes[config.m_device_id].m_resolution = *config.m_resolution;
+      }
+      if (emulate_settings_cache && settings_cache) {
+        const auto initial = topology::strip_initial_state({*settings_cache, {"physical_a"}}, devices);
+        if (!initial) {
+          return ApplyStatus::Fatal;
+        }
+        auto [cached_plan, target, clones] = topology::compute_new_topology_and_metadata(
+          config.m_device_prep, config.m_device_id, *initial);
+        return apply_topology(cached_plan);
+      }
       return apply_status;
     }
 
+    bool reset_staged_apply_state() override {
+      ++staged_reset_calls;
+      settings_cache.reset();
+      if (on_staged_reset) {
+        on_staged_reset();
+      }
+      return true;
+    }
+
     display_helper::v2::ApplyStatus apply_topology(const display_device::ActiveTopology &requested) override {
+      ++apply_topology_calls;
       if (enact_restore && topology_status == display_helper::v2::ApplyStatus::Ok) {
         topology = requested;
         for (auto &device : devices) {
@@ -251,14 +283,14 @@ namespace {
 
     std::optional<display_device::EnumeratedDeviceList> try_enumerate(
       display_device::DeviceEnumerationDetail detail) override {
-      if (query_display_config_unavailable || path_mapping_incomplete) {
+      if (query_display_config_unavailable || path_mapping_incomplete || (allow_enumeration && !allow_enumeration())) {
         return std::nullopt;
       }
       return enumerate(detail);
     }
 
     display_device::ActiveTopology capture_topology() override {
-      return topology;
+      return on_capture_topology ? on_capture_topology() : topology;
     }
 
     bool validate_topology(const display_device::ActiveTopology &topology_input) override {
@@ -266,6 +298,9 @@ namespace {
     }
 
     display_device::DisplaySettingsSnapshot capture_snapshot() override {
+      if (before_snapshot) {
+        before_snapshot();
+      }
       return snapshot;
     }
 
@@ -293,11 +328,108 @@ namespace {
       return false;
     }
 
-    bool configuration_matches(const display_device::SingleDisplayConfiguration &) override {
-      return configuration_matches_result;
+    std::optional<bool> is_primary(const std::string &id) override {
+      if (unavailable_primary_reads > 0) {
+        --unavailable_primary_reads;
+        if (on_unavailable_primary) {
+          on_unavailable_primary();
+        }
+        return std::nullopt;
+      }
+      return !live_primary || *live_primary == id;
     }
 
-    bool set_display_origin(const std::string &, const display_device::Point &) override {
+    bool set_primary(const std::string &id, const std::function<bool()> &cancelled) override {
+      if (cancelled()) {
+        return false;
+      }
+      ++primary_writes;
+      live_primary = id;
+      return true;
+    }
+
+    bool configuration_matches(const display_device::SingleDisplayConfiguration &config) override {
+      if (!track_virtual_settings) {
+        return configuration_matches_result;
+      }
+      const auto &mode = snapshot.m_modes.at(config.m_device_id);
+      const auto &hdr = snapshot.m_hdr_states.at(config.m_device_id);
+      const auto hz = [](const display_device::Rational &rate) {
+        return static_cast<double>(rate.m_numerator) / rate.m_denominator;
+      };
+      return (!config.m_resolution || mode.m_resolution == *config.m_resolution) &&
+             (!config.m_refresh_rate || std::abs(hz(std::get<display_device::Rational>(*config.m_refresh_rate)) - hz(mode.m_refresh_rate)) <= 0.9) &&
+             (!config.m_hdr_state || hdr == config.m_hdr_state);
+    }
+
+    bool apply_snapshot_settings(const display_helper::v2::Snapshot &settings) override {
+      if (!track_virtual_settings) {
+        return apply_snapshot(settings);
+      }
+      const auto supports_exact_mode = [&](const auto &entry) {
+        return streaming_modes.empty() || std::any_of(streaming_modes.begin(), streaming_modes.end(), [&](const auto &mode) {
+          return entry.second.m_resolution == mode.m_resolution && entry.second.m_refresh_rate == mode.m_refresh_rate;
+        });
+      };
+      if (!std::all_of(settings.m_modes.begin(), settings.m_modes.end(), supports_exact_mode)) {
+        return false;
+      }
+      return record_mode_write(settings.m_modes);
+    }
+
+    bool apply_temporary_streaming_modes(
+      const display_device::DeviceDisplayModeMap &modes, const std::function<bool()> &cancelled
+    ) override {
+      if (cancelled()) {
+        return false;
+      }
+      auto resolved = modes;
+      for (auto &[id, mode] : resolved) {
+        mode = display_device::win_utils::resolveRequestedDisplayMode(mode, streaming_modes, std::nullopt);
+      }
+      return record_mode_write(resolved);
+    }
+
+    bool record_mode_write(const display_device::DeviceDisplayModeMap &modes) {
+      ++mode_writes;
+      for (const auto &[id, mode] : modes) {
+        snapshot.m_modes[id] = mode;
+      }
+      if (on_virtual_mode_write) {
+        on_virtual_mode_write();
+      }
+      return true;
+    }
+
+    bool apply_snapshot_hdr_states(const display_helper::v2::Snapshot &settings) override {
+      if (track_virtual_settings) {
+        ++hdr_writes;
+        EXPECT_EQ(settings.m_hdr_states.size(), 1);
+        for (const auto &[id, hdr] : settings.m_hdr_states) {
+          snapshot.m_hdr_states[id] = hdr;
+        }
+      }
+      return true;
+    }
+
+    std::unordered_map<std::string, std::optional<display_device::Resolution>> get_repositionable_display_resolutions(
+      const std::set<std::string> &device_ids
+    ) override {
+      if (on_position_query) {
+        on_position_query();
+      }
+      return IDisplaySettings::get_repositionable_display_resolutions(device_ids);
+    }
+
+    bool set_display_origin(const std::string &id, const display_device::Point &origin) override {
+      origins[id] = origin;
+      ++origin_writes;
+      return true;
+    }
+
+    bool set_device_refresh_rate(const std::string &id, unsigned int num, unsigned int den) override {
+      refresh_rates[id] = {num, den};
+      ++refresh_writes;
       return true;
     }
 
@@ -329,7 +461,31 @@ namespace {
     bool path_mapping_incomplete = false;
     bool enact_restore = false;
     bool requested_field_validation = false;
+    bool track_virtual_settings = false;
+    int mode_writes = 0;
+    int primary_writes = 0;
+    int unavailable_primary_reads = 0;
+    std::function<void()> on_unavailable_primary;
+    int configuration_writes = 0;
+    std::string last_configured_device;
+    bool emulate_settings_cache = false;
+    std::optional<display_device::ActiveTopology> settings_cache;
+    std::optional<std::string> live_primary;
+    std::function<void()> on_virtual_mode_write;
+    std::function<void()> before_snapshot;
+    std::function<bool()> allow_enumeration;
+    std::vector<display_device::DisplayMode> streaming_modes;
+    int hdr_writes = 0;
     int apply_snapshot_calls = 0;
+    int apply_topology_calls = 0;
+    int staged_reset_calls = 0;
+    std::function<void()> on_staged_reset;
+    std::function<display_device::ActiveTopology()> on_capture_topology;
+    std::function<void()> on_position_query;
+    std::map<std::string, display_device::Point> origins;
+    std::map<std::string, display_device::Rational> refresh_rates;
+    int origin_writes = 0;
+    int refresh_writes = 0;
   };
 
   display_device::DisplaySettingsSnapshot make_snapshot(const std::string &id) {
@@ -2975,6 +3131,3118 @@ TEST(DisplayHelperV2StateMachine, PoweredOffPhysicalBaselineReturnsInactiveAndGe
   }
 }
 
+namespace {
+  class PhysicalReturnTest : public testing::Test {
+  protected:
+    using Prep = display_device::SingleDisplayConfiguration::DevicePreparation;
+
+    void start_session(
+      Prep prep = Prep::EnsurePrimary, bool restore_on_disconnect = true, bool announce_owner = true,
+      std::chrono::milliseconds wake_after = std::chrono::hours(9)
+    ) {
+      using namespace display_helper::v2;
+      auto baseline = make_snapshot("physical_a");
+      baseline.m_topology.push_back({"physical_b"});
+      ASSERT_TRUE(harness.storage.save(SnapshotTier::Current, baseline));
+
+      harness.add_active_device("virtual_current");
+      if (start_extended) {
+        harness.add_active_device("physical_a");
+        harness.add_active_device("physical_b");
+      }
+      harness.virtual_display.current_device_id = "virtual_current";
+      harness.display_settings.snapshot = make_snapshot("virtual_current");
+      if (start_extended) {
+        harness.display_settings.snapshot.m_topology = repaired_topology;
+      }
+      harness.display_settings.topology = harness.display_settings.snapshot.m_topology;
+      harness.display_settings.valid_topology_ids.insert("virtual_current");
+      harness.display_settings.enact_restore = true;
+
+      ApplyRequest request;
+      request.configuration = display_device::SingleDisplayConfiguration {};
+      request.configuration->m_device_id = "virtual_current";
+      request.configuration->m_device_prep = prep;
+      if (harness.display_settings.track_virtual_settings) {
+        auto &mode = harness.display_settings.snapshot.m_modes.at("virtual_current");
+        request.configuration->m_resolution = mode.m_resolution;
+        if (request_virtual_refresh) {
+          request.configuration->m_refresh_rate = mode.m_refresh_rate;
+        }
+        request.configuration->m_hdr_state = display_device::HdrState::Enabled;
+        harness.display_settings.snapshot.m_hdr_states["virtual_current"] = display_device::HdrState::Enabled;
+      }
+      if (prep != Prep::VerifyOnly) {
+        request.topology = harness.display_settings.topology;
+      }
+      request.restore_on_disconnect = restore_on_disconnect;
+      request.virtual_layout = "extended_primary";
+      request.deadline = harness.clock.now() + std::chrono::seconds(8);
+      if (with_overrides) {
+        request.monitor_positions = {{"physical_a", {1920, 0}}, {"physical_b", {2560, 0}}};
+        request.refresh_rate_overrides = {{"physical_a", {144, 1}}, {"physical_b", {144, 1}}};
+      }
+      harness.state_machine.set_connection_epoch_provider([this] { return epoch; });
+      harness.state_machine.set_stream_owner_provider([this](auto connection) { return owner.state(connection); });
+      if (announce_owner) {
+        ping(true);
+      }
+      harness.state_machine.handle_message(ApplyCommand {request, harness.cancellation.current_generation(), epoch});
+      const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+      ASSERT_EQ(applied.status, ApplyStatus::Ok);
+      harness.dispatcher.apply_completion(applied);
+      harness.drain_messages();
+      ASSERT_TRUE(finish_verification());
+      ASSERT_EQ(harness.state_machine.state(), State::VirtualDisplayMonitoring);
+
+      harness.clock.advance(wake_after);
+      if (start_extended) {
+        harness.display_settings.devices.pop_back();
+      } else {
+        harness.add_active_device("physical_a");
+      }
+      harness.display_settings.topology = {{"virtual_current"}, {"physical_a"}};
+      harness.display_settings.snapshot.m_topology = harness.display_settings.topology;
+      if (start_extended) {
+        notify_return();
+      }
+      harness.add_inactive_device("physical_b");
+    }
+
+    void ping(bool active) {
+      owner.observe_ping(epoch, std::array<std::uint8_t, 1> {static_cast<std::uint8_t>(active)});
+      harness.heartbeat.record_ping();
+    }
+
+    void queue_reset() {
+      harness.state_machine.handle_message(display_helper::v2::ResetCommand {
+        harness.cancellation.current_generation(), epoch});
+    }
+
+    void notify_return() {
+      using namespace display_helper::v2;
+      harness.state_machine.handle_message(DisplayEventMessage {
+        DisplayEvent::DeviceArrival, harness.cancellation.current_generation(), epoch});
+    }
+
+    bool finish_verification() {
+      display_helper::v2::VerificationOutcome outcome;
+      outcome.success = verify.run(
+        harness.dispatcher.verification_request,
+        harness.dispatcher.verification_topology,
+        harness.dispatcher.verification_target,
+        harness.cancellation.token(),
+        &outcome.topology,
+        &outcome.healthy_returns,
+        &outcome.virtual_settings_mismatch);
+      harness.dispatcher.verification_completion(outcome);
+      harness.drain_messages();
+      return outcome.success;
+    }
+
+    void deliver_owner_sample(bool active, std::uint64_t sample, std::uint64_t idle = 0) {
+      std::vector<std::uint8_t> payload {static_cast<std::uint8_t>(active)};
+      for (auto value : {sample, idle}) {
+        if (value != 0) {
+          for (unsigned i = 0; i < 8; ++i) {
+            payload.push_back(static_cast<std::uint8_t>(value >> (8 * i)));
+          }
+        }
+      }
+      owner.observe_ping(epoch, payload);
+    }
+
+    void admit_both_returns() {
+      with_overrides = true;
+      ASSERT_NO_FATAL_FAILURE(start_session());
+      harness.display_settings.devices[1].m_info.reset();
+      harness.display_settings.topology.pop_back();
+      harness.display_settings.snapshot.m_topology.pop_back();
+      harness.display_settings.origins["physical_a"] = {-2560, 0};
+      harness.display_settings.refresh_rates["physical_a"] = {120, 1};
+      harness.display_settings.origin_writes = 0;
+      harness.display_settings.refresh_writes = 0;
+      notify_return();
+      ASSERT_FALSE(finish_verification());
+      ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+    }
+
+    void make_virtual_settings_drift() {
+      auto &mode = harness.display_settings.snapshot.m_modes.at("virtual_current");
+      mode.m_resolution = {1280, 720};
+      mode.m_refresh_rate = {30, 1};
+      harness.display_settings.snapshot.m_hdr_states["virtual_current"] = display_device::HdrState::Disabled;
+    }
+
+    void expect_settings_only_return_repair() {
+      using namespace display_helper::v2;
+      ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+      const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+      EXPECT_TRUE(applied.display_may_have_changed);
+      ASSERT_EQ(applied.status, ApplyStatus::Ok);
+      const auto &mode = harness.display_settings.snapshot.m_modes.at("virtual_current");
+      EXPECT_EQ(mode.m_resolution, (display_device::Resolution {1920, 1080}));
+      EXPECT_EQ(mode.m_refresh_rate, (display_device::Rational {60, 1}));
+      EXPECT_EQ(harness.display_settings.snapshot.m_hdr_states.at("virtual_current"), display_device::HdrState::Enabled);
+      EXPECT_EQ(harness.display_settings.mode_writes, 1);
+      EXPECT_EQ(harness.display_settings.hdr_writes, 1);
+      EXPECT_EQ(harness.display_settings.apply_topology_calls, 1);
+      EXPECT_EQ(harness.display_settings.staged_reset_calls, 0);
+      EXPECT_EQ(harness.display_settings.origin_writes, 2);
+      EXPECT_EQ(harness.display_settings.refresh_writes, 2);
+      EXPECT_EQ(harness.display_settings.topology, repaired_topology);
+      harness.dispatcher.apply_completion(applied);
+      harness.drain_messages();
+      EXPECT_TRUE(finish_verification());
+    }
+
+    void repair_with_late_peer() {
+      using namespace display_helper::v2;
+      start_extended = true;
+      ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, true, true, std::chrono::seconds(1)));
+      auto &display = harness.display_settings;
+      display.devices.erase(display.devices.begin() + 1);
+      display.topology = {{"virtual_current"}};
+      display.snapshot.m_topology = display.topology;
+      notify_return();
+      ASSERT_FALSE(finish_verification());
+
+      harness.add_active_device("physical_a");
+      display.topology.push_back({"physical_a"});
+      const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+      ASSERT_EQ(applied.status, ApplyStatus::Ok);
+      ASSERT_EQ(display.topology, repaired_topology);
+      harness.dispatcher.apply_completion(applied);
+      harness.drain_messages();
+    }
+
+    void expect_extended_replacement(int expected_apply_count) {
+      using namespace display_helper::v2;
+      harness.display_settings.topology = repaired_topology;
+      harness.virtual_display.current_device_id = "virtual_replacement";
+      notify_return();
+      ASSERT_EQ(harness.dispatcher.apply_dispatch_count, expected_apply_count);
+      EXPECT_EQ(harness.dispatcher.apply_request.topology,
+                (ActiveTopology {{"virtual_replacement"}, {"physical_a"}, {"physical_b"}}));
+    }
+
+    void queue_virtual_settings_repair(
+      Prep prep = Prep::EnsurePrimary, std::chrono::milliseconds wake_after = std::chrono::hours(9)
+    ) {
+      harness.display_settings.track_virtual_settings = true;
+      ASSERT_NO_FATAL_FAILURE(start_session(prep, true, true, wake_after));
+      notify_return();
+      ASSERT_FALSE(finish_verification());
+      auto &display = harness.display_settings;
+      display.devices.back().m_info.emplace();
+      display.topology = repaired_topology;
+      display.snapshot.m_topology = repaired_topology;
+      make_virtual_settings_drift();
+    }
+
+    void expect_temporary_mode_repair(const display_device::Rational &expected_refresh) {
+      using namespace display_helper::v2;
+      auto &display = harness.display_settings;
+      const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+      ASSERT_EQ(applied.status, ApplyStatus::Ok);
+      const auto &mode = display.snapshot.m_modes.at("virtual_current");
+      EXPECT_EQ(mode.m_resolution, (display_device::Resolution {1920, 1080}));
+      EXPECT_EQ(mode.m_refresh_rate, expected_refresh);
+      EXPECT_EQ(display.snapshot.m_hdr_states.at("virtual_current"), display_device::HdrState::Enabled);
+      EXPECT_EQ(display.hdr_writes, 1);
+      EXPECT_EQ(display.apply_topology_calls, 1);
+      EXPECT_EQ(display.staged_reset_calls, 0);
+      harness.dispatcher.apply_completion(applied);
+      harness.drain_messages();
+      EXPECT_TRUE(finish_verification());
+    }
+
+    void expect_confirmation_survives_transient_reads(bool fail_initial) {
+      ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, true, true, std::chrono::seconds(1)));
+      notify_return();
+      auto &display = harness.display_settings;
+      display.devices.back().m_info.emplace();
+      display.topology = repaired_topology;
+      int reads = 0;
+      display.allow_enumeration = [&] {
+        ++reads;
+        return fail_initial ? reads != 1 && reads != 3 : reads != 2;
+      };
+      EXPECT_TRUE(finish_verification());
+      EXPECT_EQ(reads, fail_initial ? 4 : 3);
+      display.allow_enumeration = {};
+      expect_extended_replacement(2);
+    }
+
+    void check_queued_primary_repair(Prep prep, bool drift) {
+      using namespace display_helper::v2;
+      ASSERT_NO_FATAL_FAILURE(queue_virtual_settings_repair(prep));
+      auto &display = harness.display_settings;
+      display.live_primary = "physical_a";
+      display.snapshot.m_modes["physical_a"] = {{2560, 1440}, {120, 1}};
+      if (!drift) {
+        display.snapshot.m_modes["virtual_current"] = {{1920, 1080}, {60, 1}};
+        display.snapshot.m_hdr_states["virtual_current"] = display_device::HdrState::Enabled;
+      }
+      const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+      ASSERT_EQ(applied.status, ApplyStatus::Ok);
+      const bool ensure_primary = prep == Prep::EnsurePrimary;
+      EXPECT_EQ(display.live_primary, ensure_primary ? "virtual_current" : "physical_a");
+      EXPECT_EQ(display.primary_writes, ensure_primary ? 1 : 0);
+      EXPECT_EQ(display.mode_writes, drift ? 1 : 0);
+      EXPECT_EQ(display.apply_topology_calls, 1);
+      EXPECT_EQ(display.snapshot.m_modes.at("physical_a").m_resolution, (display_device::Resolution {2560, 1440}));
+      EXPECT_EQ(display.snapshot.m_modes.at("physical_a").m_refresh_rate, (display_device::Rational {120, 1}));
+      harness.dispatcher.apply_completion(applied);
+      harness.drain_messages();
+      EXPECT_TRUE(finish_verification());
+    }
+
+    void check_optional_peer_replacement(bool remains_active) {
+      using namespace display_helper::v2;
+      ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, true, true, std::chrono::seconds(1)));
+      notify_return();
+      auto &display = harness.display_settings;
+      display.devices.back().m_info.emplace();
+      harness.add_active_device("optional_peer");
+      display.topology = repaired_topology;
+      display.topology.push_back({"optional_peer"});
+      ASSERT_TRUE(finish_verification());
+      if (!remains_active) {
+        display.devices.back().m_info.reset();
+        display.topology.pop_back();
+      }
+      auto expected = display.topology;
+      expected.front().front() = "virtual_replacement";
+      harness.virtual_display.current_device_id = "virtual_replacement";
+      notify_return();
+      ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+      EXPECT_EQ(harness.dispatcher.apply_request.topology, expected);
+    }
+
+    void observe_physical_removal() {
+      using namespace display_helper::v2;
+      harness.display_settings.devices.pop_back();
+      harness.state_machine.handle_message(DisplayEventMessage {
+        DisplayEvent::DeviceRemoval, harness.cancellation.current_generation(), epoch});
+      harness.add_inactive_device("physical_b");
+    }
+
+    void begin_self_recovery() {
+      ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, true, true, std::chrono::seconds(1)));
+      notify_return();
+      auto &display = harness.display_settings;
+      display.devices.back().m_info.emplace();
+      display.topology = repaired_topology;
+    }
+
+    void self_recover_with_optional_peer(bool add_peer, bool cloned = false) {
+      ASSERT_NO_FATAL_FAILURE(begin_self_recovery());
+      auto &display = harness.display_settings;
+      if (add_peer) {
+        harness.add_active_device("optional_peer");
+        if (cloned) {
+          display.topology[1].push_back("optional_peer");
+        } else {
+          display.topology.push_back({"optional_peer"});
+        }
+      }
+      ASSERT_TRUE(finish_verification());
+      ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 1);
+      ASSERT_EQ(display.staged_reset_calls, 0);
+    }
+
+    void mark_peer_inactive() {
+      harness.display_settings.devices.back().m_info.reset();
+      harness.display_settings.topology.pop_back();
+    }
+
+    void replace_virtual_target() {
+      auto &display = harness.display_settings;
+      display.devices.front().m_device_id = "virtual_replacement";
+      display.topology.front().front() = "virtual_replacement";
+      harness.virtual_display.current_device_id = "virtual_replacement";
+      notify_return();
+    }
+
+    void check_overlapping_replacement(bool before_admission) {
+      ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, true, true, std::chrono::seconds(1)));
+      auto &display = harness.display_settings;
+      if (!before_admission) {
+        notify_return();
+      }
+      harness.add_active_device("virtual_replacement");
+      display.devices.back().m_friendly_name = "Sunshine Virtual Display";
+      display.topology.push_back({"virtual_replacement"});
+      display.snapshot.m_topology = display.topology;
+      if (before_admission) {
+        notify_return();
+      }
+      display.devices[2].m_info.emplace();
+      display.topology = repaired_topology;
+      display.topology.push_back({"virtual_replacement"});
+      ASSERT_TRUE(finish_verification());
+
+      display.devices.erase(display.devices.begin());
+      display.topology.erase(display.topology.begin());
+      harness.virtual_display.current_device_id = "virtual_replacement";
+      notify_return();
+      const display_device::ActiveTopology expected {{"virtual_replacement"}, {"physical_a"}, {"physical_b"}};
+      // Preflight validates the request before the worker reconciles live peers.
+      ASSERT_EQ(harness.dispatcher.apply_request.topology, expected);
+      expect_replacement_stages(expected);
+    }
+
+    void check_confirmed_reset(bool disable_b, bool disarm) {
+      using namespace display_helper::v2;
+      ASSERT_NO_FATAL_FAILURE(begin_self_recovery());
+      queue_reset();
+      ASSERT_TRUE(finish_verification());
+      if (disable_b) {
+        mark_peer_inactive();
+      }
+      auto expected = harness.display_settings.topology;
+      expected.front().front() = "virtual_replacement";
+      replace_virtual_target();
+      if (disarm) {
+        harness.state_machine.handle_message(DisarmCommand {harness.cancellation.current_generation(), epoch});
+      }
+      ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 1);
+      harness.dispatcher.reset_completion(true);
+      harness.drain_messages();
+      if (disarm) {
+        EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 1);
+        EXPECT_EQ(harness.state_machine.state(), State::Waiting);
+        return;
+      }
+      expect_replacement_stages(expected);
+    }
+
+    void check_unconfirmed_replacement(bool reset, bool disable_b, bool after_write = false) {
+      using namespace display_helper::v2;
+      ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, true, true, std::chrono::seconds(1)));
+      notify_return();
+      auto &display = harness.display_settings;
+      if (after_write) {
+        ASSERT_FALSE(finish_verification());
+        const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+        ASSERT_EQ(applied.status, ApplyStatus::Ok);
+        ASSERT_EQ(display.topology, repaired_topology);
+        harness.dispatcher.apply_completion(applied);
+        harness.drain_messages();
+      } else {
+        display.devices.back().m_info.emplace();
+        display.topology = repaired_topology;
+      }
+      int reads = 0;
+      display.allow_enumeration = [&] { return ++reads == 1 && !after_write; };
+      if (reset) {
+        queue_reset();
+      }
+      ASSERT_FALSE(finish_verification());
+      EXPECT_EQ(reads, after_write ? 2 : 3);
+      display.allow_enumeration = {};
+      if (disable_b) {
+        mark_peer_inactive();
+      }
+      auto expected = display.topology;
+      expected.front().front() = "virtual_replacement";
+      replace_virtual_target();
+      if (reset) {
+        harness.dispatcher.reset_completion(true);
+        harness.drain_messages();
+      }
+      EXPECT_EQ(harness.dispatcher.apply_request.topology, expected);
+      EXPECT_TRUE(harness.dispatcher.apply_request.refresh_settings_baseline);
+      expect_replacement_stages(expected, after_write ? 3 : 2);
+    }
+
+    enum class PauseAt { BeforeVerification, BeforeWorker, Never };
+
+    void check_replacement_fallback(PauseAt pause_at, bool resume = false) {
+      using namespace display_helper::v2;
+      auto &display = harness.display_settings;
+      display.track_virtual_settings = true;
+      ASSERT_NO_FATAL_FAILURE(fail_replacement_read());
+      notify_return();
+      ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 3);
+      const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+      ASSERT_EQ(applied.status, ApplyStatus::Ok);
+      harness.dispatcher.apply_completion(applied);
+      harness.drain_messages();
+      ASSERT_EQ(display.configuration_writes, 2);
+      auto &mode = display.snapshot.m_modes["virtual_replacement"];
+      mode = {{1280, 720}, {60, 1}};
+      display.snapshot.m_hdr_states["virtual_replacement"] = display_device::HdrState::Enabled;
+      const auto pause = [&] {
+        ping(false);
+        if (resume) {
+          ping(true);
+        }
+      };
+      if (pause_at == PauseAt::BeforeVerification) {
+        pause();
+      }
+      EXPECT_FALSE(finish_verification());
+      if (pause_at != PauseAt::BeforeVerification) {
+        ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 4);
+      }
+      if (pause_at == PauseAt::BeforeWorker) {
+        pause();
+      }
+      const bool live = pause_at == PauseAt::Never;
+      if (harness.dispatcher.apply_dispatch_count == 4) {
+        ASSERT_TRUE(harness.dispatcher.apply_request.settings_only_repair);
+        const auto result = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+        EXPECT_EQ(result.display_may_have_changed, live);
+        harness.dispatcher.apply_completion(result);
+        harness.drain_messages();
+      }
+      EXPECT_EQ(display.configuration_writes, live ? 3 : 2);
+      EXPECT_EQ(mode.m_resolution, (live ? display_device::Resolution {1920, 1080} : display_device::Resolution {1280, 720}));
+      if (live) {
+        EXPECT_TRUE(finish_verification());
+      }
+      EXPECT_EQ(harness.state_machine.state(), State::VirtualDisplayMonitoring);
+      EXPECT_EQ(harness.apply_result_count, 1);
+    }
+
+    struct ReplacementSequence {
+      bool removal = false;
+      bool reset = false;
+      bool resume = false;
+    };
+
+    void check_replacement_retry(ReplacementSequence sequence) {
+      const auto [removal, reset, resume] = sequence;
+      ASSERT_NO_FATAL_FAILURE(fail_replacement_read(removal, resume));
+      if (reset) {
+        queue_reset();
+      }
+      notify_return();
+      if (reset) {
+        ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+        harness.dispatcher.reset_completion(true);
+        harness.drain_messages();
+      }
+      expect_replacement_stages({{"virtual_replacement"}, {"physical_a"}, {"physical_b"}}, 3);
+      EXPECT_TRUE(harness.display_settings.devices.front().m_info);
+      notify_return();
+      EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 3);
+      EXPECT_EQ(harness.display_settings.configuration_writes, 2);
+    }
+
+    std::chrono::steady_clock::time_point first_return_deadline;
+
+    enum class FirstReadback { Confirmed, PrimaryUnknown, ConfirmationUnavailable };
+
+    void wake_first_panel(
+      bool during_admission, std::chrono::milliseconds wake_after = std::chrono::hours(9),
+      FirstReadback readback = FirstReadback::Confirmed
+    ) {
+      ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, true, true, wake_after));
+      auto &display = harness.display_settings;
+      display.devices.pop_back();
+      mark_peer_inactive();
+      display.snapshot.m_topology = display.topology;
+      notify_return();
+      ASSERT_EQ(harness.dispatcher.verification_dispatch_count, 2);
+      first_return_deadline = harness.dispatcher.verification_request.deadline;
+      display.devices.back().m_info.emplace();
+      display.topology.push_back({"physical_a"});
+      display.snapshot.m_topology = display.topology;
+      if (during_admission) {
+        harness.add_inactive_device("physical_b");
+        notify_return();
+      }
+      int reads = 0;
+      if (readback == FirstReadback::PrimaryUnknown) {
+        display.unavailable_primary_reads = 4;
+      } else if (readback == FirstReadback::ConfirmationUnavailable) {
+        display.allow_enumeration = [&] { return ++reads == 1; };
+      }
+      EXPECT_EQ(finish_verification(), readback == FirstReadback::Confirmed);
+      display.allow_enumeration = {};
+      display.unavailable_primary_reads = 0;
+      EXPECT_EQ(display.configuration_writes, 1);
+    }
+
+    void check_staggered_wake(
+      bool during_admission, bool disable_a, std::chrono::milliseconds wake_after,
+      FirstReadback readback = FirstReadback::Confirmed
+    ) {
+      using namespace display_helper::v2;
+      ASSERT_NO_FATAL_FAILURE(wake_first_panel(during_admission, wake_after, readback));
+      auto &display = harness.display_settings;
+      if (!during_admission) {
+        if (disable_a) {
+          mark_peer_inactive();
+          display.snapshot.m_topology = display.topology;
+        }
+        harness.clock.advance(std::chrono::seconds(2));
+        harness.add_inactive_device("physical_b");
+        notify_return();
+      }
+      harness.state_machine.handle_tick();
+      ASSERT_EQ(harness.dispatcher.verification_dispatch_count, 3);
+      EXPECT_EQ(harness.dispatcher.verification_request.deadline, first_return_deadline);
+      ASSERT_FALSE(finish_verification());
+      ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+      const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+      ASSERT_EQ(applied.status, ApplyStatus::Ok);
+      EXPECT_EQ(display.devices[1].m_info.has_value(), !disable_a);
+      EXPECT_TRUE(display.devices.back().m_info);
+      harness.dispatcher.apply_completion(applied);
+      harness.drain_messages();
+      ASSERT_TRUE(finish_verification());
+      mark_peer_inactive();
+      display.snapshot.m_topology = display.topology;
+      notify_return();
+      EXPECT_EQ(harness.dispatcher.verification_dispatch_count, 4);
+      EXPECT_EQ(display.configuration_writes, 2);
+      EXPECT_EQ(harness.apply_result_count, 1);
+    }
+
+    void announce_inactive_replacement(bool removal = false) {
+      using namespace display_helper::v2;
+      auto &display = harness.display_settings;
+      display.devices.front().m_info.reset();
+      display.topology.erase(display.topology.begin());
+      if (removal) {
+        harness.virtual_display.current_device_id.clear();
+        harness.state_machine.handle_message(DisplayEventMessage {
+          DisplayEvent::DeviceRemoval, harness.cancellation.current_generation(), epoch});
+      }
+      display.devices.front().m_device_id = "virtual_replacement";
+      harness.virtual_display.current_device_id = "virtual_replacement";
+      notify_return();
+    }
+
+    void replacement_before_owner_ping() {
+      ASSERT_NO_FATAL_FAILURE(self_recover_with_optional_peer(false));
+      ping(false);
+      announce_inactive_replacement();
+      const auto queries = harness.virtual_display.device_id_calls;
+      for (int i = 0; i < 8; ++i) {
+        harness.state_machine.handle_tick();
+      }
+      EXPECT_EQ(harness.virtual_display.device_id_calls, queries);
+      ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 1);
+    }
+
+    void resume_and_tick() {
+      ping(true);
+      for (int i = 0; i < 8; ++i) {
+        harness.state_machine.handle_tick();
+      }
+    }
+
+    enum class EarlyArrival { None, SameDevice, Unavailable };
+
+    void fail_replacement_read(bool removal = false, bool resume = false, EarlyArrival arrival = EarlyArrival::None) {
+      using namespace display_helper::v2;
+      ASSERT_NO_FATAL_FAILURE(self_recover_with_optional_peer(false));
+      if (resume) {
+        ping(false);
+        ping(true);
+      }
+      announce_inactive_replacement(removal);
+      ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+      auto &display = harness.display_settings;
+      display.path_mapping_incomplete = true;
+      const auto failed = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+      ASSERT_EQ(failed.status, ApplyStatus::Retryable);
+      ASSERT_FALSE(failed.display_may_have_changed);
+      if (arrival != EarlyArrival::None) {
+        if (arrival == EarlyArrival::Unavailable) {
+          harness.virtual_display.current_device_id.clear();
+        }
+        notify_return();
+        EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+      }
+      harness.dispatcher.apply_completion(failed);
+      harness.drain_messages();
+      display.path_mapping_incomplete = false;
+      harness.clock.advance(std::chrono::milliseconds(600));
+    }
+
+    void fail_live_read(std::chrono::milliseconds wake_after = std::chrono::hours(9)) {
+      using namespace display_helper::v2;
+      ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, true, true, wake_after));
+      notify_return();
+      ASSERT_FALSE(finish_verification());
+      const auto deadline = harness.dispatcher.apply_request.deadline;
+      harness.display_settings.path_mapping_incomplete = true;
+      const auto failed = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+      ASSERT_EQ(failed.status, ApplyStatus::Retryable);
+      ASSERT_FALSE(failed.display_may_have_changed);
+      harness.dispatcher.apply_completion(failed);
+      harness.drain_messages();
+      ASSERT_EQ(harness.dispatcher.verification_dispatch_count, 3);
+      EXPECT_EQ(harness.dispatcher.verification_request.deadline, deadline);
+      EXPECT_GE(harness.dispatcher.verification_delay, std::chrono::milliseconds(400));
+    }
+
+    void check_primary_read_failure(bool after_mode, int unavailable_reads) {
+      using namespace display_helper::v2;
+      ASSERT_NO_FATAL_FAILURE(queue_virtual_settings_repair(Prep::EnsurePrimary, std::chrono::seconds(1)));
+      auto &display = harness.display_settings;
+      display.live_primary = "physical_a";
+      if (after_mode) {
+        display.on_virtual_mode_write = [&] { display.unavailable_primary_reads = unavailable_reads; };
+      } else {
+        display.unavailable_primary_reads = unavailable_reads;
+      }
+
+      const auto result = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+      const bool recovered = unavailable_reads == 1;
+      EXPECT_EQ(result.status, recovered ? ApplyStatus::Ok : (after_mode ? ApplyStatus::Fatal : ApplyStatus::Retryable));
+      EXPECT_EQ(display.unavailable_primary_reads, 0);
+      EXPECT_EQ(display.mode_writes, after_mode || recovered ? 1 : 0);
+      EXPECT_EQ(display.primary_writes, recovered ? 1 : 0);
+      EXPECT_EQ(display.live_primary, recovered ? "virtual_current" : "physical_a");
+      EXPECT_EQ(display.hdr_writes, recovered ? 1 : 0);
+      EXPECT_EQ(display.apply_topology_calls, 1);
+      harness.dispatcher.apply_completion(result);
+      harness.drain_messages();
+      if (result.status == ApplyStatus::Ok) {
+        ASSERT_TRUE(finish_verification());
+      }
+      expect_extended_replacement(3);
+      EXPECT_TRUE(harness.dispatcher.apply_request.refresh_settings_baseline);
+    }
+
+    void expect_replacement_stages(const display_device::ActiveTopology &expected, int dispatches = 2) {
+      using namespace display_helper::v2;
+      ASSERT_EQ(harness.dispatcher.apply_dispatch_count, dispatches);
+      const auto result = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+      ASSERT_EQ(result.status, ApplyStatus::Ok);
+      EXPECT_EQ(harness.display_settings.topology, expected);
+      EXPECT_EQ(harness.display_settings.last_configured_device, "virtual_replacement");
+      harness.dispatcher.apply_completion(result);
+      harness.drain_messages();
+      ASSERT_TRUE(finish_verification());
+      EXPECT_EQ(harness.state_machine.state(), State::VirtualDisplayMonitoring);
+    }
+
+    void check_unplugged_replacement(bool transient) {
+      ASSERT_NO_FATAL_FAILURE(self_recover_with_optional_peer(false));
+      auto &display = harness.display_settings;
+      display.devices.pop_back();
+      display.topology.pop_back();
+      replace_virtual_target();
+      int reads = 0;
+      display.allow_enumeration = [&] { return ++reads > (transient ? 1 : 0); };
+      expect_replacement_stages({{"virtual_replacement"}, {"physical_a"}});
+      EXPECT_EQ(reads, transient ? 3 : 2);
+    }
+
+    void check_worker_retry(bool active_peer) {
+      ASSERT_NO_FATAL_FAILURE(self_recover_with_optional_peer(true));
+      if (!active_peer) {
+        mark_peer_inactive();
+      }
+      replace_virtual_target();
+      int reads = 0;
+      auto &display = harness.display_settings;
+      display.allow_enumeration = [&] { return ++reads != 1; };
+      const auto expected = display.topology;
+      expect_replacement_stages(expected);
+      EXPECT_EQ(reads, 2);
+    }
+
+    void expect_replay_after_primary_read(bool unavailable, bool success) {
+      using namespace display_helper::v2;
+      ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, true, true, std::chrono::seconds(1)));
+      notify_return();
+      ASSERT_FALSE(finish_verification());
+      const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+      ASSERT_EQ(applied.status, ApplyStatus::Ok);
+      harness.dispatcher.apply_completion(applied);
+      harness.drain_messages();
+
+      auto &display = harness.display_settings;
+      if (unavailable) {
+        display.unavailable_primary_reads = success ? 1 : 4;
+      } else {
+        display.live_primary = "physical_a";
+      }
+      EXPECT_EQ(finish_verification(), success);
+      expect_extended_replacement(3);
+      EXPECT_TRUE(harness.dispatcher.apply_request.refresh_settings_baseline);
+    }
+
+    StateMachineHarness harness;
+    display_helper::v2::ApplyOperation apply {harness.display_settings, harness.clock};
+    display_helper::v2::VerificationOperation verify {harness.display_settings, harness.clock};
+    display_helper::v2::StreamOwner owner;
+    std::uint64_t epoch = 7;
+    bool with_overrides = false;
+    bool start_extended = false;
+    bool request_virtual_refresh = true;
+
+    void start_with_overrides() {
+      with_overrides = true;
+      ASSERT_NO_FATAL_FAILURE(start_session());
+      EXPECT_EQ(harness.display_settings.origin_writes, 2);
+      EXPECT_EQ(harness.display_settings.refresh_writes, 2);
+      harness.display_settings.origin_writes = 0;
+      harness.display_settings.refresh_writes = 0;
+
+      notify_return();
+      ASSERT_FALSE(finish_verification());
+      ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+    }
+
+    void expect_no_writes_after_position_query(std::function<void()> invalidate) {
+      using namespace display_helper::v2;
+      harness.display_settings.on_position_query = std::move(invalidate);
+      const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+      EXPECT_EQ(applied.status, ApplyStatus::Fatal);
+      EXPECT_TRUE(applied.display_may_have_changed);
+      EXPECT_EQ(harness.display_settings.topology, repaired_topology);
+      EXPECT_EQ(harness.display_settings.origin_writes, 0);
+      EXPECT_EQ(harness.display_settings.refresh_writes, 0);
+    }
+
+    const display_device::ActiveTopology repaired_topology {{"virtual_current"}, {"physical_a"}, {"physical_b"}};
+  };
+}  // namespace
+
+namespace {
+  class WakeObservationTest : public PhysicalReturnTest {
+  protected:
+    // Drive the real workers until the helper is waiting for another event.
+    void settle() {
+      using namespace display_helper::v2;
+      for (int i = 0; i < 8; ++i) {
+        if (harness.state_machine.state() == State::InProgress) {
+          const auto result = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+          harness.dispatcher.apply_completion(result);
+          harness.drain_messages();
+        } else if (harness.state_machine.state() == State::Verification) {
+          (void) finish_verification();
+        } else {
+          return;
+        }
+      }
+      FAIL() << "Display work did not settle";
+    }
+
+    void finish_reset() {
+      harness.dispatcher.reset_completion(true);
+      harness.drain_messages();
+    }
+
+    void expect_replaced() {
+      settle();
+      EXPECT_EQ(harness.display_settings.last_configured_device, "virtual_replacement");
+      EXPECT_EQ(harness.display_settings.configuration_writes, 2);
+      EXPECT_EQ(harness.display_settings.topology,
+                (display_device::ActiveTopology {{"virtual_replacement"}, {"physical_a"}, {"physical_b"}}));
+      EXPECT_EQ(harness.apply_result_count, 1);
+      EXPECT_EQ(harness.verification_result_count, 1);
+    }
+
+    void incomplete_first_pair(bool omit_a, bool disable_a = false) {
+      ASSERT_NO_FATAL_FAILURE(begin_self_recovery());
+      auto &display = harness.display_settings;
+      if (!omit_a) {
+        harness.add_active_device("physical_c");
+      }
+      display.on_capture_topology = [&] {
+        return omit_a ? display_device::ActiveTopology {{"virtual_current"}, {"physical_b"}} : repaired_topology;
+      };
+      (void) finish_verification();
+      display.on_capture_topology = {};
+      settle();
+      if (!omit_a) {
+        display.devices.pop_back();
+      }
+      if (disable_a) {
+        display.devices[1].m_info.reset();
+        display.topology.erase(display.topology.begin() + 1);
+      }
+      auto expected = display.topology;
+      expected.front().front() = "virtual_replacement";
+      replace_virtual_target();
+      settle();
+      EXPECT_EQ(display.last_configured_device, "virtual_replacement");
+      EXPECT_EQ(display.topology, expected);
+    }
+
+    void paused_overlap(bool sequenced, bool exhaust_discovery, bool wake_b = true) {
+      ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, false, true, std::chrono::seconds(1)));
+      if (exhaust_discovery) {
+        observe_physical_removal();
+        observe_physical_removal();
+      }
+      if (sequenced) {
+        deliver_owner_sample(false, 2);
+      } else {
+        ping(false);
+      }
+      auto &display = harness.display_settings;
+      harness.add_active_device("virtual_replacement");
+      display.devices.back().m_friendly_name = "Sunshine Virtual Display";
+      display.devices.back().m_info->m_primary = true;
+      display.topology.push_back({"virtual_replacement"});
+      display.snapshot.m_topology = display.topology;
+      harness.virtual_display.current_device_id = "virtual_replacement";
+      notify_return();
+      if (wake_b) {
+        display.devices[2].m_info.emplace();
+        display.topology.push_back({"physical_b"});
+        display.snapshot.m_topology = display.topology;
+      }
+      harness.state_machine.handle_tick();
+      settle();
+      EXPECT_EQ(display.configuration_writes, 1);
+      EXPECT_EQ(display.apply_topology_calls, 1);
+    }
+
+    void first_wake(bool reset, std::chrono::milliseconds age) {
+      ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, true, true, age));
+      auto &display = harness.display_settings;
+      if (reset) {
+        queue_reset();
+      } else {
+        display.path_mapping_incomplete = true;
+      }
+      const auto limit = harness.clock.now() + std::chrono::seconds(15);
+      notify_return();
+      EXPECT_EQ(harness.dispatcher.verification_dispatch_count, 1);
+      harness.clock.advance(std::chrono::milliseconds(600));
+      display.path_mapping_incomplete = false;
+      if (reset) {
+        finish_reset();
+      }
+      harness.state_machine.handle_tick();
+      settle();
+      EXPECT_EQ(display.topology, repaired_topology);
+      EXPECT_EQ(display.configuration_writes, 2);
+      EXPECT_EQ(harness.dispatcher.verification_request.deadline, limit);
+      notify_return();
+      settle();
+      EXPECT_EQ(display.configuration_writes, 2);
+    }
+
+    void healthy_behind_reset(bool tick) {
+      ASSERT_NO_FATAL_FAILURE(start_session());
+      queue_reset();
+      auto &display = harness.display_settings;
+      display.devices.back().m_info.emplace();
+      display.topology = repaired_topology;
+      display.snapshot.m_topology = display.topology;
+      notify_return();
+      finish_reset();
+      if (tick) {
+        harness.state_machine.handle_tick();
+      }
+      mark_peer_inactive();
+      display.snapshot.m_topology = display.topology;
+      notify_return();
+      settle();
+      EXPECT_FALSE(display.devices.back().m_info);
+      EXPECT_EQ(display.configuration_writes, 1);
+      EXPECT_EQ(display.apply_topology_calls, 1);
+    }
+
+    void early_arrival(bool after_read, bool pause) {
+      ASSERT_NO_FATAL_FAILURE(self_recover_with_optional_peer(false));
+      announce_inactive_replacement();
+      auto &display = harness.display_settings;
+      display.path_mapping_incomplete = true;
+      if (!after_read) {
+        notify_return();
+      }
+      const auto failed = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+      if (after_read) {
+        notify_return();
+      }
+      harness.dispatcher.apply_completion(failed);
+      harness.drain_messages();
+      settle();
+      harness.clock.advance(std::chrono::milliseconds(500));
+      harness.state_machine.handle_tick();
+      settle();
+      if (pause) {
+        ping(false);
+        ping(true);
+      } else {
+        EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+      }
+      display.path_mapping_incomplete = false;
+      harness.clock.advance(std::chrono::milliseconds(100));
+      notify_return();
+      if (pause) {
+        settle();
+        EXPECT_EQ(display.configuration_writes, 1);
+      } else {
+        expect_replaced();
+      }
+    }
+
+    void replacement_during_reset(bool sequenced = false, bool restore = true) {
+      ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, restore, true, std::chrono::seconds(1)));
+      notify_return();
+      harness.display_settings.devices.back().m_info.emplace();
+      harness.display_settings.topology = repaired_topology;
+      queue_reset();
+      ASSERT_TRUE(finish_verification());
+      if (sequenced) {
+        deliver_owner_sample(false, 2);
+      } else {
+        ping(false);
+      }
+      announce_inactive_replacement();
+      harness.state_machine.handle_tick();
+      EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 1);
+    }
+  };
+}  // namespace
+
+TEST_F(WakeObservationTest, InitialPairOmitsA) {
+  incomplete_first_pair(true);
+}
+
+TEST_F(WakeObservationTest, FirstPairMissingActiveC) {
+  incomplete_first_pair(false);
+}
+
+TEST_F(WakeObservationTest, OmittedAStaysDisabled) {
+  incomplete_first_pair(true, true);
+}
+
+TEST_F(WakeObservationTest, PausedCoincidentReplacement) {
+  paused_overlap(false, false);
+}
+
+TEST_F(WakeObservationTest, PausedAfterTwoDiscoveries) {
+  paused_overlap(false, true);
+}
+
+TEST_F(WakeObservationTest, PausedCoincidentSequenced) {
+  paused_overlap(true, false);
+}
+
+TEST_F(WakeObservationTest, CoincidentResumePeers) {
+  ASSERT_NO_FATAL_FAILURE(paused_overlap(true, true));
+  deliver_owner_sample(true, 3, 2);
+  harness.state_machine.handle_tick();
+  expect_replaced();
+}
+
+TEST_F(WakeObservationTest, SingleWakeIncompleteAtEvent) {
+  first_wake(false, std::chrono::hours(9));
+}
+
+TEST_F(WakeObservationTest, FirstWakeDuringReset) {
+  first_wake(true, std::chrono::hours(9));
+}
+
+TEST_F(WakeObservationTest, StartupWakeIncomplete) {
+  first_wake(false, std::chrono::seconds(1));
+}
+
+TEST_F(WakeObservationTest, StartupWakeBehindReset) {
+  first_wake(true, std::chrono::seconds(1));
+}
+
+TEST_F(WakeObservationTest, UserDisableAfterResetStaysOff) {
+  healthy_behind_reset(true);
+}
+
+TEST_F(WakeObservationTest, ResetHealthyThenManualDisable) {
+  healthy_behind_reset(false);
+}
+
+TEST_F(WakeObservationTest, EarlyAndFinalArrival) {
+  early_arrival(false, false);
+}
+
+TEST_F(WakeObservationTest, EarlyAfterReadThenFinal) {
+  early_arrival(true, false);
+}
+
+TEST_F(WakeObservationTest, IdleBeforeFinalArrival) {
+  early_arrival(true, true);
+}
+
+TEST_F(WakeObservationTest, DuringResetBeforePing) {
+  ASSERT_NO_FATAL_FAILURE(replacement_during_reset());
+  finish_reset();
+  resume_and_tick();
+  expect_replaced();
+}
+
+TEST_F(WakeObservationTest, DuringResetBeforePingSequenced) {
+  ASSERT_NO_FATAL_FAILURE(replacement_during_reset(true));
+  finish_reset();
+  deliver_owner_sample(true, 3, 2);
+  harness.state_machine.handle_tick();
+  expect_replaced();
+}
+
+TEST_F(WakeObservationTest, DuringResetRetained) {
+  ASSERT_NO_FATAL_FAILURE(replacement_during_reset(false, false));
+  finish_reset();
+  resume_and_tick();
+  expect_replaced();
+}
+
+TEST_F(WakeObservationTest, DuringResetStayIdle) {
+  ASSERT_NO_FATAL_FAILURE(replacement_during_reset());
+  finish_reset();
+  harness.state_machine.handle_tick();
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 1);
+}
+
+TEST_F(WakeObservationTest, DuringResetDisarm) {
+  ASSERT_NO_FATAL_FAILURE(replacement_during_reset());
+  harness.state_machine.handle_message(display_helper::v2::DisarmCommand {harness.cancellation.current_generation(), epoch});
+  finish_reset();
+  resume_and_tick();
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 1);
+}
+
+TEST_F(WakeObservationTest, DuringResetExpire) {
+  ASSERT_NO_FATAL_FAILURE(replacement_during_reset());
+  harness.clock.advance(std::chrono::seconds(8));
+  finish_reset();
+  resume_and_tick();
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 1);
+}
+
+TEST_F(WakeObservationTest, DuringResetSecondPause) {
+  ASSERT_NO_FATAL_FAILURE(replacement_during_reset());
+  ping(true);
+  ping(false);
+  finish_reset();
+  resume_and_tick();
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 1);
+}
+
+TEST_F(WakeObservationTest, FirstWakeResetDisarmed) {
+  ASSERT_NO_FATAL_FAILURE(start_session());
+  queue_reset();
+  notify_return();
+  harness.state_machine.handle_message(display_helper::v2::DisarmCommand {harness.cancellation.current_generation(), epoch});
+  finish_reset();
+  harness.state_machine.handle_tick();
+  EXPECT_EQ(harness.dispatcher.verification_dispatch_count, 1);
+}
+
+TEST_F(WakeObservationTest, FirstWakeResetOwnerRetired) {
+  ASSERT_NO_FATAL_FAILURE(start_session());
+  queue_reset();
+  notify_return();
+  ping(false);
+  ping(true);
+  finish_reset();
+  harness.state_machine.handle_tick();
+  EXPECT_EQ(harness.dispatcher.verification_dispatch_count, 1);
+}
+
+TEST_F(WakeObservationTest, FirstWakeRetiredConnection) {
+  ASSERT_NO_FATAL_FAILURE(start_session());
+  harness.display_settings.path_mapping_incomplete = true;
+  notify_return();
+  ++epoch;
+  harness.display_settings.path_mapping_incomplete = false;
+  harness.state_machine.handle_tick();
+  EXPECT_EQ(harness.dispatcher.verification_dispatch_count, 1);
+}
+
+TEST_F(WakeObservationTest, FirstWakeUnavailableUntilExpiry) {
+  ASSERT_NO_FATAL_FAILURE(start_session());
+  harness.display_settings.path_mapping_incomplete = true;
+  notify_return();
+  for (int i = 0; i < 30; ++i) {
+    harness.state_machine.handle_tick();
+    harness.clock.advance(std::chrono::milliseconds(500));
+  }
+  harness.display_settings.path_mapping_incomplete = false;
+  harness.state_machine.handle_tick();
+  EXPECT_EQ(harness.dispatcher.verification_dispatch_count, 1);
+}
+
+TEST_F(WakeObservationTest, CoincidentInactivePeerRecheckedAfterReplacement) {
+  ASSERT_NO_FATAL_FAILURE(paused_overlap(false, false, false));
+  const auto limit = harness.clock.now() + std::chrono::seconds(15);
+  harness.clock.advance(std::chrono::seconds(1));
+  ping(true);
+  harness.state_machine.handle_tick();
+  settle();
+  auto &display = harness.display_settings;
+  ASSERT_EQ(display.last_configured_device, "virtual_replacement");
+  ASSERT_EQ(display.configuration_writes, 2);
+  // The old virtual output is gone. Only the replacement and A are live.
+  display.devices.erase(display.devices.begin());
+  display.snapshot.m_topology = display.topology;
+  harness.state_machine.handle_tick();
+  settle();
+  EXPECT_EQ(display.topology, (display_device::ActiveTopology {{"virtual_replacement"}, {"physical_a"}, {"physical_b"}}));
+  EXPECT_EQ(display.configuration_writes, 3);
+  EXPECT_EQ(harness.dispatcher.verification_request.deadline, limit);
+}
+
+TEST_F(WakeObservationTest, DuringResetResumeBeforeDrain) {
+  ASSERT_NO_FATAL_FAILURE(replacement_during_reset());
+  resume_and_tick();
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 1);
+  finish_reset();
+  harness.state_machine.handle_tick();
+  expect_replaced();
+}
+
+TEST_F(WakeObservationTest, FirstWakeResetWhileIdle) {
+  ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, false));
+  ping(false);
+  queue_reset();
+  notify_return();
+  finish_reset();
+  harness.state_machine.handle_tick();
+  EXPECT_EQ(harness.dispatcher.verification_dispatch_count, 1);
+  resume_and_tick();
+  settle();
+  EXPECT_EQ(harness.display_settings.topology, repaired_topology);
+  EXPECT_EQ(harness.display_settings.configuration_writes, 2);
+}
+
+TEST_F(WakeObservationTest, PausedIncompleteWakeRetiresHealthyPeer) {
+  ASSERT_NO_FATAL_FAILURE(start_session());
+  ping(false);
+  auto &display = harness.display_settings;
+  display.path_mapping_incomplete = true;
+  notify_return();
+  display.path_mapping_incomplete = false;
+  display.devices.back().m_info.emplace();
+  display.topology = repaired_topology;
+  display.snapshot.m_topology = display.topology;
+  harness.clock.advance(std::chrono::milliseconds(500));
+  harness.state_machine.handle_tick();
+  mark_peer_inactive();
+  display.snapshot.m_topology = display.topology;
+  resume_and_tick();
+  notify_return();
+  settle();
+  EXPECT_FALSE(display.devices.back().m_info);
+  EXPECT_EQ(display.configuration_writes, 1);
+}
+
+TEST_F(WakeObservationTest, ResumeArrivalBeforeTick) {
+  ASSERT_NO_FATAL_FAILURE(paused_overlap(false, false));
+  ping(true);
+  notify_return();
+  harness.state_machine.handle_tick();
+  expect_replaced();
+}
+
+TEST_F(WakeObservationTest, OneHour) {
+  ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, true, true, std::chrono::hours(1)));
+  notify_return();
+  settle();
+  EXPECT_EQ(harness.display_settings.topology, repaired_topology);
+  EXPECT_EQ(harness.display_settings.configuration_writes, 2);
+}
+
+TEST_F(PhysicalReturnTest, RepairsInactiveMonitorAfterStartupDeadline) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, false));
+  notify_return();
+  ASSERT_EQ(harness.state_machine.state(), State::Verification);
+  ASSERT_EQ(harness.dispatcher.verification_topology, repaired_topology);
+  const auto deadline = harness.dispatcher.verification_request.deadline;
+  EXPECT_EQ(deadline, harness.clock.now() + std::chrono::seconds(15));
+  harness.clock.advance(std::chrono::seconds(1));
+  EXPECT_FALSE(finish_verification());
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+  EXPECT_EQ(harness.dispatcher.apply_request.deadline, deadline);
+  EXPECT_TRUE(harness.dispatcher.apply_request.refresh_settings_baseline);
+  ASSERT_TRUE(harness.dispatcher.apply_request.configuration);
+  EXPECT_EQ(harness.dispatcher.apply_request.configuration->m_device_id, "virtual_current");
+  EXPECT_EQ(harness.dispatcher.apply_request.configuration->m_device_prep,
+            display_device::SingleDisplayConfiguration::DevicePreparation::EnsurePrimary);
+
+  const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  ASSERT_EQ(applied.status, ApplyStatus::Ok);
+  EXPECT_EQ(harness.display_settings.topology, repaired_topology);
+  EXPECT_TRUE(harness.display_settings.devices.back().m_info);
+  harness.clock.advance(std::chrono::seconds(1));
+  harness.dispatcher.apply_completion(applied);
+  harness.drain_messages();
+  ASSERT_EQ(harness.dispatcher.verification_dispatch_count, 3);
+  EXPECT_EQ(harness.dispatcher.verification_request.deadline, deadline);
+  EXPECT_TRUE(finish_verification());
+  EXPECT_EQ(harness.state_machine.state(), State::VirtualDisplayMonitoring);
+
+  notify_return();
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+  EXPECT_EQ(harness.dispatcher.verification_dispatch_count, 3);
+  EXPECT_EQ(harness.apply_result_count, 1);
+  EXPECT_EQ(harness.verification_result_count, 1);
+}
+
+TEST_F(PhysicalReturnTest, SkipsRepairWhenWindowsAlreadyActivatedMonitor) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(start_session());
+  notify_return();
+  harness.display_settings.topology = repaired_topology;
+  harness.display_settings.devices.back().m_info = display_device::EnumeratedDevice::Info {};
+  EXPECT_TRUE(finish_verification());
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 1);
+  EXPECT_EQ(harness.state_machine.state(), State::VirtualDisplayMonitoring);
+}
+
+TEST_F(PhysicalReturnTest, RetiredConnectionCannotStartRepair) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(start_session());
+  notify_return();
+  ++epoch;
+  EXPECT_FALSE(finish_verification());
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 1);
+  EXPECT_EQ(harness.state_machine.state(), State::VirtualDisplayMonitoring);
+  EXPECT_TRUE(harness.state_machine.recovery_armed());
+}
+
+TEST_F(PhysicalReturnTest, BothWakeBeforeReadback) {
+  ASSERT_NO_FATAL_FAILURE(start_session());
+  harness.display_settings.devices.erase(harness.display_settings.devices.end() - 2);
+  harness.display_settings.topology = {{"virtual_current"}};
+  harness.display_settings.snapshot.m_topology = harness.display_settings.topology;
+  notify_return();
+  harness.add_active_device("physical_a");
+  harness.display_settings.devices[1].m_info = display_device::EnumeratedDevice::Info {};
+  harness.display_settings.topology = repaired_topology;
+  EXPECT_TRUE(finish_verification());
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 1);
+  EXPECT_EQ(harness.display_settings.staged_reset_calls, 0);
+}
+
+TEST_F(PhysicalReturnTest, LateClonePeerSurvivesRepair) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsureActive));
+  notify_return();
+  ASSERT_FALSE(finish_verification());
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+  harness.display_settings.on_staged_reset = [&] {
+    harness.add_active_device("late_peer");
+    harness.display_settings.topology[1].push_back("late_peer");
+  };
+  const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  ASSERT_EQ(applied.status, ApplyStatus::Ok);
+  EXPECT_EQ(harness.display_settings.topology, (ActiveTopology {{"virtual_current"}, {"physical_a", "late_peer"}, {"physical_b"}}));
+  harness.dispatcher.apply_completion(applied);
+  harness.drain_messages();
+  EXPECT_TRUE(finish_verification());
+}
+
+TEST_F(PhysicalReturnTest, VerifyOnlyDoesNotAdmitRepair) {
+  ASSERT_NO_FATAL_FAILURE(start_session(Prep::VerifyOnly));
+  notify_return();
+  EXPECT_EQ(harness.dispatcher.verification_dispatch_count, 1);
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 1);
+  EXPECT_FALSE(harness.display_settings.devices.back().m_info);
+}
+
+TEST_F(PhysicalReturnTest, RetainedDisplayDoesNotAuthorizeRepair) {
+  ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, false));
+  for (int i = 0; i < 3; ++i) {
+    ping(false);
+  }
+  owner.observe_ping(epoch, {});
+  notify_return();
+  EXPECT_EQ(harness.dispatcher.verification_dispatch_count, 1);
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 1);
+  EXPECT_TRUE(harness.state_machine.recovery_armed());
+  EXPECT_FALSE(harness.display_settings.devices.back().m_info);
+}
+
+TEST_F(PhysicalReturnTest, RetiringEpochCancelsDispatchedRepairBeforeMutation) {
+  ASSERT_NO_FATAL_FAILURE(start_session());
+  notify_return();
+  ASSERT_FALSE(finish_verification());
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+  const auto active = harness.display_settings.topology;
+  ++epoch;
+  const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  EXPECT_FALSE(applied.display_may_have_changed);
+  EXPECT_EQ(harness.display_settings.staged_reset_calls, 0);
+  EXPECT_EQ(harness.display_settings.topology, active);
+  harness.dispatcher.apply_completion(applied);
+  harness.drain_messages();
+  EXPECT_TRUE(harness.state_machine.recovery_armed());
+}
+
+TEST_F(PhysicalReturnTest, ResetDrainsDisarmBeforeRepair) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(start_session());
+  notify_return();
+  queue_reset();
+  harness.state_machine.handle_message(DisarmCommand {harness.cancellation.current_generation(), epoch});
+  EXPECT_FALSE(finish_verification());
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 1);
+  harness.dispatcher.reset_completion(true);
+  harness.drain_messages();
+  EXPECT_EQ(harness.state_machine.state(), State::Waiting);
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 1);
+  EXPECT_FALSE(harness.display_settings.devices.back().m_info);
+}
+
+TEST_F(PhysicalReturnTest, ResetAloneResumesRepairWithinOriginalBudget) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(start_session());
+  notify_return();
+  const auto deadline = harness.dispatcher.verification_request.deadline;
+  queue_reset();
+  EXPECT_FALSE(finish_verification());
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 1);
+  harness.clock.advance(std::chrono::seconds(1));
+  harness.dispatcher.reset_completion(true);
+  harness.drain_messages();
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+  EXPECT_EQ(harness.dispatcher.apply_request.deadline, deadline);
+  const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  ASSERT_EQ(applied.status, ApplyStatus::Ok);
+  EXPECT_EQ(harness.display_settings.topology, repaired_topology);
+}
+
+TEST_F(PhysicalReturnTest, ResetCannotRenewExpiredRepairBudget) {
+  ASSERT_NO_FATAL_FAILURE(start_session());
+  notify_return();
+  queue_reset();
+  EXPECT_FALSE(finish_verification());
+  harness.clock.advance(std::chrono::seconds(15));
+  harness.dispatcher.reset_completion(true);
+  harness.drain_messages();
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 1);
+  EXPECT_EQ(harness.state_machine.state(), display_helper::v2::State::VirtualDisplayMonitoring);
+}
+
+TEST_F(PhysicalReturnTest, RereadsPartialTopologyBeforeStaging) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(start_session());
+  notify_return();
+  ASSERT_FALSE(finish_verification());
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+
+  int reads_after_reset = 0;
+  harness.display_settings.on_staged_reset = [&] {
+    harness.display_settings.on_capture_topology = [&]() -> ActiveTopology {
+      if (++reads_after_reset == 1) {
+        return {{"virtual_current"}};
+      }
+      return harness.display_settings.topology;
+    };
+  };
+  const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  EXPECT_EQ(applied.status, ApplyStatus::Ok);
+  EXPECT_EQ(reads_after_reset, 2);
+  EXPECT_EQ(harness.display_settings.topology, repaired_topology);
+}
+
+TEST_F(PhysicalReturnTest, PersistentPartialTopologyDoesNotStage) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(start_session());
+  notify_return();
+  ASSERT_FALSE(finish_verification());
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+
+  int reads_after_reset = 0;
+  const auto live_topology = harness.display_settings.topology;
+  harness.display_settings.on_staged_reset = [&] {
+    harness.display_settings.on_capture_topology = [&]() -> ActiveTopology {
+      ++reads_after_reset;
+      return {{"virtual_current"}};
+    };
+  };
+  const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  EXPECT_EQ(applied.status, ApplyStatus::Retryable);
+  EXPECT_FALSE(applied.display_may_have_changed);
+  EXPECT_EQ(reads_after_reset, 2);
+  EXPECT_EQ(harness.display_settings.topology, live_topology);
+}
+
+TEST_F(PhysicalReturnTest, HealthyBeforeFirstPingThenManualDisable) {
+  ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, false, false));
+  // Windows activates the sleeping output before the watchdog confirms ownership.
+  harness.display_settings.devices.back().m_info = display_device::EnumeratedDevice::Info {};
+  harness.display_settings.topology = repaired_topology;
+  harness.display_settings.snapshot.m_topology = repaired_topology;
+  notify_return();
+  ASSERT_EQ(harness.dispatcher.verification_dispatch_count, 1);
+
+  ping(true);
+  harness.display_settings.devices.back().m_info.reset();
+  harness.display_settings.topology.pop_back();
+  harness.display_settings.snapshot.m_topology.pop_back();
+  notify_return();
+  EXPECT_EQ(harness.dispatcher.verification_dispatch_count, 1);
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 1);
+  EXPECT_FALSE(harness.display_settings.devices.back().m_info);
+}
+
+TEST_F(PhysicalReturnTest, PreservesPeerChangesAndAppliesReturningOverrides) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(start_with_overrides());
+  harness.display_settings.origins["physical_a"] = {-2560, 0};
+  harness.display_settings.refresh_rates["physical_a"] = {120, 1};
+
+  const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  EXPECT_EQ(applied.status, ApplyStatus::Ok);
+  EXPECT_EQ(harness.display_settings.origins.at("physical_a").m_x, -2560);
+  EXPECT_EQ(harness.display_settings.refresh_rates.at("physical_a").m_numerator, 120);
+  ASSERT_TRUE(harness.display_settings.origins.contains("physical_b"));
+  ASSERT_TRUE(harness.display_settings.refresh_rates.contains("physical_b"));
+  EXPECT_EQ(harness.display_settings.origins.at("physical_b").m_x, 2560);
+  EXPECT_EQ(harness.display_settings.refresh_rates.at("physical_b").m_numerator, 144);
+  EXPECT_EQ(harness.display_settings.origin_writes, 1);
+  EXPECT_EQ(harness.display_settings.refresh_writes, 1);
+}
+
+TEST_F(PhysicalReturnTest, RetireDuringPositionQueryStopsOverrides) {
+  ASSERT_NO_FATAL_FAILURE(start_with_overrides());
+  expect_no_writes_after_position_query([&] { ++epoch; });
+}
+
+TEST_F(PhysicalReturnTest, BudgetExpiresDuringPositionQueryStopsOverrides) {
+  ASSERT_NO_FATAL_FAILURE(start_with_overrides());
+  expect_no_writes_after_position_query([&] { harness.clock.advance(std::chrono::seconds(15)); });
+}
+
+TEST_F(PhysicalReturnTest, PartialCommitBeforeReplacement) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, true, true, std::chrono::seconds(1)));
+  notify_return();
+  ASSERT_FALSE(finish_verification());
+  const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  ASSERT_EQ(applied.status, ApplyStatus::Ok);
+  harness.dispatcher.apply_completion(applied);
+  harness.drain_messages();
+
+  // The independent snapshot misses A although both verification reads see it.
+  harness.display_settings.snapshot.m_topology = {{"virtual_current"}, {"physical_b"}};
+  ASSERT_TRUE(finish_verification());
+  harness.virtual_display.current_device_id = "virtual_replacement";
+  notify_return();
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 3);
+  EXPECT_EQ(harness.dispatcher.apply_request.topology,
+            (ActiveTopology {{"virtual_replacement"}, {"physical_a"}, {"physical_b"}}));
+}
+
+TEST_F(PhysicalReturnTest, RejectLostPeerOnFinalRead) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(start_session());
+  notify_return();
+  ASSERT_FALSE(finish_verification());
+  const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  ASSERT_EQ(applied.status, ApplyStatus::Ok);
+  harness.dispatcher.apply_completion(applied);
+  harness.drain_messages();
+
+  int reads = 0;
+  harness.display_settings.on_capture_topology = [&]() -> ActiveTopology {
+    return ++reads == 1 ? repaired_topology : ActiveTopology {{"virtual_current"}, {"physical_b"}};
+  };
+  EXPECT_FALSE(finish_verification());
+}
+
+TEST_F(PhysicalReturnTest, AdmittedActiveMissingSingletonCanBeRepaired) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsureActive));
+  harness.display_settings.devices.back().m_info.emplace().m_origin_point = {1920, 0};
+  notify_return();
+  ASSERT_FALSE(finish_verification());
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+  const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  ASSERT_EQ(applied.status, ApplyStatus::Ok);
+  EXPECT_EQ(harness.display_settings.topology, repaired_topology);
+}
+
+TEST_F(PhysicalReturnTest, MissingActiveCloneIsAmbiguous) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(start_session());
+  harness.display_settings.devices.back().m_info.emplace();
+  notify_return();
+  ASSERT_FALSE(finish_verification());
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+  const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  EXPECT_EQ(applied.status, ApplyStatus::Retryable);
+  EXPECT_FALSE(applied.display_may_have_changed);
+}
+
+TEST_F(PhysicalReturnTest, DelayedWatchdogAfterIdleAndRealResume) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, false));
+  deliver_owner_sample(false, 2);
+  deliver_owner_sample(true, 1);
+  notify_return();
+  EXPECT_EQ(harness.dispatcher.verification_dispatch_count, 1);
+
+  deliver_owner_sample(true, 3);
+  notify_return();
+  ASSERT_EQ(harness.dispatcher.verification_dispatch_count, 2);
+  ASSERT_FALSE(finish_verification());
+  const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  EXPECT_EQ(applied.status, ApplyStatus::Ok);
+  EXPECT_EQ(harness.display_settings.topology, repaired_topology);
+}
+
+TEST_F(PhysicalReturnTest, InactiveReturnBeforeFirstOwnerPing) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, false, false, std::chrono::seconds(1)));
+  notify_return();
+  ASSERT_EQ(harness.dispatcher.verification_dispatch_count, 1);
+  harness.clock.advance(std::chrono::milliseconds(100));
+  ping(true);
+  harness.state_machine.handle_tick();
+  ASSERT_EQ(harness.dispatcher.verification_dispatch_count, 2);
+  ASSERT_FALSE(finish_verification());
+  const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  EXPECT_EQ(applied.status, ApplyStatus::Ok);
+  EXPECT_EQ(harness.display_settings.topology, repaired_topology);
+}
+
+TEST_F(PhysicalReturnTest, PendingReturnExpiresBeforeFirstOwnerPing) {
+  ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, false, false));
+  notify_return();
+  harness.clock.advance(std::chrono::seconds(15));
+  ping(true);
+  harness.state_machine.handle_tick();
+  EXPECT_EQ(harness.dispatcher.verification_dispatch_count, 1);
+}
+
+TEST_F(PhysicalReturnTest, IdleSupersedesPendingReturnEvenIfResumePrecedesTick) {
+  ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, false, false));
+  notify_return();
+  deliver_owner_sample(false, 1);
+  deliver_owner_sample(true, 2);
+  harness.state_machine.handle_tick();
+  EXPECT_EQ(harness.dispatcher.verification_dispatch_count, 1);
+}
+
+TEST_F(PhysicalReturnTest, BothAdmittedOneSelfRecovers) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(admit_both_returns());
+  harness.display_settings.on_staged_reset = [&] {
+    harness.display_settings.devices[1].m_info.emplace();
+    harness.display_settings.topology.push_back({"physical_a"});
+  };
+  const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  ASSERT_EQ(applied.status, ApplyStatus::Ok);
+  EXPECT_EQ(harness.display_settings.topology, repaired_topology);
+  EXPECT_EQ(harness.display_settings.origins.at("physical_a").m_x, -2560);
+  EXPECT_EQ(harness.display_settings.refresh_rates.at("physical_a").m_numerator, 120);
+  EXPECT_EQ(harness.display_settings.origin_writes, 1);
+  EXPECT_EQ(harness.display_settings.refresh_writes, 1);
+}
+
+TEST_F(PhysicalReturnTest, ManualDisableAfterHealthyWorkerRead) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(admit_both_returns());
+  harness.display_settings.devices[1].m_info.emplace();
+  harness.display_settings.topology.push_back({"physical_a"});
+  harness.display_settings.on_staged_reset = [&] {
+    harness.display_settings.devices[1].m_info.reset();
+    harness.display_settings.topology.pop_back();
+  };
+  const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  ASSERT_EQ(applied.status, ApplyStatus::Ok);
+  EXPECT_EQ(harness.display_settings.topology, (ActiveTopology {{"virtual_current"}, {"physical_b"}}));
+  EXPECT_EQ(harness.display_settings.origin_writes, 1);
+  EXPECT_EQ(harness.display_settings.refresh_writes, 1);
+  harness.dispatcher.apply_completion(applied);
+  harness.drain_messages();
+  EXPECT_TRUE(finish_verification());
+}
+
+TEST_F(PhysicalReturnTest, BothAdmittedBothNeedRepair) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(admit_both_returns());
+  const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  ASSERT_EQ(applied.status, ApplyStatus::Ok);
+  EXPECT_EQ(harness.display_settings.topology, repaired_topology);
+  EXPECT_EQ(harness.display_settings.origin_writes, 2);
+  EXPECT_EQ(harness.display_settings.refresh_writes, 2);
+}
+
+TEST_F(PhysicalReturnTest, UnexpectedMirrorOnFinalReadDoesNotReplaceExtendedContract) {
+  using namespace display_helper::v2;
+  start_extended = true;
+  ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, true, true, std::chrono::seconds(1)));
+  notify_return();
+  ASSERT_FALSE(finish_verification());
+  const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  ASSERT_EQ(applied.status, ApplyStatus::Ok);
+  harness.dispatcher.apply_completion(applied);
+  harness.drain_messages();
+
+  harness.clock.on_sleep = [&] {
+    harness.display_settings.topology = {{"virtual_current"}, {"physical_a", "physical_b"}};
+    harness.display_settings.snapshot.m_topology = harness.display_settings.topology;
+  };
+  EXPECT_FALSE(finish_verification());
+  harness.display_settings.topology = repaired_topology;
+  harness.virtual_display.current_device_id = "virtual_replacement";
+  notify_return();
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 3);
+  EXPECT_EQ(harness.dispatcher.apply_request.topology,
+            (ActiveTopology {{"virtual_replacement"}, {"physical_a"}, {"physical_b"}}));
+}
+
+TEST_F(PhysicalReturnTest, RejectsSplitOfRequiredCloneGroup) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(start_session());
+  notify_return();
+  harness.display_settings.devices.back().m_info.emplace();
+  harness.display_settings.topology = repaired_topology;
+  harness.dispatcher.verification_topology = ActiveTopology {{"virtual_current"}, {"physical_a", "physical_b"}};
+  EXPECT_FALSE(finish_verification());
+}
+
+TEST_F(PhysicalReturnTest, QueuedRepairCannotCrossIdleAndResume) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, false));
+  notify_return();
+  ASSERT_FALSE(finish_verification());
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+  ping(false);
+  ping(true);
+  const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  EXPECT_FALSE(applied.display_may_have_changed);
+  EXPECT_FALSE(harness.display_settings.devices.back().m_info);
+}
+
+TEST_F(PhysicalReturnTest, IdleDuringResetPreventsDeferredRepairAfterResume) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, false));
+  notify_return();
+  queue_reset();
+  ASSERT_FALSE(finish_verification());
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 1);
+  deliver_owner_sample(false, 1);
+  deliver_owner_sample(true, 2);
+  harness.dispatcher.reset_completion(true);
+  harness.drain_messages();
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 1);
+  EXPECT_EQ(harness.state_machine.state(), State::VirtualDisplayMonitoring);
+}
+
+TEST_F(PhysicalReturnTest, RetriedIdleRevokesQueuedWorker) {
+  ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, false));
+  deliver_owner_sample(true, 1);
+  notify_return();
+  ASSERT_FALSE(finish_verification());
+  // Both bounded sends failed. The watchdog delivers a fresh idle sample.
+  deliver_owner_sample(false, 4);
+  deliver_owner_sample(true, 1);
+  EXPECT_FALSE(apply.run(harness.dispatcher.apply_request, harness.cancellation.token()).display_may_have_changed);
+  EXPECT_FALSE(harness.display_settings.devices.back().m_info);
+}
+
+TEST_F(PhysicalReturnTest, FirstPingDoesNotImportPreviousConnectionIdle) {
+  ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, false, false));
+  notify_return();
+  deliver_owner_sample(true, 3, 2);
+  harness.state_machine.handle_tick();
+  EXPECT_EQ(harness.dispatcher.verification_dispatch_count, 2);
+}
+
+TEST_F(PhysicalReturnTest, ResumeOvertakingIdleRevokesQueuedWorker) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, false));
+  deliver_owner_sample(true, 1);
+  notify_return();
+  ASSERT_FALSE(finish_verification());
+  // Active sample 3 carries the idle boundary even if sample 2 is delayed.
+  deliver_owner_sample(true, 3, 2);
+  EXPECT_FALSE(apply.run(harness.dispatcher.apply_request, harness.cancellation.token()).display_may_have_changed);
+  EXPECT_FALSE(harness.display_settings.devices.back().m_info);
+  deliver_owner_sample(false, 2);
+  EXPECT_EQ(owner.state(epoch).ownership, StreamOwnership::Active);
+}
+
+TEST_F(PhysicalReturnTest, LateIdleRetiresOldWorkWithoutPausingResume) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, false));
+  deliver_owner_sample(true, 1);
+  notify_return();
+  ASSERT_FALSE(finish_verification());
+  // Resume sampled ownership before the idle sender published its sample.
+  deliver_owner_sample(true, 3);
+  deliver_owner_sample(false, 2);
+  EXPECT_EQ(owner.state(epoch).ownership, StreamOwnership::Active);
+  EXPECT_FALSE(apply.run(harness.dispatcher.apply_request, harness.cancellation.token()).display_may_have_changed);
+  EXPECT_FALSE(harness.display_settings.devices.back().m_info);
+}
+
+TEST_F(PhysicalReturnTest, RepeatedResumeIdleSampleKeepsCurrentWorker) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(start_session());
+  deliver_owner_sample(false, 2);
+  deliver_owner_sample(true, 3, 2);
+  notify_return();
+  ASSERT_EQ(harness.dispatcher.verification_dispatch_count, 2);
+  ASSERT_FALSE(finish_verification());
+  deliver_owner_sample(true, 4, 2);
+  EXPECT_EQ(apply.run(harness.dispatcher.apply_request, harness.cancellation.token()).status, ApplyStatus::Ok);
+}
+
+TEST_F(PhysicalReturnTest, RepeatedActiveSamplesKeepRepairAuthority) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(start_session());
+  notify_return();
+  ASSERT_FALSE(finish_verification());
+  deliver_owner_sample(true, 1);
+  deliver_owner_sample(true, 2);
+  EXPECT_EQ(apply.run(harness.dispatcher.apply_request, harness.cancellation.token()).status, ApplyStatus::Ok);
+}
+
+TEST_F(PhysicalReturnTest, IdleBeforeApplyDoesNotDiscardNewReturn) {
+  using namespace display_helper::v2;
+  deliver_owner_sample(false, 1);
+  ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, false, false, std::chrono::seconds(1)));
+  notify_return();
+  ASSERT_EQ(harness.dispatcher.verification_dispatch_count, 1);
+  harness.clock.advance(std::chrono::milliseconds(200));
+  deliver_owner_sample(true, 2);
+  harness.state_machine.handle_tick();
+  ASSERT_EQ(harness.dispatcher.verification_dispatch_count, 2);
+  ASSERT_FALSE(finish_verification());
+  EXPECT_EQ(apply.run(harness.dispatcher.apply_request, harness.cancellation.token()).status, ApplyStatus::Ok);
+}
+
+TEST_F(PhysicalReturnTest, DisableAfterFirstAdmissionSampleStaysDisabled) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(start_session());
+  notify_return();
+  harness.display_settings.devices.back().m_info.emplace();
+  harness.display_settings.topology = repaired_topology;
+  harness.clock.on_sleep = [&] {
+    harness.display_settings.devices.back().m_info.reset();
+    harness.display_settings.topology.pop_back();
+  };
+  EXPECT_FALSE(finish_verification());
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 1);
+  EXPECT_EQ(harness.state_machine.state(), State::VirtualDisplayMonitoring);
+  EXPECT_FALSE(harness.display_settings.devices.back().m_info);
+}
+
+TEST_F(PhysicalReturnTest, TransientFirstOwnerObservationIsRetried) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, false, false));
+  notify_return();
+  ping(true);
+  harness.display_settings.path_mapping_incomplete = true;
+  harness.state_machine.handle_tick();
+  ASSERT_EQ(harness.dispatcher.verification_dispatch_count, 1);
+  harness.display_settings.path_mapping_incomplete = false;
+  harness.state_machine.handle_tick();
+  ASSERT_EQ(harness.dispatcher.verification_dispatch_count, 2);
+  ASSERT_FALSE(finish_verification());
+  EXPECT_EQ(apply.run(harness.dispatcher.apply_request, harness.cancellation.token()).status, ApplyStatus::Ok);
+}
+
+TEST_F(PhysicalReturnTest, HealthyThenDisabledWhilePendingStaysDisabled) {
+  ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, false, false));
+  notify_return();
+  harness.display_settings.devices.back().m_info.emplace();
+  harness.display_settings.topology = repaired_topology;
+  harness.display_settings.snapshot.m_topology = repaired_topology;
+  notify_return();
+  harness.display_settings.devices.back().m_info.reset();
+  harness.display_settings.topology.pop_back();
+  harness.display_settings.snapshot.m_topology.pop_back();
+  ping(true);
+  harness.state_machine.handle_tick();
+  notify_return();
+  EXPECT_EQ(harness.dispatcher.verification_dispatch_count, 1);
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 1);
+}
+
+TEST_F(PhysicalReturnTest, ConfirmedBeforeResetCompletes) {
+  check_confirmed_reset(false, false);
+}
+
+TEST_F(PhysicalReturnTest, ConfirmedBeforeResetDisabledB) {
+  check_confirmed_reset(true, false);
+}
+
+TEST_F(PhysicalReturnTest, ConfirmedResetDisarm) {
+  check_confirmed_reset(false, true);
+}
+
+TEST_F(PhysicalReturnTest, PauseDuringReadbackThenResume) {
+  ASSERT_NO_FATAL_FAILURE(begin_self_recovery());
+  harness.clock.on_sleep = [&] { ping(false); };
+  EXPECT_FALSE(finish_verification());
+  harness.clock.on_sleep = {};
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 1);
+  ping(true);
+  replace_virtual_target();
+  expect_replacement_stages({{"virtual_replacement"}, {"physical_a"}, {"physical_b"}});
+}
+
+TEST_F(PhysicalReturnTest, OverlapVirtual) {
+  check_overlapping_replacement(false);
+}
+
+TEST_F(PhysicalReturnTest, OverlapBeforeAdmission) {
+  check_overlapping_replacement(true);
+}
+
+TEST_F(PhysicalReturnTest, BeforeOwnerPing) {
+  ASSERT_NO_FATAL_FAILURE(replacement_before_owner_ping());
+  resume_and_tick();
+  expect_replacement_stages({{"virtual_replacement"}, {"physical_a"}, {"physical_b"}});
+  EXPECT_EQ(harness.display_settings.configuration_writes, 2);
+}
+
+TEST_F(PhysicalReturnTest, SequencedResumeBehindReset) {
+  ASSERT_NO_FATAL_FAILURE(self_recover_with_optional_peer(false));
+  deliver_owner_sample(false, 1);
+  announce_inactive_replacement();
+  queue_reset();
+  deliver_owner_sample(true, 2, 1);
+  harness.state_machine.handle_tick();
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 1);
+  harness.dispatcher.reset_completion(true);
+  harness.drain_messages();
+  harness.state_machine.handle_tick();
+  expect_replacement_stages({{"virtual_replacement"}, {"physical_a"}, {"physical_b"}});
+}
+
+TEST_F(PhysicalReturnTest, BeforePingExpired) {
+  ASSERT_NO_FATAL_FAILURE(replacement_before_owner_ping());
+  harness.clock.advance(std::chrono::seconds(8));
+  resume_and_tick();
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 1);
+}
+
+TEST_F(PhysicalReturnTest, BeforePingDisarm) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(replacement_before_owner_ping());
+  queue_reset();
+  harness.state_machine.handle_message(DisarmCommand {harness.cancellation.current_generation(), epoch});
+  resume_and_tick();
+  harness.dispatcher.reset_completion(true);
+  harness.drain_messages();
+  harness.state_machine.handle_tick();
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 1);
+  EXPECT_EQ(harness.state_machine.state(), State::Waiting);
+}
+
+TEST_F(PhysicalReturnTest, BeforePingDisappeared) {
+  ASSERT_NO_FATAL_FAILURE(replacement_before_owner_ping());
+  harness.virtual_display.current_device_id.clear();
+  resume_and_tick();
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 1);
+}
+
+TEST_F(PhysicalReturnTest, BeforePingSecondPause) {
+  ASSERT_NO_FATAL_FAILURE(replacement_before_owner_ping());
+  ping(true);
+  ping(false);
+  resume_and_tick();
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 1);
+}
+
+TEST_F(PhysicalReturnTest, BeforePingRetiredConnection) {
+  ASSERT_NO_FATAL_FAILURE(replacement_before_owner_ping());
+  ping(true);
+  ++epoch;
+  harness.state_machine.handle_tick();
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 1);
+}
+
+TEST_F(PhysicalReturnTest, EmptyInFlightArrival) {
+  ASSERT_NO_FATAL_FAILURE(fail_replacement_read(false, false, EarlyArrival::Unavailable));
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+  harness.virtual_display.current_device_id = "virtual_replacement";
+  notify_return();
+  expect_replacement_stages({{"virtual_replacement"}, {"physical_a"}, {"physical_b"}}, 3);
+}
+
+TEST_F(PhysicalReturnTest, EmptyBeforeArrival) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(fail_replacement_read());
+  harness.virtual_display.current_device_id.clear();
+  harness.state_machine.handle_message(DisplayEventMessage {
+    DisplayEvent::DeviceRemoval, harness.cancellation.current_generation(), epoch});
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+  harness.virtual_display.current_device_id = "virtual_replacement";
+  notify_return();
+  expect_replacement_stages({{"virtual_replacement"}, {"physical_a"}, {"physical_b"}}, 3);
+}
+
+TEST_F(PhysicalReturnTest, ArrivalBeforeCompletion) {
+  ASSERT_NO_FATAL_FAILURE(fail_replacement_read(false, false, EarlyArrival::SameDevice));
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+  harness.state_machine.handle_tick();
+  expect_replacement_stages({{"virtual_replacement"}, {"physical_a"}, {"physical_b"}}, 3);
+  notify_return();
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 3);
+}
+
+TEST_F(PhysicalReturnTest, ArrivalBeforeCompletionAfterRemoval) {
+  ASSERT_NO_FATAL_FAILURE(fail_replacement_read(true, false, EarlyArrival::SameDevice));
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+  harness.state_machine.handle_tick();
+  expect_replacement_stages({{"virtual_replacement"}, {"physical_a"}, {"physical_b"}}, 3);
+}
+
+TEST_F(PhysicalReturnTest, InFlightHealthy) {
+  ASSERT_NO_FATAL_FAILURE(self_recover_with_optional_peer(false));
+  announce_inactive_replacement();
+  notify_return();
+  expect_replacement_stages({{"virtual_replacement"}, {"physical_a"}, {"physical_b"}});
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+}
+
+TEST_F(PhysicalReturnTest, StaggeredPrimaryUnknown) {
+  check_staggered_wake(false, false, std::chrono::hours(9), FirstReadback::PrimaryUnknown);
+}
+
+TEST_F(PhysicalReturnTest, StaggeredConfirmationUnavailable) {
+  check_staggered_wake(false, false, std::chrono::hours(9), FirstReadback::ConfirmationUnavailable);
+}
+
+TEST_F(PhysicalReturnTest, StaggeredConfirmationDisabledA) {
+  check_staggered_wake(false, true, std::chrono::hours(9), FirstReadback::ConfirmationUnavailable);
+}
+
+TEST_F(PhysicalReturnTest, UnavailableConfirmationKeepsActivePeersOnReplacement) {
+  check_unconfirmed_replacement(false, false);
+}
+
+TEST_F(PhysicalReturnTest, UnavailableConfirmationKeepsActivePeersAcrossReset) {
+  check_unconfirmed_replacement(true, false);
+}
+
+TEST_F(PhysicalReturnTest, UnavailableConfirmationDoesNotRequireDisabledPeer) {
+  check_unconfirmed_replacement(false, true);
+}
+
+TEST_F(PhysicalReturnTest, UnavailableFirstAfterWrite) {
+  check_unconfirmed_replacement(false, false, true);
+}
+
+TEST_F(PhysicalReturnTest, UnavailableFirstAfterWriteReset) {
+  check_unconfirmed_replacement(true, false, true);
+}
+
+TEST_F(PhysicalReturnTest, DisabledAfterRepairAcrossReset) {
+  check_unconfirmed_replacement(true, true, true);
+}
+
+TEST_F(PhysicalReturnTest, RetryThenIdle) {
+  check_replacement_fallback(PauseAt::BeforeVerification);
+}
+
+TEST_F(PhysicalReturnTest, RetryThenRapidResume) {
+  check_replacement_fallback(PauseAt::BeforeVerification, true);
+}
+
+TEST_F(PhysicalReturnTest, IdleBeforeFallbackWorker) {
+  check_replacement_fallback(PauseAt::BeforeWorker);
+}
+
+TEST_F(PhysicalReturnTest, ResumeBeforeFallbackWorker) {
+  check_replacement_fallback(PauseAt::BeforeWorker, true);
+}
+
+TEST_F(PhysicalReturnTest, LiveFallback) {
+  check_replacement_fallback(PauseAt::Never);
+}
+
+TEST_F(PhysicalReturnTest, RemovalThenReplacementAfterUnavailablePair) {
+  check_replacement_retry({.removal = true});
+}
+
+TEST_F(PhysicalReturnTest, ResetDuringReplacementRetry) {
+  check_replacement_retry({.reset = true});
+}
+
+TEST_F(PhysicalReturnTest, ResumeBeforeReplacementRetry) {
+  check_replacement_retry({.resume = true});
+}
+
+TEST_F(PhysicalReturnTest, ResumedReplacementAfterRemovalAndReset) {
+  check_replacement_retry({.removal = true, .reset = true, .resume = true});
+}
+
+TEST_F(PhysicalReturnTest, ResetRetryDisarmed) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(fail_replacement_read());
+  queue_reset();
+  notify_return();
+  harness.state_machine.handle_message(DisarmCommand {harness.cancellation.current_generation(), epoch});
+  harness.dispatcher.reset_completion(true);
+  harness.drain_messages();
+  EXPECT_EQ(harness.state_machine.state(), State::Waiting);
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+}
+
+TEST_F(PhysicalReturnTest, ResetRetryExpired) {
+  ASSERT_NO_FATAL_FAILURE(fail_replacement_read());
+  queue_reset();
+  notify_return();
+  harness.clock.advance(std::chrono::seconds(8));
+  harness.dispatcher.reset_completion(true);
+  harness.drain_messages();
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+}
+
+TEST_F(PhysicalReturnTest, IdleAfterReplacement) {
+  ASSERT_NO_FATAL_FAILURE(fail_replacement_read());
+  ping(false);
+  ping(true);
+  notify_return();
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+}
+
+TEST_F(PhysicalReturnTest, StaggeredWake) {
+  check_staggered_wake(false, false, std::chrono::hours(9));
+}
+
+TEST_F(PhysicalReturnTest, StaggeredWakeDuringAdmission) {
+  check_staggered_wake(true, false, std::chrono::hours(9));
+}
+
+TEST_F(PhysicalReturnTest, StaggeredStartup) {
+  check_staggered_wake(false, false, std::chrono::seconds(1));
+}
+
+TEST_F(PhysicalReturnTest, StaggeredDisabledA) {
+  check_staggered_wake(false, true, std::chrono::hours(9));
+}
+
+TEST_F(PhysicalReturnTest, ResetRetryResolvesIdentityAtDispatch) {
+  ASSERT_NO_FATAL_FAILURE(fail_replacement_read(true));
+  queue_reset();
+  notify_return();
+  const int queries = harness.virtual_display.device_id_calls;
+  harness.virtual_display.current_device_id = "different_target";
+  harness.dispatcher.reset_completion(true);
+  harness.drain_messages();
+  EXPECT_EQ(harness.virtual_display.device_id_calls, queries + 1);
+  // Neither general discovery is left for a different target.
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+}
+
+TEST_F(PhysicalReturnTest, StaggeredArrivalBehindReset) {
+  ASSERT_NO_FATAL_FAILURE(wake_first_panel(false));
+  queue_reset();
+  harness.add_inactive_device("physical_b");
+  notify_return();
+  EXPECT_EQ(harness.dispatcher.verification_dispatch_count, 2);
+  harness.dispatcher.reset_completion(true);
+  harness.drain_messages();
+  harness.state_machine.handle_tick();
+  ASSERT_EQ(harness.dispatcher.verification_dispatch_count, 3);
+  ASSERT_FALSE(finish_verification());
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+  const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  EXPECT_EQ(applied.status, display_helper::v2::ApplyStatus::Ok);
+  EXPECT_EQ(harness.display_settings.topology, repaired_topology);
+}
+
+TEST_F(PhysicalReturnTest, StaggeredArrivalDisarmedDuringReset) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(wake_first_panel(false));
+  queue_reset();
+  harness.add_inactive_device("physical_b");
+  notify_return();
+  harness.state_machine.handle_message(DisarmCommand {harness.cancellation.current_generation(), epoch});
+  harness.dispatcher.reset_completion(true);
+  harness.drain_messages();
+  harness.state_machine.handle_tick();
+  EXPECT_EQ(harness.state_machine.state(), State::Waiting);
+  EXPECT_EQ(harness.dispatcher.verification_dispatch_count, 2);
+  EXPECT_EQ(harness.display_settings.configuration_writes, 1);
+}
+
+TEST_F(PhysicalReturnTest, StaggeredWakeCannotReadmitFirstPanel) {
+  ASSERT_NO_FATAL_FAILURE(wake_first_panel(false));
+  auto &display = harness.display_settings;
+  display.devices.pop_back();
+  display.topology.pop_back();
+  display.snapshot.m_topology = display.topology;
+  notify_return();
+  harness.add_inactive_device("physical_a");
+  notify_return();
+  EXPECT_EQ(harness.dispatcher.verification_dispatch_count, 2);
+  EXPECT_EQ(display.configuration_writes, 1);
+}
+
+TEST_F(PhysicalReturnTest, StaggeredIdle) {
+  ASSERT_NO_FATAL_FAILURE(wake_first_panel(false));
+  ping(false);
+  ping(true);
+  harness.add_inactive_device("physical_b");
+  notify_return();
+  EXPECT_EQ(harness.dispatcher.verification_dispatch_count, 2);
+}
+
+TEST_F(PhysicalReturnTest, StaggeredExpired) {
+  ASSERT_NO_FATAL_FAILURE(wake_first_panel(false));
+  harness.clock.advance(std::chrono::seconds(15));
+  harness.add_inactive_device("physical_b");
+  notify_return();
+  EXPECT_EQ(harness.dispatcher.verification_dispatch_count, 2);
+}
+
+TEST_F(PhysicalReturnTest, SameReplacementRetriesOnlyAfterUncommittedRead) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(fail_replacement_read());
+  const auto deadline = harness.dispatcher.apply_request.deadline;
+  notify_return();
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 3);
+  EXPECT_EQ(harness.dispatcher.apply_request.deadline, deadline);
+  const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  ASSERT_EQ(applied.status, ApplyStatus::Ok);
+  EXPECT_EQ(harness.display_settings.last_configured_device, "virtual_replacement");
+  EXPECT_TRUE(harness.display_settings.devices.front().m_info);
+  harness.dispatcher.apply_completion(applied);
+  harness.drain_messages();
+  EXPECT_TRUE(finish_verification());
+  notify_return();
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 3);
+  EXPECT_EQ(harness.apply_result_count, 1);
+}
+
+TEST_F(PhysicalReturnTest, StableReplacementDoesNotReplay) {
+  ASSERT_NO_FATAL_FAILURE(self_recover_with_optional_peer(false));
+  replace_virtual_target();
+  const auto expected = harness.display_settings.topology;
+  ASSERT_NO_FATAL_FAILURE(expect_replacement_stages(expected));
+  notify_return();
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+}
+
+TEST_F(PhysicalReturnTest, UncommittedReplacementExpires) {
+  ASSERT_NO_FATAL_FAILURE(fail_replacement_read());
+  harness.clock.advance(std::chrono::seconds(8));
+  notify_return();
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+  EXPECT_FALSE(harness.display_settings.devices.front().m_info);
+}
+
+TEST_F(PhysicalReturnTest, UncommittedReplacementDisagreementStaysBounded) {
+  ASSERT_NO_FATAL_FAILURE(fail_replacement_read());
+  notify_return();
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 3);
+  harness.display_settings.devices.back().m_info.reset();
+  const auto failed = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  EXPECT_EQ(failed.status, display_helper::v2::ApplyStatus::Retryable);
+  EXPECT_FALSE(failed.display_may_have_changed);
+  harness.dispatcher.apply_completion(failed);
+  harness.drain_messages();
+  notify_return();
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 3);
+  EXPECT_EQ(harness.display_settings.apply_topology_calls, 1);
+}
+
+TEST_F(PhysicalReturnTest, UncommittedReplacementCannotCrossIdle) {
+  ASSERT_NO_FATAL_FAILURE(fail_replacement_read());
+  notify_return();
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 3);
+  ping(false);
+  ping(true);
+  EXPECT_FALSE(apply.run(harness.dispatcher.apply_request, harness.cancellation.token()).display_may_have_changed);
+  EXPECT_FALSE(harness.display_settings.devices.front().m_info);
+}
+
+TEST_F(PhysicalReturnTest, LiveReadResamplesOnceWithoutRenewingAdmission) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(fail_live_read());
+  harness.clock.advance(std::chrono::milliseconds(400));
+  harness.display_settings.path_mapping_incomplete = false;
+  notify_return();
+  harness.clock.advance(harness.dispatcher.verification_delay - std::chrono::milliseconds(400));
+  ASSERT_FALSE(finish_verification());
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 3);
+  const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  ASSERT_EQ(applied.status, ApplyStatus::Ok);
+  EXPECT_EQ(harness.display_settings.topology, repaired_topology);
+  harness.dispatcher.apply_completion(applied);
+  harness.drain_messages();
+  ASSERT_TRUE(finish_verification());
+  mark_peer_inactive();
+  notify_return();
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 3);
+  EXPECT_EQ(harness.dispatcher.verification_dispatch_count, 4);
+}
+
+TEST_F(PhysicalReturnTest, LiveResampleWithinStartupBudget) {
+  ASSERT_NO_FATAL_FAILURE(fail_live_read(std::chrono::seconds(1)));
+  harness.display_settings.path_mapping_incomplete = false;
+  harness.clock.advance(harness.dispatcher.verification_delay);
+  ASSERT_FALSE(finish_verification());
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 3);
+  EXPECT_EQ(apply.run(harness.dispatcher.apply_request, harness.cancellation.token()).status, display_helper::v2::ApplyStatus::Ok);
+  EXPECT_EQ(harness.display_settings.topology, repaired_topology);
+}
+
+TEST_F(PhysicalReturnTest, PersistentLiveReadFailureDoesNotLoop) {
+  ASSERT_NO_FATAL_FAILURE(fail_live_read());
+  ASSERT_FALSE(finish_verification());
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 3);
+  const auto failed = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  EXPECT_FALSE(failed.display_may_have_changed);
+  harness.dispatcher.apply_completion(failed);
+  harness.drain_messages();
+  notify_return();
+  EXPECT_EQ(harness.dispatcher.verification_dispatch_count, 3);
+  EXPECT_EQ(harness.display_settings.apply_topology_calls, 1);
+}
+
+TEST_F(PhysicalReturnTest, LiveResampleRetiresPeerSeenActiveInPartialRead) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(admit_both_returns());
+  auto &display = harness.display_settings;
+  display.devices[1].m_info.emplace();
+  display.topology.push_back({"physical_a"});
+  harness.add_active_device("late_peer");
+  // Both reads confirm A but omit the active peer, so neither can be staged.
+  const auto failed = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  ASSERT_EQ(failed.status, ApplyStatus::Retryable);
+  harness.dispatcher.apply_completion(failed);
+  harness.drain_messages();
+  ASSERT_EQ(harness.dispatcher.verification_dispatch_count, 3);
+  display.devices[1].m_info.reset();
+  display.topology.back() = {"late_peer"};
+  harness.clock.advance(harness.dispatcher.verification_delay);
+  ASSERT_FALSE(finish_verification());
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 3);
+  EXPECT_EQ(apply.run(harness.dispatcher.apply_request, harness.cancellation.token()).status, ApplyStatus::Ok);
+  EXPECT_EQ(display.topology, (ActiveTopology {{"virtual_current"}, {"late_peer"}, {"physical_b"}}));
+  EXPECT_FALSE(display.devices[1].m_info);
+}
+
+TEST_F(PhysicalReturnTest, LiveResampleCannotCrossDeadline) {
+  ASSERT_NO_FATAL_FAILURE(fail_live_read());
+  harness.display_settings.path_mapping_incomplete = false;
+  harness.clock.advance(std::chrono::seconds(15));
+  EXPECT_FALSE(finish_verification());
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+  EXPECT_FALSE(harness.display_settings.devices.back().m_info);
+}
+
+TEST_F(PhysicalReturnTest, LiveResampleCannotCrossIdle) {
+  ASSERT_NO_FATAL_FAILURE(fail_live_read());
+  harness.display_settings.path_mapping_incomplete = false;
+  ping(false);
+  ping(true);
+  EXPECT_FALSE(finish_verification());
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+  EXPECT_FALSE(harness.display_settings.devices.back().m_info);
+}
+
+TEST_F(PhysicalReturnTest, PartialConfirmationThenReplacementPreservesPhysicalOutputs) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, true, true, std::chrono::seconds(1)));
+  notify_return();
+  harness.display_settings.devices.back().m_info.emplace();
+  harness.display_settings.topology = repaired_topology;
+  int reads = 0;
+  harness.display_settings.on_capture_topology = [&]() -> ActiveTopology {
+    if (++reads == 2) {
+      return {{"virtual_current"}, {"physical_b"}};
+    }
+    return repaired_topology;
+  };
+  EXPECT_TRUE(finish_verification());
+  EXPECT_EQ(reads, 3);
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 1);
+
+  harness.display_settings.on_capture_topology = {};
+  harness.virtual_display.current_device_id = "virtual_replacement";
+  notify_return();
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+  EXPECT_EQ(harness.dispatcher.apply_request.topology,
+            (ActiveTopology {{"virtual_replacement"}, {"physical_a"}, {"physical_b"}}));
+}
+
+TEST_F(PhysicalReturnTest, MirrorWhileQueuedDoesNotReplaceExtendedContract) {
+  using namespace display_helper::v2;
+  start_extended = true;
+  ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, true, true, std::chrono::seconds(1)));
+  notify_return();
+  ASSERT_FALSE(finish_verification());
+  harness.display_settings.devices.back().m_info.emplace();
+  harness.display_settings.topology = {{"virtual_current"}, {"physical_a", "physical_b"}};
+  const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  EXPECT_EQ(applied.status, ApplyStatus::Retryable);
+  EXPECT_FALSE(applied.display_may_have_changed);
+  harness.dispatcher.apply_completion(applied);
+  harness.drain_messages();
+  if (harness.state_machine.state() == State::Verification) {
+    EXPECT_FALSE(finish_verification());
+  }
+
+  harness.display_settings.topology = repaired_topology;
+  harness.virtual_display.current_device_id = "virtual_replacement";
+  notify_return();
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 3);
+  EXPECT_EQ(harness.dispatcher.apply_request.topology,
+            (ActiveTopology {{"virtual_replacement"}, {"physical_a"}, {"physical_b"}}));
+}
+
+TEST_F(PhysicalReturnTest, HealthyWhileQueuedCommitsNewActivePeerWithoutMutation) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, true, true, std::chrono::seconds(1)));
+  notify_return();
+  ASSERT_FALSE(finish_verification());
+  harness.display_settings.devices.back().m_info.emplace();
+  harness.add_active_device("late_peer");
+  harness.display_settings.topology = repaired_topology;
+  harness.display_settings.topology.push_back({"late_peer"});
+  const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  ASSERT_EQ(applied.status, ApplyStatus::Ok);
+  EXPECT_FALSE(applied.display_may_have_changed);
+  harness.dispatcher.apply_completion(applied);
+  harness.drain_messages();
+  ASSERT_TRUE(finish_verification());
+
+  harness.virtual_display.current_device_id = "virtual_replacement";
+  notify_return();
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 3);
+  EXPECT_EQ(harness.dispatcher.apply_request.topology,
+            (ActiveTopology {{"virtual_replacement"}, {"physical_a"}, {"physical_b"}, {"late_peer"}}));
+}
+
+TEST_F(PhysicalReturnTest, DisconnectBeforeReturnWorkerResumesSettlement) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, true, true, std::chrono::seconds(1)));
+  notify_return();
+  ASSERT_FALSE(finish_verification());
+  ++epoch;
+  ASSERT_TRUE(harness.state_machine.begin_transient_disconnect_settlement());
+  const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  EXPECT_FALSE(applied.display_may_have_changed);
+  harness.dispatcher.apply_completion(applied);
+  harness.drain_messages();
+
+  ASSERT_EQ(harness.dispatcher.verification_dispatch_count, 3);
+  EXPECT_EQ(harness.dispatcher.verification_delay, std::chrono::milliseconds(250));
+  ASSERT_TRUE(finish_verification());
+  harness.clock.advance(std::chrono::seconds(6));
+  EXPECT_FALSE(harness.state_machine.begin_transient_disconnect_settlement());
+  EXPECT_EQ(harness.state_machine.state(), State::VirtualDisplayMonitoring);
+}
+
+TEST_F(PhysicalReturnTest, DisconnectAfterReturnMutationResumesSettlement) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, true, true, std::chrono::seconds(1)));
+  notify_return();
+  ASSERT_FALSE(finish_verification());
+  const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  ASSERT_EQ(applied.status, ApplyStatus::Ok);
+  ASSERT_TRUE(applied.display_may_have_changed);
+  ++epoch;
+  ASSERT_TRUE(harness.state_machine.begin_transient_disconnect_settlement());
+  harness.dispatcher.apply_completion(applied);
+  harness.drain_messages();
+  ASSERT_FALSE(finish_verification());
+
+  ASSERT_EQ(harness.dispatcher.verification_dispatch_count, 4);
+  EXPECT_EQ(harness.dispatcher.verification_delay, std::chrono::milliseconds(250));
+  ASSERT_TRUE(finish_verification());
+  harness.clock.advance(std::chrono::seconds(6));
+  EXPECT_FALSE(harness.state_machine.begin_transient_disconnect_settlement());
+  EXPECT_EQ(harness.state_machine.state(), State::VirtualDisplayMonitoring);
+}
+
+TEST_F(PhysicalReturnTest, DisableAfterPartialAdmissionStaysDisabled) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(start_session());
+  notify_return();
+  harness.display_settings.devices.back().m_info.emplace();
+  harness.display_settings.topology = repaired_topology;
+  harness.display_settings.on_capture_topology = [&]() -> ActiveTopology {
+    return {{"virtual_current"}, {"physical_b"}};
+  };
+  harness.clock.on_sleep = [&] {
+    harness.display_settings.devices.back().m_info.reset();
+    harness.display_settings.topology.pop_back();
+    harness.display_settings.on_capture_topology = {};
+  };
+  EXPECT_FALSE(finish_verification());
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 1);
+  EXPECT_EQ(harness.state_machine.state(), State::VirtualDisplayMonitoring);
+}
+
+TEST_F(PhysicalReturnTest, DisableAfterPartialWorkerReadStaysDisabled) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(start_session());
+  notify_return();
+  ASSERT_FALSE(finish_verification());
+  harness.display_settings.devices.back().m_info.emplace();
+  bool first_read = true;
+  harness.display_settings.on_capture_topology = [&]() -> ActiveTopology {
+    if (std::exchange(first_read, false)) {
+      harness.display_settings.devices.back().m_info.reset();
+      return {{"virtual_current"}, {"physical_b"}};
+    }
+    return harness.display_settings.topology;
+  };
+  const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  EXPECT_EQ(applied.status, ApplyStatus::Ok);
+  EXPECT_FALSE(applied.display_may_have_changed);
+  EXPECT_FALSE(harness.display_settings.devices.back().m_info);
+}
+
+TEST_F(PhysicalReturnTest, WakeAfterRetainedAdmissionBeforePing) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, false));
+  ping(false);
+  notify_return();
+  harness.state_machine.handle_tick();
+  ASSERT_EQ(harness.dispatcher.verification_dispatch_count, 1);
+  harness.clock.advance(std::chrono::milliseconds(100));
+  ping(true);
+  harness.state_machine.handle_tick();
+
+  ASSERT_EQ(harness.dispatcher.verification_dispatch_count, 2);
+  ASSERT_FALSE(finish_verification());
+  const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  EXPECT_EQ(applied.status, ApplyStatus::Ok);
+  EXPECT_EQ(harness.display_settings.topology, repaired_topology);
+}
+
+TEST_F(PhysicalReturnTest, FullExtendedFallbackOnConfirmationKeepsDisabledPeerOut) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, true, true, std::chrono::seconds(1)));
+  notify_return();
+  harness.display_settings.devices.back().m_info.emplace();
+  harness.add_inactive_device("disabled_peer");
+  harness.display_settings.topology = repaired_topology;
+  int reads = 0;
+  harness.display_settings.on_capture_topology = [&]() -> ActiveTopology {
+    auto live = repaired_topology;
+    if (++reads == 2) {
+      live.push_back({"disabled_peer"});
+    }
+    return live;
+  };
+  ASSERT_TRUE(finish_verification());
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 1);
+
+  harness.virtual_display.current_device_id = "virtual_replacement";
+  notify_return();
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+  EXPECT_EQ(harness.dispatcher.apply_request.topology,
+            (ActiveTopology {{"virtual_replacement"}, {"physical_a"}, {"physical_b"}}));
+}
+
+TEST_F(PhysicalReturnTest, OptionalPeerDisappearsBeforeConfirmation) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, true, true, std::chrono::seconds(1)));
+  notify_return();
+  harness.display_settings.devices.back().m_info.emplace();
+  harness.add_active_device("temporary_peer");
+  harness.display_settings.topology = repaired_topology;
+  harness.display_settings.topology.push_back({"temporary_peer"});
+  harness.clock.on_sleep = [&] {
+    harness.display_settings.devices.resize(3);
+    harness.display_settings.topology = repaired_topology;
+  };
+  EXPECT_TRUE(finish_verification());
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 1);
+
+  harness.virtual_display.current_device_id = "virtual_replacement";
+  notify_return();
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+  EXPECT_EQ(harness.dispatcher.apply_request.topology,
+            (ActiveTopology {{"virtual_replacement"}, {"physical_a"}, {"physical_b"}}));
+}
+
+TEST_F(PhysicalReturnTest, WakeBetweenWorkerQueriesKeepsPeerSettings) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(admit_both_returns());
+  bool first_read = true;
+  harness.display_settings.on_staged_reset = [&] {
+    harness.display_settings.on_capture_topology = [&] {
+      if (std::exchange(first_read, false)) {
+        harness.display_settings.devices[1].m_info.emplace();
+        harness.display_settings.topology.push_back({"physical_a"});
+      }
+      return harness.display_settings.topology;
+    };
+  };
+  const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  ASSERT_EQ(applied.status, ApplyStatus::Ok);
+  EXPECT_EQ(harness.display_settings.topology, repaired_topology);
+  EXPECT_EQ(harness.display_settings.origins.at("physical_a").m_x, -2560);
+  EXPECT_EQ(harness.display_settings.refresh_rates.at("physical_a").m_numerator, 120);
+  EXPECT_EQ(harness.display_settings.origin_writes, 1);
+  EXPECT_EQ(harness.display_settings.refresh_writes, 1);
+}
+
+TEST_F(PhysicalReturnTest, WakeBetweenWorkerQueriesThenDisable) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(admit_both_returns());
+  bool first_read = true;
+  harness.display_settings.on_capture_topology = [&] {
+    if (std::exchange(first_read, false)) {
+      harness.display_settings.devices[1].m_info.emplace();
+      harness.display_settings.topology.push_back({"physical_a"});
+    }
+    return harness.display_settings.topology;
+  };
+  harness.display_settings.on_staged_reset = [&] {
+    harness.display_settings.devices[1].m_info.reset();
+    harness.display_settings.topology.pop_back();
+  };
+  const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  ASSERT_EQ(applied.status, ApplyStatus::Ok);
+  EXPECT_EQ(harness.display_settings.topology, (ActiveTopology {{"virtual_current"}, {"physical_b"}}));
+  EXPECT_FALSE(harness.display_settings.devices[1].m_info);
+}
+
+TEST_F(PhysicalReturnTest, WakeBetweenAdmissionQueriesThenDisable) {
+  ASSERT_NO_FATAL_FAILURE(start_session());
+  notify_return();
+  bool first_read = true;
+  harness.display_settings.on_capture_topology = [&] {
+    if (std::exchange(first_read, false)) {
+      harness.display_settings.devices.back().m_info.emplace();
+      harness.display_settings.topology = repaired_topology;
+    }
+    return harness.display_settings.topology;
+  };
+  harness.clock.on_sleep = [&] {
+    harness.display_settings.devices.back().m_info.reset();
+    harness.display_settings.topology = {{"virtual_current"}, {"physical_a"}};
+  };
+  EXPECT_FALSE(finish_verification());
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 1);
+  EXPECT_FALSE(harness.display_settings.devices.back().m_info);
+}
+
+TEST_F(PhysicalReturnTest, HealthyWhileIdleInPartialSnapshotThenDisable) {
+  ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, false));
+  ping(false);
+  notify_return();
+  harness.display_settings.devices.back().m_info.emplace();
+  harness.display_settings.snapshot.m_topology = {{"virtual_current"}, {"unconfirmed_peer"}, {"physical_b"}};
+  notify_return();
+  harness.display_settings.devices.back().m_info.reset();
+  harness.display_settings.snapshot.m_topology = {{"virtual_current"}, {"physical_a"}};
+  ping(true);
+  harness.state_machine.handle_tick();
+  EXPECT_EQ(harness.dispatcher.verification_dispatch_count, 1);
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 1);
+}
+
+TEST_F(PhysicalReturnTest, SelfRecoveryWithWrongVirtualMode) {
+  with_overrides = true;
+  harness.display_settings.track_virtual_settings = true;
+  ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, true, true, std::chrono::seconds(1)));
+  notify_return();
+  harness.display_settings.devices.back().m_info.emplace();
+  harness.display_settings.topology = repaired_topology;
+  make_virtual_settings_drift();
+  ASSERT_FALSE(finish_verification());
+  expect_settings_only_return_repair();
+}
+
+TEST_F(PhysicalReturnTest, SelfRecoveryWithWrongVirtualModeWhileQueued) {
+  with_overrides = true;
+  harness.display_settings.track_virtual_settings = true;
+  ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, true, true, std::chrono::seconds(1)));
+  notify_return();
+  ASSERT_FALSE(finish_verification());
+  harness.display_settings.devices.back().m_info.emplace();
+  harness.display_settings.topology = repaired_topology;
+  make_virtual_settings_drift();
+  expect_settings_only_return_repair();
+}
+
+TEST_F(PhysicalReturnTest, RetiredOwnerCannotWriteHdrAfterVirtualModeRepair) {
+  using namespace display_helper::v2;
+  harness.display_settings.track_virtual_settings = true;
+  ASSERT_NO_FATAL_FAILURE(start_session());
+  notify_return();
+  ASSERT_FALSE(finish_verification());
+  harness.display_settings.devices.back().m_info.emplace();
+  harness.display_settings.topology = repaired_topology;
+  make_virtual_settings_drift();
+  harness.display_settings.on_virtual_mode_write = [&] { ++epoch; };
+
+  const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  EXPECT_TRUE(applied.display_may_have_changed);
+  EXPECT_EQ(applied.status, ApplyStatus::Fatal);
+  EXPECT_EQ(harness.display_settings.mode_writes, 1);
+  EXPECT_EQ(harness.display_settings.hdr_writes, 0);
+  EXPECT_EQ(harness.display_settings.topology, repaired_topology);
+}
+
+TEST_F(PhysicalReturnTest, SelfRecoveryWithRightVirtualMode) {
+  harness.display_settings.track_virtual_settings = true;
+  ASSERT_NO_FATAL_FAILURE(start_session());
+  notify_return();
+  harness.display_settings.devices.back().m_info.emplace();
+  harness.display_settings.topology = repaired_topology;
+  EXPECT_TRUE(finish_verification());
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 1);
+  EXPECT_EQ(harness.display_settings.mode_writes, 0);
+  EXPECT_EQ(harness.display_settings.hdr_writes, 0);
+}
+
+TEST_F(PhysicalReturnTest, LatePeerMirroredByOsKeepsExtendedReplacement) {
+  ASSERT_NO_FATAL_FAILURE(repair_with_late_peer());
+  harness.display_settings.topology = {{"virtual_current"}, {"physical_a", "physical_b"}};
+  EXPECT_FALSE(finish_verification());
+  expect_extended_replacement(3);
+}
+
+TEST_F(PhysicalReturnTest, LatePeerStaysExtended) {
+  ASSERT_NO_FATAL_FAILURE(repair_with_late_peer());
+  ASSERT_TRUE(finish_verification());
+  expect_extended_replacement(3);
+}
+
+TEST_F(PhysicalReturnTest, LatePeerCanDisconnectAfterRepair) {
+  ASSERT_NO_FATAL_FAILURE(repair_with_late_peer());
+  harness.display_settings.devices.pop_back();
+  harness.display_settings.topology = {{"virtual_current"}, {"physical_b"}};
+  EXPECT_TRUE(finish_verification());
+}
+
+TEST_F(PhysicalReturnTest, ExtendPeerBeforeModeSnapshotPreservesItsOwnResolution) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(queue_virtual_settings_repair());
+  auto &display = harness.display_settings;
+  harness.add_active_device("clone_peer");
+  display.topology.front().push_back("clone_peer");
+  display.snapshot.m_modes["clone_peer"] = {{2560, 1440}, {120, 1}};
+  display.snapshot.m_hdr_states["clone_peer"] = display_device::HdrState::Enabled;
+  display.before_snapshot = [&] {
+    display.topology.front().pop_back();
+    display.topology.push_back({"clone_peer"});
+    display.snapshot.m_topology = display.topology;
+  };
+
+  const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  EXPECT_EQ(applied.status, ApplyStatus::Retryable);
+  EXPECT_FALSE(applied.display_may_have_changed);
+  EXPECT_EQ(display.mode_writes, 0);
+  EXPECT_EQ(display.snapshot.m_modes.at("clone_peer").m_resolution, (display_device::Resolution {2560, 1440}));
+}
+
+TEST_F(PhysicalReturnTest, KeepCloneDuringModeRepair) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(queue_virtual_settings_repair());
+  auto &display = harness.display_settings;
+  harness.add_active_device("clone_peer");
+  display.topology.front().push_back("clone_peer");
+  display.snapshot.m_topology = display.topology;
+  display.snapshot.m_modes["clone_peer"] = {{1280, 720}, {120, 1}};
+  display.snapshot.m_origins["clone_peer"] = {0, 0};
+  display.snapshot.m_hdr_states["clone_peer"] = display_device::HdrState::Enabled;
+
+  const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  ASSERT_EQ(applied.status, ApplyStatus::Ok);
+  EXPECT_EQ(display.mode_writes, 1);
+  EXPECT_EQ(display.snapshot.m_modes.at("virtual_current").m_resolution, (display_device::Resolution {1920, 1080}));
+  EXPECT_EQ(display.snapshot.m_modes.at("clone_peer").m_resolution, (display_device::Resolution {1920, 1080}));
+  EXPECT_EQ(display.snapshot.m_modes.at("clone_peer").m_refresh_rate, (display_device::Rational {120, 1}));
+}
+
+TEST_F(PhysicalReturnTest, IndependentTransientFailuresAtEachSample) {
+  expect_confirmation_survives_transient_reads(true);
+}
+
+TEST_F(PhysicalReturnTest, TransientConfirmationOnly) {
+  expect_confirmation_survives_transient_reads(false);
+}
+
+TEST_F(PhysicalReturnTest, ResolutionOnlyUnsupportedOldRateUsesSupportedRate) {
+  request_virtual_refresh = false;
+  ASSERT_NO_FATAL_FAILURE(queue_virtual_settings_repair());
+  auto &display = harness.display_settings;
+  display.snapshot.m_modes["virtual_current"] = {{5120, 1440}, {175, 1}};
+  display.streaming_modes = {{{5120, 1440}, {175, 1}}, {{1920, 1080}, {144, 1}}, {{1920, 1080}, {240, 1}}};
+  expect_temporary_mode_repair({144, 1});
+}
+
+TEST_F(PhysicalReturnTest, ResolutionOnlySupportedOldRateIsRetained) {
+  request_virtual_refresh = false;
+  ASSERT_NO_FATAL_FAILURE(queue_virtual_settings_repair());
+  auto &display = harness.display_settings;
+  display.snapshot.m_modes["virtual_current"] = {{5120, 1440}, {144, 1}};
+  display.streaming_modes = {{{5120, 1440}, {144, 1}}, {{1920, 1080}, {144, 1}}, {{1920, 1080}, {240, 1}}};
+  expect_temporary_mode_repair({144, 1});
+}
+
+TEST_F(PhysicalReturnTest, FractionalRefreshUsesStreamingTolerance) {
+  ASSERT_NO_FATAL_FAILURE(queue_virtual_settings_repair());
+  harness.display_settings.streaming_modes = {{{1920, 1080}, {60000, 1001}}};
+  expect_temporary_mode_repair({60000, 1001});
+}
+
+TEST_F(PhysicalReturnTest, PendingIdleWakeBetweenQueriesThenDisable) {
+  ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, false));
+  auto &display = harness.display_settings;
+  ping(false);
+  notify_return();
+  ASSERT_EQ(harness.dispatcher.verification_dispatch_count, 1);
+
+  int reads = 0;
+  display.before_snapshot = [&] {
+    if (++reads == 1) {
+      display.devices.back().m_info.emplace();
+      display.snapshot.m_topology = repaired_topology;
+    }
+  };
+  notify_return();
+  EXPECT_EQ(reads, 2);
+  display.before_snapshot = {};
+  harness.clock.advance(std::chrono::seconds(2));
+  display.devices.back().m_info.reset();
+  display.snapshot.m_topology = {{"virtual_current"}, {"physical_a"}};
+  ping(true);
+  harness.state_machine.handle_tick();
+  EXPECT_EQ(harness.dispatcher.verification_dispatch_count, 1);
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 1);
+}
+
+TEST_F(PhysicalReturnTest, SplitDuringSnapshotPreservesIndependentResolution) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(queue_virtual_settings_repair());
+  auto &display = harness.display_settings;
+  harness.add_active_device("clone_peer");
+  display.topology.front().push_back("clone_peer");
+  display.snapshot.m_topology = display.topology;
+  display.snapshot.m_modes["clone_peer"] = {{1280, 720}, {120, 1}};
+  display.snapshot.m_origins["clone_peer"] = {0, 0};
+  display.snapshot.m_hdr_states["clone_peer"] = display_device::HdrState::Enabled;
+  display.before_snapshot = [&] {
+    // The topology part was already read when the display driver split C.
+    display.topology.front().pop_back();
+    display.topology.push_back({"clone_peer"});
+    display.snapshot.m_modes["clone_peer"] = {{2560, 1440}, {120, 1}};
+    display.snapshot.m_origins["clone_peer"] = {1920, 0};
+  };
+
+  const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  EXPECT_EQ(applied.status, ApplyStatus::Retryable);
+  EXPECT_FALSE(applied.display_may_have_changed);
+  EXPECT_EQ(display.mode_writes, 0);
+  EXPECT_EQ(display.snapshot.m_modes.at("clone_peer").m_resolution, (display_device::Resolution {2560, 1440}));
+}
+
+TEST_F(PhysicalReturnTest, EnsurePrimaryWhileQueued) {
+  check_queued_primary_repair(Prep::EnsurePrimary, false);
+}
+
+TEST_F(PhysicalReturnTest, EnsurePrimaryWithModeDrift) {
+  check_queued_primary_repair(Prep::EnsurePrimary, true);
+}
+
+TEST_F(PhysicalReturnTest, EnsureActiveKeepsLocalPrimary) {
+  check_queued_primary_repair(Prep::EnsureActive, false);
+}
+
+TEST_F(PhysicalReturnTest, OptionalPeerManuallyDisabled) {
+  check_optional_peer_replacement(false);
+}
+
+TEST_F(PhysicalReturnTest, OptionalPeerRemainsActive) {
+  check_optional_peer_replacement(true);
+}
+
+TEST_F(PhysicalReturnTest, PrePingReturnThenVirtualReplacement) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, true, false, std::chrono::seconds(1)));
+  observe_physical_removal();
+  notify_return();
+  ASSERT_EQ(harness.dispatcher.verification_dispatch_count, 1);
+  ping(true);
+  harness.state_machine.handle_tick();
+  ASSERT_FALSE(finish_verification());
+  const auto applied = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  ASSERT_EQ(applied.status, ApplyStatus::Ok);
+  harness.dispatcher.apply_completion(applied);
+  harness.drain_messages();
+  ASSERT_TRUE(finish_verification());
+  expect_extended_replacement(3);
+}
+
+TEST_F(PhysicalReturnTest, ReplacementCoincidesWithPrePingWake) {
+  ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, true, false, std::chrono::seconds(1)));
+  observe_physical_removal();
+  harness.virtual_display.current_device_id = "virtual_replacement";
+  notify_return();
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+  ASSERT_TRUE(harness.dispatcher.apply_request.configuration);
+  EXPECT_EQ(harness.dispatcher.apply_request.configuration->m_device_id, "virtual_replacement");
+}
+
+TEST_F(PhysicalReturnTest, SelfRecoveryRefreshesCachedStartupTopologyOnReplacement) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(self_recover_with_optional_peer(false));
+  auto &display = harness.display_settings;
+  display.emulate_settings_cache = true;
+  display.settings_cache = ActiveTopology {{"virtual_current"}, {"physical_a"}};
+  const auto durable = harness.storage.load(SnapshotTier::Current);
+  replace_virtual_target();
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+  const auto result = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  ASSERT_EQ(result.status, ApplyStatus::Ok);
+  EXPECT_EQ(display.staged_reset_calls, 1);
+  EXPECT_EQ(display.topology, (ActiveTopology {{"virtual_replacement"}, {"physical_a"}, {"physical_b"}}));
+  ASSERT_TRUE(durable);
+  ASSERT_TRUE(harness.storage.load(SnapshotTier::Current));
+  EXPECT_EQ(harness.storage.load(SnapshotTier::Current)->m_topology, durable->m_topology);
+}
+
+TEST_F(PhysicalReturnTest, DisabledOptionalPeerIsRemovedFromCachedSettings) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(self_recover_with_optional_peer(true));
+  auto &display = harness.display_settings;
+  display.emulate_settings_cache = true;
+  display.settings_cache = display.topology;
+  mark_peer_inactive();
+  replace_virtual_target();
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+  const auto result = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  ASSERT_EQ(result.status, ApplyStatus::Ok);
+  EXPECT_EQ(display.topology, (ActiveTopology {{"virtual_replacement"}, {"physical_a"}, {"physical_b"}}));
+  EXPECT_FALSE(display.devices.back().m_info);
+}
+
+TEST_F(PhysicalReturnTest, UnavailablePrimaryOneReadPreservesReplacementTopology) {
+  expect_replay_after_primary_read(true, true);
+}
+
+TEST_F(PhysicalReturnTest, PersistentUnavailablePrimaryKeepsCoherentTopology) {
+  expect_replay_after_primary_read(true, false);
+}
+
+TEST_F(PhysicalReturnTest, PrimaryChangeOnFinalGateKeepsCoherentTopology) {
+  expect_replay_after_primary_read(false, false);
+}
+
+TEST_F(PhysicalReturnTest, OneUnavailableOnReplacementRetriesWithoutRediscovery) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(self_recover_with_optional_peer(true));
+  mark_peer_inactive();
+  harness.state_machine.handle_message(DisplayEventMessage {
+    DisplayEvent::DeviceRemoval, harness.cancellation.current_generation(), epoch});
+  auto &display = harness.display_settings;
+  int reads = 0;
+  display.allow_enumeration = [&] { return ++reads != 1; };
+  replace_virtual_target();
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+  EXPECT_EQ(reads, 2);
+  EXPECT_EQ(harness.dispatcher.apply_request.topology,
+            (ActiveTopology {{"virtual_replacement"}, {"physical_a"}, {"physical_b"}}));
+}
+
+TEST_F(PhysicalReturnTest, PersistentReplacementDisagreementDoesNotStage) {
+  ASSERT_NO_FATAL_FAILURE(self_recover_with_optional_peer(true));
+  auto &display = harness.display_settings;
+  display.devices.back().m_info.reset();
+  replace_virtual_target();
+  EXPECT_EQ(harness.dispatcher.apply_dispatch_count, 1);
+}
+
+TEST_F(PhysicalReturnTest, DisabledAfterDispatchIsPrunedAfterSettingsReset) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(self_recover_with_optional_peer(true));
+  auto &display = harness.display_settings;
+  replace_virtual_target();
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+  auto request = harness.dispatcher.apply_request;
+  request.refresh_settings_baseline = true;  // Isolate pruning from cache refresh.
+  display.on_staged_reset = [&] { mark_peer_inactive(); };
+  const auto result = apply.run(request, harness.cancellation.token());
+  ASSERT_EQ(result.status, ApplyStatus::Ok);
+  EXPECT_EQ(display.topology, (ActiveTopology {{"virtual_replacement"}, {"physical_a"}, {"physical_b"}}));
+  EXPECT_FALSE(display.devices.back().m_info);
+}
+
+TEST_F(PhysicalReturnTest, StillActiveAfterDispatchIsRetained) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(self_recover_with_optional_peer(true));
+  replace_virtual_target();
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+  const auto result = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  ASSERT_EQ(result.status, ApplyStatus::Ok);
+  EXPECT_EQ(harness.display_settings.topology,
+            (ActiveTopology {{"virtual_replacement"}, {"physical_a"}, {"physical_b"}, {"optional_peer"}}));
+}
+
+TEST_F(PhysicalReturnTest, RetriesPrimaryBeforeRepairingVirtualSettings) {
+  check_primary_read_failure(false, 1);
+}
+
+TEST_F(PhysicalReturnTest, RetriesPrimaryAfterVirtualModeWrite) {
+  check_primary_read_failure(true, 1);
+}
+
+TEST_F(PhysicalReturnTest, PersistentUnknownPrimaryBeforeWriteKeepsRecoveredLayout) {
+  check_primary_read_failure(false, 2);
+}
+
+TEST_F(PhysicalReturnTest, PersistentUnknownPrimaryAfterModeKeepsRecoveredLayout) {
+  check_primary_read_failure(true, 2);
+}
+
+TEST_F(PhysicalReturnTest, OwnerLossStopsPrimaryRetryBeforeModeWrite) {
+  ASSERT_NO_FATAL_FAILURE(queue_virtual_settings_repair());
+  auto &display = harness.display_settings;
+  display.unavailable_primary_reads = 2;
+  display.on_unavailable_primary = [&] { ping(false); };
+  const auto result = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  EXPECT_EQ(display.unavailable_primary_reads, 1);
+  EXPECT_FALSE(result.display_may_have_changed);
+  EXPECT_EQ(display.mode_writes, 0);
+  EXPECT_EQ(display.primary_writes, 0);
+  EXPECT_EQ(display.hdr_writes, 0);
+}
+
+TEST_F(PhysicalReturnTest, RestoresIncidentalPeerReactivatedAfterDiscovery) {
+  ASSERT_NO_FATAL_FAILURE(self_recover_with_optional_peer(true));
+  mark_peer_inactive();
+  replace_virtual_target();
+  auto &display = harness.display_settings;
+  display.devices.back().m_info.emplace();
+  display.devices.back().m_device_id = "OPTIONAL_PEER";
+  display.topology.push_back({"OPTIONAL_PEER"});
+  expect_replacement_stages({{"virtual_replacement"}, {"physical_a"}, {"physical_b"}, {"OPTIONAL_PEER"}});
+}
+
+TEST_F(PhysicalReturnTest, IncidentalCloneBecomesIndependentBeforeStaging) {
+  ASSERT_NO_FATAL_FAILURE(self_recover_with_optional_peer(true, true));
+  replace_virtual_target();
+  auto &display = harness.display_settings;
+  display.on_staged_reset = [&] {
+    display.topology[1].pop_back();
+    display.topology.push_back({"optional_peer"});
+  };
+  expect_replacement_stages({{"virtual_replacement"}, {"physical_a"}, {"physical_b"}, {"optional_peer"}});
+}
+
+TEST_F(PhysicalReturnTest, IncidentalCloneStillMirrorsPhysicalPeer) {
+  ASSERT_NO_FATAL_FAILURE(self_recover_with_optional_peer(true, true));
+  replace_virtual_target();
+  expect_replacement_stages({{"virtual_replacement"}, {"physical_a", "optional_peer"}, {"physical_b"}});
+}
+
+TEST_F(PhysicalReturnTest, ReplacementConfirmsUnpluggedRequiredMonitorWithoutIncidentalPeers) {
+  check_unplugged_replacement(false);
+}
+
+TEST_F(PhysicalReturnTest, WorkerConfirmsUnplugAfterUnavailableObservation) {
+  check_unplugged_replacement(true);
+}
+
+TEST_F(PhysicalReturnTest, ReplacementKeepsConnectedInactiveRequiredMonitor) {
+  ASSERT_NO_FATAL_FAILURE(self_recover_with_optional_peer(false));
+  mark_peer_inactive();
+  replace_virtual_target();
+  expect_replacement_stages({{"virtual_replacement"}, {"physical_a"}, {"physical_b"}});
+}
+
+TEST_F(PhysicalReturnTest, ReplacementRejectsUnconfirmedDisconnection) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(self_recover_with_optional_peer(false));
+  auto &display = harness.display_settings;
+  display.devices.pop_back();
+  display.topology.pop_back();
+  replace_virtual_target();
+  int reads = 0;
+  display.allow_enumeration = [&] { return ++reads == 1; };
+  const auto result = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  EXPECT_EQ(result.status, ApplyStatus::Retryable);
+  EXPECT_FALSE(result.display_may_have_changed);
+  EXPECT_EQ(display.apply_topology_calls, 1);
+  EXPECT_EQ(display.last_configured_device, "virtual_current");
+}
+
+TEST_F(PhysicalReturnTest, WorkerRetriesUnknownWithInactivePeer) {
+  check_worker_retry(false);
+}
+
+TEST_F(PhysicalReturnTest, WorkerRetriesUnknownWithActivePeer) {
+  check_worker_retry(true);
+}
+
+TEST_F(PhysicalReturnTest, WorkerRejectsPersistentDisagreementAfterReset) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(self_recover_with_optional_peer(true));
+  replace_virtual_target();
+  auto &display = harness.display_settings;
+  display.on_staged_reset = [&] { display.devices.back().m_info.reset(); };
+  int reads = 0;
+  display.allow_enumeration = [&] {
+    ++reads;
+    return true;
+  };
+  const auto result = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  EXPECT_EQ(reads, 2);
+  EXPECT_EQ(result.status, ApplyStatus::Retryable);
+  EXPECT_FALSE(result.display_may_have_changed);
+  EXPECT_EQ(display.apply_topology_calls, 1);
+  EXPECT_EQ(display.last_configured_device, "virtual_current");
+}
+
+TEST_F(PhysicalReturnTest, WorkerDoesNotRetryPastReplacementDeadline) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(self_recover_with_optional_peer(true));
+  replace_virtual_target();
+  auto &display = harness.display_settings;
+  int reads = 0;
+  display.allow_enumeration = [&] {
+    ++reads;
+    harness.clock.advance(std::chrono::seconds(8));
+    return false;
+  };
+  const auto result = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  EXPECT_EQ(reads, 1);
+  EXPECT_EQ(result.status, ApplyStatus::Fatal);
+  EXPECT_FALSE(result.display_may_have_changed);
+  EXPECT_EQ(display.last_configured_device, "virtual_current");
+}
+
+TEST_F(PhysicalReturnTest, FailedPhysicalStageCannotBecomeReplacementTopology) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(start_session(Prep::EnsurePrimary, true, true, std::chrono::seconds(1)));
+  notify_return();
+  ASSERT_FALSE(finish_verification());
+  harness.display_settings.topology_status = ApplyStatus::VerificationFailed;
+  const auto result = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  ASSERT_EQ(result.status, ApplyStatus::VerificationFailed);
+  EXPECT_FALSE(result.staged_state_prepared);
+  harness.dispatcher.apply_completion(result);
+  harness.drain_messages();
+  replace_virtual_target();
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 3);
+  EXPECT_EQ(harness.dispatcher.apply_request.topology, (ActiveTopology {{"virtual_replacement"}}));
+}
+
+TEST_F(PhysicalReturnTest, QueuedReplacementKeepsLayoutAfterPrimaryRetry) {
+  using namespace display_helper::v2;
+  ASSERT_NO_FATAL_FAILURE(queue_virtual_settings_repair(Prep::EnsurePrimary, std::chrono::seconds(1)));
+  auto &display = harness.display_settings;
+  display.live_primary = "physical_a";
+  display.unavailable_primary_reads = 1;
+  const auto result = apply.run(harness.dispatcher.apply_request, harness.cancellation.token());
+  ASSERT_EQ(result.status, ApplyStatus::Ok);
+  replace_virtual_target();
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 2);
+  harness.dispatcher.apply_completion(result);
+  harness.drain_messages();
+  ASSERT_EQ(harness.dispatcher.apply_dispatch_count, 3);
+  EXPECT_EQ(harness.dispatcher.apply_request.topology,
+            (ActiveTopology {{"virtual_replacement"}, {"physical_a"}, {"physical_b"}}));
+}
+
 TEST(DisplayHelperV2StateMachine, HealthyPhysicalReturnConsumesEvidenceBeforeLaterManualDisable) {
   StateMachineHarness harness;
   auto golden = make_snapshot("physical_a");
@@ -2990,6 +6258,7 @@ TEST(DisplayHelperV2StateMachine, HealthyPhysicalReturnConsumesEvidenceBeforeLat
   display_helper::v2::ApplyRequest request;
   request.configuration = display_device::SingleDisplayConfiguration {};
   request.configuration->m_device_id = "virtual_current";
+  request.configuration->m_device_prep = display_device::SingleDisplayConfiguration::DevicePreparation::EnsurePrimary;
   request.topology = harness.display_settings.topology;
   request.virtual_layout = "extended_primary";
   request.prefer_golden_first = true;
@@ -3046,6 +6315,8 @@ TEST(DisplayHelperV2StateMachine, InactivePhysicalReturnsRespectExclusiveExclude
     display_helper::v2::ApplyRequest request;
     request.configuration = display_device::SingleDisplayConfiguration {};
     request.configuration->m_device_id = "virtual_current";
+    using Prep = display_device::SingleDisplayConfiguration::DevicePreparation;
+    request.configuration->m_device_prep = policy == "exclusive" ? Prep::EnsureOnlyDisplay : Prep::EnsurePrimary;
     request.topology = harness.display_settings.topology;
     request.virtual_layout = policy == "exclusive" ? "exclusive" : "extended_primary";
     request.prefer_golden_first = true;
@@ -3089,6 +6360,7 @@ TEST(DisplayHelperV2StateMachine, NewApplyDiscardsPriorInactivePhysicalReturnEvi
   display_helper::v2::ApplyRequest request;
   request.configuration = display_device::SingleDisplayConfiguration {};
   request.configuration->m_device_id = "virtual_current";
+  request.configuration->m_device_prep = display_device::SingleDisplayConfiguration::DevicePreparation::EnsurePrimary;
   request.topology = harness.display_settings.topology;
   request.virtual_layout = "extended_primary";
   request.prefer_golden_first = true;
@@ -3335,6 +6607,7 @@ TEST(DisplayHelperV2StateMachine, ActivePhysicalBaselineReturnGetsOneTopologyRep
   display_helper::v2::ApplyRequest request;
   request.configuration = display_device::SingleDisplayConfiguration {};
   request.configuration->m_device_id = "virtual_current";
+  request.configuration->m_device_prep = display_device::SingleDisplayConfiguration::DevicePreparation::EnsureActive;
   request.topology = harness.display_settings.topology;
   request.virtual_layout = "extended";
   request.prefer_golden_first = true;

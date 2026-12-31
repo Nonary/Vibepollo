@@ -716,6 +716,9 @@ int run_v2_helper(int argc, char *argv[]) {
   display_helper::v2::WinScheduledTaskManager task_manager;
   display_helper::v2::HeartbeatMonitor heartbeat(clock);
   display_helper::v2::CancellationSource cancellation;
+  // Queued physical-return workers can read these until the dispatcher joins.
+  std::atomic<uint64_t> connection_epoch {0};
+  display_helper::v2::StreamOwner stream_owner;
   display_helper::v2::SystemPorts system_ports(workarounds, task_manager, heartbeat, clock, cancellation);
   display_helper::v2::ApplyOperation apply_operation(
     display_settings,
@@ -791,9 +794,6 @@ int run_v2_helper(int argc, char *argv[]) {
 
   state_machine.set_snapshot_blacklist(std::move(initial_blacklist));
 
-  // Connection epochs: ignore stale pipe callbacks and decide whether a confirmed
-  // restore should exit the helper or keep it alive for a newer connection.
-  std::atomic<uint64_t> connection_epoch {0};
   // Pipe ownership consumes this one-shot request and performs the same epoch
   // retirement path used for a physical disconnect. Keeping it separate from
   // the FSM event queue prevents a hung-but-connected client from holding the
@@ -803,6 +803,10 @@ int run_v2_helper(int argc, char *argv[]) {
   std::atomic<bool> client_connected {false};
   state_machine.set_connection_epoch_provider([&connection_epoch] {
     return connection_epoch.load(std::memory_order_acquire);
+  });
+
+  state_machine.set_stream_owner_provider([&stream_owner](std::uint64_t epoch) {
+    return stream_owner.state(epoch);
   });
 
   int exit_code = 0;
@@ -1159,6 +1163,7 @@ int run_v2_helper(int argc, char *argv[]) {
           // mutation. Record it at the pipe boundary (as v1 did) so a busy
           // FSM queue cannot turn an already received ping into a false
           // recovery. HeartbeatMonitor serializes this with the timer loop.
+          stream_owner.observe_ping(epoch, payload);
           heartbeat.record_ping();
           response_pipe.send_for_epoch(epoch, MsgType::Ping);
           break;

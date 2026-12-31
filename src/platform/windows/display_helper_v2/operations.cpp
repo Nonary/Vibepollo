@@ -2,6 +2,9 @@
 #include "src/platform/windows/display_helper_v2/topology_policy.h"
 
 #include <algorithm>
+#include <cmath>
+#include <iterator>
+#include <limits>
 #include <sstream>
 
 #include <boost/algorithm/string/predicate.hpp>
@@ -17,6 +20,152 @@ namespace display_helper::v2 {
     bool is_exclusive_singleton(const ActiveTopology &topology, const std::string &device_id) {
       return topology.size() == 1 && topology.front().size() == 1 &&
              boost::iequals(topology.front().front(), device_id);
+    }
+
+    bool owner_retired(const ApplyRequest &request) {
+      return (request.physical_return_owner && !request.physical_return_owner()) ||
+             (request.replacement_owner && !request.replacement_owner());
+    }
+
+    std::optional<bool> read_primary_with_retry(
+      IDisplaySettings &display, const std::string &id, const auto &cancelled
+    ) {
+      auto primary = display.is_primary(id);
+      if (!primary && !cancelled()) {
+        primary = display.is_primary(id);
+      }
+      return primary;
+    }
+
+    std::optional<ActiveTopology> read_replacement_topology(
+      IDisplaySettings &display, const ApplyRequest &request, const std::function<bool()> &cancelled
+    ) {
+      const auto &incidental = *request.incidental_replay_peers;
+      std::set<std::string> previous_missing;
+      // Allow one retry for a torn read and one confirmation of absence.
+      bool retried = false;
+      for (int attempt = 0; attempt < 3 && !cancelled(); ++attempt) {
+        const auto devices = display.try_enumerate(display_device::DeviceEnumerationDetail::Minimal);
+        const auto live = devices && !cancelled() ? display.capture_topology() : ActiveTopology {};
+        if (!devices || !topology::matches_active_devices(live, *devices)) {
+          if (retried) {
+            return std::nullopt;
+          }
+          retried = true;
+          continue;
+        }
+
+        // Keep admitted groups, including connected but inactive members.
+        // Only two coherent observations can retire a disconnected path.
+        auto candidate = *request.topology;
+        std::set<std::string> missing;
+        for (auto &group : candidate) {
+          std::erase_if(group, [&](const auto &id) {
+            if (incidental.contains(id)) {
+              return true;
+            }
+            if (boost::iequals(id, request.configuration->m_device_id) ||
+                std::ranges::any_of(*devices, [&](const auto &device) { return boost::iequals(id, device.m_device_id); })) {
+              return false;
+            }
+            missing.insert(id);
+            return true;
+          });
+        }
+        if (!missing.empty() && previous_missing.empty()) {
+          previous_missing = std::move(missing);
+          continue;
+        }
+        if (!missing.empty() && missing != previous_missing) {
+          return std::nullopt;
+        }
+        std::erase_if(candidate, [](const auto &group) { return group.empty(); });
+
+        // Discovery may have pruned a peer or observed a temporary clone.
+        // Its identity survives in incidental, but only live groups count.
+        topology::add_returned_devices(candidate, live, incidental);
+        return candidate;
+      }
+      return std::nullopt;
+    }
+
+    bool preserves_topology_groups(const ActiveTopology &live, const ActiveTopology &required) {
+      const auto contains = [](const auto &group, const std::string &id) {
+        return std::ranges::any_of(group, [&](const auto &member) { return boost::iequals(member, id); });
+      };
+      std::set<std::size_t> matched_groups;
+      for (const auto &group : required) {
+        if (group.empty()) {
+          return false;
+        }
+        const auto match = std::ranges::find_if(live, [&](const auto &live_group) {
+          return contains(live_group, group.front());
+        });
+        if (match == live.end() || !matched_groups.insert(static_cast<std::size_t>(match - live.begin())).second ||
+            !std::ranges::all_of(group, [&](const auto &id) { return contains(*match, id); })) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    bool can_restore_missing_active_device(
+      const EnumeratedDeviceList &devices, const EnumeratedDeviceList::value_type &missing,
+      const ActiveTopology &intent, const std::set<std::string> &remaining
+    ) {
+      if (!std::ranges::any_of(remaining, [&](const auto &id) { return boost::iequals(id, missing.m_device_id); }) ||
+          !std::ranges::any_of(intent, [&](const auto &group) {
+            return group.size() == 1 && boost::iequals(group.front(), missing.m_device_id);
+          })) {
+        return false;
+      }
+      // A matching origin indicates a possible clone whose membership the
+      // incomplete path query cannot establish. Do not split that group.
+      const auto &origin = missing.m_info->m_origin_point;
+      return std::ranges::none_of(devices, [&](const auto &peer) {
+        return &peer != &missing && peer.m_info &&
+               peer.m_info->m_origin_point.m_x == origin.m_x && peer.m_info->m_origin_point.m_y == origin.m_y;
+      });
+    }
+
+    bool observed_active_return(
+      const EnumeratedDeviceList &devices, const ActiveTopology &live, const std::string &id
+    ) {
+      return topology::contains_device(live, id) && topology::is_active_device(devices, id);
+    }
+
+    std::optional<ActiveTopology> read_physical_return_topology(
+      IDisplaySettings &display, const ApplyRequest &request,
+      std::set<std::string> &remaining, bool allow_missing_return
+    ) {
+      const auto available = display.try_enumerate(display_device::DeviceEnumerationDetail::Minimal);
+      if (!available) {
+        return std::nullopt;
+      }
+      auto live = display.capture_topology();
+      // Retire a return confirmed by both queries even if another output
+      // makes this topology unsuitable for staging.
+      std::erase_if(remaining, [&](const auto &id) { return observed_active_return(*available, live, id); });
+      // The active-path query can omit an output whose identity lookup failed.
+      // Staging that incomplete topology would disable the omitted output.
+      if (!topology::contains_device(live, request.configuration->m_device_id) ||
+          !topology::topology_devices_are_active(live, *available) ||
+          std::ranges::any_of(*available, [&](const auto &device) {
+            if (!device.m_info || (!device.m_device_id.empty() && topology::contains_device(live, device.m_device_id))) {
+              return false;
+            }
+            return !allow_missing_return || device.m_device_id.empty() ||
+                   !can_restore_missing_active_device(*available, device, *request.topology, remaining);
+          })) {
+        return std::nullopt;
+      }
+      for (const auto &id : remaining) {
+        if (!topology::contains_device(live, id) &&
+            !std::ranges::any_of(*available, [&](const auto &device) { return boost::iequals(id, device.m_device_id); })) {
+          return std::nullopt;
+        }
+      }
+      return live;
     }
 
     bool restore_exclusive_topology(IDisplaySettings &display, const ActiveTopology &topology) {
@@ -349,6 +498,9 @@ namespace display_helper::v2 {
       return outcome;
     }
 
+    const std::function<bool()> cancelled = [&] {
+      return token.is_cancelled() || clock_.now() >= request.deadline || owner_retired(request);
+    };
     if (request.settings_only_repair) {
       // Match v1's best_effort_apply_last_cfg(): the full transaction already
       // established topology, recovery ownership, and target scope. A repair
@@ -362,6 +514,10 @@ namespace display_helper::v2 {
           .duplicate_device_ids = {request.configuration->m_device_id},
         };
       }
+      if (cancelled()) {
+        outcome.status = ApplyStatus::Fatal;
+        return outcome;
+      }
       outcome.display_may_have_changed = true;
       outcome.durable_recovery_attempted = true;
       outcome.staged_state_prepared = true;
@@ -370,7 +526,7 @@ namespace display_helper::v2 {
         return outcome;
       }
       outcome.status = display_.apply(*request.configuration);
-      if ((token.is_cancelled() || clock_.now() >= request.deadline)) {
+      if (cancelled()) {
         outcome.status = ApplyStatus::Fatal;
       }
       if (exclusive && outcome.status != ApplyStatus::Ok && !restore_exclusive_topology(display_, *request.exclusive_pre_apply_topology)) {
@@ -380,11 +536,64 @@ namespace display_helper::v2 {
       return outcome;
     }
 
+    const bool physical_return = request.physical_return_owner || !request.physical_return_devices.empty();
+    const bool replay_return = !exclusive && !physical_return && request.incidental_replay_peers.has_value();
+    auto staged_topology = request.topology;
+    auto remaining_returns = request.physical_return_devices;
+    std::set<std::string> restored_returns;
+    const auto reconcile_physical_return = [&] {
+      if (cancelled()) {
+        return ApplyStatus::Fatal;
+      }
+      auto live = read_physical_return_topology(display_, request, remaining_returns, false);
+      if (!live && !cancelled()) {
+        live = read_physical_return_topology(display_, request, remaining_returns, true);
+      }
+      if (cancelled()) {
+        return ApplyStatus::Fatal;
+      }
+      if (!live) {
+        outcome.topology_resample = remaining_returns;
+        return ApplyStatus::Retryable;
+      }
+      auto candidate = *live;
+      topology::add_returned_devices(candidate, *request.topology, remaining_returns);
+      // A recovered return that the user has since disabled may be absent.
+      // The required outputs still present must keep their admitted grouping.
+      if (!preserves_topology_groups(candidate, topology::retain_present_devices(*request.topology, candidate))) {
+        return ApplyStatus::Retryable;
+      }
+      restored_returns.clear();
+      std::ranges::copy_if(remaining_returns, std::inserter(restored_returns, restored_returns.end()), [&](const auto &id) {
+        return topology::contains_device(candidate, id) && !topology::contains_device(*live, id);
+      });
+      staged_topology = candidate == *live ? std::nullopt : std::optional {candidate};
+      outcome.physical_return_already_active = !staged_topology;
+      outcome.physical_return_topology = std::move(candidate);
+      return ApplyStatus::Ok;
+    };
+    if (physical_return) {
+      using Prep = SingleDisplayConfiguration::DevicePreparation;
+      const auto prep = request.configuration->m_device_prep;
+      if (exclusive || !request.topology || (prep != Prep::EnsureActive && prep != Prep::EnsurePrimary)) {
+        outcome.status = ApplyStatus::InvalidRequest;
+        return outcome;
+      }
+      outcome.status = reconcile_physical_return();
+      if (outcome.status != ApplyStatus::Ok) {
+        return outcome;
+      }
+      if (!staged_topology) {
+        repair_recovered_virtual_settings(*request.configuration, cancelled, outcome);
+        return outcome;
+      }
+    }
+
     // Match the legacy helper's ordinary APPLY lane: one cheap preflight
     // against the supplied staging topology and no global display-stack
     // recovery. Recovery belongs to REVERT, where a broad topology jog is
     // intentional; doing it here destabilizes DWM immediately before capture.
-    const auto &preflight_topology = exclusive ? exclusive_contract : request.topology;
+    const auto &preflight_topology = exclusive ? exclusive_contract : staged_topology;
     auto preflight = display_.preflight_apply(*request.configuration, preflight_topology);
     if (preflight.status != ApplyStatus::Ok || !preflight.plan) {
       BOOST_LOG(error) << "Display helper v2: configuration failed the non-mutating APPLY preflight.";
@@ -405,7 +614,7 @@ namespace display_helper::v2 {
       };
     }
 
-    if ((token.is_cancelled() || clock_.now() >= request.deadline)) {
+    if (cancelled()) {
       outcome.status = ApplyStatus::Fatal;
       return outcome;
     }
@@ -422,12 +631,12 @@ namespace display_helper::v2 {
       }
     }
 
-    if (request.refresh_settings_baseline && request.topology &&
+    if (request.refresh_settings_baseline && staged_topology &&
         request.configuration->m_device_prep != SingleDisplayConfiguration::DevicePreparation::EnsureOnlyDisplay) {
       // A staged live topology cannot override SettingsManager's cached initial
       // topology. Reset only that transaction; durable restore snapshots belong
       // to the separate snapshot store and must retain the session baseline.
-      if (!display_.reset_staged_apply_state()) {
+      if (cancelled() || !display_.reset_staged_apply_state()) {
         BOOST_LOG(error) << "Display helper v2: could not refresh the enlarged physical settings baseline.";
         outcome.status = ApplyStatus::Fatal;
         return outcome;
@@ -444,7 +653,7 @@ namespace display_helper::v2 {
       }
     }
 
-    if ((token.is_cancelled() || clock_.now() >= request.deadline)) {
+    if (cancelled()) {
       outcome.status = ApplyStatus::Fatal;
       return outcome;
     }
@@ -453,11 +662,47 @@ namespace display_helper::v2 {
     // Exclusive lets EnsureOnlyDisplay apply its singleton inside the
     // SettingsManager transaction, preserving the true pre-APPLY rollback
     // topology captured above.
-    if (!exclusive && request.topology && display_.topology_is_valid(*request.topology)) {
-      outcome.display_may_have_changed = true;
-      (void) display_.apply_topology(*request.topology);
+    if (physical_return) {
+      // Preflight, persistence reset and task registration may all take time.
+      // Use the latest groups before staging so an omitted peer stays active.
+      outcome.status = reconcile_physical_return();
+      if (outcome.status != ApplyStatus::Ok) {
+        return outcome;
+      }
+      if (!staged_topology) {
+        repair_recovered_virtual_settings(*request.configuration, cancelled, outcome);
+        return outcome;
+      }
     }
-    if ((token.is_cancelled() || clock_.now() >= request.deadline)) {
+    if (replay_return && staged_topology) {
+      // Reconcile after preflight and the staged-state reset, even when
+      // there were no incidental peers at the time of the return.
+      staged_topology = read_replacement_topology(display_, request, cancelled);
+      if (!staged_topology || cancelled()) {
+        outcome.status = cancelled() ? ApplyStatus::Fatal : ApplyStatus::Retryable;
+        if (outcome.status == ApplyStatus::Retryable) {
+          outcome.topology_resample.emplace();
+        }
+        return outcome;
+      }
+      outcome.resolved_target = resolve_configuration_target(activation_target, *staged_topology);
+    }
+    if (!exclusive && staged_topology && display_.topology_is_valid(*staged_topology)) {
+      if (cancelled()) {
+        outcome.status = ApplyStatus::Fatal;
+        return outcome;
+      }
+      outcome.display_may_have_changed = true;
+      const auto status = display_.apply_topology(*staged_topology);
+      if ((physical_return || replay_return) && status != ApplyStatus::Ok) {
+        outcome.status = status;
+        return outcome;
+      }
+    } else if (physical_return || replay_return) {
+      outcome.status = ApplyStatus::InvalidRequest;
+      return outcome;
+    }
+    if (cancelled()) {
       outcome.status = ApplyStatus::Fatal;
       return outcome;
     }
@@ -468,7 +713,7 @@ namespace display_helper::v2 {
     outcome.staged_state_prepared = true;
     outcome.status = display_.apply(*request.configuration);
 
-    if ((token.is_cancelled() || clock_.now() >= request.deadline)) {
+    if (cancelled()) {
       outcome.status = ApplyStatus::Fatal;
       if (exclusive && !restore_exclusive_topology(display_, *outcome.exclusive_pre_apply_topology)) {
         BOOST_LOG(error) << "Display helper v2: failed to restore pre-APPLY Exclusive topology after cancellation.";
@@ -477,16 +722,27 @@ namespace display_helper::v2 {
     }
 
     if (outcome.status == ApplyStatus::Ok) {
-      apply_monitor_positions(request, token);
-      apply_refresh_rate_overrides(request, token);
+      if (physical_return) {
+        auto overrides = request;
+        const auto unrelated = [&](const auto &entry) {
+          return !boost::iequals(entry.first, request.configuration->m_device_id) &&
+                 !std::ranges::any_of(restored_returns, [&](const auto &id) { return boost::iequals(entry.first, id); });
+        };
+        std::erase_if(overrides.monitor_positions, unrelated);
+        std::erase_if(overrides.refresh_rate_overrides, unrelated);
+        apply_monitor_positions(overrides, cancelled);
+        apply_refresh_rate_overrides(overrides, cancelled);
+      } else {
+        apply_monitor_positions(request, cancelled);
+        apply_refresh_rate_overrides(request, cancelled);
+      }
     }
 
-    if ((token.is_cancelled() || clock_.now() >= request.deadline)) {
+    if (cancelled()) {
       outcome.status = ApplyStatus::Fatal;
     }
 
     if (outcome.status == ApplyStatus::Ok && request.hdr_blank && !request.settings_only_repair) {
-      const auto cancelled = [&] { return token.is_cancelled() || clock_.now() >= request.deadline; };
       if (cancelled() || !display_.blank_hdr_states(std::chrono::milliseconds(1000), cancelled)) {
         outcome.status = cancelled() ? ApplyStatus::Fatal : ApplyStatus::HdrStateFailed;
       }
@@ -501,7 +757,128 @@ namespace display_helper::v2 {
     return outcome;
   }
 
-  void ApplyOperation::apply_monitor_positions(const ApplyRequest &request, const CancellationToken &token) {
+  void ApplyOperation::repair_recovered_virtual_settings(
+    const SingleDisplayConfiguration &config, const std::function<bool()> &cancelled, ApplyOutcome &outcome
+  ) {
+    outcome.resolved_target = resolve_configuration_target(
+      {DeviceTargetKind::ExplicitDevice, {config.m_device_id}}, *outcome.physical_return_topology);
+    if (!outcome.resolved_target || cancelled()) {
+      outcome.status = ApplyStatus::Retryable;
+      return;
+    }
+    const auto &target = *outcome.resolved_target;
+    const bool ensure_primary = config.m_device_prep == SingleDisplayConfiguration::DevicePreparation::EnsurePrimary;
+    const auto primary_matches = ensure_primary ?
+                                   read_primary_with_retry(display_, target.representative_device_id, cancelled) :
+                                   std::optional {true};
+    if (!primary_matches || cancelled()) {
+      outcome.status = ApplyStatus::Retryable;
+      return;
+    }
+    if (*primary_matches && display_.configuration_matches(config, target)) {
+      return;
+    }
+
+    // Apply only the live virtual target's modes and HDR. SettingsManager
+    // could rebuild the topology from its cached initial desktop.
+    Snapshot settings;
+    auto mode_check = config;
+    mode_check.m_hdr_state.reset();
+    if ((config.m_resolution || config.m_refresh_rate) && !display_.configuration_matches(mode_check, target)) {
+      const auto current = display_.capture_snapshot();
+      const auto current_target = resolve_configuration_target(
+        {DeviceTargetKind::ExplicitDevice, {config.m_device_id}}, current.m_topology);
+      if (!current_target || current_target->duplicate_device_ids != target.duplicate_device_ids) {
+        // A former clone can still be active with its own independent mode.
+        outcome.status = ApplyStatus::Retryable;
+        return;
+      }
+      const auto target_mode = current.m_modes.find(target.representative_device_id);
+      const auto target_origin = current.m_origins.find(target.representative_device_id);
+      const bool cloned = current_target->duplicate_device_ids.size() > 1;
+      for (const auto &id : current_target->duplicate_device_ids) {
+        const auto found = current.m_modes.find(id);
+        const auto origin = current.m_origins.find(id);
+        // Mode and origin queries follow topology capture. A clone split
+        // during those queries can leave independent modes in the snapshot.
+        if (found == current.m_modes.end() || (cloned &&
+            (target_mode == current.m_modes.end() || found->second.m_resolution != target_mode->second.m_resolution ||
+             origin == current.m_origins.end() || target_origin == current.m_origins.end() ||
+             origin->second.m_x != target_origin->second.m_x || origin->second.m_y != target_origin->second.m_y))) {
+          outcome.status = ApplyStatus::Retryable;
+          return;
+        }
+        auto mode = found->second;
+        if (config.m_resolution) {
+          mode.m_resolution = *config.m_resolution;
+        }
+        if (config.m_refresh_rate && id == target.representative_device_id) {
+          const auto &rate = *config.m_refresh_rate;
+          if (const auto *rational = std::get_if<display_device::Rational>(&rate)) {
+            mode.m_refresh_rate = *rational;
+          } else {
+            constexpr unsigned int denominator = 10000;
+            const auto numerator = std::round(std::get<double>(rate) * denominator);
+            if (!std::isfinite(numerator) || numerator < 1 || numerator > (std::numeric_limits<unsigned int>::max)()) {
+              outcome.status = ApplyStatus::InvalidRequest;
+              return;
+            }
+            mode.m_refresh_rate = {static_cast<unsigned int>(numerator), denominator};
+          }
+        }
+        settings.m_modes.emplace(id, mode);
+      }
+    }
+    if (config.m_hdr_state) {
+      settings.m_hdr_states.emplace(target.representative_device_id, config.m_hdr_state);
+    }
+    if (*primary_matches && settings.m_modes.empty() && settings.m_hdr_states.empty()) {
+      outcome.status = ApplyStatus::Retryable;
+      return;
+    }
+
+    // The verified session already holds its durable recovery lease.
+    outcome.durable_recovery_attempted = true;
+    outcome.status = ApplyStatus::Fatal;
+    if (!settings.m_modes.empty()) {
+      if (cancelled()) {
+        return;
+      }
+      outcome.display_may_have_changed = true;
+      if (!display_.apply_temporary_streaming_modes(settings.m_modes, cancelled)) {
+        return;
+      }
+    }
+    if (ensure_primary && !cancelled()) {
+      const auto primary = read_primary_with_retry(display_, target.representative_device_id, cancelled);
+      if (!primary || cancelled()) {
+        return;
+      }
+      if (!*primary) {
+        outcome.display_may_have_changed = true;
+        if (!display_.set_primary(target.representative_device_id, cancelled)) {
+          return;
+        }
+      }
+    }
+    auto hdr_check = config;
+    hdr_check.m_resolution.reset();
+    hdr_check.m_refresh_rate.reset();
+    if (!settings.m_hdr_states.empty() && !cancelled() && !display_.configuration_matches(hdr_check, target)) {
+      if (cancelled()) {
+        return;
+      }
+      outcome.display_may_have_changed = true;
+      if (!display_.apply_snapshot_hdr_states(settings)) {
+        return;
+      }
+    }
+    if (!cancelled()) {
+      outcome.status = ApplyStatus::Ok;
+    }
+  }
+
+  void ApplyOperation::apply_monitor_positions(const ApplyRequest &request, const std::function<bool()> &cancelled) {
     if (request.monitor_positions.empty()) {
       return;
     }
@@ -521,7 +898,7 @@ namespace display_helper::v2 {
     int retry_attempt = 0;
 
     while (!pending_overrides.empty()) {
-      if (token.is_cancelled()) {
+      if (cancelled()) {
         return;
       }
       ++retry_attempt;
@@ -537,9 +914,6 @@ namespace display_helper::v2 {
       const auto repositionable_displays = display_.get_repositionable_display_resolutions(pending_device_ids);
 
       for (const auto &[device_id, origin] : pending_overrides) {
-        if (token.is_cancelled()) {
-          return;
-        }
         if (device_id.empty()) {
           continue;
         }
@@ -562,6 +936,9 @@ namespace display_helper::v2 {
           BOOST_LOG(warning) << "Display helper: clamped monitor position override for device_id=" << device_id
                              << " from (" << origin.m_x << "," << origin.m_y << ") to ("
                              << clamped_origin.m_x << "," << clamped_origin.m_y << ")";
+        }
+        if (cancelled()) {
+          return;
         }
         const bool ok_origin = display_.set_display_origin(device_id, clamped_origin);
         if (!ok_origin) {
@@ -593,7 +970,7 @@ namespace display_helper::v2 {
                     << (pending_overrides.empty() ? "true" : "false");
   }
 
-  void ApplyOperation::apply_refresh_rate_overrides(const ApplyRequest &request, const CancellationToken &token) {
+  void ApplyOperation::apply_refresh_rate_overrides(const ApplyRequest &request, const std::function<bool()> &cancelled) {
     if (request.refresh_rate_overrides.empty()) {
       return;
     }
@@ -604,7 +981,7 @@ namespace display_helper::v2 {
     std::vector<std::pair<std::string, std::pair<unsigned int, unsigned int>>> valid_overrides;
     valid_overrides.reserve(request.refresh_rate_overrides.size());
     for (const auto &[device_id, rate] : request.refresh_rate_overrides) {
-      if (token.is_cancelled()) {
+      if (cancelled()) {
         return;
       }
       if (device_id.empty() || rate.first == 0 || rate.second == 0) {
@@ -617,7 +994,7 @@ namespace display_helper::v2 {
       valid_overrides.emplace_back(device_id, rate);
     }
 
-    if (token.is_cancelled()) {
+    if (cancelled()) {
       return;
     }
     const auto applied = display_.set_device_refresh_rates(valid_overrides);
@@ -665,8 +1042,14 @@ namespace display_helper::v2 {
     const ApplyRequest &request,
     const std::optional<ActiveTopology> &expected_topology,
     const std::optional<ResolvedConfigurationTarget> &resolved_target,
-    const CancellationToken &token) {
-    if ((token.is_cancelled() || clock_.now() >= request.deadline)) {
+    const CancellationToken &token,
+    std::optional<ActiveTopology> *verified_topology,
+    std::set<std::string> *healthy_returns,
+    bool *virtual_settings_mismatch) {
+    const auto cancelled = [&] {
+      return token.is_cancelled() || clock_.now() >= request.deadline || owner_retired(request);
+    };
+    if (cancelled()) {
       return false;
     }
 
@@ -681,6 +1064,12 @@ namespace display_helper::v2 {
       }
     }
     const auto &topology_contract = exclusive_contract ? exclusive_contract : expected_topology;
+    const bool physical_return = !exclusive_contract &&
+                                 (request.physical_return_owner || !request.physical_return_devices.empty());
+    ActiveTopology physical_sample;
+    bool primary_verified = true;
+    bool incomplete_read = false;
+    bool unconfirmed_path = false;
 
     // Observe immediately, then confirm the same target 250 ms later. This is
     // the legacy helper's capture-readiness boundary; sleeping before the first
@@ -691,12 +1080,57 @@ namespace display_helper::v2 {
     // paths may be adjusted while a sleeping monitor comes online. Exclusive
     // APPLY supplies its requested singleton as an exact contract.
     const auto matches_requested_state = [&]() {
-      std::optional<ActiveTopology> current_topology;
-      if (topology_contract) {
-        current_topology = display_.capture_topology();
-      }
-      if (topology_contract) {
-        if (!current_topology || (exclusive_contract && current_topology->empty()) || !display_.is_topology_same(*topology_contract, *current_topology)) {
+      std::optional<ResolvedConfigurationTarget> live_target;
+      incomplete_read = false;
+      unconfirmed_path = false;
+      if (physical_return) {
+        const auto available = display_.try_enumerate(display_device::DeviceEnumerationDetail::Minimal);
+        auto live = display_.capture_topology();
+        // The two queries can agree about a returned monitor even if an
+        // unrelated output is omitted. Keep that evidence out of the
+        // topology contract until the entire read is coherent.
+        if (available && healthy_returns) {
+          for (const auto &id : request.physical_return_devices) {
+            if (observed_active_return(*available, live, id)) {
+              healthy_returns->insert(id);
+            }
+          }
+        }
+        if (!topology_contract || !request.configuration) {
+          return false;
+        }
+        unconfirmed_path = available && !topology::topology_devices_are_active(live, *available);
+        incomplete_read = !available || unconfirmed_path ||
+                          !topology::contains_device(live, request.configuration->m_device_id) ||
+                          std::ranges::any_of(*available, [&](const auto &device) {
+                            return device.m_info && (device.m_device_id.empty() || !topology::contains_device(live, device.m_device_id));
+                          });
+        if (incomplete_read) {
+          return false;
+        }
+        // Peers outside the admitted contract may disconnect normally
+        // between samples. Keep the grouping of every peer still present.
+        if (!preserves_topology_groups(live, *topology_contract) ||
+            (request.topology && !preserves_topology_groups(live, topology::retain_present_devices(*request.topology, live))) ||
+            !preserves_topology_groups(live, topology::retain_present_devices(physical_sample, live))) {
+          return false;
+        }
+        // A coherent first sample can include peers that arrived after
+        // admission. Retain their identities if confirmation is unavailable.
+        if (healthy_returns) {
+          for (const auto &device : *available) {
+            if (device.m_info && !boost::iequals(device.m_device_id, request.configuration->m_device_id) &&
+                !codec::is_virtual_display_device(device)) {
+              healthy_returns->insert(device.m_device_id);
+            }
+          }
+        }
+        live_target = resolve_configuration_target(
+          {DeviceTargetKind::ExplicitDevice, {request.configuration->m_device_id}}, live);
+        physical_sample = std::move(live);
+      } else if (topology_contract) {
+        const auto live = display_.capture_topology();
+        if ((exclusive_contract && live.empty()) || !display_.is_topology_same(*topology_contract, live)) {
           return false;
         }
       }
@@ -704,20 +1138,55 @@ namespace display_helper::v2 {
       if (!request.configuration) {
         return true;
       }
-      if (resolved_target ?
-            !display_.configuration_matches(*request.configuration, *resolved_target) :
+      const auto &target = physical_return ? live_target : resolved_target;
+      if (target ?
+            !display_.configuration_matches(*request.configuration, *target) :
             !display_.configuration_matches(*request.configuration)) {
+        if (physical_return && virtual_settings_mismatch) {
+          *virtual_settings_mismatch = true;
+        }
         return false;
+      }
+      if (physical_return && live_target &&
+          request.configuration->m_device_prep == SingleDisplayConfiguration::DevicePreparation::EnsurePrimary) {
+        const auto primary = read_primary_with_retry(display_, live_target->representative_device_id, cancelled);
+        primary_verified = primary_verified && primary.value_or(false);
+        if (primary && !*primary && virtual_settings_mismatch) {
+          *virtual_settings_mismatch = true;
+        }
       }
       return true;
     };
 
-    if (!matches_requested_state()) {
+    const auto take_sample = [&] {
+      if (cancelled()) {
+        return false;
+      }
+      if (matches_requested_state()) {
+        return !cancelled();
+      }
+      if (!incomplete_read) {
+        return false;
+      }
+      // A wake can race the two queries. Give an inconsistent observation
+      // one more chance within the same budget, with no mutation.
+      if (!unconfirmed_path) {
+        clock_.sleep_for(std::chrono::milliseconds(250));
+      }
+      return !cancelled() && matches_requested_state() && !cancelled();
+    };
+    if (!take_sample()) {
       return false;
     }
 
     clock_.sleep_for(std::chrono::milliseconds(250));
-    return !(token.is_cancelled() || clock_.now() >= request.deadline) && matches_requested_state();
+    if (!take_sample()) {
+      return false;
+    }
+    if (physical_return && verified_topology) {
+      *verified_topology = std::move(physical_sample);
+    }
+    return primary_verified;
   }
 
   RecoveryOperation::RecoveryOperation(

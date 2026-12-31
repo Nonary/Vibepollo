@@ -3742,6 +3742,9 @@ namespace stream {
       arm_shared_runtime_cleanup();
       shared_runtime_paused_restore_dispatched = false;
       if (shared_platform_started) {
+#ifdef _WIN32
+        display_helper_integration::refresh_watchdog_owner();
+#endif
         return;
       }
 
@@ -3793,6 +3796,8 @@ namespace stream {
                         << retiring_recovery_clients.size()
                         << " paused normal-game monitor(s) at the final capture boundary.";
       }
+
+      display_helper_integration::notify_stream_owner_idle();
 #endif
 
 #ifdef __linux__
@@ -4017,7 +4022,15 @@ namespace stream {
       // particular, a later user request must not relabel a transport failure.
       input::reset(session.input);
       session.shutdown_event->raise(true);
+#ifdef _WIN32
+      const bool leaving_video = !session.input_only;
+#endif
       session.state.store(state_e::STOPPING, std::memory_order_release);
+#ifdef _WIN32
+      if (leaving_video) {
+        display_helper_integration::notify_stream_owner_idle();
+      }
+#endif
     }
 
     void stop(session_t &session) {

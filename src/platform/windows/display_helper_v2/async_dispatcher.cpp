@@ -171,7 +171,7 @@ namespace display_helper::v2 {
     const std::optional<ActiveTopology> &expected_topology,
     const std::optional<ResolvedConfigurationTarget> &resolved_target,
     const CancellationToken &token,
-    std::function<void(bool)> completion) {
+    std::function<void(VerificationOutcome)> completion) {
     enqueue_task([
       this,
       request,
@@ -180,7 +180,10 @@ namespace display_helper::v2 {
       token,
       completion = std::move(completion)
     ]() mutable {
-      completion(verification_operation_.run(request, expected_topology, resolved_target, token));
+      VerificationOutcome outcome;
+      outcome.success = verification_operation_.run(
+        request, expected_topology, resolved_target, token, &outcome.topology, &outcome.healthy_returns, &outcome.virtual_settings_mismatch);
+      completion(std::move(outcome));
     });
   }
 
@@ -190,7 +193,7 @@ namespace display_helper::v2 {
     const std::optional<ResolvedConfigurationTarget> &resolved_target,
     const CancellationToken &token,
     std::chrono::milliseconds delay,
-    std::function<void(bool)> completion) {
+    std::function<void(VerificationOutcome)> completion) {
     enqueue_delayed_task([
       this,
       request,
@@ -221,7 +224,10 @@ namespace display_helper::v2 {
         token,
         completion = std::move(completion)
       ]() mutable {
-        completion(verification_operation_.run(request, expected_topology, resolved_target, token));
+        VerificationOutcome outcome;
+        outcome.success = verification_operation_.run(
+          request, expected_topology, resolved_target, token, &outcome.topology, &outcome.healthy_returns, &outcome.virtual_settings_mismatch);
+        completion(std::move(outcome));
       });
     });
   }
