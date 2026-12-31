@@ -10,6 +10,7 @@ import type { TouchSnapshot } from './touchGamepad';
 
 export interface BrowserGamepadCapture {
   release: () => void;
+  setPaused: (paused: boolean) => void;
   stop: () => void;
 }
 
@@ -330,6 +331,8 @@ export function attachBrowserGamepadCapture(
   const states = new Map<number, GamepadSnapshot>();
   const metadata = new Map<number, GamepadMeta>();
   let rafId: number | undefined;
+  let retryId: number | undefined;
+  let paused = false;
   let stopped = false;
 
   const sendConnect = (pad: Controller, meta: GamepadMeta): boolean =>
@@ -410,10 +413,11 @@ export function attachBrowserGamepadCapture(
 
   const poll = (): void => {
     rafId = undefined;
+    retryId = undefined;
     if (stopped) return;
     const connectedPads = new Map<number, Controller>();
     let touchIndex: number | undefined;
-    if (enabled()) {
+    if (!paused && enabled()) {
       for (const [position, pad] of getGamepads().entries()) {
         if (!pad || !gamepadConnected(pad)) continue;
         const index = Number.isFinite(pad.index) ? pad.index : position;
@@ -508,11 +512,17 @@ export function attachBrowserGamepadCapture(
       const motion = readMotion(pad);
       if (motion.gyro || motion.accel) maybeMotion(index, meta, motion, timestamp);
     }
-    rafId = window.requestAnimationFrame(poll);
+    if (!paused) {
+      rafId = window.requestAnimationFrame(poll);
+    } else if (metadata.size) {
+      // Background tabs can suspend animation frames. Retry only rejected
+      // disconnects until the channel drains, capture resumes or the session ends.
+      retryId = window.setTimeout(poll, 100);
+    }
   };
 
   const onGamepadChange = (): void => {
-    if (!rafId && !stopped) rafId = window.requestAnimationFrame(poll);
+    if (rafId === undefined && !paused && !stopped) rafId = window.requestAnimationFrame(poll);
   };
   const release = (): void => {
     let activeMask = 0;
@@ -527,11 +537,27 @@ export function attachBrowserGamepadCapture(
       }
     });
   };
+  const cancelPoll = (): void => {
+    if (rafId !== undefined) window.cancelAnimationFrame(rafId);
+    if (retryId !== undefined) window.clearTimeout(retryId);
+    rafId = undefined;
+    retryId = undefined;
+  };
+  const setPaused = (value: boolean): void => {
+    if (stopped || paused === value) return;
+    paused = value;
+    cancelPoll();
+    if (paused) {
+      release();
+      poll();
+    } else {
+      rafId = window.requestAnimationFrame(poll);
+    }
+  };
   const stop = (): void => {
     if (stopped) return;
     stopped = true;
-    if (rafId !== undefined) window.cancelAnimationFrame(rafId);
-    rafId = undefined;
+    cancelPoll();
     window.removeEventListener('gamepadconnected', onGamepadChange);
     window.removeEventListener('gamepaddisconnected', onGamepadChange);
     // Every disconnect carries the full inventory. No slots survive stop().
@@ -547,5 +573,5 @@ export function attachBrowserGamepadCapture(
   window.addEventListener('gamepadconnected', onGamepadChange);
   window.addEventListener('gamepaddisconnected', onGamepadChange);
   rafId = window.requestAnimationFrame(poll);
-  return { release, stop };
+  return { release, setPaused, stop };
 }

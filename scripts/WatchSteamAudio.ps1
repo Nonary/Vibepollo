@@ -60,8 +60,13 @@ function Read-SteamAudioLog([string]$Directory, [datetime]$HostStartedUtc, [stri
         $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
         $stream = [IO.File]::Open($file.FullName, 'Open', 'Read', $share)
         try {
-            # Rotation raced directory enumeration. Retry with the new part list.
-            if ($stream.Length -lt $Cursor.Offset) { throw [IO.IOException]::new('Log rotated') }
+            # A rotation between listing the parts and opening the active file
+            # can replace it with one already longer than the previous offset.
+            # Check after opening so later renames leave this handle on the old part.
+            if ($stream.Length -lt $Cursor.Offset -or
+                ($active -and (Test-Path -LiteralPath "$($log.FullName).$($Cursor.Part)"))) {
+                throw [IO.IOException]::new('Log rotated')
+            }
             $stream.Position = $Cursor.Offset
             $reader = [IO.StreamReader]::new($stream)
             try {
@@ -78,7 +83,7 @@ function Read-SteamAudioLog([string]$Directory, [datetime]$HostStartedUtc, [stri
     return $latest
 }
 
-function Update-SteamAudioState([hashtable]$State, [string]$EventName, [long]$NowMs) {
+function Update-SteamAudioState([hashtable]$State, [string]$EventName, [long]$NowMs, [switch]$ReadPending) {
     if ($EventName -eq 'Start') {
         $State.RestoreAt = $null
         if (!$State.Active) {
@@ -90,7 +95,8 @@ function Update-SteamAudioState([hashtable]$State, [string]$EventName, [long]$No
     if ($EventName -eq 'Restore' -and $null -eq $State.RestoreAt) {
         $State.RestoreAt = $NowMs + 2000
     }
-    if ($null -ne $State.RestoreAt -and $NowMs -ge $State.RestoreAt) {
+    # A raced read can hide a reconnect just as the restore delay expires.
+    if (!$ReadPending -and $null -ne $State.RestoreAt -and $NowMs -ge $State.RestoreAt) {
         $State.Active = $false
         $State.RestoreAt = $null
         return 'Restore'
@@ -123,6 +129,7 @@ function Watch-SteamAudio {
             $process = Get-Process -Name sunshine -ErrorAction SilentlyContinue |
                 Where-Object SessionId -eq $session | Select-Object -First 1
             $eventName = $null
+            $readPending = $false
             if ($lastHost -ne [int]$process.Id) {
                 if ($lastHost) { $eventName = 'Restore' }
                 $cursor.Clear()
@@ -140,9 +147,10 @@ function Watch-SteamAudio {
                     if ($latest) { $eventName = $latest }
                 } catch [IO.IOException] {
                     # A file may disappear during rotation. Retry from the last complete read.
+                    $readPending = $true
                 }
             }
-            $action = Update-SteamAudioState $state $eventName $clock.ElapsedMilliseconds
+            $action = Update-SteamAudioState $state $eventName $clock.ElapsedMilliseconds -ReadPending:$readPending
             if ($action) { & $helper $action }
             Start-Sleep -Milliseconds 650
         }

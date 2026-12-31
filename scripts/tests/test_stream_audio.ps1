@@ -24,14 +24,16 @@ Assert-Step $start 5 ''
 Assert-Step ($prefix + 'CLIENT DISCONNECTED') 6 ''
 Assert-Step $stop 10 ''
 Assert-Step '' 2009 ''
-Assert-Step $start 2010 ''
-Assert-Step '' 2500 ''
-Assert-Step $retained 2600 ''
-Assert-Step '' 4600 'Restore'
+if (Update-SteamAudioState $state '' 2010 -ReadPending) { throw 'Restored during rotation' }
+Assert-Step $start 2660 ''
+Assert-Step '' 2700 ''
+Assert-Step $retained 2800 ''
+Assert-Step '' 4800 'Restore'
 Assert-Step '' 5000 ''
 Assert-Step ($start.Replace('Stereo','Surround 5.1')) 6000 'Start'
 Assert-Step $stop 7000 ''
-Assert-Step '' 9001 'Restore'
+if (Update-SteamAudioState $state '' 9001 -ReadPending) { throw 'Restored before retry' }
+Assert-Step '' 9651 'Restore'
 
 # A live file can grow between reads. Never replay a completed session.
 $stream = [IO.MemoryStream]::new()
@@ -71,6 +73,28 @@ try {
     [IO.File]::WriteAllText($path, $retained.Substring(40) + "`n", [Text.Encoding]::UTF8)
     if ((Read-SteamAudioLog $directory $started $endpoint $cursor) -ne 'Restore') { throw 'Missed rotation' }
     if (Read-SteamAudioLog $directory $started $endpoint $cursor) { throw 'Replayed rotation' }
+
+    # Rotate after listing the parts. The replacement already exceeds the
+    # saved offset and would skip the appended event on the following read.
+    [IO.File]::AppendAllText($path, "$start`n")
+    & {
+        function Get-ChildItem([string]$LiteralPath, [string]$Filter, [switch]$File) {
+            Microsoft.PowerShell.Management\Get-ChildItem -LiteralPath $LiteralPath -Filter $Filter -File
+            if ($Filter.EndsWith('.log.*')) {
+                [IO.File]::Move($path, "$path.2")
+                [IO.File]::WriteAllText($path, ('x' * 512) + "`n")
+            }
+        }
+        $next = $cursor.Clone()
+        try {
+            [void](Read-SteamAudioLog $directory $started $endpoint $next)
+            throw 'Accepted a stale part list'
+        } catch [IO.IOException] {
+            if ($_.Exception.Message -ne 'Log rotated') { throw }
+        }
+    }
+    if ((Read-SteamAudioLog $directory $started $endpoint $cursor) -ne 'Start') { throw 'Missed raced rotation' }
+    if (Read-SteamAudioLog $directory $started $endpoint $cursor) { throw 'Replayed raced rotation' }
 } finally {
     [IO.Directory]::Delete($directory, $true)
 }

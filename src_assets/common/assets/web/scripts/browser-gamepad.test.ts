@@ -47,10 +47,37 @@ test('cancellation only clears its own press and reset drops held and pending in
   assert.ok(pad.read().buttons.every((button) => !button.pressed));
 });
 
+test('a tap immediately after a layout reset still releases the previous press', () => {
+  const pad = new TouchGamepadState();
+  pad.press(0);
+  pad.read().onSent?.();
+  pad.reset();
+  pad.press(0);
+  pad.release(0, false);
+  for (const expected of [false, true, false]) {
+    const snapshot = pad.read();
+    assert.equal(snapshot.buttons[0].pressed, expected);
+    snapshot.onSent?.();
+  }
+});
+
 function setupCapture(context: TestContext) {
   const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
   const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
-  let poll!: () => void;
+  let frame: (() => void) | undefined;
+  let timer: (() => void) | undefined;
+  const poll = () => {
+    const callback = frame;
+    assert.ok(callback);
+    frame = undefined;
+    callback();
+  };
+  const retry = () => {
+    const callback = timer;
+    timer = undefined;
+    callback?.();
+    return Boolean(callback);
+  };
   const physical = { id: 'DualSense', index: 0, connected: true, buttons: [], axes: [0] };
   const touch = new TouchGamepadState();
   touch.axes[0] = 1;
@@ -66,10 +93,21 @@ function setupCapture(context: TestContext) {
     configurable: true,
     value: Object.assign(new EventTarget(), {
       requestAnimationFrame(callback: () => void) {
-        poll = callback;
+        assert.equal(frame, undefined);
+        frame = callback;
+        return 0;
+      },
+      cancelAnimationFrame() {
+        frame = undefined;
+      },
+      setTimeout(callback: () => void) {
+        assert.equal(timer, undefined);
+        timer = callback;
         return 1;
       },
-      cancelAnimationFrame() {},
+      clearTimeout() {
+        timer = undefined;
+      },
     }),
   });
   const browser = {};
@@ -93,8 +131,55 @@ function setupCapture(context: TestContext) {
     }
   });
   assert.ok(capture);
-  return { browser, capture, messages, options, physical, poll, tap, touch };
+  return { browser, capture, messages, options, physical, poll, retry, tap, touch };
 }
+
+test('blur retries disconnects without polling controllers or waiting for focus', (context) => {
+  const { browser, capture, messages, options, poll, retry } = setupCapture(context);
+  window.dispatchEvent(new Event('gamepadconnected'));
+  poll();
+  assert.equal(messages.at(-1)?.lt, 255);
+  messages.length = 0;
+  options.writable = false;
+  capture.setPaused(true);
+  let reads = 0;
+  Object.assign(browser, {
+    getGamepads() {
+      reads++;
+      return [];
+    },
+  });
+  assert.equal(retry(), true);
+  options.writable = true;
+  assert.equal(retry(), true);
+  assert.equal(retry(), false);
+  assert.equal(reads, 0);
+  assert.deepEqual(messages.map((m) => m.type), ['gamepad_disconnect']);
+  assert.equal(messages[0].activeMask, 0);
+});
+
+test('resume retires pending owners before reuse and stop cancels retries', (context) => {
+  const { capture, messages, options, poll, retry, touch } = setupCapture(context);
+  poll();
+  options.writable = false;
+  capture.setPaused(true);
+  touch.reset();
+  capture.setPaused(false);
+  assert.equal(retry(), false);
+  options.writable = true;
+  messages.length = 0;
+  poll();
+  assert.deepEqual(messages.map((m) => m.type), [
+    'gamepad_disconnect',
+    'gamepad_connect',
+    'gamepad_state',
+  ]);
+  assert.equal(messages.at(-1)?.lt, 0);
+  options.writable = false;
+  capture.setPaused(true);
+  capture.stop();
+  assert.equal(retry(), false);
+});
 
 test('touch retries a rejected connection and tap without the Gamepad API', (context) => {
   const { messages, options, poll, tap, touch } = setupCapture(context);

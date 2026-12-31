@@ -1396,18 +1396,20 @@ function stopGamepadCapture(): void {
 }
 
 function syncGamepadCapture(): void {
-  if (inputReady.value && windowFocused.value) {
-    if (!gamepadCapture) {
-      gamepadCapture = attachBrowserGamepadCapture((payload) => browserSession.sendInput(payload), {
-        touch: touchSupported ? () => touchPad.value?.read() ?? null : undefined,
-        // A hidden page must release controller state and wait for a fresh
-        // connect/state handshake when it becomes visible again.
-        enabled: () => inputReady.value && document.visibilityState === 'visible',
-      });
-    }
+  if (!isConnected.value || inputChannelState.value !== 'open') {
+    stopGamepadCapture();
     return;
   }
-  stopGamepadCapture();
+  const paused = !inputReady.value || !windowFocused.value;
+  if (gamepadCapture) {
+    // Keep rejected disconnects with this channel through temporary pauses.
+    gamepadCapture.setPaused(paused);
+  } else if (!paused) {
+    gamepadCapture = attachBrowserGamepadCapture((payload) => browserSession.sendInput(payload), {
+      touch: touchSupported ? () => touchPad.value?.read() ?? null : undefined,
+      enabled: () => inputReady.value && document.visibilityState === 'visible',
+    });
+  }
 }
 
 function onWindowBlur(): void {
@@ -1415,7 +1417,7 @@ function onWindowBlur(): void {
   cancelFullscreenExitHold();
   finishFullscreenExitSwipe();
   releaseForwardedInput();
-  stopGamepadCapture();
+  gamepadCapture?.setPaused(true);
 }
 
 function onWindowFocus(): void {
@@ -1424,16 +1426,8 @@ function onWindowFocus(): void {
 }
 
 function onVisibilityChange(): void {
-  if (document.visibilityState !== 'visible') {
-    windowFocused.value = false;
-    cancelFullscreenExitHold();
-    finishFullscreenExitSwipe();
-    releaseForwardedInput();
-    stopGamepadCapture();
-  } else {
-    windowFocused.value = true;
-    syncGamepadCapture();
-  }
+  if (document.visibilityState === 'visible') onWindowFocus();
+  else onWindowBlur();
 }
 
 function requestAutoFullscreen(): void {
@@ -1481,7 +1475,7 @@ function toggleStreamCollapsed(): void {
     // input and stop the gamepad poller while the surface is unavailable, but
     // leave the media elements and WebRTC session mounted and running.
     releaseForwardedInput();
-    stopGamepadCapture();
+    gamepadCapture?.setPaused(true);
     if (document.activeElement === streamSurface.value) streamSurface.value?.blur();
   }
   streamCollapsed.value = collapsed;

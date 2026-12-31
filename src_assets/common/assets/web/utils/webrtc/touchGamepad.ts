@@ -34,7 +34,9 @@ export class TouchGamepadState {
   reset() {
     this.axes.fill(0);
     this.pressed.fill(false);
-    this.discardTaps();
+    // A layout change can reset fingers without disconnecting the slot.
+    // Keep the last accepted state until its release has actually been sent.
+    this.pending.fill(0);
   }
 
   private markSent(buttons: readonly GamepadButton[]) {
