@@ -548,36 +548,27 @@ namespace confighttp {
   }  // namespace
 
   struct web_ui_listener_t {
-    net::af_e family;
     std::string address;
     std::uint16_t port;
+    std::string local_host;
   };
 
   static const web_ui_listener_t &web_ui_listener() {
     // The tray can start before the HTTPS thread. Both use the same startup
     // settings for the lifetime of the listener, even during config reloads.
-    static const auto family = net::af_from_enum_string(config::sunshine.address_family);
-    static const web_ui_listener_t listener {family, net::get_bind_address(family), net::map_port(PORT_HTTPS)};
+    static const auto listener = [] {
+      const auto family = net::af_from_enum_string(config::sunshine.address_family);
+      const auto address = net::get_bind_address(family);
+      return web_ui_listener_t {
+        address, net::map_port(PORT_HTTPS), policy::get_web_ui_host_for_local_open(address, family == net::IPV4)
+      };
+    }();
     return listener;
   }
 
-  static std::string get_web_ui_host_for_local_open() {
-    const auto &listener = web_ui_listener();
-    boost::system::error_code ec;
-    const auto address = boost::asio::ip::make_address(listener.address, ec);
-    if (ec) {
-      return listener.family == net::IPV4 ? "127.0.0.1"s : "localhost"s;
-    }
-
-    if (address.is_unspecified()) {
-      return address.is_v4() ? "127.0.0.1"s : "localhost"s;
-    }
-
-    return net::addr_to_url_escaped_string(address);
-  }
-
   std::string get_web_ui_url(std::string_view path) {
-    return policy::make_web_ui_url(get_web_ui_host_for_local_open(), web_ui_listener().port, path);
+    const auto &listener = web_ui_listener();
+    return policy::make_web_ui_url(listener.local_host, listener.port, path);
   }
 
   // Forward declaration for error helper implemented later

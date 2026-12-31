@@ -36,14 +36,11 @@ namespace confighttp::policy {
     const auto first = bind_address.find_first_not_of(" \t\r\n");
     const auto trimmed = first == std::string_view::npos ? std::string_view {} :
       bind_address.substr(first, bind_address.find_last_not_of(" \t\r\n") - first + 1);
-    if (trimmed.empty()) {
-      return prefer_ipv4_loopback ? "127.0.0.1" : "localhost";
-    }
-
     boost::system::error_code ec;
     auto address = boost::asio::ip::make_address(std::string(trimmed), ec);
     if (ec) {
-      return std::string(trimmed);
+      // Never advertise an empty or unparseable bind address to the browser.
+      return prefer_ipv4_loopback ? "127.0.0.1" : "localhost";
     }
     if (address.is_unspecified()) {
       return address.is_v4() ? "127.0.0.1" : "localhost";

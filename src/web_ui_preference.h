@@ -192,7 +192,7 @@ namespace web_ui_preference {
 
   inline store_t &host() {
     static auto store = make_host_store(platf::appdata(), [](const std::filesystem::path &path, std::string_view content) {
-      return file_handler::write_file(path.string().c_str(), content) == 0;
+      return file_handler::write_file(path, content) == 0;
     });
     return store;
   }
