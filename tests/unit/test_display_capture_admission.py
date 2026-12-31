@@ -46,10 +46,12 @@ program = r'''
 #include <iostream>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
 #include "src/platform/windows/display_helper_borrow_gate.h"
+#include "src/platform/windows/failed_revert_policy.h"
 #define BOOST_LOG(level) std::clog
 using namespace std::chrono_literals;
 int trace_id = 0;
@@ -69,6 +71,7 @@ namespace display_helper::borrow {
   };
 }
 namespace display_helper_integration {
+  display_helper::failed_revert_policy::slot_t g_failed_revert;
   enum class ApplyRetryPolicy { Full, StreamStart };
   enum class ApplyVerificationStatus { Verified, Unknown, Failed };
   struct ApplyVerificationTicket {
@@ -88,6 +91,7 @@ namespace display_helper_integration {
   namespace fake {
     bool applied = true, v2 = true, hdr = false, cancelled = false, has_request = true;
     bool cancel_on_verify = false;
+    std::function<void()> during_apply;
     ApplyVerificationStatus verification = ApplyVerificationStatus::Verified;
     std::chrono::milliseconds blank_delay {0};
     std::vector<std::string> events;
@@ -95,6 +99,7 @@ namespace display_helper_integration {
       applied = v2 = true;
       has_request = true;
       hdr = cancelled = cancel_on_verify = false;
+      during_apply = {};
       verification = ApplyVerificationStatus::Verified;
       blank_delay = 0ms;
       events.clear();
@@ -115,6 +120,7 @@ namespace display_helper_integration {
   bool apply_internal(const DisplayApplyRequest &, bool, ApplyVerificationTicket *ticket,
       const std::function<bool()> &, ApplyRetryPolicy, std::chrono::steady_clock::time_point deadline, bool) {
     fake::events.emplace_back("apply");
+    if (fake::during_apply) fake::during_apply();
     fake::hdr = false;
     std::this_thread::sleep_for(fake::blank_delay);
     fake::hdr = true;
@@ -180,29 +186,58 @@ int main() {
   // APPLY reports setup failure honestly; callers still admit the stream below.
   for (auto status : {ApplyVerificationStatus::Unknown, ApplyVerificationStatus::Failed}) {
     fake::reset(); fake::verification = status;
+    g_failed_revert.remember({});
     assert(!start_stream());
+    assert(g_failed_revert.pending());
     assert(fake::events.back() == "verify");
   }
   fake::reset(); fake::applied = false;
   assert(!start_stream());
+  assert(g_failed_revert.pending());
   assert(fake::events.size() == 2);
   // The synchronous legacy result already covers HDR blanking and verification.
   fake::reset(); fake::v2 = false; fake::blank_delay = 20ms;
   assert(start_stream());
+  assert(!g_failed_revert.pending());
   assert((fake::events == std::vector<std::string>{"apply", "hdr-restored", "probe", "capture"}));
   // Completion outside the caller's budget is not a successful startup.
+  display_helper::failed_revert_policy::request_t missed;
+  missed.prefer_golden_if_current_missing = false;
+  missed.override_managed_ownership = true;
+  missed.allow_disabled_recovery = true;
+  missed.remove_display_after_restore = true;
+  g_failed_revert.remember(missed);
   fake::reset(); fake::v2 = false; fake::blank_delay = 10ms;
   assert(!start_stream(std::chrono::steady_clock::now() + 1ms));
+  assert(g_failed_revert.pending());
   fake::reset(); fake::cancelled = true;
   assert(!start_stream()); assert(fake::events.empty());
   fake::reset(); fake::cancel_on_verify = true;
   assert(!start_stream()); assert(fake::events.back() == "verify");
+  assert(g_failed_revert.pending());
   fake::reset();
   assert(!start_stream(std::chrono::steady_clock::now() - 1ms));
   assert(fake::events.empty());
+  // Replay uses this same execution lock. Even a throwing APPLY must leave
+  // the original request available after unwinding.
+  fake::during_apply = [] {
+    std::thread([] {
+      std::unique_lock replay(pending_apply_execution_mutex(), std::try_to_lock);
+      assert(!replay.owns_lock() && g_failed_revert.pending());
+    }).join();
+    throw std::runtime_error("setup failed");
+  };
+  try {
+    start_stream();
+    assert(false);
+  } catch (const std::runtime_error &) {}
+  const auto replay = g_failed_revert.replayable({});
+  assert(replay && !replay->prefer_golden_if_current_missing && replay->override_managed_ownership &&
+         replay->allow_disabled_recovery && replay->remove_display_after_restore);
   // Recovery and other Full callers still own their separate verification.
   fake::reset(); fake::verification = ApplyVerificationStatus::Failed;
   assert(apply(request, nullptr, {}, ApplyRetryPolicy::Full, {}, false));
+  assert(!g_failed_revert.pending());
   assert(fake::events.size() == 2);
   // Existing callers requesting a ticket receive the successful capture proof.
   fake::reset(); ApplyVerificationTicket ticket;

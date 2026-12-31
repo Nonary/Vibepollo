@@ -83,7 +83,9 @@ namespace display_helper_integration {
   // waiting for earlier APPLY/DISARM work, then launch the helper and send.
   // Cancellation remains effective even if helper startup or dispatch fails;
   // a later launch/resume may arm fresh recovery and supersede the restore.
-  // Returns true if the helper accepted the command; false to allow fallback.
+  // Returns true on dispatch. With automation enabled, a failed helper
+  // start or write returns false and leaves the request for the watchdog,
+  // even if retiring the session or clearing its overrides disables automation.
   // Terminal user actions may explicitly override managed display ownership.
   // A saved enabled-to-disabled policy transition may finish old recovery even
   // though future display automation is disabled. Ordinary REVERTs stay gated.
@@ -253,8 +255,8 @@ namespace display_helper_integration {
   // and restarts/re-handshakes if it crashes. No-ops if already running.
   void start_watchdog();
 
-  // Stop the helper watchdog when no streams are active. Forced stops are
-  // reserved for process shutdown or an explicit user-requested restore.
+  // Stop once streams and missed REVERTs have drained. Forced stops discard
+  // pending retries for shutdown or an explicit user-requested restore.
   void stop_watchdog(bool force = false);
 
   // Explicit killswitch fallback: stop and verify the owned helper, then run

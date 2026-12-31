@@ -2269,6 +2269,7 @@ namespace platf {
     // autonomously reverting the virtual display configuration.
     const bool is_paused = proc::proc.current_app_id() > 0;
     if (!is_paused) {
+      // An undelivered REVERT keeps the watchdog alive until it can retry.
       display_helper_integration::stop_watchdog();
     } else {
       BOOST_LOG(debug) << "Display helper: keeping watchdog alive while session is paused (awaiting /resume).";

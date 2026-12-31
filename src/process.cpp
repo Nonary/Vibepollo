@@ -3735,11 +3735,11 @@ namespace proc {
       bool app_restore_dispatched = false;
       if (!other_streaming_session_active && consume_deferred_display_revert()) {
         app_restore_dispatched = display_helper_integration::revert();
-        // A pause may already have released platform scheduling. Even if
-        // REVERT failed, only a new owner needs the retained worker.
+        // A pause may already have released platform scheduling. The
+        // watchdog keeps running if the helper still needs a REVERT.
         other_streaming_session_active = stream::session::has_shared_runtime_owner();
         if (!other_streaming_session_active) {
-          BOOST_LOG(debug) << "Display helper: stopping watchdog after app termination.";
+          BOOST_LOG(debug) << "Display helper: requesting watchdog stop after app termination.";
           display_helper_integration::stop_watchdog();
         } else if (!app_restore_dispatched) {
           // A queued startup prevented retirement of the Resume generation.
