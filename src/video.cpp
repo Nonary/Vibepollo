@@ -3499,7 +3499,7 @@ namespace video {
 #endif
     std::chrono::steady_clock::time_point retry_deadline {};
 
-    std::optional<std::string> physical_fallback_output;
+    std::optional<std::string> pinned_output_device;
 
     policy::capture_selection_e bind_selection(const config_t &initial) {
       if (output) {
@@ -3509,10 +3509,10 @@ namespace video {
         return policy::capture_selection_e::exact_output;
       }
       // Sync encoding re-enters here on reinit, possibly with only mirrors left.
-      if (!physical_fallback_output) {
-        physical_fallback_output = initial.capture_output;
+      if (!pinned_output_device) {
+        pinned_output_device = initial.capture_output;
       }
-      return physical_fallback_output ? policy::capture_selection_e::exact_output :
+      return pinned_output_device ? policy::capture_selection_e::exact_output :
                                         policy::capture_selection_e::process_preferred;
     }
 
@@ -3522,9 +3522,9 @@ namespace video {
     ) const {
       const bool exact = config.capture_source == capture_source_e::exact_output;
 #ifdef _WIN32
-      if (!exact && physical_fallback_output) {
+      if (!exact && pinned_output_device) {
         // Resolve the device ID again in case Windows recycled the GDI name.
-        const auto name = display_device::active_display_name_for_device_id(*physical_fallback_output);
+        const auto name = display_device::active_display_name_for_device_id(*pinned_output_device);
         names.clear();
         if (name) {
           names.push_back(*name);
@@ -3539,8 +3539,8 @@ namespace video {
     void verify_fallback_output(std::shared_ptr<platf::display_t> &display, const std::string &name) const {
       // A hotplug during the native open (including its retries) can assign
       // this GDI name to a different monitor. Re-resolve on the next attempt.
-      if (display && physical_fallback_output &&
-          display_device::active_display_name_for_device_id(*physical_fallback_output) != name) {
+      if (display && pinned_output_device &&
+          display_device::active_display_name_for_device_id(*pinned_output_device) != name) {
         display.reset();
       }
     }

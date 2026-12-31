@@ -4879,8 +4879,20 @@ namespace stream {
         case remote_session::capture_source_e::invalid:
           throw std::runtime_error("Remote Monitor launch is missing its exact capture output");
         case remote_session::capture_source_e::active_output:
-          // Mirror clients must still share one desktop duplication on fallback.
           session->config.monitor.capture_source = video::capture_source_e::active_output;
+#ifdef _WIN32
+          if (launch_session.requested_resolution_only) {
+            // Keep the private catalog on the verified virtual device across
+            // hotplug and capture reinit. A missing device must never select
+            // the first available physical desktop.
+            if (!launch_session.virtual_display || launch_session.virtual_display_device_id.empty()) {
+              throw std::runtime_error("Private virtual display capture has no verified device");
+            }
+            session->config.monitor.capture_output = launch_session.virtual_display_device_id;
+            break;
+          }
+#endif
+          // Mirror clients share the producer on physical fallback.
           session->config.monitor.capture_output = launch_session.physical_fallback_output;
           break;
       }

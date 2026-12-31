@@ -233,6 +233,8 @@ namespace rtsp_stream {
     snapshot->secondary_game_client = secondary_game_client;
     snapshot->remote_capture_output = remote_capture_output;
     snapshot->physical_fallback_output = physical_fallback_output;
+    snapshot->requested_resolution_only = requested_resolution_only;
+    snapshot->virtual_display_device_id = virtual_display_device_id;
     snapshot->rtsp_source_address = rtsp_source_address;
     snapshot->gcm_key = gcm_key;
     snapshot->iv = iv;

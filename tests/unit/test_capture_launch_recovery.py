@@ -1002,13 +1002,19 @@ int main() {
 
 # Carry the verified device across the RTSP snapshot and allocation boundary.
 snapshot = function((root / 'src/rtsp.cpp').read_text(), '  std::shared_ptr<launch_session_t> launch_session_t::clone_for_startup()')
-pin_copy = '\n'.join(line for line in snapshot.splitlines() if 'physical_fallback_output' in line)
+pin_copy = '\n'.join(line for line in snapshot.splitlines() if any(field in line for field in (
+    'physical_fallback_output', 'requested_resolution_only', 'virtual_display_device_id', 'virtual_display ='
+)))
 source_switch = function((root / 'src/stream.cpp').read_text(), '      switch (capture_plan.source)')
 handoff = common + r'''
 #include <stdexcept>
+#define _WIN32
 namespace remote_session { enum class capture_source_e { synthetic_black, exact_output, invalid, active_output }; }
 struct Launch {
  std::optional<std::string> physical_fallback_output;
+ bool requested_resolution_only = false;
+ bool virtual_display = false;
+ std::string virtual_display_device_id;
  Launch clone() const {
   auto snapshot = std::make_shared<Launch>();
 ''' + pin_copy + r'''
@@ -1024,7 +1030,8 @@ video::config_t allocate(Launch launch_session, remote_session::capture_source_e
 }
 int main() {
  using enum remote_session::capture_source_e;
- Launch launch {"physical-id"};
+ Launch launch;
+ launch.physical_fallback_output = "physical-id";
  auto pinned = allocate(launch.clone(), active_output);
  // A mirror must join this same game producer. A private exact_output
  // producer would contend with the mirror for the same DXGI duplication.
@@ -1033,6 +1040,15 @@ int main() {
  assert(allocate(launch.clone(), exact_output).capture_output == "remote");
  assert(!allocate(launch.clone(), synthetic_black).capture_output);
  assert(allocate(Launch{}, active_output).capture_source == video::capture_source_e::active_output);
+ Launch private_launch;
+ private_launch.requested_resolution_only = private_launch.virtual_display = true;
+ private_launch.virtual_display_device_id = "private-id";
+ assert(allocate(private_launch.clone(), active_output).capture_output == "private-id");
+ private_launch.virtual_display_device_id.clear();
+ try {
+  (void) allocate(private_launch.clone(), active_output);
+  assert(false && "Missing private output must not fall back to the desktop");
+ } catch (const std::runtime_error &) {}
 }
 '''
 
@@ -1060,8 +1076,9 @@ std::optional<std::string> exclusive_private_capture_output() { return std::null
 }
 namespace display_device {
 bool physical_active = true;
+bool virtual_active = true;
 std::optional<std::string> active_display_name_for_device_id(const std::string &id) {
- if (id == "virtual-id") return "virtual";
+ if (id == "virtual-id" && virtual_active) return "virtual";
  if (id == "physical-id" && physical_active) return "physical";
  return std::nullopt;
 }
@@ -1135,6 +1152,21 @@ int main() {
  config.capture_output = "missing";
  assert(worker.refresh_outputs(0, names, index, config, 0));
  assert(names.empty() && index < 0);
+ // The private producer keeps its verified device pin after admission.
+ // Removal must not switch capture to the still available physical desktop.
+ video::config_t private_config;
+ private_config.capture_output = "virtual-id";
+ video::private_capture_t private_worker {private_config.capture_source, [] { return true; }};
+ auto private_selection = private_worker.bind_selection(private_config);
+ assert(private_selection == video::policy::capture_selection_e::exact_output);
+ assert(private_worker.refresh_outputs(0, names, index, private_config, 0));
+ assert(names.at(index) == "virtual");
+ display_device::virtual_active = false;
+ assert(private_worker.refresh_outputs(0, names, index, private_config, 0));
+ assert(names.empty() && index < 0);
+ auto stale = std::make_shared<platf::display_t>();
+ private_worker.verify_fallback_output(stale, "virtual");
+ assert(!stale);
 }
 '''
 
