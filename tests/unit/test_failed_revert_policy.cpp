@@ -38,7 +38,7 @@ TEST(FailedRevertPolicy, ReplaysTheMissedRevertWithItsOriginalArgumentsOnce) {
   slot.remember(missed);
   ASSERT_TRUE(slot.pending());
 
-  const auto replay = slot.take_if_replayable(idle);
+  const auto replay = slot.replayable(idle);
   ASSERT_TRUE(replay.has_value());
   EXPECT_FALSE(replay->prefer_golden_if_current_missing);
   EXPECT_TRUE(replay->override_managed_ownership);
@@ -46,8 +46,10 @@ TEST(FailedRevertPolicy, ReplaysTheMissedRevertWithItsOriginalArgumentsOnce) {
   EXPECT_FALSE(replay->retain_paused_app);
   EXPECT_TRUE(replay->remove_display_after_restore);
 
+  EXPECT_TRUE(slot.pending());
+  slot.clear();  // Delivered by the helper transport.
   EXPECT_FALSE(slot.pending());
-  EXPECT_FALSE(slot.take_if_replayable(idle).has_value());
+  EXPECT_FALSE(slot.replayable(idle).has_value());
 }
 
 TEST(FailedRevertPolicy, StreamOrLaunchKeepsTheRevertPending) {
@@ -56,14 +58,14 @@ TEST(FailedRevertPolicy, StreamOrLaunchKeepsTheRevertPending) {
 
   policy::host_state_t streaming;
   streaming.stream_active_or_pending = true;
-  EXPECT_FALSE(slot.take_if_replayable(streaming).has_value());
+  EXPECT_FALSE(slot.replayable(streaming).has_value());
 
   policy::host_state_t launching;
   launching.launch_pending = true;
-  EXPECT_FALSE(slot.take_if_replayable(launching).has_value());
+  EXPECT_FALSE(slot.replayable(launching).has_value());
 
   EXPECT_TRUE(slot.pending());
-  EXPECT_TRUE(slot.take_if_replayable(idle).has_value());
+  EXPECT_TRUE(slot.replayable(idle).has_value());
 }
 
 TEST(FailedRevertPolicy, RunningAppBlocksAnEndedStreamRestore) {
@@ -72,7 +74,7 @@ TEST(FailedRevertPolicy, RunningAppBlocksAnEndedStreamRestore) {
 
   policy::host_state_t app_running;
   app_running.app_running = true;
-  EXPECT_FALSE(slot.take_if_replayable(app_running).has_value());
+  EXPECT_FALSE(slot.replayable(app_running).has_value());
   EXPECT_TRUE(slot.pending());
 }
 
@@ -82,13 +84,13 @@ TEST(FailedRevertPolicy, PausedGameRestoreReplaysWhileTheGameAwaitsResume) {
 
   policy::host_state_t paused;
   paused.app_running = true;
-  const auto replay = slot.take_if_replayable(paused);
+  const auto replay = slot.replayable(paused);
   ASSERT_TRUE(replay.has_value());
   EXPECT_TRUE(replay->retain_paused_app);
 
   slot.remember(paused_game_restore());
   paused.stream_active_or_pending = true;
-  EXPECT_FALSE(slot.take_if_replayable(paused).has_value());
+  EXPECT_FALSE(slot.replayable(paused).has_value());
 }
 
 TEST(FailedRevertPolicy, RevertIssuedWhilePausedReplaysWithTheAppStillPaused) {
@@ -97,7 +99,7 @@ TEST(FailedRevertPolicy, RevertIssuedWhilePausedReplaysWithTheAppStillPaused) {
 
   policy::host_state_t paused;
   paused.app_running = true;
-  const auto replay = slot.take_if_replayable(paused);
+  const auto replay = slot.replayable(paused);
   ASSERT_TRUE(replay.has_value());
   EXPECT_FALSE(replay->retain_paused_app);
 }
@@ -110,11 +112,11 @@ TEST(FailedRevertPolicy, SuccessfulApplyClearsAndALaterFailureReplacesTheMissedR
     apply.applied(true);
   }
   EXPECT_FALSE(slot.pending());
-  EXPECT_FALSE(slot.take_if_replayable(idle).has_value());
+  EXPECT_FALSE(slot.replayable(idle).has_value());
 
   slot.remember(paused_game_restore());
   slot.remember(final_stream_restore());
-  const auto replay = slot.take_if_replayable(idle);
+  const auto replay = slot.replayable(idle);
   ASSERT_TRUE(replay.has_value());
   EXPECT_FALSE(replay->retain_paused_app);
   EXPECT_TRUE(replay->remove_display_after_restore);
@@ -135,7 +137,7 @@ TEST(FailedRevertPolicy, FailedOrCancelledApplyKeepsTheOriginalRevertForReplay) 
     {
       policy::apply_scope_t apply {slot};
       // While the APPLY is in flight, the watchdog must not replay under it.
-      EXPECT_FALSE(slot.take_if_replayable(idle).has_value());
+      EXPECT_FALSE(slot.replayable(idle).has_value());
       if (!cancelled) {
         apply.applied(false);
       }
@@ -145,13 +147,13 @@ TEST(FailedRevertPolicy, FailedOrCancelledApplyKeepsTheOriginalRevertForReplay) 
 
   // The helper is reachable again and the host is idle: the original REVERT
   // replays with its original policies.
-  const auto replay = slot.take_if_replayable(idle);
+  const auto replay = slot.replayable(idle);
   ASSERT_TRUE(replay.has_value());
   EXPECT_FALSE(replay->prefer_golden_if_current_missing);
   EXPECT_TRUE(replay->override_managed_ownership);
   EXPECT_TRUE(replay->allow_disabled_recovery);
   EXPECT_TRUE(replay->remove_display_after_restore);
-  EXPECT_FALSE(slot.pending());
+  EXPECT_TRUE(slot.pending());
 }
 
 TEST(FailedRevertPolicy, ApplyThatThrowsKeepsTheMissedRevert) {
@@ -162,7 +164,7 @@ TEST(FailedRevertPolicy, ApplyThatThrowsKeepsTheMissedRevert) {
     throw std::runtime_error("apply failed");
   } catch (const std::runtime_error &) {
   }
-  EXPECT_TRUE(slot.take_if_replayable(idle).has_value());
+  EXPECT_TRUE(slot.replayable(idle).has_value());
 }
 
 // The idle DD settings-save path: streaming_will_stop() has already stopped the
@@ -197,11 +199,12 @@ TEST(FailedRevertPolicy, IdleRevertMissedWithNoWatchdogStartsOneThatReplaysIt) {
   // The new watchdog's tick, once the helper is reachable: the host is still
   // idle, and nothing started a stream.
   ASSERT_TRUE(watchdog_running);
-  const auto replay = slot.take_if_replayable(idle);
+  const auto replay = slot.replayable(idle);
   ASSERT_TRUE(replay.has_value());
   EXPECT_TRUE(replay->prefer_golden_if_current_missing);
   EXPECT_TRUE(replay->allow_disabled_recovery);
   EXPECT_FALSE(replay->retain_paused_app);
+  slot.clear();
   EXPECT_FALSE(slot.pending());
 }
 

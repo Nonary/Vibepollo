@@ -537,8 +537,11 @@ namespace display_helper_integration::helpers {
     const bool desktop_session = session_targets_desktop(session_);
     const bool gen1_framegen_fix = session_.gen1_framegen_fix;
     const bool gen2_framegen_fix = session_.gen2_framegen_fix;
+    bool nvcp_recovery_pending = false;
     const bool best_effort_refresh = config::frame_limiter.disable_vsync &&
-                                     (!platf::has_nvidia_gpu() || !platf::frame_limiter_nvcp::is_available());
+                                     (!platf::has_nvidia_gpu() ||
+                                      !platf::frame_limiter_nvcp::is_available(nullptr, &nvcp_recovery_pending) ||
+                                      nvcp_recovery_pending);
     bool should_force_refresh = gen1_framegen_fix || gen2_framegen_fix || best_effort_refresh;
     if (dummy_plug_mode && !gen1_framegen_fix && !gen2_framegen_fix) {
       should_force_refresh = false;

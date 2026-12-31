@@ -144,9 +144,7 @@ def input_harness(source):
         'std::shared_ptr<input_t> alloc(safe::mail_t mail,',
         'void update_guide_button_permissions(const std::shared_ptr<input_t> &input,',
     )
-    crypto_source = (ROOT / 'src/crypto.h').read_text()
-    permissions = crypto_source[crypto_source.index('  enum class PERM :'):crypto_source.index('  struct command_entry_t')]
-    prelude += '\nnamespace crypto {\n' + permissions + '\n}\n'
+    prelude += '\n#include "src/crypto_perm.h"\n'
     geometry_support = r'''
 void refresh_input_geometry(const std::shared_ptr<input_t> &) {}
 void start_input_geometry_refresh(const std::shared_ptr<input_t> &) {}

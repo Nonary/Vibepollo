@@ -279,8 +279,8 @@ namespace audio {
           return active_encoder.encode(sample, packet);
         },
         [] {
-          // Reserve enough room for the largest supported 640 kbit/s AC-3 access unit.
-          return buffer_t {4096};
+          // A 640 kbit/s AC-3 access unit at 48 kHz and 32 ms is at most 2560 bytes.
+          return buffer_t {MAX_DOLBY_PACKET_SIZE};
         },
         [&](const auto &sample, buffer_t packet, int bytes) {
           if (webrtc_stream::has_active_sessions() && channel_data == nullptr) {
@@ -332,10 +332,13 @@ namespace audio {
     }
   }
 
-  void capture(safe::mail_t mail, config_t config, void *channel_data) {
+  void capture(safe::mail_t mail, config_t config, void *channel_data, bool stream_audio, std::shared_ptr<void> *join_hold) {
     auto shutdown_event = mail->event<bool>(mail::shutdown);
-    if (!config::audio.stream || config.input_only) {
+    if (!stream_audio || config.input_only) {
       shutdown_event->view();
+      return;
+    }
+    if (shutdown_event->peek()) {
       return;
     }
     auto stream = stream_configs[map_stream(config.channels, config.flags[config_t::HIGH_QUALITY])];
@@ -343,8 +346,8 @@ namespace audio {
       apply_surround_params(stream, config.customStreamParams);
     }
 
-    auto ref = get_audio_ctx_ref();
-    if (!ref) {
+    auto ref = context_manager().acquire(join_hold);
+    if (!ref || shutdown_event->peek()) {
       return;
     }
 
@@ -391,7 +394,18 @@ namespace audio {
 #ifdef _WIN32
     capture_only = policy::capture_sink_without_routing(config::audio.sink_capture_only, config::audio.sink, config::audio.virtual_sink, sink);
 #endif
-    if (context_manager().assign(*ref.get(), sink, capture_only)) return;
+    const auto assignment = context_manager().assign(*ref.get(), sink, capture_only, [&] {
+      return shutdown_event->peek();
+    }, config.flags[config_t::HOST_AUDIO] && config::audio.virtual_sink.empty(), [&] {
+      return static_cast<bool>(shutdown_event->view(5s));
+    });
+    if (shutdown_event->peek()) {
+      init_failure_fg.disable();
+      return;
+    }
+    if (assignment) {
+      return;
+    }
 
     auto frame_size = config.packetDuration * stream.sampleRate / 1000;
     bool host_audio = config.flags[config_t::HOST_AUDIO];
@@ -484,11 +498,12 @@ namespace audio {
     return context_manager().acquire();
   }
 
-  std::shared_ptr<void> capture_before_display_change(bool input_only) {
+  std::shared_ptr<void> capture_before_display_change(bool input_only, std::optional<bool> stream_audio) {
 #ifdef _WIN32
-    return context_manager().before_display_change(config::audio.stream, input_only);
+    return context_manager().before_display_change(stream_audio ? *stream_audio : config::audio.stream, input_only);
 #else
     (void) input_only;
+    (void) stream_audio;
     return {};
 #endif
   }

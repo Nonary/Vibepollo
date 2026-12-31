@@ -18,7 +18,8 @@ launch_begin = nvhttp.index('make_launch_session_from_snapshot(')
 launch_end = nvhttp.index('launch_session->gcpersist =', launch_begin)
 launch = nvhttp[launch_begin:launch_end]
 line = next(line for line in launch.splitlines() if 'launch_session->continuous_audio =' in line)
-start = rtsp.index('    if (session->continuous_audio) {')
+audio_helper = rtsp.index('  bool configure_announce_audio(')
+start = rtsp.index('    if (session->continuous_audio) {', audio_helper)
 end = rtsp.index('\n    }', start) + len('\n    }')
 rtsp_gate = rtsp[start:end]
 code = r'''
@@ -35,15 +36,14 @@ using args_t = std::map<std::string, std::string>;
 namespace util { CONVERSION }
 GET_ARG
 struct Session { bool continuous_audio = false; };
-namespace audio { struct config_t { enum { CONTINUOUS_AUDIO }; }; }
-struct Config { struct Audio { bool flags[1] {}; } audio; };
+namespace audio { struct config_t { enum { CONTINUOUS_AUDIO }; bool flags[1] {}; }; }
 std::ostringstream log_sink;
 #define BOOST_LOG(level) log_sink
 bool launch_and_negotiate(const args_t &args) {
-  Session value; auto *launch_session = &value; auto *session = &value; Config config;
+  Session value; auto *launch_session = &value; auto *session = &value; audio::config_t audio_config;
   LAUNCH
   RTSP
-  return config.audio.flags[audio::config_t::CONTINUOUS_AUDIO];
+  return audio_config.flags[audio::config_t::CONTINUOUS_AUDIO];
 }
 int main() {
   assert(!launch_and_negotiate({}));

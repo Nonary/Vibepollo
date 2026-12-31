@@ -276,7 +276,6 @@ namespace config {
     bool auto_capture;
     bool sink_capture_only;  ///< Capture the selected Windows audio sink without changing default outputs.
     std::string format {"opus"};  ///< Encoded stream format: Opus, AC-3, or E-AC-3.
-    bool high_quality_audio {false};  ///< Higher bitrate for negotiated Dolby streams; ignored for Opus.
   };
 
   constexpr int ENCRYPTION_MODE_NEVER = 0;  // Never use video encryption, even if the client supports it
@@ -541,6 +540,8 @@ namespace config {
   extern stream_t stream;
   // One snapshot of the last completed apply; 0 preserves ENet defaults.
   std::chrono::milliseconds get_control_peer_timeout();
+  // Last completed apply, sampled when a PyroWave session creates its encoder.
+  bool get_pyrowave_high_priority();
   extern nvhttp_t nvhttp;
   extern input_t input;
   extern frame_limiter_t frame_limiter;
@@ -572,6 +573,9 @@ namespace config {
   bool adapter_config_overrides_compatible_with_active(
     const std::unordered_map<std::string, std::string> &requested_overrides
   );
+
+  // Resolve Stream Audio over the file + CLI settings using this request's merged app/client overrides.
+  bool stream_audio_for_session(const std::unordered_map<std::string, std::string> &overrides);
 
   // Resolve only this session's app/client layers over file + CLI settings.
   // Never inherit the shared capture owner's process-wide runtime overrides.

@@ -1022,6 +1022,38 @@ dualsense_haptics_gain = 1.5
         <td>Description</td>
         <td colspan="2">
             The name of the audio sink used for audio loopback.
+            <br>
+            On Linux the session broker preserves the configured PipeWire output
+            across a stream, even if HDMI is temporarily unavailable. A newer
+            selection takes priority. If you use automatic selection or the
+            preferred device is absent, WirePlumber chooses the active output.
+            With default history disabled, that can be a newly connected
+            controller. The broker keeps your policy so the preferred device
+            can take over when it returns.
+            PipeWire sessions need <code>pw-metadata</code> on the host.
+            If the broker cannot read the configured preference, it retries
+            setup before changing the output. With host playback enabled,
+            a stream can use the current host monitor without rerouting
+            while the preference service is unavailable.
+            Native PulseAudio exposes only the active
+            output. If you explicitly request automatic routing with `@NONE@`,
+            or a device disappears and the active output changes, the broker
+            leaves that output in place. It cannot distinguish automatic fallback
+            from a selection you made during the stream.
+            After an unacknowledged request, the broker checks for the change
+            for a limited time. If the old output stays selected throughout
+            those checks, a later switch to the requested device is treated
+            as a new selection. Routing and virtual device cleanup are best
+            effort when the audio service stops responding. During a short
+            shutdown the session helper can restore fallback history and your
+            configured output over one PipeWire connection. It checks for a
+            new selection before each change. If shutdown
+            leaves too little time to restore both WirePlumber history and
+            your preferred output, the broker prioritizes the preference.
+            Until that device returns, a streaming headset can stay active.
+            A command that
+            exceeds its deadline may still take effect. The broker does not
+            repeat an unconfirmed change.
             @tip{To find the name of the audio sink follow these instructions.
             <br>
             <br>
@@ -1168,20 +1200,19 @@ dualsense_haptics_gain = 1.5
     <tr><td>Example</td><td colspan="2"><code>audio_format = ac3</code></td></tr>
 </table>
 
-### high_quality_audio
+For AC-3 and E-AC-3, the client requests the audio quality for each stream using
+`x-nv-audio.surround.AudioQuality`. The requested quality selects the Dolby bitrate:
 
-<table>
-    <tr>
-        <td>Description</td>
-        <td colspan="2">
-            When AC-3 or E-AC-3 is accepted by the client, selects a higher Dolby bitrate at the cost of increased
-            network bandwidth. Stereo uses 128 kbit/s by default or 192 kbit/s with high quality; AC-3 5.1 uses
-            384 or 640 kbit/s; E-AC-3 5.1 uses 192 or 384 kbit/s. This setting has no effect when Opus is selected.
-        </td>
-    </tr>
-    <tr><td>Default</td><td colspan="2"><code>disabled</code></td></tr>
-    <tr><td>Example</td><td colspan="2"><code>high_quality_audio = enabled</code></td></tr>
-</table>
+| Format | Standard quality | High quality |
+| --- | ---: | ---: |
+| AC-3 or E-AC-3 stereo | 128 kbit/s | 192 kbit/s |
+| AC-3 5.1 | 384 kbit/s | 640 kbit/s |
+| E-AC-3 5.1 | 192 kbit/s | 384 kbit/s |
+
+**Upgrading:** Remove `high_quality_audio` from the host configuration. Vibepollo ignores
+this setting. If you previously used `high_quality_audio = enabled`, select high audio
+quality on the client if it offers that choice. A client requesting standard quality
+(`AudioQuality=0`) now receives 128 kbit/s for stereo AC-3 even if the old setting is enabled.
 
 ### install_steam_audio_drivers
 
@@ -3399,6 +3430,31 @@ PyroWave is unchanged. Example: `pacing_group_demand_limit = true`.
         <td>Example</td>
         <td colspan="2">@code{}
             pyrowave = disabled
+            @endcode</td>
+    </tr>
+</table>
+
+### pyrowave_high_priority
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Requests HIGH global priority for the Windows and Linux PyroWave Vulkan encode queue.
+            If the driver lacks support or refuses the request, the host uses MEDIUM.
+            The session log reports the requested and effective priority.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            enabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            pyrowave_high_priority = disabled
             @endcode</td>
     </tr>
 </table>

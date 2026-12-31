@@ -111,7 +111,8 @@ namespace stream {
     bool has_capture_runtime_owner(const shared_runtime_finalize_context_t &context = {});
     bool has_shared_runtime_owner(const shared_runtime_finalize_context_t &context = {});
     void arm_shared_runtime_cleanup(
-      std::optional<std::array<std::uint8_t, 16>> virtual_display_guid_bytes = std::nullopt
+      std::optional<std::array<std::uint8_t, 16>> virtual_display_guid_bytes = std::nullopt,
+      bool app_restore_dispatched = false
     );
     void start_shared_platform_if_needed();
     // Called after RTSP game transports stop, while the lifecycle mutex is held.
@@ -140,6 +141,8 @@ namespace stream {
     int start(session_t &session, const std::string &addr_string);
     void stop(session_t &session);
     void graceful_stop(session_t &session);
+    // Called with the lifecycle mutex held, before a tracked game's cleanup.
+    void notify_tracked_game_exit();
     void join(session_t &session, bool lifecycle_lock_held = false, bool defer_pause_until_unlock = false);
 
     /**

@@ -66,7 +66,10 @@ extern "C" drmModePropertyBlobPtr drmModeGetPropertyBlob(int,uint32_t) {
 }
 extern "C" void drmModeFreePropertyBlob(drmModePropertyBlobPtr b) { delete static_cast<hdr_output_metadata*>(b->data); delete b; }
 namespace platf {
- struct img_t { std::optional<std::chrono::steady_clock::time_point> frame_timestamp,host_processing_timestamp,capture_pacing_timestamp; };
+ struct img_t {
+  std::optional<std::chrono::steady_clock::time_point> frame_timestamp,host_processing_timestamp,capture_pacing_timestamp;
+  std::uint64_t presentation_sequence=0;
+ };
  using push_captured_image_cb_t=std::function<bool(std::shared_ptr<img_t>&&,bool)>;
  using pull_free_image_cb_t=std::function<bool(std::shared_ptr<img_t>&)>;
  namespace kms {
@@ -100,7 +103,7 @@ namespace platf {
        }
        if (probe::scenario=="empty-then-export-lost") { errno=ENOENT; return -1; }
        request.flags=VIBESHINE_DRM_FRAME_READY;
-       request.sequence=probe::dequeues;
+       request.sequence=probe::scenario=="retained-presentation" ? 17 : probe::dequeues;
        request.timestamp_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(
          std::chrono::steady_clock::now().time_since_epoch()).count();
        request.width=1920; request.height=1080; request.fourcc=DRM_FORMAT_XRGB8888;
@@ -200,6 +203,7 @@ int main(int argc,char**argv) {
      return true;
    }
    assert(captured && out);
+   assert(out->presentation_sequence==p.presentation_sequence);
    const auto selected=p.hdr_metadata_generation.selected(7,10);
    if(!probe::fail) {
      assert(selected->is_hdr()==(probe::eotf==2));
@@ -209,6 +213,14 @@ int main(int argc,char**argv) {
  };
  auto attempt=[&]{return p.capture_presentation_events(push,pull,&cursor);};
  auto commit=[&]{assert(p.commit_pending_capture_metadata()); assert(!p.pending_exported_frame); ++restarts;};
+ if(scenario=="retained-presentation") {
+   assert(attempt()==capture_e::ok);
+   p.request_refresh();
+   assert(attempt()==capture_e::ok);
+   assert(delivered==2 && probe::dequeues==2 && p.presentation_sequence==17);
+   std::cout<<"event "<<scenario<<": deliveries="<<delivered<<" sequence="<<p.presentation_sequence<<"\n";
+   return 0;
+ }
  if(scenario.starts_with("hyprland-second-")) {
   assert(attempt()==capture_e::reinit); assert(delivered==0);
   assert(!p.commit_pending_capture_metadata());
@@ -322,7 +334,7 @@ def main():
             print(compiled.stdout + compiled.stderr)
             return compiled.returncode
         results, failed = [], False
-        for scenario in ['nonpq-churn-0', 'nonpq-churn-1', 'nonpq-churn-3', 'nonpq-hdr-transitions', 'teardown-recovery', 'hyprland-sdr', 'hyprland-second-pq', 'hyprland-second-gamma', 'hyprland-second-hlg', 'hyprland-second-unknown', 'empty-then-recovered', 'empty-then-device-lost', 'empty-then-export-lost', 'empty-then-invalid-wait', 'empty-then-invalid-export', 'empty-lasting', 'empty-pending', 'pending-without-gap', 'new-owner-during-frame']:
+        for scenario in ['nonpq-churn-0', 'nonpq-churn-1', 'nonpq-churn-3', 'nonpq-hdr-transitions', 'teardown-recovery', 'hyprland-sdr', 'hyprland-second-pq', 'hyprland-second-gamma', 'hyprland-second-hlg', 'hyprland-second-unknown', 'empty-then-recovered', 'empty-then-device-lost', 'empty-then-export-lost', 'empty-then-invalid-wait', 'empty-then-invalid-export', 'empty-lasting', 'empty-pending', 'pending-without-gap', 'new-owner-during-frame', 'retained-presentation']:
             result = subprocess.run([str(binary), scenario], capture_output=True, text=True, timeout=10, env=os.environ.copy())
             results.append(result.stdout + result.stderr)
             failed |= result.returncode != 0

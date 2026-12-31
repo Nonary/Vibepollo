@@ -124,6 +124,19 @@ namespace VDISPLAY_SUNSHINE {
 '''
 
 PROGRAM += production_helper
+# Replay the creation path after capability-backed catalog reconciliation.
+plan_start = SOURCE.index("const bool requested_refresh_available =")
+plan_end = SOURCE.index(";", SOURCE.index("const auto reclaimed_plan =", plan_start)) + 1
+PROGRAM += r"""
+  enum class ExistingVirtualDisplayPresence { missing, inactive, active };
+  auto plan(sunshine_driver::ControlClient &client, std::uint64_t display_id,
+            std::uint32_t width, std::uint32_t height, std::uint32_t requested_fps,
+            ExistingVirtualDisplayPresence existing_presence, bool reusable_with_current_provenance,
+            bool requested_resolution_only = false, bool replace_existing = true) {
+""" + SOURCE[plan_start:plan_end] + r"""
+    return reclaimed_plan;
+  }
+"""
 PROGRAM += r'''
 
   bool invoke(
@@ -234,6 +247,44 @@ int main() {
   };
   expect(VDISPLAY_SUNSHINE::invoke(client, id, width, height, refresh), true,
          "positive helper rate remains supported");
+#if HELPER_TAKES_CLIENT
+  // A Windows rate match must not certify a descriptor of a different size:
+  // the driver cannot switch the reused target to the new client resolution.
+  using presence = VDISPLAY_SUNSHINE::ExistingVirtualDisplayPresence;
+  using action = VDISPLAY::policy::reclaimed_display_action;
+  const auto active = [&](bool provenance = true, bool requested_only = false) {
+    return VDISPLAY_SUNSHINE::plan(client, id, width, height, refresh, presence::active,
+                                    provenance, requested_only);
+  };
+  for (const bool requested_only : {false, true}) {
+    const auto retained = active(true, requested_only);
+    expect(retained.action == action::reuse && retained.preserve_device_identity &&
+           retained.activation_apply_required, true, "active reconnect reuses with session APPLY");
+    expect(active(false, requested_only).action == action::recreate, true,
+           "active reconnect rejects stale render adapter");
+  }
+  expect(VDISPLAY_SUNSHINE::plan(client, id, width, height, 83'000, presence::active, true).action
+         == action::recreate, true, "active reconnect rejects unsupported refresh");
+  expect(VDISPLAY_SUNSHINE::plan(client, id, width, height, refresh, presence::missing, true).action
+         == action::recreate, true, "missing full-catalog target is not an active reclaim");
+  const auto join = VDISPLAY_SUNSHINE::plan(client, id, width, height, 83'000,
+                                              presence::active, true, false, false);
+  expect(join.action == action::reuse && !join.activation_apply_required, true,
+         "shared non-replacement join keeps its existing mode");
+  client.state.entry_count = sunshine_driver::kMaxDisplayStateEntries + 1;
+  expect(active().action == action::recreate, true, "invalid state cannot certify active mode");
+  client.state.entry_count = 1;
+  client.state.entries[0].width = width + 16;
+  expect(active().action == action::recreate, true, "active reconnect honors resolution change");
+  expect(VDISPLAY_SUNSHINE::invoke(client, id, width, height, refresh), false,
+         "positive helper rate with a different descriptor size is rejected");
+  client.state.entries[0].width = width;
+  client.query_succeeds = false;
+  expect(active().action == action::recreate, true, "a rate alone cannot certify active descriptor size");
+  expect(VDISPLAY_SUNSHINE::invoke(client, id, width, height, refresh), true,
+         "positive helper rate survives a failed descriptor query");
+  client.query_succeeds = true;
+#endif
 
   coordinator.devices = display_device::EnumeratedDeviceList {
     display_device::EnumeratedDevice {.virtual_display = true, .stable_display_id = id}

@@ -133,6 +133,16 @@ class ArchiveTests(unittest.TestCase):
         with package() as archive:
             self.assertNotIn(helper, deploy.inspect_archive(archive, VERSION))
 
+    def test_session_audio_query_is_optional_and_admitted_by_exact_name(self):
+        helper = 'usr/libexec/vibeshine/vibepollo-session-audio-query'
+        with package() as archive:
+            self.assertNotIn(helper, deploy.inspect_archive(archive, VERSION))
+        with package(extra=[tarfile.TarInfo(helper)]) as archive:
+            self.assertIn(helper, deploy.inspect_archive(archive, VERSION))
+        with package(extra=[tarfile.TarInfo(helper + '.unexpected')]) as archive:
+            with self.assertRaisesRegex(deploy.DeployError, 'Unexpected artifact/type'):
+                deploy.inspect_archive(archive, VERSION)
+
     def test_missing_recovery_helper_fails_preflight(self):
         with package(omit=['usr/libexec/vibeshine/vibepollo-display-power']) as archive:
             with self.assertRaises(deploy.DeployError):
@@ -449,7 +459,9 @@ class NativePackageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)
             candidate = base / 'candidate.tar.gz'
-            with package() as fixture, tarfile.open(candidate, 'w:gz') as output:
+            helper = tarfile.TarInfo('usr/libexec/vibeshine/vibepollo-session-audio-query')
+            helper.mode = 0o755
+            with package(extra=[helper]) as fixture, tarfile.open(candidate, 'w:gz') as output:
                 for member in fixture:
                     output.addfile(member, fixture.extractfile(member) if member.isfile() else None)
             destination = base / 'candidate.pkg.tar.gz'
@@ -463,6 +475,7 @@ class NativePackageTests(unittest.TestCase):
                 self.assertEqual(result.extractfile('.INSTALL').read(),
                                  (ROOT / 'packaging/linux/Arch/vibepollo.install').read_bytes())
                 self.assertEqual(result.getmember('usr/libexec/vibeshine/vibepollo-host').mode, 0o750)
+                self.assertEqual(result.getmember(helper.name).mode, 0o755)
                 self.assertEqual(result.getmember('usr/share/vibepollo').mode, 0o755)
                 for member in result:
                     self.assertEqual((member.uid, member.gid), (0, 0))
@@ -825,12 +838,16 @@ class PolicyTests(unittest.TestCase):
 
     def test_synthetic_encoder_probe_does_not_require_future_client_capture_logs(self):
         with mock.patch.object(deploy, 'unit_properties', return_value={
-                'ActiveState': 'active', 'ControlGroup': '/system.slice/vibepollo.service', 'InvocationID': 'a' * 32}), \
+                'ActiveState': 'active', 'ControlGroup': '/system.slice/vibepollo.service', 'InvocationID': 'a' * 32,
+                'StatusText': 'Vibepollo generation 7 is listening with H.264 encoders'}), \
                 mock.patch.object(Path, 'read_text', return_value='123\n'), \
                 mock.patch.object(deploy, 'run', return_value=mock.Mock(stdout='users:(("host",pid=123,fd=1))')), \
                 mock.patch.object(deploy, 'capture_logs', return_value='Found H.264 encoder: h264_nvenc [nvenc]'), \
+                mock.patch.object(deploy.pwd, 'getpwnam', return_value=SimpleNamespace(pw_gid=85)), \
+                mock.patch.object(deploy, 'session_binding', return_value=('7', 'kwin')) as binding, \
                 mock.patch.object(deploy, 'managed_pool_state', return_value='active'):
             status, detail = deploy.health()
+            binding.assert_called_once_with(85)
         self.assertEqual(status, 'healthy')
         self.assertIn('capture untested', detail)
 
@@ -943,10 +960,83 @@ class PolicyTests(unittest.TestCase):
             with self.assertRaisesRegex(deploy.DeployError, 'still populated'):
                 deploy.quiesce()
 
+    def test_controller_binding_selects_backend_and_accepts_legacy_kwin_records(self):
+        with tempfile.TemporaryDirectory() as directory:
+            record = Path(directory) / 'session.env'
+            info = SimpleNamespace(st_mode=stat.S_IFREG | 0o640, st_uid=0, st_gid=85)
+            with mock.patch.object(os, 'fstat', return_value=info):
+                for backend in ('kwin', 'hyprland-kms', None):
+                    record.write_text('generation=7\n' + (f'backend={backend}\n' if backend else ''))
+                    self.assertEqual(deploy.session_binding(85, record), ('7', backend or 'kwin'))
+                for invalid in ('backend=unknown', 'backend=kwin\nbackend=hyprland-kms', 'generation=8', 'broken'):
+                    record.write_text(f'generation=7\n{invalid}\n')
+                    with self.assertRaises(deploy.DeployError):
+                        deploy.session_binding(85, record)
+                with self.assertRaisesRegex(deploy.DeployError, 'Untrusted'):
+                    deploy.session_binding(84, record)
+                link = Path(directory) / 'link'
+                link.symlink_to(record)
+                with self.assertRaises(OSError):
+                    deploy.session_binding(85, link)
+
+    def test_hyprland_probe_observes_bound_generation_without_virtual_displays(self):
+        account = SimpleNamespace(pw_uid=85, pw_gid=85)
+        units = {'ActiveState': 'active', 'ControlGroup': '/host', 'InvocationID': 'a' * 32,
+                 'StatusText': 'Vibepollo generation 7 is listening with H.264 encoders'}
+        with mock.patch.object(deploy.pwd, 'getpwnam', return_value=account), \
+                mock.patch.object(deploy, 'session_binding', return_value=('7', 'hyprland-kms')), \
+                mock.patch.object(deploy, 'unit_properties', return_value=units), \
+                mock.patch.object(Path, 'read_text', return_value='123'), \
+                mock.patch.object(deploy, 'capture_logs', return_value='Found H.264 encoder:'), \
+                mock.patch.object(deploy, 'run', return_value=mock.Mock(stdout='pid=123')) as run, \
+                mock.patch.object(deploy, 'managed_pool_state') as pool:
+            self.assertEqual(deploy.session_probe()[0], 'healthy')
+            args = run.call_args_list[0].args
+            self.assertIn('VIBEPOLLO_SESSION_GENERATION=7', args)
+            self.assertEqual(args[-1], 'display-observe')
+            units['StatusText'] = 'Vibepollo generation 6 is listening with H.264 encoders'
+            self.assertEqual(deploy.session_probe()[0], 'unknown')
+            run.side_effect = deploy.DeployError('Broker rejected the generation')
+            with self.assertRaisesRegex(deploy.DeployError, 'Broker rejected'):
+                deploy.session_probe()
+            pool.assert_not_called()
+
+    def test_health_retries_when_host_restarts_while_collecting_evidence(self):
+        initial = {'ActiveState': 'active', 'ControlGroup': '/host', 'InvocationID': 'a' * 32,
+                   'StatusText': 'Vibepollo generation 7 is listening with H.264 encoders'}
+        for backend in ('kwin', 'hyprland-kms'):
+            for replacement in ({**initial, 'InvocationID': 'b' * 32}, {**initial, 'ActiveState': 'deactivating'}):
+                with self.subTest(backend=backend, replacement=replacement), \
+                        mock.patch.object(deploy, 'unit_properties', side_effect=[initial, initial, initial, replacement]), \
+                        mock.patch.object(Path, 'read_text', return_value='123'), \
+                        mock.patch.object(deploy, 'run', return_value=mock.Mock(stdout='pid=123')), \
+                        mock.patch.object(deploy, 'capture_logs', return_value='Found H.264 encoder:'), \
+                        mock.patch.object(deploy, 'managed_pool_state', return_value='idle'):
+                    self.assertEqual(deploy.health(('7', backend))[0], 'unknown')
+
+    def test_kwin_probe_requires_power_helper_readiness(self):
+        account = SimpleNamespace(pw_uid=85, pw_gid=85)
+        popen = subprocess.Popen
+        for response in ('R', 'X'):
+            with self.subTest(response=response), \
+                    mock.patch.object(deploy.pwd, 'getpwnam', return_value=account), \
+                    mock.patch.object(deploy, 'session_binding', return_value=('7', 'kwin')), \
+                    mock.patch.object(deploy.subprocess, 'Popen', side_effect=lambda args, **kwargs:
+                                      popen(['printf', response], **kwargs)) as client, \
+                    mock.patch.object(deploy, 'health', return_value=('healthy', 'ready')) as health:
+                if response == 'R':
+                    self.assertEqual(deploy.session_probe(), ('healthy', 'ready'))
+                    health.assert_called_once_with(('7', 'kwin'))
+                else:
+                    with self.assertRaisesRegex(deploy.DeployError, 'did not become ready'):
+                        deploy.session_probe()
+                    health.assert_not_called()
+                self.assertEqual(client.call_args.args[0][-1], 'display-power')
+
     def test_readiness_retries_startup_probe_failures(self):
         with mock.patch.object(deploy, 'unit_properties', return_value={'ActiveState': 'active'}), \
                 mock.patch.object(deploy.time, 'sleep'), \
-                mock.patch.object(deploy, 'power_probe', side_effect=[
+                mock.patch.object(deploy, 'session_probe', side_effect=[
                     deploy.DeployError('starting'), ('unknown', 'probing encoders'), ('healthy', 'ready')]):
             self.assertEqual(deploy.readiness(10), ('healthy', 'ready'))
 
@@ -1006,14 +1096,17 @@ class ManagedPoolReadinessTests(unittest.TestCase):
                 return '123\n'
             return original_read(path, *args, **kwargs)
 
-        with mock.patch.object(deploy, 'unit_properties', return_value={
-                'ActiveState': 'active', 'ControlGroup': '/system.slice/vibepollo.service',
-                'InvocationID': 'a' * 32}), \
+        units = {'ActiveState': 'active', 'ControlGroup': '/system.slice/vibepollo.service',
+                 'InvocationID': 'a' * 32, 'StatusText': 'Vibepollo generation 7 is listening with H.264 encoders'}
+        with mock.patch.object(deploy, 'unit_properties', return_value=units), \
                 mock.patch.object(Path, 'read_text', read_text), \
                 mock.patch.object(deploy, 'run', return_value=mock.Mock(stdout='users:(("host",pid=123,fd=1))')), \
                 mock.patch.object(deploy, 'capture_logs', return_value='Found H.264 encoder: h264_nvenc [nvenc]'), \
                 mock.patch.object(deploy, 'managed_pool_state', side_effect=lambda: original_state(self.drm, self.control)):
-            status, detail = deploy.health()
+            status, detail = deploy.health(('7', 'kwin'))
+            # A greeter's power acknowledgement cannot certify its successor.
+            units['StatusText'] = 'Vibepollo generation 8 is listening with H.264 encoders'
+            self.assertEqual(deploy.health(('7', 'kwin'))[0], 'unknown')
         self.assertEqual(status, 'healthy')
         self.assertIn('dormant managed pool (idle)', detail)
         self.assertIn('client capture untested', detail)

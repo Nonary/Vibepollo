@@ -95,7 +95,15 @@ has_disabled_recovery_parameter = "allow_disabled_recovery" in integration[:inte
 has_recovery_ticket_parameter = "RecoveryTicket" in integration[:integration.index("{")]
 has_ownership_policy_parameter = "RevertOwnershipPolicy" in integration[:integration.index("{")]
 has_final_restore_policy_parameter = "FinalRestoreDisplayPolicy" in integration[:integration.index("{")]
-has_failed_revert = "failed_revert_policy" in integration
+has_failed_revert = "dispatch_revert(" in integration or "failed_revert_policy" in integration
+retry = ""
+if "dispatch_revert(" in integration:
+    dispatch = function(integration_source[integration_source.index(integration):], "static bool dispatch_revert(")
+    integration = dispatch + "\n" + integration
+    retry = function(integration_source, "static void retry_failed_revert_if_idle()")
+    retry += "\n" + function(integration_source, "static bool watchdog_should_stop(std::stop_token st)")
+    worker = function(integration_source, "static void watchdog_proc(std::stop_token st)")
+    retry += "\n" + worker.replace("std::this_thread::sleep_for(100ms);", "integration_fake::advance_clock();")
 integration_wrapper = "" if has_disabled_recovery_parameter else "\n  bool revert(bool prefer, bool override_owner, bool) { return revert(prefer, override_owner); }\n"
 ticket_declaration = "" if not has_recovery_ticket_parameter else r'''
   struct RecoveryTicket {
@@ -139,7 +147,9 @@ program = r'''
 #include <set>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <stop_token>
 #include <vector>
 #include "src/platform/windows/display_helper_borrow_gate.h"
 #if HAS_FAILED_REVERT
@@ -163,9 +173,10 @@ namespace display_helper::borrow {
 }
 struct NullLog { template<class T> NullLog &operator<<(const T &) { return *this; } };
 #define BOOST_LOG(level) NullLog {}
-constexpr int info = 0, warning = 1, debug = 2;
 
 namespace integration_fake {
+  int app_id = -1;
+  bool stream_active = false, rtsp_pending = false, webrtc_capture = false;
   int ownership_checks = 0, cancels = 0, verification_invalidations = 0;
   int queue_clears = 0, helper_calls = 0, helper_starts = 0, revert_sends = 0, active_clears = 0;
   bool cleanup_allowed = true, physical_restore_allowed = true, helper_start_result = true, send_result = true;
@@ -178,10 +189,17 @@ namespace integration_fake {
   std::atomic<std::uint64_t> cleanup_generation {0}, control_generation {0};
 #if HAS_FAILED_REVERT
   display_helper::failed_revert_policy::slot_t failed_revert;
-  bool dd_enabled = true;
-  int watchdog_starts = 0, current_app_id = 0;
+  int watchdog_starts = 0;
+  std::stop_source worker_stop;
+  int sleeps = 0;
+  void advance_clock() {
+    assert(++sleeps <= 150);
+    if (sleeps == 50) helper_start_result = true;
+  }
 #endif
   void reset() {
+    app_id = -1;
+    stream_active = rtsp_pending = webrtc_capture = false;
     ownership_checks = cancels = verification_invalidations = queue_clears = 0;
     helper_calls = helper_starts = revert_sends = active_clears = 0;
     cleanup_allowed = physical_restore_allowed = helper_start_result = send_result = true;
@@ -191,8 +209,9 @@ namespace integration_fake {
     cleanup_generation.store(0); control_generation.store(0);
 #if HAS_FAILED_REVERT
     failed_revert.clear();
-    dd_enabled = true;
-    watchdog_starts = current_app_id = 0;
+    watchdog_starts = 0;
+    worker_stop = std::stop_source{};
+    sleeps = 0;
 #endif
   }
 }
@@ -276,10 +295,26 @@ namespace remote_display_topology {
 }
 namespace proc {
   void defer_display_revert() {}
-#if HAS_FAILED_REVERT
-  struct proc_t { int current_app_id() const { return integration_fake::current_app_id; } };
-  proc_t proc;
-#endif
+  struct Proc { int current_app_id() const { return integration_fake::app_id; } } proc;
+}
+namespace rtsp_stream {
+  bool has_pending_launch_or_startup() { return integration_fake::rtsp_pending; }
+  int session_count_no_cleanup() { return int(integration_fake::stream_active); }
+}
+namespace webrtc_stream {
+  bool has_capture_active() { return integration_fake::webrtc_capture; }
+}
+namespace nvhttp {
+  std::mutex &stream_lifecycle_mutex() { static std::mutex mutex; return mutex; }
+}
+namespace stream::session {
+  std::atomic_uint cleanup_reservations = 0;
+  bool has_capture_runtime_owner() {
+    return integration_fake::stream_active || integration_fake::rtsp_pending || integration_fake::webrtc_capture;
+  }
+}
+namespace platf::virtual_display_cleanup {
+  bool in_progress() { return false; }
 }
 namespace VDISPLAY {
   enum class ensure_display_backend_e { none, sunshine, sudovda };
@@ -293,6 +328,10 @@ namespace VDISPLAY {
   void cancel_all_virtual_display_recovery_monitors() { ++integration_fake::cancels; }
 }
 namespace platf::display_helper_client {
+#if HAS_REPLAY
+  bool send_ping(std::optional<bool> stream_owner_active);
+  void reset_connection() {}
+#endif
   bool send_revert(std::string, std::uint64_t *connection_generation = nullptr) {
     ++integration_fake::revert_sends;
     if (connection_generation && integration_fake::send_result) *connection_generation = 7;
@@ -327,15 +366,21 @@ namespace {
   void clear_active_session() { ++integration_fake::active_clears; }
 #if HAS_FAILED_REVERT
   auto &g_failed_revert = integration_fake::failed_revert;
-  bool dd_feature_enabled() { return integration_fake::dd_enabled; }
+  bool dd_feature_enabled() { return integration_fake::helper_automation_enabled; }
   bool shutdown_requested() { return false; }
   void start_watchdog() { ++integration_fake::watchdog_starts; }
 #endif
 }
 namespace display_helper_integration {
+  bool stream_is_active_or_pending() { return integration_fake::stream_active; }
+#if HAS_REPLAY
+  void stop_watchdog() { integration_fake::worker_stop.request_stop(); }
+#endif
 ''' + ticket_declaration + integration + r'''
 ''' + integration_wrapper + r'''
 }
+using display_helper_integration::stream_is_active_or_pending;
+''' + retry + r'''
 
 #if HAS_OWNERSHIP_POLICY
 static void test_paused_normal_restore_retains_removal_guard() {
@@ -390,6 +435,23 @@ static void test_foreign_owner_defers_without_touching_recovery() {
   assert(ownership_checks == 1 && cancels == 1 && helper_starts == 1 && revert_sends == 1);
 }
 
+static void test_interrupted_resume_releases_idle_generation_when_helper_unavailable() {
+  using namespace integration_fake;
+  // Resume published a new APPLY, but never reached watchdog startup. A
+  // leftover session generation makes the retained worker reject its stop.
+  for (std::string_view owner : {"paused", "stream", "startup", "capture", "idle"}) {
+    reset();
+    app_id = owner == "paused" ? 1 : -1;
+    stream_active = owner == "stream";
+    rtsp_pending = owner == "startup";
+    webrtc_capture = owner == "capture";
+    helper_start_result = false;
+    assert(!display_helper_integration::revert(true, false, false));
+    assert(helper_starts == 1 && revert_sends == 0 && !restore_expected.load());
+    assert(active_clears == int(owner == "idle"));
+  }
+}
+
 static void test_failed_helper_start_and_failed_send_never_report_success() {
   using namespace integration_fake;
   reset(); helper_start_result = false;
@@ -411,7 +473,7 @@ static void test_failed_helper_start_and_failed_send_never_report_success() {
 static void test_missed_revert_is_kept_for_the_watchdog() {
   using namespace integration_fake;
   // The helper could not be started: the REVERT waits and the watchdog starts.
-  reset(); helper_start_result = false; current_app_id = 5;
+  reset(); helper_start_result = false; app_id = 5;
   assert(!display_helper_integration::revert(false, true, false));
   assert(failed_revert.pending() && watchdog_starts == 1);
   // The helper started but the REVERT was not delivered.
@@ -423,9 +485,58 @@ static void test_missed_revert_is_kept_for_the_watchdog() {
   assert(display_helper_integration::revert(false, true, false));
   assert(!failed_revert.pending() && watchdog_starts == 1);
   // With display automation disabled nothing is kept for a replay.
-  reset(); dd_enabled = false; send_result = false;
-  assert(!display_helper_integration::revert(false, true, false));
+  reset(); helper_automation_enabled = false; send_result = false;
+  assert(!display_helper_integration::revert(false, true, true));
   assert(!failed_revert.pending() && watchdog_starts == 0);
+}
+#endif
+
+#if HAS_REPLAY
+static void test_idle_settings_save_retries_in_the_watchdog_loop() {
+  using namespace integration_fake;
+  reset(); helper_start_result = false;
+  assert(!display_helper_integration::revert(true, false, false));
+  assert(watchdog_starts == 1 && failed_revert.pending());
+  // The first helper startup still fails. Advance one polling interval and
+  // let the actual worker reconnect, deliver the REVERT, and request stop.
+  watchdog_proc(worker_stop.get_token());
+  assert(worker_stop.stop_requested() && sleeps == 50);
+  assert(revert_sends == 1 && last_prefer_golden && !failed_revert.pending());
+}
+
+static void test_replay_is_retained_until_dispatch_and_preserves_cleanup_policy() {
+  using namespace integration_fake;
+  using namespace display_helper_integration;
+  auto &monitor = orphan_recovery_monitor();
+  reset(); monitor.published.reset();
+  helper_start_result = false;
+  assert(!revert(false, false, true, nullptr, RevertOwnershipPolicy::AllOwnersMustRelease,
+                 FinalRestoreDisplayPolicy::RemoveAfterRestore));
+  assert(watchdog_starts == 1 && failed_revert.pending());
+  helper_start_result = true;
+  rtsp_pending = true;
+  retry_failed_revert_if_idle();
+  rtsp_pending = false;
+  cleanup_allowed = false;
+  retry_failed_revert_if_idle();
+  assert(failed_revert.pending() && revert_sends == 0);
+  cleanup_allowed = true;
+  send_result = false;
+  retry_failed_revert_if_idle();
+  assert(failed_revert.pending() && revert_sends == 1 && !monitor.published);
+  send_result = true;
+  last_prefer_golden = true; helper_override = false;
+  retry_failed_revert_if_idle();
+  retry_failed_revert_if_idle();
+  assert(!failed_revert.pending() && revert_sends == 2 && watchdog_starts == 1);
+  assert(!last_prefer_golden && helper_override);
+  assert(monitor.published && monitor.published->remove_after_restore && monitor.published->ticket.id == 2);
+
+  reset(); app_id = 5; cleanup_allowed = false; send_result = false;
+  assert(!revert(true, false, false, nullptr, RevertOwnershipPolicy::RetainPausedNormalGame));
+  send_result = true;
+  retry_failed_revert_if_idle();
+  assert(revert_sends == 2 && !failed_revert.pending());
 }
 #endif
 
@@ -796,9 +907,14 @@ int main() {
   test_disabled_configuration_still_cleans_up_existing_mutation();
   test_ordinary_disabled_revert_does_not_start_or_send();
   test_foreign_owner_defers_without_touching_recovery();
+  test_interrupted_resume_releases_idle_generation_when_helper_unavailable();
   test_failed_helper_start_and_failed_send_never_report_success();
 #if HAS_FAILED_REVERT
   test_missed_revert_is_kept_for_the_watchdog();
+#endif
+#if HAS_REPLAY
+  test_idle_settings_save_retries_in_the_watchdog_loop();
+  test_replay_is_retained_until_dispatch_and_preserves_cleanup_policy();
 #endif
 #if HAS_RECOVERY_TICKET
   test_incident_captures_targets_before_dispatch_and_rejects_failed_or_override_dispatch();
@@ -827,5 +943,5 @@ with tempfile.TemporaryDirectory(prefix="display-helper-recovery-") as temporary
         retained_source.parent.mkdir(parents=True, exist_ok=True)
         retained_source.write_text(program)
     binary = directory / "test"
-    subprocess.run([compiler, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", f"-DHAS_SETTLEMENT={int(has_settlement)}", f"-DHAS_OWNERSHIP_POLICY={int(has_ownership_policy_parameter)}", f"-DHAS_FINAL_RESTORE_POLICY={int(has_final_restore_policy_parameter)}", f"-DHAS_DISABLED_RECOVERY={int(has_disabled_recovery_parameter)}", f"-DHAS_RECOVERY_TICKET={int(has_recovery_ticket_parameter)}", f"-DHAS_PRESERVE={int(has_preserve)}", f"-DHAS_FAILED_REVERT={int(has_failed_revert)}", "-I", str(root), str(source), "-o", str(binary)], check=True)
+    subprocess.run([compiler, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", f"-DHAS_SETTLEMENT={int(has_settlement)}", f"-DHAS_OWNERSHIP_POLICY={int(has_ownership_policy_parameter)}", f"-DHAS_FINAL_RESTORE_POLICY={int(has_final_restore_policy_parameter)}", f"-DHAS_DISABLED_RECOVERY={int(has_disabled_recovery_parameter)}", f"-DHAS_RECOVERY_TICKET={int(has_recovery_ticket_parameter)}", f"-DHAS_PRESERVE={int(has_preserve)}", f"-DHAS_FAILED_REVERT={int(has_failed_revert)}", f"-DHAS_REPLAY={int(bool(retry))}", "-I", str(root), str(source), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)

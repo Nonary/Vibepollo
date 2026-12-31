@@ -5,16 +5,16 @@ and it is developed and tested on **CachyOS with KDE Plasma 6 on Wayland**. Othe
 distributions should work but get less testing. There is no AppImage, Flatpak, Debian, Fedora, or
 Docker build in this beta.
 
-An explicit, experimental [Hyprland physical-display subset](hyprland.md) is available through
-the manual native-package path. It requires UWSM and does not provide private outputs, HDR
-or Steam/Xwayland application launching.
+For an experimental [Hyprland physical-display host](hyprland.md), install the native package
+manually and select the UWSM-managed session. The installer script supports subsequent upgrades
+when the machine policy selects `hyprland-kms`. Streaming requires an enabled physical SDR output.
 
 ## Requirements
 
 | Requirement | Detail |
 | --- | --- |
 | Distribution | Arch Linux or CachyOS, x86_64. Vibepollo is tuned for CachyOS. |
-| Desktop | KDE Plasma 6 on **Wayland**, started by **SDDM** or **Plasma Login Manager**. GNOME, other compositors, X11 sessions, and remote logins are not streamed. |
+| Desktop | KDE Plasma 6 on **Wayland**, started by **SDDM** or **Plasma Login Manager**. The experimental Hyprland KMS policy supports a UWSM-managed Hyprland desktop. Other compositors, X11 sessions, and remote logins are not streamed. |
 | Kernel | Linux **6.16 or newer**, plus the headers for the kernel you boot (for example `linux-cachyos-headers`). The virtual-display driver is built with DKMS during installation. |
 | GPU | A GPU with a hardware **H.264** encoder. Testing has focused on NVIDIA and modern AMD GPUs; older cards may not work properly. NVIDIA uses NVENC through `nvidia-utils`; AMD needs `libva-mesa-driver`; Intel needs `intel-media-driver`. HEVC and AV1 are used when available. |
 | Pre-login streaming | NVIDIA only, with Plasma Login Manager or [SDDM running KWin on Wayland](sddm.md). The SDDM greeter has its own display-server configuration. AMD and Intel machines stream after you log in. |
@@ -160,9 +160,10 @@ there are four.
    if asked. A kernel that still holds an older driver, or a pending Secure Boot key
    enrollment, needs one reboot. On the Secure Boot path the firmware shows the blue MOK Manager
    screen: choose **Enroll MOK**, continue, and enter the password you typed during installation.
-2. **Pair Moonlight.** Open <https://localhost:47990> on the machine, create the Web UI username
-   and password, then enter the Moonlight PIN. The Web UI stays reachable at the login screen,
-   so you can pair from another device before logging in. Log in to Plasma (Wayland) for desktop streaming.
+2. **Log in and pair Moonlight.** Start the configured desktop session. Select Plasma (Wayland)
+   for KWin or 'Hyprland (uwsm-managed)' in SDDM for Hyprland KMS. Open <https://localhost:47990>
+   on the machine, create the Web UI login, then enter the Moonlight PIN. Pre-login pairing from
+   another device is available on supported NVIDIA hosts with Plasma Login Manager or [SDDM running KWin on Wayland](sddm.md).
 3. **Open the firewall** if one is enabled. The package ships definitions for both common firewalls:
 
    ```bash

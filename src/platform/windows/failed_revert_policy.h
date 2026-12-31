@@ -75,13 +75,14 @@ namespace display_helper::failed_revert_policy {
       return request_.has_value();
     }
 
-    // Removes and returns the missed REVERT if the host state allows replaying it.
-    std::optional<request_t> take_if_replayable(const host_state_t &host) {
+    // The execution lock serializes this snapshot with APPLY and REVERT.
+    // Keep the request visible to stop callers until dispatch succeeds.
+    std::optional<request_t> replayable(const host_state_t &host) const {
       std::lock_guard lock(mutex_);
       if (!request_ || applies_in_flight_ != 0 || !may_replay(*request_, host)) {
         return std::nullopt;
       }
-      return std::exchange(request_, std::nullopt);
+      return request_;
     }
 
   private:

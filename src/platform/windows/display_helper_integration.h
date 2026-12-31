@@ -83,7 +83,8 @@ namespace display_helper_integration {
   // waiting for earlier APPLY/DISARM work, then launch the helper and send.
   // Cancellation remains effective even if helper startup or dispatch fails;
   // a later launch/resume may arm fresh recovery and supersede the restore.
-  // Returns true if the helper accepted the command; false to allow fallback.
+  // Returns true on dispatch. With automation enabled, a failed helper
+  // start or write returns false and leaves the request for the watchdog.
   // Terminal user actions may explicitly override managed display ownership.
   // A saved enabled-to-disabled policy transition may finish old recovery even
   // though future display automation is disabled. Ordinary REVERTs stay gated.
@@ -130,8 +131,8 @@ namespace display_helper_integration {
   void shutdown_orphan_recovery_monitor();
 
   // Attempt to cancel any pending restore/revert requests on a running helper.
-  // Returns true if a DISARM command was sent successfully. Stream admission
-  // may opt into one bounded reconnect; background recovery stays cache-only.
+  // Stream admission can reconnect once and waits for the running v2 helper
+  // to drain its mutation worker. Background recovery stays cache-only.
   bool disarm_pending_restore(
     std::function<bool()> cancellation_predicate = {},
     std::chrono::steady_clock::time_point operation_deadline =
@@ -139,9 +140,15 @@ namespace display_helper_integration {
     bool reconnect_for_stream_start = false
   );
 
-  // Reports the host's outstanding restore guard. Successful DISARM dispatch
-  // retires that guard without acknowledging helper worker completion. Shutdown
-  // fences mutation; interrupted liveness probes retain a known restore.
+  // Pass the returned operation by reference through preflight, virtual
+  // display admission and pre-APPLY so they share one reconnect attempt.
+  std::function<void()> make_stream_start_restore_disarm(
+    std::function<bool()> cancelled,
+    std::chrono::steady_clock::time_point deadline
+  );
+
+  // A missing v2 completion keeps the restore guard set. Legacy DISARM is
+  // dispatch-only. Interrupted liveness probes retain a known restore.
   bool restore_in_progress(
     std::function<bool()> cancellation_predicate = {},
     std::chrono::steady_clock::time_point operation_deadline =
@@ -247,14 +254,9 @@ namespace display_helper_integration {
   // and restarts/re-handshakes if it crashes. No-ops if already running.
   void start_watchdog();
 
-  // Stop the helper watchdog when no streams are active. Forced stops are
-  // reserved for process shutdown or an explicit user-requested restore.
+  // Stop once streams and missed REVERTs have drained. Forced stops discard
+  // pending retries for shutdown or an explicit user-requested restore.
   void stop_watchdog(bool force = false);
-
-  // Like stop_watchdog(), but keeps the watchdog running while a REVERT that
-  // could not reach the helper waits for its replay. Returns true if it kept
-  // the watchdog for that REVERT.
-  bool stop_watchdog_unless_failed_revert();
 
   // Explicit killswitch fallback: stop and verify the owned helper, then run
   // native physical recovery while APPLY/REVERT dispatch remains fenced.

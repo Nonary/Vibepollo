@@ -3,7 +3,8 @@
 The resolver is read-only: the release workflow is responsible for creating
 the annotated tag after checking the resolved outputs. Stable, prerelease and
 nightly builds share one numeric version sequence; channel identity lives in
-release metadata rather than in the tag suffix.
+release metadata rather than in the tag suffix. Nightlies also recognize
+the Backlog squash-merge subject used for issue fixes.
 
 Every allocation is strictly above the highest published version. Each fix
 since the last published source advances patch; any feature advances minor
@@ -21,6 +22,8 @@ import sys
 
 VERSION_RE = re.compile(r"^v?([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$")
 CONVENTIONAL_RE = re.compile(r"^(feat|fix)(?:\([^\r\n)]*\))?!?:\s+.+$")
+
+BACKLOG_SQUASH_FIX_RE = re.compile(r"Fix #[1-9][0-9]*: \S.* \(#[1-9][0-9]*\)")
 
 
 def run(*args):
@@ -143,7 +146,7 @@ def tag_claims(refs):
     return claims
 
 
-def conventional_counts(messages):
+def conventional_counts(messages, *, include_backlog_squash_fixes=False):
     features = fixes = 0
     for message in messages:
         header = message.splitlines()[0].strip() if message.splitlines() else ""
@@ -153,15 +156,18 @@ def conventional_counts(messages):
                 features += 1
             else:
                 fixes += 1
+        elif include_backlog_squash_fixes and BACKLOG_SQUASH_FIX_RE.fullmatch(header):
+            fixes += 1
     return features, fixes
 
 
-def next_version(base, messages):
+def next_version(base, messages, *, include_backlog_squash_fixes=False):
     parsed = version_key(base)
     if parsed is None:
         raise ValueError(f"Invalid published release version: {base}")
     major, minor, patch = parsed
-    features, fixes = conventional_counts(messages)
+    features, fixes = conventional_counts(
+        messages, include_backlog_squash_fixes=include_backlog_squash_fixes)
     if features:
         minor += features
         patch = 0
@@ -261,7 +267,8 @@ def resolve(releases, refs, source_commit, source_branch, channel, tag_channels=
         warn(f"Published releases without fetched tags: {', '.join(missing)}; their commits may be counted again")
     messages = run("git", "log", "--format=%s", source_commit, "--not", *sources).splitlines()
     try:
-        candidate = next_version(".".join(map(str, base)), messages)
+        candidate = next_version(
+            ".".join(map(str, base)), messages, include_backlog_squash_fixes=channel == "nightly")
     except ValueError as error:
         if "No feat or fix commits" not in str(error):
             raise

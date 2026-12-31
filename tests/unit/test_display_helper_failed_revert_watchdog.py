@@ -36,6 +36,7 @@ PROGRAM = r'''
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <iostream>
 #include <mutex>
@@ -63,7 +64,16 @@ namespace nvhttp {
 namespace rtsp_stream {
   std::atomic<bool> launch_pending = false;
   bool has_pending_launch_or_startup() { return launch_pending.load(); }
-  int session_count_no_cleanup();
+}
+
+namespace stream::session {
+  std::atomic_uint cleanup_reservations = 0;
+  bool has_capture_runtime_owner();
+}
+
+namespace platf::virtual_display_cleanup {
+  std::atomic<bool> active = false;
+  bool in_progress() { return active.load(); }
 }
 
 namespace proc {
@@ -75,24 +85,22 @@ namespace proc {
 
 namespace display_helper_integration {
   struct RecoveryTicket {};
-  enum class RevertOwnershipPolicy {
-    AllOwnersMustRelease,
-    RetainPausedNormalGame,
-  };
-  enum class FinalRestoreDisplayPolicy {
-    Retain,
-    RemoveAfterRestore,
-  };
-  bool revert(bool, bool, bool, RecoveryTicket *, RevertOwnershipPolicy, FinalRestoreDisplayPolicy);
+  static bool dispatch_revert(const display_helper::failed_revert_policy::request_t &, RecoveryTicket *,
+                              std::unique_lock<std::mutex>);
   void start_watchdog();
   void stop_watchdog(bool force = false);
-  bool stop_watchdog_unless_failed_revert();
 }
 
 namespace {
   display_helper::failed_revert_policy::slot_t g_failed_revert;
 
+  std::mutex execution_mutex;
+  std::mutex &pending_apply_execution_mutex() { return execution_mutex; }
+  std::atomic<bool> shutting_down = false;
+  bool shutdown_requested() { return shutting_down.load(); }
+  bool dd_feature_enabled() { return true; }
   std::atomic<bool> stream_active = false;
+  std::atomic<bool> capture_active = false;
   bool stream_is_active_or_pending() { return stream_active.load(); }
   std::optional<std::uint64_t> active_session_generation() { return std::nullopt; }
 
@@ -176,6 +184,7 @@ namespace {
     last_allow_disabled_recovery = false;
     after_replay = nullptr;
     stream_active = false;
+    capture_active = false;
     rtsp_stream::launch_pending = false;
     proc::proc.app_id = 0;
     std::lock_guard lock(tick_mutex);
@@ -254,34 +263,75 @@ namespace {
           "the empty retry slot keeps the watchdog while a stream, launch or paused app needs it");
   }
 
+  void retry_waits_for_idle_and_does_not_race_display_operations() {
+    reset();
+    miss_revert_on_another_thread(true);
+    {
+      std::lock_guard lifecycle(nvhttp::stream_lifecycle_mutex());
+      check(tick() && g_failed_revert.pending() && reverts == 0, "worker never waits behind launch");
+    }
+    capture_active = true;
+    check(tick() && g_failed_revert.pending() && reverts == 0, "unfinished capture blocks replay");
+    capture_active = false;
+    stream::session::cleanup_reservations = 1;
+    check(tick() && g_failed_revert.pending() && reverts == 0, "launch reservation blocks replay");
+    stream::session::cleanup_reservations = 0;
+    platf::virtual_display_cleanup::active = true;
+    check(tick() && g_failed_revert.pending() && reverts == 0, "virtual display cleanup blocks replay");
+    platf::virtual_display_cleanup::active = false;
+    {
+      std::lock_guard execution(execution_mutex);
+      check(tick() && g_failed_revert.pending() && reverts == 0, "worker never waits behind APPLY or REVERT");
+      g_failed_revert.clear();  // Successful replacement while the execution gate is held.
+    }
+    check(tick() && !watchdog_running() && reverts == 0, "successful replacement prevents stale replay");
+  }
+
+  void forced_stop_abandons_a_missed_revert() {
+    reset();
+    miss_revert_on_another_thread(true);
+    display_helper_integration::stop_watchdog(true);
+    check(!watchdog_running() && !g_failed_revert.pending(), "terminal stop cancels pending retry");
+    g_failed_revert.remember(missed_revert(false));
+    display_helper_integration::stop_watchdog(true);
+    check(!g_failed_revert.pending(), "forced stop cancels a miss before the worker starts");
+    shutting_down = true;
+    display_helper_integration::start_watchdog();
+    check(!watchdog_running(), "a late starter cannot revive the worker during shutdown");
+    shutting_down = false;
+  }
+
   void stream_end_keeps_the_watchdog_for_a_missed_revert() {
     reset();
     display_helper_integration::start_watchdog();
     g_failed_revert.remember(missed_revert(false));
-    const bool kept = display_helper_integration::stop_watchdog_unless_failed_revert() && watchdog_running();
+    display_helper_integration::stop_watchdog();
+    const bool kept = watchdog_running();
     g_failed_revert.clear();
-    const bool stopped = !display_helper_integration::stop_watchdog_unless_failed_revert() && !watchdog_running();
+    display_helper_integration::stop_watchdog();
+    const bool stopped = !watchdog_running();
     check(kept && stopped, "the end-of-stream stop keeps the worker only while a missed REVERT waits");
   }
 }
 
-int rtsp_stream::session_count_no_cleanup() {
-  if (const auto hook = std::exchange(after_replay, nullptr)) {
-    hook();
+bool stream::session::has_capture_runtime_owner() {
+  if (!g_failed_revert.pending()) {
+    if (const auto hook = std::exchange(after_replay, nullptr)) {
+      hook();
+    }
   }
-  return 0;
+  return stream_active || capture_active || rtsp_stream::has_pending_launch_or_startup();
 }
 
-bool display_helper_integration::revert(
-  bool,
-  bool,
-  bool allow_disabled_recovery,
+bool display_helper_integration::dispatch_revert(
+  const policy_request_t &request,
   RecoveryTicket *,
-  RevertOwnershipPolicy,
-  FinalRestoreDisplayPolicy
+  std::unique_lock<std::mutex> execution_lock
 ) {
+  if (!execution_lock.owns_lock() || !g_failed_revert.pending()) std::abort();
   ++reverts;
-  last_allow_disabled_recovery = allow_disabled_recovery;
+  last_allow_disabled_recovery = request.allow_disabled_recovery;
+  g_failed_revert.clear();
   return true;
 }
 
@@ -291,6 +341,8 @@ int main() {
   settings_revert_retires_the_idle_watchdog();
   empty_retry_slot_keeps_the_watchdog_for_stream_or_app();
   stream_end_keeps_the_watchdog_for_a_missed_revert();
+  retry_waits_for_idle_and_does_not_race_display_operations();
+  forced_stop_abandons_a_missed_revert();
   display_helper_integration::stop_watchdog(true);
   std::cout << "Failed REVERT watchdog failures=" << failures << '\n';
   return failures == 0 ? 0 : 1;
@@ -310,9 +362,7 @@ def main():
 
     globals_block = section(source, "  enum class watchdog_state_e {",
                             "  static std::chrono::steady_clock::time_point g_last_vd_reenable")
-    stop = function(source, "  static bool stop_watchdog_impl(const bool force, const bool keep_for_failed_revert) {")
-    stop += "\n" + function(source, "  void stop_watchdog(bool force) {")
-    stop += "\n" + function(source, "  bool stop_watchdog_unless_failed_revert() {")
+    stop = function(source, "  void stop_watchdog(bool force) {")
     program = (PROGRAM
                .replace("@GLOBALS@", globals_block)
                .replace("@FINISH_STOP@", function(

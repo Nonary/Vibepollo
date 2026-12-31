@@ -133,12 +133,24 @@ TEST(WindowsUdpSendRetry, PermanentSendAndSocketWaitErrorsAreNotRetried) {
   EXPECT_EQ(closed_socket.calls, 1u);
 }
 
+TEST(WindowsUdpSendRetry, InterruptedSendCanFallBackOnlyForASegmentedMessage) {
+  sender_t sender {.errors = {WSAEINTR}};
+  const auto result = sender.send();
+  EXPECT_EQ(result.error, WSAEINTR);
+  EXPECT_FALSE(result.cancelled);
+  EXPECT_EQ(sender.calls, 1u);
+  EXPECT_EQ(sender.waits, 0u);
+  EXPECT_TRUE(retry::offload_fallback_error(result.error, true, 1408, false));
+  EXPECT_FALSE(retry::offload_fallback_error(result.error, false, 1408, false));
+  EXPECT_FALSE(retry::offload_fallback_error(result.error, true, 65508, false));
+}
+
 TEST(WindowsUdpSendRetry, FallbackIsLimitedToRejectedOffloadWithValidIndividualDatagrams) {
   for (const auto error : {WSAEINVAL, WSAEOPNOTSUPP, WSAENOPROTOOPT, WSAEMSGSIZE}) {
     EXPECT_TRUE(retry::offload_fallback_error(error, true, 1408, false));
     EXPECT_FALSE(retry::offload_fallback_error(error, false, 1408, false));
   }
-  for (const auto error : {WSAENOBUFS, WSAEWOULDBLOCK, WSAENOTSOCK, WSAECONNRESET, WSAEINTR}) {
+  for (const auto error : {WSAENOBUFS, WSAEWOULDBLOCK, WSAENOTSOCK, WSAECONNRESET}) {
     EXPECT_FALSE(retry::offload_fallback_error(error, true, 1408, false));
   }
   EXPECT_FALSE(retry::offload_fallback_error(WSAEMSGSIZE, true, 65508, false));

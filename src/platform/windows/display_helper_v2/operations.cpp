@@ -155,8 +155,17 @@ namespace display_helper::v2 {
     if (token.is_cancelled()) {
       return false;
     }
-    if (!display_.recover_display_stack()) {
-      BOOST_LOG(warning) << "Display helper v2: display-stack recovery failed during topology transition.";
+    // Keep ordinary topology retries available during backoff. Windows can
+    // accept a stack reset while enumeration remains wedged, so only actual
+    // readiness or a confirmed baseline clears the delay.
+    if (!next_recovery_ || clock_.now() >= *next_recovery_) {
+      if (!display_.recover_display_stack()) {
+        BOOST_LOG(warning) << "Display helper v2: display-stack recovery failed during topology transition.";
+      }
+      next_recovery_ = clock_.now() + recovery_delay_;
+      recovery_delay_ = std::min(recovery_delay_ * 2, kMaxRecoveryDelay);
+    } else {
+      BOOST_LOG(debug) << "Display helper v2: skipping display-stack recovery during backoff.";
     }
     return wait_with_cancel(kRecoverySettleDelay, token);
   }
@@ -210,7 +219,7 @@ namespace display_helper::v2 {
       // an error, so this is the precise point at which rollback/recovery is
       // no longer optional.
       outcome.display_may_have_changed = true;
-      const auto apply_status = display_.apply_topology(topology);
+      const auto apply_status = display_.apply_topology(topology, [&token] { return token.is_cancelled(); });
       if (apply_status == ApplyStatus::Fatal || apply_status == ApplyStatus::HelperUnavailable ||
           apply_status == ApplyStatus::InvalidRequest) {
         outcome.status = apply_status;
@@ -223,6 +232,7 @@ namespace display_helper::v2 {
       // Snapshot restoration requires the exact saved topology and every
       // restored path to become enumerable before settings are replayed.
       if (auto applied_topology = wait_until_ready(topology, token)) {
+        reset_recovery_backoff();
         BOOST_LOG(info) << "Display helper v2: restored topology is active and all devices are enumerable.";
         outcome.status = ApplyStatus::Ok;
         outcome.applied_topology = std::move(applied_topology);
@@ -312,7 +322,8 @@ namespace display_helper::v2 {
       return outcome;
     }
 
-    if ((token.is_cancelled() || clock_.now() >= request.deadline)) {
+    const auto cancelled = [&] { return token.is_cancelled() || clock_.now() >= request.deadline; };
+    if (cancelled()) {
       outcome.status = ApplyStatus::Fatal;
       return outcome;
     }
@@ -340,10 +351,8 @@ namespace display_helper::v2 {
       // Do not snapshot, reset SettingsManager, toggle unrelated HDR, or replay
       // the original physical topology and position overrides in this lane.
       outcome.display_may_have_changed = true;
-      outcome.status = display_.reactivate_virtual_target(*request.configuration, [&] {
-        return token.is_cancelled() || clock_.now() >= request.deadline;
-      });
-      if (token.is_cancelled() || clock_.now() >= request.deadline) {
+      outcome.status = display_.reactivate_virtual_target(*request.configuration, cancelled);
+      if (cancelled()) {
         outcome.status = ApplyStatus::Fatal;
       }
       return outcome;
@@ -369,8 +378,8 @@ namespace display_helper::v2 {
         outcome.status = ApplyStatus::Fatal;
         return outcome;
       }
-      outcome.status = display_.apply(*request.configuration);
-      if ((token.is_cancelled() || clock_.now() >= request.deadline)) {
+      outcome.status = display_.apply(*request.configuration, cancelled);
+      if (cancelled()) {
         outcome.status = ApplyStatus::Fatal;
       }
       if (exclusive && outcome.status != ApplyStatus::Ok && !restore_exclusive_topology(display_, *request.exclusive_pre_apply_topology)) {
@@ -405,7 +414,7 @@ namespace display_helper::v2 {
       };
     }
 
-    if ((token.is_cancelled() || clock_.now() >= request.deadline)) {
+    if (cancelled()) {
       outcome.status = ApplyStatus::Fatal;
       return outcome;
     }
@@ -444,7 +453,7 @@ namespace display_helper::v2 {
       }
     }
 
-    if ((token.is_cancelled() || clock_.now() >= request.deadline)) {
+    if (cancelled()) {
       outcome.status = ApplyStatus::Fatal;
       return outcome;
     }
@@ -455,9 +464,9 @@ namespace display_helper::v2 {
     // topology captured above.
     if (!exclusive && request.topology && display_.topology_is_valid(*request.topology)) {
       outcome.display_may_have_changed = true;
-      (void) display_.apply_topology(*request.topology);
+      (void) display_.apply_topology(*request.topology, cancelled);
     }
-    if ((token.is_cancelled() || clock_.now() >= request.deadline)) {
+    if (cancelled()) {
       outcome.status = ApplyStatus::Fatal;
       return outcome;
     }
@@ -466,9 +475,9 @@ namespace display_helper::v2 {
     // SettingsManager may retain its original-state transaction even when a
     // later mode/HDR step fails, so recovery must reset it after this call.
     outcome.staged_state_prepared = true;
-    outcome.status = display_.apply(*request.configuration);
+    outcome.status = display_.apply(*request.configuration, cancelled);
 
-    if ((token.is_cancelled() || clock_.now() >= request.deadline)) {
+    if (cancelled()) {
       outcome.status = ApplyStatus::Fatal;
       if (exclusive && !restore_exclusive_topology(display_, *outcome.exclusive_pre_apply_topology)) {
         BOOST_LOG(error) << "Display helper v2: failed to restore pre-APPLY Exclusive topology after cancellation.";
@@ -481,12 +490,11 @@ namespace display_helper::v2 {
       apply_refresh_rate_overrides(request, token);
     }
 
-    if ((token.is_cancelled() || clock_.now() >= request.deadline)) {
+    if (cancelled()) {
       outcome.status = ApplyStatus::Fatal;
     }
 
     if (outcome.status == ApplyStatus::Ok && request.hdr_blank && !request.settings_only_repair) {
-      const auto cancelled = [&] { return token.is_cancelled() || clock_.now() >= request.deadline; };
       if (cancelled() || !display_.blank_hdr_states(std::chrono::milliseconds(1000), cancelled)) {
         outcome.status = cancelled() ? ApplyStatus::Fatal : ApplyStatus::HdrStateFailed;
       }
@@ -857,6 +865,7 @@ namespace display_helper::v2 {
     const bool layout_ok = !loaded.has_layout_data || display_.current_layout_matches(loaded.layout_rotations);
     const bool ok = !token.is_cancelled() && state_ok && layout_ok;
     if (ok) {
+      topology_transition_.reset_recovery_backoff();
       BOOST_LOG(info) << "Restore (" << label << "): current state already matches baseline; skipping apply.";
     }
     return ok;
@@ -895,7 +904,7 @@ namespace display_helper::v2 {
       if (token.is_cancelled()) {
         return false;
       }
-      if (!display_.apply_snapshot_settings(base)) {
+      if (!display_.apply_snapshot_settings(base, [&token] { return token.is_cancelled(); })) {
         BOOST_LOG(warning) << "Restore (" << label << "): post-topology settings stage failed.";
         return false;
       }

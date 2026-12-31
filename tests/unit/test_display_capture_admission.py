@@ -50,6 +50,7 @@ program = r'''
 #include <thread>
 #include <vector>
 #include "src/platform/windows/display_helper_borrow_gate.h"
+#include "src/platform/windows/failed_revert_policy.h"
 #define BOOST_LOG(level) std::clog
 using namespace std::chrono_literals;
 int trace_id = 0;
@@ -69,6 +70,7 @@ namespace display_helper::borrow {
   };
 }
 namespace display_helper_integration {
+  display_helper::failed_revert_policy::slot_t g_failed_revert;
   enum class ApplyRetryPolicy { Full, StreamStart };
   enum class ApplyVerificationStatus { Verified, Unknown, Failed };
   struct ApplyVerificationTicket {
@@ -180,29 +182,37 @@ int main() {
   // APPLY reports setup failure honestly; callers still admit the stream below.
   for (auto status : {ApplyVerificationStatus::Unknown, ApplyVerificationStatus::Failed}) {
     fake::reset(); fake::verification = status;
+    g_failed_revert.remember({});
     assert(!start_stream());
+    assert(g_failed_revert.pending());
     assert(fake::events.back() == "verify");
   }
   fake::reset(); fake::applied = false;
   assert(!start_stream());
+  assert(g_failed_revert.pending());
   assert(fake::events.size() == 2);
   // The synchronous legacy result already covers HDR blanking and verification.
   fake::reset(); fake::v2 = false; fake::blank_delay = 20ms;
   assert(start_stream());
+  assert(!g_failed_revert.pending());
   assert((fake::events == std::vector<std::string>{"apply", "hdr-restored", "probe", "capture"}));
   // Completion outside the caller's budget is not a successful startup.
+  g_failed_revert.remember({});
   fake::reset(); fake::v2 = false; fake::blank_delay = 10ms;
   assert(!start_stream(std::chrono::steady_clock::now() + 1ms));
+  assert(g_failed_revert.pending());
   fake::reset(); fake::cancelled = true;
   assert(!start_stream()); assert(fake::events.empty());
   fake::reset(); fake::cancel_on_verify = true;
   assert(!start_stream()); assert(fake::events.back() == "verify");
+  assert(g_failed_revert.pending());
   fake::reset();
   assert(!start_stream(std::chrono::steady_clock::now() - 1ms));
   assert(fake::events.empty());
   // Recovery and other Full callers still own their separate verification.
   fake::reset(); fake::verification = ApplyVerificationStatus::Failed;
   assert(apply(request, nullptr, {}, ApplyRetryPolicy::Full, {}, false));
+  assert(!g_failed_revert.pending());
   assert(fake::events.size() == 2);
   // Existing callers requesting a ticket receive the successful capture proof.
   fake::reset(); ApplyVerificationTicket ticket;

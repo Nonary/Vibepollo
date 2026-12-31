@@ -814,27 +814,21 @@ esac
         self.assertNotIn("--method DELETE", workflow_text)
         self.assertIn('if [[ "${RELEASE_DRAFT}" == "true" ]]', workflow_text)
 
-    def test_daily_fixed_issue_follow_up_is_verified_and_permission_bounded(self) -> None:
+    def test_fixed_issue_follow_up_uses_published_releases_and_issues_permission(self) -> None:
         follow_up = load_workflow("fixed-issue-follow-up.yml")
-        self.assertIn("issues", follow_up["on"])
-        self.assertIn("release", follow_up["on"])
-        self.assertIn("repository_dispatch", follow_up["on"])
+        self.assertEqual(follow_up["on"]["issues"]["types"], ["labeled"])
+        self.assertEqual(follow_up["on"]["release"]["types"], ["published"])
         self.assertEqual(
             follow_up["on"]["repository_dispatch"]["types"],
-            ["daily-release-published"],
+            ["daily-release-published", "signed-release-published"],
         )
-        self.assertEqual(
-            follow_up["jobs"]["follow-up-verified-daily"]["permissions"],
-            {"issues": "write"},
-        )
-        for workflow_name in ("fixed-issue-follow-up.yml", "sign-release.yml"):
-            workflow_text = (ROOT / ".github" / "workflows" / workflow_name).read_text(
-                encoding="utf-8"
-            )
-            self.assertNotIn("state=closed", workflow_text)
-            self.assertNotIn("state: 'closed'", workflow_text)
-            self.assertNotIn('state: "closed"', workflow_text)
-            self.assertNotIn("state_reason=completed", workflow_text)
+        self.assertEqual(follow_up["jobs"]["follow-up"]["permissions"], {"issues": "write"})
+
+        signed_steps = load_workflow("sign-release.yml")["jobs"]["release"]["steps"]
+        publish_index = next(i for i, step in enumerate(signed_steps) if step.get("id") == "create-release")
+        dispatch = signed_steps[publish_index + 1]
+        self.assertEqual(dispatch["if"], "inputs.release_draft == false")
+        self.assertIn('event_type:"signed-release-published"', dispatch["run"])
 
         daily = load_workflow("daily-prerelease.yml")
         if "dispatch" in daily["jobs"]:
@@ -1030,7 +1024,7 @@ class WindowsWorkflowBehaviorTest(unittest.TestCase):
             "mingw-w64-${{ matrix.toolchain }}-miniupnpc",
             "mingw-w64-${{ matrix.toolchain }}-ninja",
             "mingw-w64-${{ matrix.toolchain }}-nlohmann-json",
-            "mingw-w64-${{ matrix.toolchain }}-onevpl",
+            "mingw-w64-${{ matrix.toolchain }}-libvpl",
             "mingw-w64-${{ matrix.toolchain }}-openssl",
             "mingw-w64-${{ matrix.toolchain }}-opus",
             "mingw-w64-${{ matrix.toolchain }}-sqlite3",
@@ -1249,7 +1243,7 @@ class WindowsWorkflowEfficiencyTest(unittest.TestCase):
             "mingw-w64-${{ matrix.toolchain }}-miniupnpc",
             "mingw-w64-${{ matrix.toolchain }}-ninja",
             "mingw-w64-${{ matrix.toolchain }}-nlohmann-json",
-            "mingw-w64-${{ matrix.toolchain }}-onevpl",
+            "mingw-w64-${{ matrix.toolchain }}-libvpl",
             "mingw-w64-${{ matrix.toolchain }}-openssl",
             "mingw-w64-${{ matrix.toolchain }}-opus",
             "mingw-w64-${{ matrix.toolchain }}-sqlite3",
