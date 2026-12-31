@@ -514,8 +514,11 @@ namespace video {
 
 #endif
 
-    probe_target_t resolve_probe_target(const bool materialize_capture_output = true,
-                                        safe::signal_t *shutdown = nullptr) {
+    probe_target_t resolve_probe_target(
+      const bool materialize_capture_output = true,
+      safe::signal_t *shutdown = nullptr,
+      [[maybe_unused]] std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt
+    ) {
 #ifdef _WIN32
       std::optional<LUID> pending_virtual_display_adapter_hint;
       bool pending_virtual_display_adapter_hint_ready_for_verification = false;
@@ -535,13 +538,16 @@ namespace video {
       display_device::DisplayRecoveryBehaviorGuard skip_recovery(display_device::DisplayRecoveryBehavior::Skip);
       const bool needs_output_identity = materialize_capture_output ||
                                          (!pending_virtual_display_adapter_hint && !adapter_is_configured);
-      const auto automatic_capture_output = [shutdown](
-                                              const std::optional<platf::adapter_id_t> &required_adapter = std::nullopt
-                                            ) {
-        if (shutdown && shutdown->peek()) {
+      const auto cancelled = [shutdown, deadline] {
+        return (shutdown && shutdown->peek()) || (deadline && std::chrono::steady_clock::now() >= *deadline);
+      };
+      const auto automatic_capture_output = [&](const std::optional<platf::adapter_id_t> &required_adapter = std::nullopt) {
+        if (cancelled()) {
           return std::optional<platf::dxgi::capture_output_identity_t> {};
         }
-        return platf::dxgi::resolve_automatic_capture_output(platf::mem_type_e::dxgi, required_adapter);
+        return platf::dxgi::resolve_automatic_capture_output(
+          platf::mem_type_e::dxgi, required_adapter, deadline.value_or(std::chrono::steady_clock::time_point::max())
+        );
       };
       const auto active_output = config::get_active_output_name();
       const auto mapped_output = needs_output_identity ?
@@ -746,10 +752,10 @@ namespace video {
 
       // With no observed adapter, a preferred render adapter cannot establish
       // which Automatic capture output would actually have worked.
-      if (shutdown && shutdown->peek()) {
+      if (cancelled()) {
         return probe_target_t {
           .adapter_identity = probe_adapter_identity_t {
-            .identity = "unresolved-automatic-adapter=shutdown",
+            .identity = "unresolved-automatic-adapter=cancelled",
             .source = "automatic-adapter-unresolved",
           },
         };
@@ -3362,19 +3368,6 @@ namespace video {
       current_display_index = static_cast<int>(std::distance(display_names.begin(), exact));
       return true;
     }
-#ifdef _WIN32
-    // A verified physical fallback belongs to the shared game producer. Resolve
-    // its device ID on every open so a recycled GDI name cannot redirect it.
-    if (capture_config && capture_config->capture_output) {
-      const auto output = display_device::active_display_name_for_device_id(*capture_config->capture_output);
-      display_names.clear();
-      if (output) {
-        display_names.push_back(*output);
-      }
-      current_display_index = output ? 0 : -1;
-      return true;
-    }
-#endif
     // It is possible that the output name may be empty even if it wasn't before (device disconnected) or vice-versa
     const bool has_runtime_output_override = runtime_output_override.has_value();
     const auto output_name = display_device::map_output_name(config::get_active_output_name());
@@ -3491,8 +3484,8 @@ namespace video {
     return true;
   }
 
-  // The normal game keeps its shared capture worker. Only an explicit monitor
-  // switch can replace its reserved connector with a different desktop.
+  // Output ownership follows the producer across subscriber changes and reopens.
+  // A private connector allows manual switching. A verified fallback stays pinned.
   struct private_capture_t {
     private_capture_t(capture_source_e source, std::function<bool()> running):
         output(source == capture_source_e::active_output ? config::exclusive_private_capture_output() : std::nullopt),
@@ -3505,6 +3498,43 @@ namespace video {
     platf::display_switch_source_e manual_source {};
 #endif
     std::chrono::steady_clock::time_point retry_deadline {};
+
+    std::optional<std::string> physical_fallback_output;
+
+    policy::capture_selection_e bind_selection(const config_t &initial) {
+      if (output) {
+        return policy::capture_selection_e::exclusive_private;
+      }
+      if (initial.capture_source != capture_source_e::active_output) {
+        return policy::capture_selection_e::exact_output;
+      }
+      // Sync encoding re-enters here on reinit, possibly with only mirrors left.
+      if (!physical_fallback_output) {
+        physical_fallback_output = initial.capture_output;
+      }
+      return physical_fallback_output ? policy::capture_selection_e::exact_output :
+                                        policy::capture_selection_e::process_preferred;
+    }
+
+    bool refresh_outputs(
+      platf::mem_type_e type, std::vector<std::string> &names, int &index,
+      const config_t &config, std::size_t failures
+    ) const {
+      const bool exact = config.capture_source == capture_source_e::exact_output;
+#ifdef _WIN32
+      if (!exact && physical_fallback_output) {
+        // Resolve the device ID again in case Windows recycled the GDI name.
+        const auto name = display_device::active_display_name_for_device_id(*physical_fallback_output);
+        names.clear();
+        if (name) {
+          names.push_back(*name);
+        }
+        index = name ? 0 : -1;
+        return true;
+      }
+#endif
+      return refresh_displays(type, names, index, exact ? config.capture_output : std::nullopt, failures, &config, exact);
+    }
 
     std::optional<std::string> select_switch(
       platf::mem_type_e dev_type, policy::capture_selection_e selection,
@@ -3655,11 +3685,7 @@ namespace video {
       return capture_ctx_queue->running() && (capture_ctx_queue->peek() ||
         std::ranges::any_of(capture_ctxs, [](const auto &ctx) { return ctx.images->running(); }));
     }};
-    const auto manual_switch_selection =
-      private_capture.output ? policy::capture_selection_e::exclusive_private :
-      capture_ctxs.front().config.capture_source == capture_source_e::active_output && !capture_ctxs.front().config.capture_output ?
-        video::policy::capture_selection_e::process_preferred :
-        video::policy::capture_selection_e::exact_output;
+    const auto manual_switch_selection = private_capture.bind_selection(capture_ctxs.front().config);
 
     std::vector<std::string> display_names;
     int display_p = -1;
@@ -3703,10 +3729,10 @@ namespace video {
         if (disp || !private_capture.wait_for_retry(display_retry_failures)) break;
         continue;
       }
-      const auto exact_output = capture_config.capture_source == capture_source_e::exact_output;
-      const auto required_output = exact_output ? capture_config.capture_output : std::nullopt;
       const bool log_display_retry = policy::should_log_display_retry(display_retry_failures);
-      if (!refresh_displays(encoder.platform_formats->dev_type, display_names, display_p, required_output, display_retry_failures, &capture_config, exact_output)) return;
+      if (!private_capture.refresh_outputs(
+        encoder.platform_formats->dev_type, display_names, display_p, capture_config, display_retry_failures
+      )) return;
 
       const bool allow_process_display_preference = video::policy::may_apply_process_display_preference(manual_switch_selection);
       if (!ensure_virtual_display_ready(display_names, display_p, allow_process_display_preference)) {
@@ -4132,14 +4158,8 @@ namespace video {
                 if (!private_capture.wait_for_retry(display_retry_failures)) break;
                 continue;
               }
-              const auto exact_output = capture_ctxs.front().config.capture_source == capture_source_e::exact_output;
-              const auto required_output = exact_output ? capture_ctxs.front().config.capture_output : std::nullopt;
-              if (!refresh_displays(
-                encoder.platform_formats->dev_type,
-                display_names,
-                display_p,
-                required_output,
-                display_retry_failures, &producer_config, exact_output
+              if (!private_capture.refresh_outputs(
+                encoder.platform_formats->dev_type, display_names, display_p, producer_config, display_retry_failures
               )) return;
 
               const bool allow_process_display_preference = video::policy::may_apply_process_display_preference(manual_switch_selection);
@@ -4167,7 +4187,7 @@ namespace video {
               // reset_display() will sleep between retries
               reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], producer_config);
               if (disp) {
-                if (!exact_output) {
+                if (producer_config.capture_source != capture_source_e::exact_output) {
                   proc::proc.display_name = display_names[display_p];
                 }
                 break;
@@ -6689,11 +6709,7 @@ namespace video {
 
       synced_session_ctxs.emplace_back(std::make_unique<sync_session_ctx_t>(std::move(*ctx)));
     }
-    const auto manual_switch_selection =
-      private_capture.output ? policy::capture_selection_e::exclusive_private :
-      synced_session_ctxs.front()->config.capture_source == capture_source_e::active_output && !synced_session_ctxs.front()->config.capture_output ?
-        video::policy::capture_selection_e::process_preferred :
-        video::policy::capture_selection_e::exact_output;
+    const auto manual_switch_selection = private_capture.bind_selection(synced_session_ctxs.front()->config);
 
     std::size_t display_retry_failures = 0;
     while (encode_session_ctx_queue.running()) {
@@ -6722,14 +6738,9 @@ namespace video {
         if (disp || !private_capture.wait_for_retry(display_retry_failures)) break;
         continue;
       }
-      const auto exact_output = synced_session_ctxs.front()->config.capture_source == capture_source_e::exact_output;
-      const auto required_output = exact_output ? synced_session_ctxs.front()->config.capture_output : std::nullopt;
-      if (!refresh_displays(
-        encoder.platform_formats->dev_type,
-        display_names,
-        display_p,
-        required_output,
-        display_retry_failures, &synced_session_ctxs.front()->config, exact_output
+      if (!private_capture.refresh_outputs(
+        encoder.platform_formats->dev_type, display_names, display_p,
+        synced_session_ctxs.front()->config, display_retry_failures
       )) return encode_e::error;
 
       const bool allow_process_display_preference = video::policy::may_apply_process_display_preference(manual_switch_selection);
@@ -8429,13 +8440,13 @@ namespace video {
     } else {
       lock.lock();
     }
-    const auto probe_target = resolve_probe_target(true, shutdown);
+    const auto probe_target = resolve_probe_target(true, shutdown, deadline);
     if (cancelled()) {
       return std::nullopt;
     }
     const auto &required_adapter = probe_target.required_adapter;
     const auto cache_key = build_probe_cache_key(&probe_target);
-    if (!shutdown) {
+    if (!shutdown && !deadline) {
       mark_probe_attempted(cache_key);
     }
     // Attempt ownership is frozen with the target selected at probe start.
@@ -8896,6 +8907,13 @@ namespace video {
 
 #ifdef _WIN32
   int probe_encoders_until(std::chrono::steady_clock::time_point deadline) {
+    // Even a cache lookup can test Desktop Duplication on Automatic adapters.
+    if (std::chrono::steady_clock::now() >= deadline) return -1;
+    const auto target = resolve_probe_target(false, nullptr, deadline);
+    if (std::chrono::steady_clock::now() >= deadline) return -1;
+    if (encoder_probe_status_for_key(build_probe_cache_key(&target)).successful) {
+      return 0;
+    }
     return probe_encoders_impl(nullptr, deadline).value_or(-1);
   }
 #endif

@@ -1479,7 +1479,8 @@ namespace platf {
     std::vector<dxgi::capture_output_identity_t> enumerate_capture_outputs(
       const bool log_details,
       const bool stop_after_first,
-      const std::optional<adapter_id_t> &required_adapter
+      const std::optional<adapter_id_t> &required_adapter,
+      const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max()
     ) {
       std::vector<dxgi::capture_output_identity_t> outputs;
 
@@ -1505,6 +1506,7 @@ namespace platf {
 
       dxgi::adapter_t::pointer adapter_p;
       for (int x = 0;; ++x) {
+        if (std::chrono::steady_clock::now() >= deadline) return {};
         adapter_p = nullptr;
         const auto adapter_status = factory->EnumAdapters1(x, &adapter_p);
         if (adapter_status == DXGI_ERROR_NOT_FOUND) {
@@ -1581,7 +1583,8 @@ namespace platf {
           }
 
           // Don't include the display in the list if we can't actually capture it.
-          if (desc.AttachedToDesktop && dxgi::test_dxgi_duplication(adapter, output, true)) {
+          if (std::chrono::steady_clock::now() >= deadline) return {};
+          if (desc.AttachedToDesktop && dxgi::test_dxgi_duplication(adapter, output, true, deadline)) {
             outputs.emplace_back(dxgi::capture_output_identity_t {
               .output_name = std::move(device_name),
               .adapter_id = adapter_id,
@@ -1599,9 +1602,10 @@ namespace platf {
 
   std::optional<dxgi::capture_output_identity_t> dxgi::resolve_automatic_capture_output(
     mem_type_e,
-    const std::optional<adapter_id_t> &required_adapter
+    const std::optional<adapter_id_t> &required_adapter,
+    std::chrono::steady_clock::time_point deadline
   ) {
-    auto outputs = enumerate_capture_outputs(false, true, required_adapter);
+    auto outputs = enumerate_capture_outputs(false, true, required_adapter, deadline);
     if (outputs.empty()) {
       return std::nullopt;
     }

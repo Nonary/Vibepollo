@@ -21,6 +21,7 @@
 #include <functional>
 #include <fstream>
 #include <future>
+#include <iterator>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -1601,6 +1602,12 @@ namespace nvhttp {
       if (!devices) {
         return std::nullopt;
       }
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+      std::erase_if(*devices, [deadline](const auto &device) {
+        return std::chrono::steady_clock::now() >= deadline ||
+               device.m_device_id.empty() || device.m_display_name.empty() || !device.m_info ||
+               VDISPLAY::is_any_managed_virtual_display_output(device.m_device_id) != false;
+      });
       if (preferred_device) {
         const auto preferred = std::find_if(devices->begin(), devices->end(), [&](const auto &device) {
           return boost::iequals(*preferred_device, device.m_device_id);
@@ -1609,31 +1616,31 @@ namespace nvhttp {
           std::rotate(devices->begin(), preferred, std::next(preferred));
         }
       }
-      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-      for (const auto &device : *devices) {
-        if (device.m_device_id.empty() || device.m_display_name.empty() || !device.m_info ||
-            VDISPLAY::is_any_managed_virtual_display_output(device.m_device_id) != false) {
-          continue;
-        }
+      for (auto it = devices->begin(); it != devices->end(); ++it) {
+        const auto &device = *it;
         if (first_candidate && !*first_candidate) {
           *first_candidate = device.m_device_id;
         }
-        if (std::chrono::steady_clock::now() >= deadline) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
           break;
         }
-        if (select_output && !select_output(device.m_device_id, deadline)) {
+        // Share the remaining time across eligible monitors. A stalled encoder
+        // or WGC helper on an earlier output must leave time to try the rest.
+        const auto device_deadline = now + (deadline - now) / std::distance(it, devices->end());
+        if (select_output && !select_output(device.m_device_id, device_deadline)) {
           continue;
         }
         probe.capture_source = video::capture_source_e::exact_output;
         probe.capture_output = device.m_display_name;
         const auto open = [&] {
-          const auto attempt_deadline = std::min(deadline, std::chrono::steady_clock::now() + std::chrono::seconds(1));
+          const auto attempt_deadline = std::min(device_deadline, std::chrono::steady_clock::now() + std::chrono::seconds(1));
           return video::probe_capture(probe, attempt_deadline);
         };
         auto result = open();
         // The first launch can precede any successful discovery probe.
         if (!select_output && result == video::capture_probe_result_e::encoder_unavailable &&
-            !video::probe_encoders_until(deadline)) {
+            !video::probe_encoders_until(device_deadline)) {
           result = open();
         }
         if (result == video::capture_probe_result_e::ready &&
@@ -1652,8 +1659,8 @@ namespace nvhttp {
       bool encoder_probe_failed = false;
 
       bool validate_encoder(std::optional<std::chrono::steady_clock::time_point> until) {
-        encoder_probe_failed = !video::has_successful_encoder_probe() &&
-                               (until ? video::probe_encoders_until(*until) : video::probe_encoders());
+        encoder_probe_failed = until ? video::probe_encoders_until(*until) != 0 :
+                                       !video::has_successful_encoder_probe() && video::probe_encoders() != 0;
         return !encoder_probe_failed;
       }
     };

@@ -154,7 +154,11 @@ namespace video {
 """
 
 CACHE_LOOKUP = r"""
-  probe_target_t resolve_probe_target(bool = true, safe::signal_t * = nullptr) {
+  auto probe_time = std::chrono::steady_clock::now();
+  std::optional<std::chrono::steady_clock::time_point> target_deadline;
+  probe_target_t resolve_probe_target(bool = true, safe::signal_t * = nullptr,
+                                      std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt) {
+    target_deadline = deadline;
     ++probe_targets;
     return {.required_adapter = active_adapter};
   }
@@ -221,6 +225,21 @@ int main(int argc, char **argv) {
     require(advertised_encoder_capabilities_for_http().probe_complete && validations == 2,
             "a completed cache hit must avoid another probe");
     require(VDISPLAY::requests == VDISPLAY::releases, "temporary display lease must be returned");
+  } else if (scenario == "startup-timeout") {
+    require(advertised_encoder_capabilities_for_http().probe_complete, "seed a positive cache");
+    const auto previous = encoder_probe_cache_state().attempted_cache_key;
+    const auto until = probe_time + 5s;
+    const auto before = validations;
+    require(probe_encoders_until(until) == 0 && target_deadline == until && validations == before,
+            "startup must use the matching adapter cache within the deadline");
+    current_adapter = "8";
+    active_adapter = 8;
+    inside_validation = [&] { probe_time = until; };
+    require(probe_encoders_until(until) != 0 && validations == before + 1,
+            "timed out startup must stop validation");
+    require(target_deadline == until, "automatic output enumeration must share the startup deadline");
+    require(encoder_probe_cache_state().attempted_cache_key == previous,
+            "an interrupted startup must not mark the new adapter as probed");
   } else if (scenario == "remote-input") {
     require(advertised_encoder_capabilities_for_http().probe_complete, "seed a successful probe");
     @@CHECK_REMOTE_INPUT@@
@@ -438,6 +457,8 @@ void captureThread(std::shared_ptr<safe::queue_t<capture_ctx_t>>,
     probe = definition(video, probe_marker)
     if signature:
         probe += "\n" + definition(video, "  int probe_encoders() {")
+        probe += "\n" + definition(video, "  int probe_encoders_until(")
+    probe = probe.replace("std::chrono::steady_clock::now()", "probe_time")
     status = video[video.index("    struct encoder_probe_status_t"):video.index("  bool has_attempted_encoder_probe()")]
     status = "  namespace {\n" + status
 
@@ -481,7 +502,7 @@ void captureThread(std::shared_ptr<safe::queue_t<capture_ctx_t>>,
         )
         failures = []
         for scenario in (
-            "normal", "queued", "after-gate", "in-flight", "remote-input",
+            "normal", "queued", "after-gate", "in-flight", "startup-timeout", "remote-input",
             "route-windows-serverinfo", "route-windows-applist",
             "route-other-serverinfo", "route-other-applist",
         ):

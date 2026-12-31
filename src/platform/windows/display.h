@@ -8,6 +8,7 @@
 // clang-format off
 // standard includes
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -78,7 +79,8 @@ namespace platf::dxgi {
    */
   std::optional<capture_output_identity_t> resolve_automatic_capture_output(
     mem_type_e hwdevice_type,
-    const std::optional<adapter_id_t> &required_adapter = std::nullopt
+    const std::optional<adapter_id_t> &required_adapter = std::nullopt,
+    std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max()
   );
 
   // Read the exact output's effective DXGI capture color state. Unknown or

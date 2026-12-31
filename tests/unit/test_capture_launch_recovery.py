@@ -286,6 +286,7 @@ std::chrono::milliseconds create_delay {};
 bool physical_active = false, physical_ready = true, encoder_selected = true;
 bool fail_first_physical = false, lose_recovered_output = false;
 bool other_driver_active = false, locked = false;
+bool slow_monitors = false;
 bool private_catalog = false, queued_apply = false, detach_physical = false;
 std::vector<std::string> calls;
 struct GUID { unsigned char bytes[16]; };
@@ -379,6 +380,10 @@ std::optional<std::string> first_probed_output;
 capture_probe_result_e probe_capture(const config_t &config, std::optional<Time> deadline = std::nullopt) {
  if (deadline) assert(*deadline > fake_now);
  if (config.capture_output == "other") return capture_probe_result_e::ready;
+ if (config.capture_output == "slow-1" || config.capture_output == "slow-2") {
+  fake_now = deadline.value();
+  return capture_probe_result_e::capture_failed;
+ }
  if (!encoder_selected) return capture_probe_result_e::encoder_unavailable;
  if (config.capture_output == "physical" && config.capture_source == capture_source_e::exact_output) {
   calls.push_back("physical-capture");
@@ -402,6 +407,7 @@ bool has_successful_encoder_probe() { return cache_ok; }
 int probe_encoders() { calls.push_back("encoder"); return !encoder_ok; }
 int probe_encoders_until(Time deadline) {
  assert(deadline > fake_now);
+ if (cache_ok && encoder_selected) return 0;
  if (config::output == "physical-id") {
   calls.push_back("physical-encoder");
   encoder_selected = true;
@@ -416,6 +422,10 @@ constexpr auto kStreamStartApplyVerificationTimeout = 8s;
 auto enumerate_devices(display_device::DeviceEnumerationDetail) {
  std::vector<display_device::Device> devices {{"virtual", "virtual"}};
  if (other_driver_active) devices.push_back({"other-driver", "other"});
+ if (slow_monitors) {
+  devices.push_back({"id-1", "slow-1"});
+  devices.push_back({"id-2", "slow-2"});
+ }
  if (physical_active) devices.push_back({"physical-id", "physical"});
  return std::optional {devices};
 }
@@ -604,6 +614,13 @@ int main() {
  encoder_ok = true; assert(run({display_unavailable, ready}));
  assert(std::count(calls.begin(), calls.end(), "encoder") == 1);
  cache_ok = true;
+
+ // Two stalled first-frame waits cannot consume the third monitor's turn.
+ slow_monitors = physical_active = true;
+ const auto scan_start = fake_now;
+ assert(probe_physical_capture({}) == "physical-id");
+ assert(fake_now < scan_start + 2s);
+ slow_monitors = physical_active = false;
 
  // Exercise the RTSP recovery path, with controlled time and independent
  // physical/virtual readiness. The same startup deadline reaches creation.
@@ -903,8 +920,8 @@ int main() {
 '''
 
 video_source = (root / 'src/video.cpp').read_text()
-selection_start = video_source.index('    const auto manual_switch_selection =')
-selection = video_source[selection_start:video_source.index(';', selection_start) + 1]
+producer = function(video_source, '  struct private_capture_t {')
+producer = producer[:producer.index('    std::optional<std::string> select_switch(')] + '};'
 live_selection = common + r'''
 #pragma GCC diagnostic ignored "-Wsign-compare"
 #define _WIN32
@@ -915,6 +932,7 @@ struct { std::string output_name; } video;
 std::optional<std::string> output = "virtual-id";
 auto runtime_output_name_override() { return output; }
 auto get_active_output_name() { return *output; }
+std::optional<std::string> exclusive_private_capture_output() { return std::nullopt; }
 }
 namespace display_device {
 bool physical_active = true;
@@ -938,36 +956,40 @@ enum class capture_selection_e { process_preferred, exclusive_private, exact_out
 bool should_log_display_retry(std::size_t) { return false; }
 ''' + function((root / 'src/video_policy.cpp').read_text(), '  bool may_apply_process_display_preference(') + r'''
 }
-bool use_preference(const config_t &config) {
- struct { bool output = false; } private_capture;
- struct Context { config_t config; };
- std::vector<Context> capture_ctxs {{config}};
-''' + selection + r'''
- return policy::may_apply_process_display_preference(manual_switch_selection);
-}
 bool should_prefer_virtual_display() { return config::output == "virtual-id"; }
 std::optional<std::string> active_virtual_display_dxgi_name() { return "virtual"; }
 ''' + function(video_source, '  bool refresh_displays(') + '\n' + function(video_source, '    bool ensure_virtual_display_ready(') + r'''
+''' + producer + r'''
 }
 int main() {
  video::config_t config;
  std::vector<std::string> names;
  int index = -1;
+ video::private_capture_t worker {config.capture_source, [] { return true; }};
+ auto selection = worker.bind_selection(config);
  auto selected = [&]() -> std::string {
-  assert(video::refresh_displays(0, names, index, {}, 0, &config));
-  if (!video::ensure_virtual_display_ready(names, index, video::use_preference(config))) return {};
+  assert(worker.refresh_outputs(0, names, index, config, 0));
+  if (!video::ensure_virtual_display_ready(names, index, video::policy::may_apply_process_display_preference(selection))) return {};
   return names.at(index);
  };
  assert(selected() == "virtual");
  config.capture_output = "physical-id";
+ selection = worker.bind_selection(config);
  config::output = "physical-id";
  assert(selected() == "physical");
  config::output = "virtual-id";
  assert(selected() == "physical");
+ // After the launcher leaves, only an unpinned mirror supplies the next demand.
+ config.capture_output.reset();
+ assert(selected() == "physical"); // Async producer retains its original selection.
+ selection = worker.bind_selection(config); // Sync producer re-enters with the mirror.
+ assert(selected() == "physical");
  display_device::physical_active = false;
  assert(selected().empty());
  // A missing remote monitor still cannot use the game output.
- assert(video::refresh_displays(0, names, index, "missing", 0, &config, true));
+ config.capture_source = video::capture_source_e::exact_output;
+ config.capture_output = "missing";
+ assert(worker.refresh_outputs(0, names, index, config, 0));
  assert(names.empty() && index < 0);
 }
 '''
