@@ -80,6 +80,8 @@ namespace proc {
   struct proc_t {
     std::atomic<int> app_id = 0;
     int current_app_id() { return app_id.load(); }
+    std::uint64_t current_app_instance() { return current_app_id() > 0 ? 1 : 0; }
+    bool is_launch_deferred() { return false; }
   } proc;
 }
 

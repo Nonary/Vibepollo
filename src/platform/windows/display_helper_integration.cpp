@@ -2334,8 +2334,8 @@ namespace {
     return st.stop_requested();
   }
 
-  // Runs on the watchdog worker, so it reads the app id rather than calling
-  // running() for the same reason as the worker's interval selection.
+  // Use side-effect-free process snapshots. running() can itself start a
+  // deferred launch or terminate the app from the watchdog thread.
   static void retry_failed_revert_if_idle() {
     if (!g_failed_revert.pending()) {
       return;
@@ -2357,8 +2357,8 @@ namespace {
       // Launch/resume and final cleanup can reserve the display before or
       // after the protocol's active/pending counts cover that operation.
       stream::session::cleanup_reservations.load(std::memory_order_acquire) != 0 ||
-        platf::virtual_display_cleanup::in_progress(),
-      proc::proc.current_app_id() > 0,
+        platf::virtual_display_cleanup::in_progress() || proc::proc.is_launch_deferred(),
+      proc::proc.current_app_instance(),
     });
     if (request && (request->can_finish_while_disabled() || dd_feature_enabled())) {
       BOOST_LOG(info) << "Display helper: retrying the REVERT the helper missed.";
@@ -2908,7 +2908,7 @@ namespace display_helper_integration {
       .allow_disabled_recovery = allow_disabled_recovery,
       .retain_paused_app = ownership_policy == RevertOwnershipPolicy::RetainPausedNormalGame,
       .remove_display_after_restore = display_policy == FinalRestoreDisplayPolicy::RemoveAfterRestore,
-      .issued_with_app_running = proc::proc.current_app_id() > 0,
+      .paused_app_instance = proc::proc.current_app_instance(),
       .cleanup_generation = g_final_restore_cleanup_generation.load(std::memory_order_acquire),
     }, recovery_ticket, {});
   }
@@ -2955,22 +2955,26 @@ namespace display_helper_integration {
     // Saving automation as disabled must still finish old recovery. Keep
     // ordinary app-end REVERTs gated so an always-disabled configuration does
     // not unexpectedly launch the helper and restore a saved golden layout.
-    // Snapshot eligibility before retiring the active virtual session. That
-    // retirement can turn off automation even though its restore is still due.
-    const bool configured = dd_feature_configured();
-    const bool automation_enabled = configured || active_session_has_virtual_display();
+    // Finalization retires the session and clears per-app settings. Either
+    // step can disable automation before this session's restore is delivered.
+    const bool restores_session = active_session_generation().has_value();
+    const bool automation_enabled = dd_feature_enabled();
     const auto remember_missed_revert = [&]() {
       // A retry leaves the original request pending until delivery, including
       // when admission is temporarily closed or the pipe fails a second time.
       if (replay) return true;
-      if (shutdown_requested() || (!automation_enabled && request.allow_disabled_recovery)) {
-        // A saved disable transition supersedes the previous configuration.
+      if (shutdown_requested()) {
         g_failed_revert.clear();
         return false;
       }
-      if (!automation_enabled) return false;
+      if (!automation_enabled) {
+        // Disabling automation supersedes older settings work. A failed
+        // settings REVERT leaves the applied session's restore pending.
+        if (request.allow_disabled_recovery) g_failed_revert.clear_settings_request();
+        return false;
+      }
       auto missed = request;
-      missed.enabled_by_virtual_session = !configured;
+      missed.restores_session = restores_session;
       g_failed_revert.remember(missed);
       retry_watchdog.arm();
       return true;
@@ -3208,9 +3212,10 @@ namespace display_helper_integration {
         operation_deadline_expired(operation_deadline)) {
       return false;
     }
-    if (restore_expected_with_live_helper(
-          cancellation_predicate,
-          operation_deadline)) {
+    // A new helper cannot see an undelivered REVERT. Keep the original
+    // baseline if this launch arrives before replay and then aborts.
+    if (g_failed_revert.pending() ||
+        restore_expected_with_live_helper(cancellation_predicate, operation_deadline)) {
       BOOST_LOG(info) << "Display helper: skipping SNAPSHOT_CURRENT while an unconfirmed restore is pending.";
       return false;
     }

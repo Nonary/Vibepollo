@@ -78,6 +78,7 @@ if "bool dd_feature_configured()" in integration_source:
     feature_enabled = "\n".join([
         function(integration_source, "bool dd_feature_configured()"),
         function(integration_source, "bool active_session_has_virtual_display()"),
+        function(integration_source, "static std::optional<std::uint64_t> active_session_generation()"),
         feature_enabled,
     ])
 helper_main = function((root / "tools/display_settings_helper_main.cpp").read_text(), "int main(int argc, char *argv[])").replace("int main(", "int select_standalone_engine(", 1)
@@ -107,6 +108,7 @@ retry = ""
 if "dispatch_revert(" in integration:
     dispatch = function(integration_source[integration_source.index(integration):], "static bool dispatch_revert(")
     integration = dispatch + "\n" + integration
+    integration += "\n" + function(integration_source, "bool snapshot_current_display_state(")
     retry = function(integration_source, "static void retry_failed_revert_if_idle()")
     retry += "\n" + function(integration_source, "void cancel_final_restore_display_removal()")
     retry += "\n" + function(integration_source, "static bool watchdog_should_stop(std::stop_token st)")
@@ -211,12 +213,14 @@ namespace config {
 }
 using ConfigOption = config::video_t::dd_t::config_option_e;
 std::mutex g_session_mutex;
-struct Session { bool virtual_display; };
+struct Session { bool virtual_display; std::uint64_t generation = 1; };
 std::optional<Session> g_active_session_dd;
 ''' + feature_enabled + r'''
 
 namespace integration_fake {
   int app_id = -1;
+  std::uint64_t app_instance = 1;
+  bool launch_deferred = false;
   bool stream_active = false, rtsp_pending = false, webrtc_capture = false;
   int ownership_checks = 0, cancels = 0, verification_invalidations = 0;
   int queue_clears = 0, helper_calls = 0, helper_starts = 0, revert_sends = 0, active_clears = 0;
@@ -245,6 +249,8 @@ namespace integration_fake {
 #endif
   void reset() {
     app_id = -1;
+    app_instance = 1;
+    launch_deferred = false;
     stream_active = rtsp_pending = webrtc_capture = false;
     ownership_checks = cancels = verification_invalidations = queue_clears = 0;
     helper_calls = helper_starts = revert_sends = active_clears = 0;
@@ -336,7 +342,11 @@ namespace remote_display_topology {
 }
 namespace proc {
   void defer_display_revert() {}
-  struct Proc { int current_app_id() const { return integration_fake::app_id; } } proc;
+  struct Proc {
+    int current_app_id() const { return integration_fake::app_id; }
+    std::uint64_t current_app_instance() const { return current_app_id() > 0 ? integration_fake::app_instance : 0; }
+    bool is_launch_deferred() const { return integration_fake::launch_deferred; }
+  } proc;
 }
 namespace rtsp_stream {
   bool has_pending_launch_or_startup() { return integration_fake::rtsp_pending; }
@@ -370,6 +380,12 @@ namespace VDISPLAY {
 }
 namespace platf::display_helper_client {
 #if HAS_REPLAY
+  int snapshots = 0;
+  bool uses_v2_response_protocol() { return true; }
+  bool send_snapshot_current(const std::string &) { ++snapshots; return true; }
+  bool send_snapshot_current_and_wait(const std::string &payload) { return send_snapshot_current(payload); }
+  bool send_snapshot_current_within(const std::string &payload, std::chrono::steady_clock::time_point,
+                                    const std::function<bool()> &) { return send_snapshot_current(payload); }
   bool send_ping(std::optional<bool> stream_owner_active);
   void reset_connection() {
     ++integration_fake::pipe_resets;
@@ -397,6 +413,22 @@ namespace {
     ++integration_fake::helper_starts;
     return integration_fake::helper_start_result;
   }
+#if HAS_REPLAY
+  using Deadline = std::chrono::steady_clock::time_point;
+  bool lock_pending_apply_execution(std::unique_lock<std::mutex> &lock, const std::function<bool()> &, Deadline) {
+    lock.lock();
+    return true;
+  }
+  bool cancellation_requested(const std::function<bool()> &cancelled) { return cancelled && cancelled(); }
+  bool operation_deadline_expired(Deadline deadline) { return std::chrono::steady_clock::now() >= deadline; }
+  bool restore_expected_with_live_helper(const std::function<bool()> &, Deadline) {
+    return integration_fake::restore_expected.load();
+  }
+  bool ensure_helper_started(bool force, bool enabled, const std::function<bool()> &, Deadline) {
+    return ensure_helper_started(force, enabled);
+  }
+  std::string build_snapshot_exclude_payload() { return "{}"; }
+#endif
   std::string build_revert_payload(bool prefer, std::optional<std::uint64_t> = std::nullopt) {
     integration_fake::last_prefer_golden = prefer; return "{}";
   }
@@ -538,6 +570,49 @@ static void test_missed_revert_is_kept_for_the_watchdog() {
 #endif
 
 #if HAS_REPLAY
+static void test_paused_replay_excludes_replacement_and_deferred_launches() {
+  using namespace integration_fake;
+  using namespace display_helper_integration;
+  for (bool replacement : {true, false}) {
+    reset();
+    app_id = 5;
+    helper_start_result = false;
+    assert(!revert(true, false, false, nullptr, RevertOwnershipPolicy::RetainPausedNormalGame));
+    helper_start_result = true;
+    if (replacement) ++app_instance;  // Same game relaunched without a successful APPLY.
+    else launch_deferred = true;
+    retry_failed_revert_if_idle();
+    assert(revert_sends == 0 && failed_revert.pending());
+    if (replacement) app_id = -1;
+    else launch_deferred = false;
+    retry_failed_revert_if_idle();
+    assert(revert_sends == 1 && !failed_revert.pending());
+  }
+}
+
+static void test_aborted_launch_preserves_the_missed_restore_baseline() {
+  using namespace integration_fake;
+  using namespace display_helper_integration;
+  using platf::display_helper_client::snapshots;
+  reset();
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  assert(snapshot_current_display_state({}, deadline) && snapshots == 1);
+  helper_start_result = false;
+  assert(!revert(true, false, false));
+  // A replacement launch reaches a fresh helper before the watchdog does.
+  // The helper has no restore in flight and would accept the streaming layout.
+  rtsp_pending = true;
+  helper_start_result = true;
+  assert(!snapshot_current_display_state({}, deadline));
+  assert(snapshots == 1 && failed_revert.pending());
+  rtsp_pending = false;  // Launch aborted before APPLY.
+  retry_failed_revert_if_idle();
+  assert(revert_sends == 1 && !failed_revert.pending());
+  assert(!snapshot_current_display_state({}, deadline) && snapshots == 1);
+  restore_expected = false;
+  assert(snapshot_current_display_state({}, deadline) && snapshots == 2);
+}
+
 static void test_stream_end_recovers_a_dead_cached_pipe() {
   using namespace integration_fake;
   reset(); stream_active = true;
@@ -573,6 +648,28 @@ static void test_session_only_automation_does_not_lose_its_final_restore() {
     assert(worker_stop.stop_requested() && !failed_revert.pending());
     assert(revert_sends == (startup_failure ? 1 : 2) && restore_expected.load());
     assert(last_prefer_golden && !dd_feature_enabled());
+  }
+}
+
+static void test_clearing_runtime_overrides_keeps_the_session_restore() {
+  using namespace integration_fake;
+  using namespace display_helper_integration;
+  for (bool settings_revert : {false, true}) {
+    reset();
+    g_active_session_dd = Session {false};
+    helper_start_result = false;
+    assert(!revert(false, false, false));
+    assert(!g_active_session_dd && failed_revert.pending());
+    // The per-app DD override ends with the stream. RTSP teardown can
+    // suppress the settings REVERT, while WebRTC can already be idle.
+    config::video.dd.configuration_option = ConfigOption::disabled;
+    if (settings_revert) assert(!revert(true, false, true));
+    assert(failed_revert.pending());
+    helper_start_result = true;
+    watchdog_proc(worker_stop.get_token());
+    assert(worker_stop.stop_requested() && !failed_revert.pending());
+    assert(revert_sends == 1 && !last_prefer_golden);
+    assert(helper_override && !dd_feature_enabled());
   }
 }
 
@@ -618,8 +715,8 @@ static void test_ordinary_replay_cannot_override_disabled_configuration() {
   retry_failed_revert_if_idle();
   assert(revert_sends == 1 && !failed_revert.pending());
 
-  // A saved disable transition explicitly supersedes the old request, even
-  // when its own best-effort dispatch fails with automation now disabled.
+  // A saved disable transition supersedes earlier settings work when
+  // there is no applied session to restore.
   reset(); helper_start_result = false;
   assert(!display_helper_integration::revert(true, false, false));
   config::video.dd.configuration_option = ConfigOption::disabled;
@@ -1082,8 +1179,11 @@ int main() {
   test_missed_revert_is_kept_for_the_watchdog();
 #endif
 #if HAS_REPLAY
+  test_paused_replay_excludes_replacement_and_deferred_launches();
+  test_aborted_launch_preserves_the_missed_restore_baseline();
   test_stream_end_recovers_a_dead_cached_pipe();
   test_session_only_automation_does_not_lose_its_final_restore();
+  test_clearing_runtime_overrides_keeps_the_session_restore();
   test_idle_settings_save_retries_in_the_watchdog_loop();
   test_settings_write_supersedes_retry_before_dispatch();
   test_settings_write_keeps_live_stream_heartbeat();

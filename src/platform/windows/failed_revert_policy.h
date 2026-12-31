@@ -19,32 +19,33 @@ namespace display_helper::failed_revert_policy {
     bool allow_disabled_recovery = false;
     bool retain_paused_app = false;
     bool remove_display_after_restore = false;
-    // Whether an app was running (paused for /resume) when the REVERT was issued.
-    bool issued_with_app_running = false;
+    // A paused app can retain its display reservation across /resume. A
+    // replacement launch, even of the same game, has a different instance.
+    std::uint64_t paused_app_instance = 0;
     // Launch/resume can revoke display removal while delivery is pending.
     std::uint64_t cleanup_generation = 0;
-    // The active virtual session alone enabled this restore before retirement.
-    bool enabled_by_virtual_session = false;
+    // An applied session may be retired and its DD overrides cleared
+    // before the helper can accept its restore.
+    bool restores_session = false;
 
     bool can_finish_while_disabled() const {
-      return allow_disabled_recovery || enabled_by_virtual_session;
+      return allow_disabled_recovery || restores_session;
     }
   };
 
   struct host_state_t {
     bool stream_active_or_pending = false;
     bool launch_pending = false;
-    bool app_running = false;
+    std::uint64_t app_instance = 0;
   };
 
   // A replay must not race a stream or launch that will APPLY its own layout.
-  // A running app blocks it too, unless an app was already running (paused)
-  // when the missed REVERT was issued.
+  // Only the original paused app can remain running during replay.
   inline bool may_replay(const request_t &request, const host_state_t &host) {
     if (host.stream_active_or_pending || host.launch_pending) {
       return false;
     }
-    return !host.app_running || request.issued_with_app_running;
+    return host.app_instance == 0 || host.app_instance == request.paused_app_instance;
   }
 
   // The display execution lock serializes APPLY, REVERT and replay. The
@@ -60,6 +61,11 @@ namespace display_helper::failed_revert_policy {
     void clear() {
       std::lock_guard lock(mutex_);
       request_.reset();
+    }
+
+    void clear_settings_request() {
+      std::lock_guard lock(mutex_);
+      if (request_ && !request_->restores_session) request_.reset();
     }
 
     bool pending() const {

@@ -16,13 +16,13 @@ namespace {
   policy::request_t paused_game_restore() {
     policy::request_t request;
     request.retain_paused_app = true;
-    request.issued_with_app_running = true;
+    request.paused_app_instance = 7;
     return request;
   }
 
   policy::request_t disconnect_restore_while_paused() {
     policy::request_t request;
-    request.issued_with_app_running = true;
+    request.paused_app_instance = 7;
     return request;
   }
 }  // namespace
@@ -72,7 +72,7 @@ TEST(FailedRevertPolicy, RunningAppBlocksAnEndedStreamRestore) {
   slot.remember(final_stream_restore());
 
   policy::host_state_t app_running;
-  app_running.app_running = true;
+  app_running.app_instance = 7;
   EXPECT_FALSE(slot.replayable(app_running).has_value());
   EXPECT_TRUE(slot.pending());
 }
@@ -82,7 +82,7 @@ TEST(FailedRevertPolicy, PausedGameRestoreReplaysWhileTheGameAwaitsResume) {
   slot.remember(paused_game_restore());
 
   policy::host_state_t paused;
-  paused.app_running = true;
+  paused.app_instance = 7;
   const auto replay = slot.replayable(paused);
   ASSERT_TRUE(replay.has_value());
   EXPECT_TRUE(replay->retain_paused_app);
@@ -97,10 +97,13 @@ TEST(FailedRevertPolicy, RevertIssuedWhilePausedReplaysWithTheAppStillPaused) {
   slot.remember(disconnect_restore_while_paused());
 
   policy::host_state_t paused;
-  paused.app_running = true;
+  paused.app_instance = 7;
   const auto replay = slot.replayable(paused);
   ASSERT_TRUE(replay.has_value());
   EXPECT_FALSE(replay->retain_paused_app);
+  paused.app_instance = 8;
+  EXPECT_FALSE(slot.replayable(paused));
+  EXPECT_TRUE(slot.replayable(idle));
 }
 
 TEST(FailedRevertPolicy, LaterFailureReplacesTheMissedRevert) {
@@ -112,16 +115,17 @@ TEST(FailedRevertPolicy, LaterFailureReplacesTheMissedRevert) {
   const auto replay = slot.replayable(idle);
   ASSERT_TRUE(replay.has_value());
   EXPECT_FALSE(replay->retain_paused_app);
+  EXPECT_EQ(replay->paused_app_instance, 0u);
   EXPECT_TRUE(replay->remove_display_after_restore);
   EXPECT_EQ(replay->cleanup_generation, 42u);
 }
 
-TEST(FailedRevertPolicy, DisabledAutomationRequiresExplicitRecoveryOrRetiredVirtualSession) {
+TEST(FailedRevertPolicy, DisabledAutomationRequiresExplicitRecoveryOrRetiredSession) {
   auto request = final_stream_restore();
   EXPECT_FALSE(request.can_finish_while_disabled());
-  request.enabled_by_virtual_session = true;
+  request.restores_session = true;
   EXPECT_TRUE(request.can_finish_while_disabled());
-  request.enabled_by_virtual_session = false;
+  request.restores_session = false;
   request.allow_disabled_recovery = true;
   EXPECT_TRUE(request.can_finish_while_disabled());
 }
