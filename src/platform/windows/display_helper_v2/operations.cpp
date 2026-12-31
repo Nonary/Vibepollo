@@ -678,17 +678,15 @@ namespace display_helper::v2 {
       return false;
     }
 
-    std::optional<ActiveTopology> exclusive_contract;
-    if (is_exclusive_request(request)) {
+    const bool exclusive = is_exclusive_request(request);
+    if (exclusive) {
       if (!request.configuration || request.configuration->m_device_id.empty()) {
         return false;
       }
-      exclusive_contract = ActiveTopology {{request.configuration->m_device_id}};
       if ((request.topology && !request.topology->empty() && !is_exclusive_singleton(*request.topology, request.configuration->m_device_id)) || (expected_topology && !is_exclusive_singleton(*expected_topology, request.configuration->m_device_id))) {
         return false;
       }
     }
-    const auto &topology_contract = exclusive_contract ? exclusive_contract : expected_topology;
 
     // Observe immediately, then confirm the same target 250 ms later. This is
     // the legacy helper's capture-readiness boundary; sleeping before the first
@@ -699,14 +697,10 @@ namespace display_helper::v2 {
     // paths may be adjusted while a sleeping monitor comes online. Exclusive
     // APPLY supplies its requested singleton as an exact contract.
     const auto matches_requested_state = [&]() {
-      std::optional<ActiveTopology> current_topology;
-      if (topology_contract) {
-        current_topology = display_.capture_topology();
-      }
-      if (topology_contract) {
-        if (!current_topology || (exclusive_contract && current_topology->empty()) || !display_.is_topology_same(*topology_contract, *current_topology)) {
-          return false;
-        }
+      if (exclusive ?
+            !display_.is_only_active_display(request.configuration->m_device_id) :
+            expected_topology && !display_.is_topology_same(*expected_topology, display_.capture_topology())) {
+        return false;
       }
 
       if (!request.configuration) {

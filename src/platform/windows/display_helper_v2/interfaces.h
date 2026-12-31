@@ -44,6 +44,12 @@ namespace display_helper::v2 {
       return enumerate(detail);
     }
     virtual ActiveTopology capture_topology() = 0;
+    /// Verify the exact active path count even when a backend cannot resolve
+    /// an active path to a device ID yet.
+    virtual bool is_only_active_display(const std::string &device_id) {
+      const auto topology = capture_topology();
+      return !topology.empty() && is_topology_same(ActiveTopology {{device_id}}, topology);
+    }
     /// Validate a topology stored in a restore snapshot. Structurally invalid
     /// snapshots must be rejected; transient OS validation failures should be
     /// retried by the staged restore path rather than discarded permanently.
