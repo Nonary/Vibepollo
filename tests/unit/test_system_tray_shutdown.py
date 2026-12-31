@@ -86,6 +86,11 @@ namespace system_tray {
   static void run_pending_tray_actions() {
     if (action) { std::exchange(action, {})(); }
   }
+  // Theme-watch hooks: the fixture never touches the registry, so the
+  // extracted startup/loop code only needs these to compile and link.
+  static void init_theme_watch() {}
+  static void handle_theme_change_if_any() {}
+  static void cleanup_theme_watch() {}
 PRODUCTION_STARTUP
 PRODUCTION_LIFECYCLE
 PRODUCTION_COMPATIBILITY

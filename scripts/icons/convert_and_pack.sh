@@ -41,7 +41,11 @@ echo ${icon_sizes[@]}
 src_vectors=("../../src_assets/common/assets/web/public/images/apollo-locked.svg"
              "../../src_assets/common/assets/web/public/images/apollo-pausing.svg"
              "../../src_assets/common/assets/web/public/images/apollo-playing.svg"
-             "../../apollo.svg")
+             "../../src_assets/common/assets/web/public/images/apollo-locked-dark.svg"
+             "../../src_assets/common/assets/web/public/images/apollo-pausing-dark.svg"
+             "../../src_assets/common/assets/web/public/images/apollo-playing-dark.svg"
+             "../../apollo.svg"
+             "../../apollo-dark.svg")
 
 echo "using sources vectors:"
 # shellcheck disable=SC2068  # intentionally word split
