@@ -32,7 +32,7 @@ program = r"""
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
-#include <stop_token>
+#include "src/jthread.h"
 #include <string>
 #include <utility>
 namespace config {
@@ -95,5 +95,5 @@ with tempfile.TemporaryDirectory() as work:
     source = Path(work) / "resume.cpp"
     binary = Path(work) / "resume"
     source.write_text(program)
-    subprocess.run([sys.argv[2], "-std=c++20", "-pthread", source, "-o", binary], check=True)
+    subprocess.run([sys.argv[2], "-std=c++20", "-pthread", "-I", root, source, "-o", binary], check=True)
     subprocess.run([binary], check=True)

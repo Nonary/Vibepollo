@@ -74,6 +74,7 @@ namespace video {
     // Exact remote outputs bypass mutable process-wide output selection.
     // Input-only sessions use an in-memory black producer without desktop capture.
     capture_source_e capture_source {capture_source_e::active_output};
+    // An active_output game can pin its verified physical fallback by device ID.
     std::optional<std::string> capture_output;
     // Recheck the exact platform binding before each native capture open/reopen.
     // This callback also retains the target through the producer/GPU lifetime.
@@ -102,6 +103,10 @@ namespace video {
     int pyrowave_link_bitrate_limit_kbps = 0;
     // Permission for this negotiated encoder to qualify the pending display transaction.
     std::shared_ptr<platf::capture_qualification_t> capture_qualification;
+#ifdef _WIN32
+    // Only disposable startup probes limit the native capture retry waits.
+    std::chrono::steady_clock::time_point capture_probe_deadline = std::chrono::steady_clock::time_point::max();
+#endif
   };
 
   platf::mem_type_e map_base_dev_type(AVHWDeviceType type);

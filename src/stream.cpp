@@ -4879,8 +4879,8 @@ namespace stream {
         case remote_session::capture_source_e::invalid:
           throw std::runtime_error("Remote Monitor launch is missing its exact capture output");
         case remote_session::capture_source_e::active_output:
-          session->config.monitor.capture_source = launch_session.physical_fallback_output ?
-            video::capture_source_e::exact_output : video::capture_source_e::active_output;
+          // Mirror clients must still share one desktop duplication on fallback.
+          session->config.monitor.capture_source = video::capture_source_e::active_output;
           session->config.monitor.capture_output = launch_session.physical_fallback_output;
           break;
       }

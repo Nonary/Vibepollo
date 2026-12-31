@@ -112,7 +112,7 @@ namespace platf::dxgi {
      */
     void initialize_if_needed(std::optional<std::chrono::steady_clock::time_point> startup_deadline = std::nullopt);
 
-    bool probe_first_frame(std::chrono::steady_clock::time_point deadline);
+    bool probe_first_frame(std::chrono::steady_clock::time_point deadline, UINT expected_width, UINT expected_height);
 
     // Called by the capture owner before initialization and each snapshot.
     // The desired state survives helper restarts; a failed live write requires

@@ -89,9 +89,9 @@ namespace VDISPLAY_SUDOVDA {
   using SudaVDADisplayInfo = VDISPLAY::VirtualDisplayInfo;
   inline constexpr const char *VIRTUAL_DISPLAY_SELECTION = VDISPLAY::VIRTUAL_DISPLAY_SELECTION;
   void closeVDisplayDevice();
-  DRIVER_STATUS openVDisplayDevice();
-  bool ensure_driver_is_ready();
-  bool startPingThread(std::function<void()> failCb);
+  DRIVER_STATUS openVDisplayDevice(std::stop_token stop_token);
+  bool ensure_driver_is_ready(std::stop_token stop_token);
+  bool startPingThread(std::function<void()> failCb, std::stop_token stop_token);
   void setWatchdogFeedingEnabled(bool enable);
   bool setRenderAdapterByLuid(const LUID &adapter_luid, const std::wstring &adapter_name, std::uint64_t dedicated_video_memory, std::uint64_t shared_system_memory);
   bool setRenderAdapterByName(const std::wstring &adapterName);
@@ -3341,10 +3341,10 @@ namespace VDISPLAY_SUDOVDA {
     return status;
   }
 
-  DRIVER_STATUS openVDisplayDevice() {
+  DRIVER_STATUS openVDisplayDevice(std::stop_token stop_token) {
     auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
     if (!borrowed_output_mutation) return DRIVER_STATUS::FAILED;
-    return open_vdisplay_device_with_status({});
+    return open_vdisplay_device_with_status(stop_token, !stop_token.stop_possible());
   }
 
   static bool ensure_driver_is_ready_impl(
@@ -3473,10 +3473,11 @@ namespace VDISPLAY_SUDOVDA {
     return false;
   }
 
-  bool ensure_driver_is_ready() {
+  bool ensure_driver_is_ready(std::stop_token stop_token) {
     auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
     if (!borrowed_output_mutation) return false;
-    return ensure_driver_is_ready_impl(RestartCooldownBehavior::skip);
+    // The installer can block for 30 seconds and cannot observe cancellation.
+    return ensure_driver_is_ready_impl(RestartCooldownBehavior::skip, stop_token, !stop_token.stop_possible());
   }
 
   static bool start_ping_thread_impl(std::function<void()> failCb, std::stop_token stop_token) {
@@ -3617,8 +3618,8 @@ namespace VDISPLAY_SUDOVDA {
     return true;
   }
 
-  bool startPingThread(std::function<void()> failCb) {
-    return start_ping_thread_impl(std::move(failCb), {});
+  bool startPingThread(std::function<void()> failCb, std::stop_token stop_token) {
+    return start_ping_thread_impl(std::move(failCb), stop_token);
   }
 
   void setWatchdogFeedingEnabled(bool enable) {
@@ -4663,7 +4664,7 @@ namespace VDISPLAY_SUDOVDA {
       allow_pending_enumeration,
       replace_existing,
       preserve_peer_displays,
-      true,
+      !stop_token.stop_possible(),
       stop_token
     );
   }

@@ -107,10 +107,10 @@ namespace VDISPLAY_SUNSHINE {
   inline constexpr const char *VIRTUAL_DISPLAY_SELECTION = VDISPLAY::VIRTUAL_DISPLAY_SELECTION;
 
   void closeVDisplayDevice();
-  DRIVER_STATUS openVDisplayDevice();
-  bool ensure_driver_is_ready();
-  bool startPingThread(std::function<void()> failCb);
-  void setWatchdogFeedingEnabled(bool enable);
+  DRIVER_STATUS openVDisplayDevice(std::stop_token stop_token);
+  bool ensure_driver_is_ready(std::stop_token stop_token);
+  bool startPingThread(std::function<void()> failCb, std::stop_token stop_token);
+  void setWatchdogFeedingEnabled(bool enable, std::stop_token stop_token = {});
   bool setRenderAdapterByLuid(const LUID &adapter_luid, const std::wstring &adapter_name, std::uint64_t dedicated_video_memory, std::uint64_t shared_system_memory);
   bool setRenderAdapterByName(const std::wstring &adapterName);
   bool setRenderAdapterWithMostDedicatedMemory();
@@ -5848,13 +5848,13 @@ namespace VDISPLAY_SUNSHINE {
     return status;
   }
 
-  DRIVER_STATUS openVDisplayDevice() {
+  DRIVER_STATUS openVDisplayDevice(std::stop_token stop_token) {
     auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
     if (!borrowed_output_mutation) return DRIVER_STATUS::FAILED;
     // proc::initVDisplayDriver() probes/restarts the adapter immediately before
     // this call. Limit this phase to opening the transport so one initialization
     // attempt cannot enter a second PnP recovery cycle.
-    return open_vdisplay_device_with_status({}, OpenRecoveryBehavior::transport_only);
+    return open_vdisplay_device_with_status(stop_token, OpenRecoveryBehavior::transport_only);
   }
 
   static bool ensure_driver_is_ready_impl(RestartCooldownBehavior cooldown_behavior, std::stop_token stop_token) {
@@ -5963,10 +5963,10 @@ namespace VDISPLAY_SUNSHINE {
     return false;
   }
 
-  bool ensure_driver_is_ready() {
+  bool ensure_driver_is_ready(std::stop_token stop_token) {
     auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
     if (!borrowed_output_mutation) return false;
-    return ensure_driver_is_ready_impl(RestartCooldownBehavior::skip);
+    return ensure_driver_is_ready_impl(RestartCooldownBehavior::skip, stop_token);
   }
 
   static bool start_ping_thread_impl(
@@ -6100,15 +6100,15 @@ namespace VDISPLAY_SUNSHINE {
     return true;
   }
 
-  bool startPingThread(std::function<void()> failCb) {
+  bool startPingThread(std::function<void()> failCb, std::stop_token stop_token) {
     return start_ping_thread_impl(
       std::move(failCb),
-      {},
+      stop_token,
       OpenRecoveryBehavior::recover_driver
     );
   }
 
-  void setWatchdogFeedingEnabled(bool enable) {
+  void setWatchdogFeedingEnabled(bool enable, std::stop_token stop_token) {
     auto borrowed_output_mutation = display_helper::borrow::native_mutation_scope_t::enter(display_helper::borrow::helper_process().load(std::memory_order_acquire));
     if (!borrowed_output_mutation) return ;
     std::lock_guard<std::recursive_mutex> lifecycle_lock(g_watchdog_lifecycle_mutex);
@@ -6117,7 +6117,7 @@ namespace VDISPLAY_SUNSHINE {
       return;
     }
 
-    const bool transport_ready = ensure_control_transport_responsive("Sunshine virtual display watchdog feed");
+    const bool transport_ready = ensure_control_transport_responsive("Sunshine virtual display watchdog feed", stop_token);
     if (!transport_ready) {
       BOOST_LOG(warning) << "Sunshine virtual display watchdog feed requested but driver transport is unavailable.";
       return;
@@ -6125,7 +6125,7 @@ namespace VDISPLAY_SUNSHINE {
 
     // A stale transport reopen performs a full close, which clears the request.
     set_watchdog_feed_requested(true, true);
-    (void) ensure_watchdog_thread_active_for_lease();
+    (void) ensure_watchdog_thread_active_for_lease(stop_token);
   }
 
   namespace {

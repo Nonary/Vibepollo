@@ -100,11 +100,6 @@ extern "C" {
 extern "C" {
   #include <libavutil/hwcontext_d3d11va.h>
 }
-
-namespace proc {
-  extern std::atomic<VDISPLAY::DRIVER_STATUS> vDisplayDriverStatus;
-  void initVDisplayDriver();
-}  // namespace proc
 #endif
 
 using namespace std::literals;
@@ -3346,9 +3341,8 @@ namespace video {
         current_display_index = -1;
         return true;
       }
-      const auto exact_name = display_device::map_output_name(*required_output);
       const auto exact = std::find_if(display_names.begin(), display_names.end(), [&](const auto &candidate) {
-        return boost::iequals(candidate, exact_name);
+        return boost::iequals(candidate, *required_output);
       });
       if (exact == display_names.end()) {
 #ifdef SUNSHINE_BUILD_SESSION_KWIN_CAPTURE
@@ -3368,6 +3362,19 @@ namespace video {
       current_display_index = static_cast<int>(std::distance(display_names.begin(), exact));
       return true;
     }
+#ifdef _WIN32
+    // A verified physical fallback belongs to the shared game producer. Resolve
+    // its device ID on every open so a recycled GDI name cannot redirect it.
+    if (capture_config && capture_config->capture_output) {
+      const auto output = display_device::active_display_name_for_device_id(*capture_config->capture_output);
+      display_names.clear();
+      if (output) {
+        display_names.push_back(*output);
+      }
+      current_display_index = output ? 0 : -1;
+      return true;
+    }
+#endif
     // It is possible that the output name may be empty even if it wasn't before (device disconnected) or vice-versa
     const bool has_runtime_output_override = runtime_output_override.has_value();
     const auto output_name = display_device::map_output_name(config::get_active_output_name());
@@ -3384,6 +3391,18 @@ namespace video {
     // Refresh the display names
     auto old_display_names = std::move(display_names);
     display_names = platf::display_names(dev_type);
+
+#ifdef _WIN32
+    // display_names filters through Desktop Duplication. WGC can open the
+    // session device directly even when that unrelated duplication test fails.
+    if (capture_config && has_runtime_output_override && !output_name.empty() &&
+        std::none_of(display_names.begin(), display_names.end(), [&](const auto &name) {
+          return names_match(name, output_name);
+        }) &&
+        display_device::active_display_name_for_device_id(*runtime_output_override) == output_name) {
+      display_names.push_back(output_name);
+    }
+#endif
 
     // If we now have no displays, let's put the old display array back and fail
     if (display_names.empty() && !old_display_names.empty()) {
@@ -3638,7 +3657,7 @@ namespace video {
     }};
     const auto manual_switch_selection =
       private_capture.output ? policy::capture_selection_e::exclusive_private :
-      capture_ctxs.front().config.capture_source == capture_source_e::active_output ?
+      capture_ctxs.front().config.capture_source == capture_source_e::active_output && !capture_ctxs.front().config.capture_output ?
         video::policy::capture_selection_e::process_preferred :
         video::policy::capture_selection_e::exact_output;
 
@@ -3689,11 +3708,7 @@ namespace video {
       const bool log_display_retry = policy::should_log_display_retry(display_retry_failures);
       if (!refresh_displays(encoder.platform_formats->dev_type, display_names, display_p, required_output, display_retry_failures, &capture_config, exact_output)) return;
 
-      const bool allow_process_display_preference = video::policy::may_apply_process_display_preference(
-        capture_config.capture_source == capture_source_e::active_output ?
-          video::policy::capture_selection_e::process_preferred :
-          video::policy::capture_selection_e::exact_output
-      );
+      const bool allow_process_display_preference = video::policy::may_apply_process_display_preference(manual_switch_selection);
       if (!ensure_virtual_display_ready(display_names, display_p, allow_process_display_preference)) {
         wait_before_display_retry(display_retry_failures);
         continue;
@@ -4127,11 +4142,7 @@ namespace video {
                 display_retry_failures, &producer_config, exact_output
               )) return;
 
-              const bool allow_process_display_preference = video::policy::may_apply_process_display_preference(
-                capture_ctxs.front().config.capture_source == capture_source_e::active_output ?
-                  video::policy::capture_selection_e::process_preferred :
-                  video::policy::capture_selection_e::exact_output
-              );
+              const bool allow_process_display_preference = video::policy::may_apply_process_display_preference(manual_switch_selection);
               if (!ensure_virtual_display_ready(display_names, display_p, allow_process_display_preference)) {
                 wait_before_display_retry(display_retry_failures);
                 continue;
@@ -6680,7 +6691,7 @@ namespace video {
     }
     const auto manual_switch_selection =
       private_capture.output ? policy::capture_selection_e::exclusive_private :
-      synced_session_ctxs.front()->config.capture_source == capture_source_e::active_output ?
+      synced_session_ctxs.front()->config.capture_source == capture_source_e::active_output && !synced_session_ctxs.front()->config.capture_output ?
         video::policy::capture_selection_e::process_preferred :
         video::policy::capture_selection_e::exact_output;
 
@@ -6721,11 +6732,7 @@ namespace video {
         display_retry_failures, &synced_session_ctxs.front()->config, exact_output
       )) return encode_e::error;
 
-      const bool allow_process_display_preference = video::policy::may_apply_process_display_preference(
-        synced_session_ctxs.front()->config.capture_source == capture_source_e::active_output ?
-          video::policy::capture_selection_e::process_preferred :
-          video::policy::capture_selection_e::exact_output
-      );
+      const bool allow_process_display_preference = video::policy::may_apply_process_display_preference(manual_switch_selection);
       if (!ensure_virtual_display_ready(display_names, display_p, allow_process_display_preference)) {
         wait_before_display_retry(display_retry_failures);
         continue;
@@ -8025,7 +8032,14 @@ namespace video {
     }
     // Match normal capture selection and adapter policy. Never publish a probe
     // as a live capture instance or retain its backend across RTSP admission.
-    auto display = platf::display(type, outputs[selected], config);
+    auto probe_config = config;
+    if (first_frame_deadline) {
+      probe_config.capture_probe_deadline = *first_frame_deadline;
+    }
+    auto display = platf::display(type, outputs[selected], probe_config);
+    if (first_frame_deadline && std::chrono::steady_clock::now() >= *first_frame_deadline) {
+      return capture_probe_result_e::capture_failed;
+    }
     if (display) {
       if (first_frame_deadline) {
         // WGC opens the Windows output before its IPC capture helper starts.

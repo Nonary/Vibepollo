@@ -1025,18 +1025,21 @@ namespace proc {
     VDISPLAY::closeVDisplayDevice();
   }
 
-  void initVDisplayDriver() {
+  void initVDisplayDriver(std::stop_token stop_token) {
     VDISPLAY::ensureVirtualDisplayRegistryDefaults();
     setVDisplayDriverStatus(
       VDISPLAY::DRIVER_STATUS::UNKNOWN,
       VDISPLAY::DRIVER_SELECTION::UNKNOWN
     );
-    if (!VDISPLAY::ensure_driver_is_ready()) {
+    if (!VDISPLAY::ensure_driver_is_ready(stop_token)) {
       BOOST_LOG(warning) << "Sunshine virtual display driver reported unavailable during initialization; attempting to continue.";
     }
-    const auto status = VDISPLAY::openVDisplayDevice();
+    if (stop_token.stop_requested()) {
+      return;
+    }
+    const auto status = VDISPLAY::openVDisplayDevice(stop_token);
     if (status == VDISPLAY::DRIVER_STATUS::OK) {
-      if (!VDISPLAY::startPingThread(onVDisplayWatchdogFailed)) {
+      if (!VDISPLAY::startPingThread(onVDisplayWatchdogFailed, stop_token)) {
         onVDisplayWatchdogFailed();
         return;
       }

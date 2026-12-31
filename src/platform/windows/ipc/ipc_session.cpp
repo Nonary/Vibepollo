@@ -254,16 +254,21 @@ namespace platf::dxgi {
     return 0;
   }
 
-  bool ipc_session_t::probe_first_frame(std::chrono::steady_clock::time_point deadline) {
+  bool ipc_session_t::probe_first_frame(std::chrono::steady_clock::time_point deadline, UINT expected_width, UINT expected_height) {
     _probe_deadline = deadline;
     initialize_if_needed(deadline);
     const auto usable = [this] {
       return is_initialized() && !stop_requested() && !should_reinit() && !should_swap_to_dxgi();
     };
     const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+    // Both snapshot paths reinitialize on a size change during helper setup.
+    D3D11_TEXTURE2D_DESC desc {};
+    if (!usable() || !peek_shared_texture_desc(desc) || desc.Width != expected_width || desc.Height != expected_height) {
+      return false;
+    }
     // The helper can publish its first frame before the texture is mapped.
     // In that case setup has already recorded its frame ID.
-    return usable() && remaining.count() > 0 &&
+    return remaining.count() > 0 &&
            (_last_frame_id != 0 || wait_for_frame(remaining) == capture_e::ok) &&
            usable() && std::chrono::steady_clock::now() < deadline;
   }

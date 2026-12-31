@@ -193,7 +193,7 @@ namespace platf::dxgi {
           syncThreadDesktop();
 
           status = output5->DuplicateOutput1((IUnknown *) display->device.get(), 0, supported_formats.size(), supported_formats.data(), &dup);
-          if (SUCCEEDED(status)) {
+          if (SUCCEEDED(status) || std::chrono::steady_clock::now() + 200ms >= config.capture_probe_deadline) {
             break;
           }
           std::this_thread::sleep_for(200ms);
@@ -221,7 +221,7 @@ namespace platf::dxgi {
           syncThreadDesktop();
 
           status = output1->DuplicateOutput((IUnknown *) display->device.get(), &dup);
-          if (SUCCEEDED(status)) {
+          if (SUCCEEDED(status) || std::chrono::steady_clock::now() + 200ms >= config.capture_probe_deadline) {
             break;
           }
           std::this_thread::sleep_for(200ms);
@@ -686,7 +686,10 @@ namespace platf::dxgi {
    * @param output The DXGI output to capture.
    * @param enumeration_only Specifies whether this test is occurring for display enumeration.
    */
-  bool test_dxgi_duplication(adapter_t &adapter, output_t &output, bool enumeration_only) {
+  bool test_dxgi_duplication(
+    adapter_t &adapter, output_t &output, bool enumeration_only,
+    std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max()
+  ) {
     capture_initialization_display_unavailable = false;
     D3D_FEATURE_LEVEL featureLevels[] {
       D3D_FEATURE_LEVEL_11_1,
@@ -741,7 +744,7 @@ namespace platf::dxgi {
 
       // If we're not resyncing the thread desktop and we don't have permission to
       // capture the current desktop, just bail immediately. Retrying won't help.
-      if (enumeration_only && status == E_ACCESSDENIED) {
+      if ((enumeration_only && status == E_ACCESSDENIED) || std::chrono::steady_clock::now() + 200ms >= deadline) {
         break;
       } else {
         std::this_thread::sleep_for(200ms);
@@ -944,7 +947,7 @@ namespace platf::dxgi {
           if (desc.AttachedToDesktop) {
             matched_attached_output = true;
           }
-          if (desc.AttachedToDesktop && (skip_dd_test || test_dxgi_duplication(adapter_tmp, output_tmp, false))) {
+          if (desc.AttachedToDesktop && (skip_dd_test || test_dxgi_duplication(adapter_tmp, output_tmp, false, config.capture_probe_deadline))) {
             output = std::move(output_tmp);
             captured_output_desc = desc;
 
@@ -984,6 +987,9 @@ namespace platf::dxgi {
 
       // If we made it here without finding an output, try to power on the display and retry.
       if (tries == 0) {
+        if (std::chrono::steady_clock::now() + 500ms >= config.capture_probe_deadline) {
+          break;
+        }
         SetThreadExecutionState(ES_DISPLAY_REQUIRED);
         Sleep(500);
       }

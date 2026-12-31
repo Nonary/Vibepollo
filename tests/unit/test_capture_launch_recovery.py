@@ -38,7 +38,8 @@ namespace video {
 enum class capture_probe_result_e { ready, display_unavailable, capture_failed, encoder_unavailable };
 enum class capture_source_e { active_output, exact_output, synthetic_black };
 struct config_t { int width{}, height{}, framerate{}, framerateX100{}, dynamicRange{};
- capture_source_e capture_source = capture_source_e::active_output; std::optional<std::string> capture_output; };
+ capture_source_e capture_source = capture_source_e::active_output; std::optional<std::string> capture_output;
+ std::chrono::steady_clock::time_point capture_probe_deadline = std::chrono::steady_clock::time_point::max(); };
 using encoder_probe_adapter_hint_lease_t = unsigned;
 }
 '''
@@ -61,9 +62,10 @@ struct display_wgc_ipc_ram_t : display_wgc_ipc_vram_t {};
 bool capture_opens = false, missing = true;
 int attempts = 0;
 std::string attempted_output;
-auto display(int, const std::string &output, const video::config_t &) {
+auto display(int, const std::string &output, const video::config_t &config) {
   ++attempts;
   attempted_output = output;
+  if (wgc_backend) assert(config.capture_probe_deadline != std::chrono::steady_clock::time_point::max());
   dxgi::capture_initialization_display_unavailable = missing || output == "missing";
   if (!capture_opens || output == "missing") return std::shared_ptr<display_t>{};
   if (wgc_backend) return std::shared_ptr<display_t>(std::make_shared<dxgi::display_wgc_ipc_vram_t>());
@@ -124,6 +126,8 @@ using namespace std::chrono_literals;
 using Time = std::chrono::steady_clock::time_point;
 Time fake_now = Time{} + 1h;
 enum class capture_e { ok, timeout };
+using UINT = unsigned;
+struct D3D11_TEXTURE2D_DESC { unsigned Width = 1920, Height = 1080; };
 namespace wgc_policy { constexpr unsigned helper_stop_timeout_ms = 3000; }
 using DWORD = unsigned;
 unsigned stop_wait_ms = 0;
@@ -143,12 +147,14 @@ struct ipc_session_t {
  bool stop_requested() const { return false; }
  bool should_reinit() const { return broken; }
  bool should_swap_to_dxgi() const { return false; }
+ D3D11_TEXTURE2D_DESC desc;
+ bool peek_shared_texture_desc(D3D11_TEXTURE2D_DESC &out) const { out = desc; return true; }
  capture_e wait_for_frame(std::chrono::milliseconds remaining) {
   assert(remaining == 800ms);
   fake_now += late ? remaining : 100ms;
   return published ? capture_e::ok : capture_e::timeout;
  }
- bool probe_first_frame(Time);
+ bool probe_first_frame(Time, unsigned = 1920, unsigned = 1080);
  void stop_helper_process();
 };
 ''' + function(ipc_source, '  bool ipc_session_t::probe_first_frame(') + '\n' + function(ipc_source, '  void ipc_session_t::stop_helper_process(') + r'''
@@ -167,6 +173,9 @@ int main() {
  assert(stop_wait_ms == 0);
  probe._last_frame_id = 1;
  assert(probe.probe_first_frame(fake_now + 1s));
+ probe.desc.Width = 1280; // A mode change would force reinit on the first snapshot.
+ assert(!probe.probe_first_frame(fake_now + 1s));
+ probe.desc.Width = 1920;
  probe.broken = true;
  assert(!probe.probe_first_frame(fake_now + 1s));
 }
@@ -189,7 +198,8 @@ constexpr int DXGI_ERROR_UNSUPPORTED = -10, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE =
 bool FAILED(int value) { return value < 0; }
 bool SUCCEEDED(int value) { return value >= 0; }
 namespace util { struct hex_t { auto to_string_view() const { return "error"; } }; hex_t hex(int) { return {}; } }
-namespace std::this_thread { void sleep_for(std::chrono::milliseconds) {} }
+int retry_sleeps = 0;
+namespace std::this_thread { void sleep_for(std::chrono::milliseconds) { ++retry_sleeps; } }
 void syncThreadDesktop() {}
 int device_result = 0, query_result = 0, duplication_result = 0;
 struct adapter_t { void *get() { return this; } };
@@ -216,6 +226,9 @@ int main() {
   }
  }
  duplication_result = DXGI_ERROR_UNSUPPORTED;
+ retry_sleeps = 0;
+ assert(!platf::dxgi::test_dxgi_duplication(adapter, output, false, std::chrono::steady_clock::now() + 50ms));
+ assert(retry_sleeps == 0);
  device_result = E_DEVICE_FAILED;
  assert(!platf::dxgi::test_dxgi_duplication(adapter, output, false));
  assert(!platf::dxgi::capture_initialization_display_unavailable);
@@ -226,6 +239,38 @@ int main() {
 '''
 
 nvhttp_source = (root / 'src/nvhttp.cpp').read_text()
+driver = common + r'''
+#include <stop_token>
+namespace VDISPLAY {
+enum class DRIVER_STATUS { UNKNOWN, OK };
+enum class DRIVER_SELECTION { UNKNOWN };
+std::stop_source timer;
+int stage = 0, expire_at = 0;
+void ensureVirtualDisplayRegistryDefaults() {}
+bool run_stage(std::stop_token stop) {
+ assert(!stop.stop_requested());
+ if (++stage == expire_at) timer.request_stop();
+ return !stop.stop_requested();
+}
+bool ensure_driver_is_ready(std::stop_token stop = {}) { return run_stage(stop); }
+DRIVER_STATUS openVDisplayDevice(std::stop_token stop = {}) {
+ return run_stage(stop) ? DRIVER_STATUS::OK : DRIVER_STATUS::UNKNOWN;
+}
+bool startPingThread(std::function<void()>, std::stop_token stop = {}) { return run_stage(stop); }
+}
+void setVDisplayDriverStatus(VDISPLAY::DRIVER_STATUS, VDISPLAY::DRIVER_SELECTION) {}
+void onVDisplayWatchdogFailed() {}
+''' + function((root / 'src/process.cpp').read_text(), '  void initVDisplayDriver(') + r'''
+int main() {
+ using namespace VDISPLAY;
+ for (expire_at = 1; expire_at <= 3; ++expire_at) {
+  timer = std::stop_source{};
+  stage = 0;
+  initVDisplayDriver(timer.get_token());
+  assert(stage == expire_at);
+ }
+}
+'''
 startup_struct = nvhttp_source[nvhttp_source.index('    struct stream_display_startup_t'):nvhttp_source.index('    void resolve_physical_startup_fallback(')]
 display_helper_source = (root / 'src/platform/windows/display_helper_integration.cpp').read_text()
 recovery = common + r'''
@@ -239,6 +284,7 @@ Time fake_now = Time{} + 1h;
 Time last_create_deadline {};
 std::chrono::milliseconds create_delay {};
 bool physical_active = false, physical_ready = true, encoder_selected = true;
+bool fail_first_physical = false, lose_recovered_output = false;
 bool other_driver_active = false, locked = false;
 bool private_catalog = false, queued_apply = false, detach_physical = false;
 std::vector<std::string> calls;
@@ -336,6 +382,8 @@ capture_probe_result_e probe_capture(const config_t &config, std::optional<Time>
  if (!encoder_selected) return capture_probe_result_e::encoder_unavailable;
  if (config.capture_output == "physical" && config.capture_source == capture_source_e::exact_output) {
   calls.push_back("physical-capture");
+  if (fail_first_physical && std::count(calls.begin(), calls.end(), "physical-capture") == 1)
+   return capture_probe_result_e::capture_failed;
   return physical_ready ? capture_probe_result_e::ready : capture_probe_result_e::capture_failed;
  }
  assert(config.framerate == 60 && config.framerateX100 == 6000);
@@ -346,6 +394,7 @@ capture_probe_result_e probe_capture(const config_t &config, std::optional<Time>
   first_probed_output = config.capture_source == capture_source_e::exact_output ? config.capture_output : std::nullopt;
  }
  if (config.capture_output == "selected-display" && lose_display_during_open) selected_display_active = false;
+ if (config.capture_output == "virtual" && lose_recovered_output) recovery_display_active = false;
  auto result = results.front(); results.erase(results.begin()); return result;
 }
 bool clear_pending_virtual_display_adapter_hint(unsigned) { calls.push_back("clear_hint"); return true; }
@@ -371,7 +420,9 @@ auto enumerate_devices(display_device::DeviceEnumerationDetail) {
  return std::optional {devices};
 }
 auto capture_physical_topology() {
- return std::optional {std::vector<std::vector<std::string>> {{"physical-id"}}};
+ std::vector<std::vector<std::string>> topology;
+ if (physical_active) topology.push_back({"physical-id"});
+ return std::optional {topology};
 }
 void restore_physical_topology(const std::vector<std::vector<std::string>> &) {
  calls.push_back("restore-physical"); physical_active = true;
@@ -570,8 +621,8 @@ int main() {
   const auto start = fake_now;
   stream_display_startup_t startup { .deadline = start + 8s };
   resolve_physical_startup_fallback(startup, *session);
-  assert(startup.deadline == start + (physical_active ? 5s : 8s));
-  const auto budgeted_physical = physical_active;
+  const auto budgeted_physical = physical_active && physical_ready && !fail_first_physical;
+  assert(startup.deadline == start + (budgeted_physical ? 5s : 8s));
   physical_active = with_physical && !detach_physical;
   fake_now += elapsed;
   create_delay = creation_time;
@@ -589,7 +640,8 @@ int main() {
   if (result) assert(!startup.encoder_probe_failed);
   assert(session->physical_fallback_output == (expected_fallback ? std::optional<std::string>{"physical-id"} : std::nullopt));
   assert((std::count(calls.begin(), calls.end(), "create") == 1) == expected_recovery);
-  if (expected_recovery) assert(last_create_deadline == (budgeted_physical ? start + 5s : start + elapsed + 8s));
+  const bool physical_before_recovery = budgeted_physical || (with_physical && physical_ready && !detach_physical && !private_catalog);
+  if (expected_recovery) assert(last_create_deadline == (physical_before_recovery ? start + 5s : start + elapsed + 8s));
   if (expected_fallback) {
    assert(!session->virtual_display && !session->virtual_display_guid_bytes.front() && !pending_apply);
    assert(output == "physical-id" && config::output == output && !config::deferred_output);
@@ -609,12 +661,26 @@ int main() {
  run_rtsp(true, 1s, 100ms, true, true, true);
  assert(calls[calls.size()-2] == "physical-encoder" && calls.back() == "physical-capture");
  cache_ok = encoder_ok = true;
+ lose_recovered_output = true;
+ run_rtsp(true, 1s, 100ms, true, true, true);
+ assert(!recovery_display_active);
+ lose_recovered_output = false;
+ // A temporary preflight failure must not lose a desktop detached by exclusive setup.
+ fail_first_physical = detach_physical = true;
+ run_rtsp(true, 1s, 100ms, true, true, true);
+ assert(std::count(calls.begin(), calls.end(), "restore-physical") == 1);
+ fail_first_physical = detach_physical = false;
  recovery_display_active = false;
  lose_display_during_open = true;
  run_rtsp(true, 1s, 100ms, true, true, true);
  assert(video::first_probed_output == "selected-display");
  lose_display_during_open = false;
  run_rtsp(true, 1s, 100ms, true, true, true, false); // Both identities miss; physical still gets a real probe.
+ run_rtsp(true, 5s, 0ms, true, true, false, false); // A late desktop does not restart the deadline.
+ physical_ready = false;
+ run_rtsp(true, 1s, 100ms, false, false, true);
+ assert(calls.back() == "physical-capture"); // A named monitor alone is insufficient.
+ physical_ready = true;
  run_rtsp(false, 1s, 100ms, false, false, true);
  // An unlocked session must not treat a deferred request as a successful open.
  queued_apply = true;
@@ -826,11 +892,83 @@ int main() {
  using enum remote_session::capture_source_e;
  Launch launch {"physical-id"};
  auto pinned = allocate(launch.clone(), active_output);
- assert(pinned.capture_source == video::capture_source_e::exact_output);
+ // A mirror must join this same game producer. A private exact_output
+ // producer would contend with the mirror for the same DXGI duplication.
+ assert(pinned.capture_source == video::capture_source_e::active_output);
  assert(pinned.capture_output == "physical-id");
  assert(allocate(launch.clone(), exact_output).capture_output == "remote");
  assert(!allocate(launch.clone(), synthetic_black).capture_output);
  assert(allocate(Launch{}, active_output).capture_source == video::capture_source_e::active_output);
+}
+'''
+
+video_source = (root / 'src/video.cpp').read_text()
+selection_start = video_source.index('    const auto manual_switch_selection =')
+selection = video_source[selection_start:video_source.index(';', selection_start) + 1]
+live_selection = common + r'''
+#pragma GCC diagnostic ignored "-Wsign-compare"
+#define _WIN32
+#undef __linux__
+using namespace std::literals;
+namespace config {
+struct { std::string output_name; } video;
+std::optional<std::string> output = "virtual-id";
+auto runtime_output_name_override() { return output; }
+auto get_active_output_name() { return *output; }
+}
+namespace display_device {
+bool physical_active = true;
+std::optional<std::string> active_display_name_for_device_id(const std::string &id) {
+ if (id == "virtual-id") return "virtual";
+ if (id == "physical-id" && physical_active) return "physical";
+ return std::nullopt;
+}
+auto map_output_name(const std::string &id) { return active_display_name_for_device_id(id).value_or(id); }
+}
+namespace platf {
+using mem_type_e = int;
+// Desktop Duplication filters both outputs that passed WGC preflight.
+auto display_names(int) { return std::vector<std::string>{"unrelated"}; }
+}
+namespace display_helper_integration { int ms_since_last_apply() { return 0; } }
+namespace boost { bool iequals(const std::string &a, const std::string &b) { return a == b; } }
+namespace video {
+namespace policy {
+enum class capture_selection_e { process_preferred, exclusive_private, exact_output };
+bool should_log_display_retry(std::size_t) { return false; }
+''' + function((root / 'src/video_policy.cpp').read_text(), '  bool may_apply_process_display_preference(') + r'''
+}
+bool use_preference(const config_t &config) {
+ struct { bool output = false; } private_capture;
+ struct Context { config_t config; };
+ std::vector<Context> capture_ctxs {{config}};
+''' + selection + r'''
+ return policy::may_apply_process_display_preference(manual_switch_selection);
+}
+bool should_prefer_virtual_display() { return config::output == "virtual-id"; }
+std::optional<std::string> active_virtual_display_dxgi_name() { return "virtual"; }
+''' + function(video_source, '  bool refresh_displays(') + '\n' + function(video_source, '    bool ensure_virtual_display_ready(') + r'''
+}
+int main() {
+ video::config_t config;
+ std::vector<std::string> names;
+ int index = -1;
+ auto selected = [&]() -> std::string {
+  assert(video::refresh_displays(0, names, index, {}, 0, &config));
+  if (!video::ensure_virtual_display_ready(names, index, video::use_preference(config))) return {};
+  return names.at(index);
+ };
+ assert(selected() == "virtual");
+ config.capture_output = "physical-id";
+ config::output = "physical-id";
+ assert(selected() == "physical");
+ config::output = "virtual-id";
+ assert(selected() == "physical");
+ display_device::physical_active = false;
+ assert(selected().empty());
+ // A missing remote monitor still cannot use the game output.
+ assert(video::refresh_displays(0, names, index, "missing", 0, &config, true));
+ assert(names.empty() && index < 0);
 }
 '''
 
@@ -902,7 +1040,7 @@ assert (root / 'src/main.cpp').read_text().count('VDISPLAY::ensure_display(requi
 
 with tempfile.TemporaryDirectory(prefix='capture-launch-recovery-') as directory:
     directory = Path(directory)
-    for name, program in [('classification', classification), ('wgc', wgc), ('duplication', duplication), ('recovery', recovery), ('preservation', preservation), ('startup', startup), ('call-sites', call_sites), ('handoff', handoff), ('native-classification', classification_init), ('default-adapter', adapter_filters), ('browser-rollback-order', guard_order)]:
+    for name, program in [('live-selection', live_selection), ('handoff', handoff), ('classification', classification), ('wgc', wgc), ('driver', driver), ('duplication', duplication), ('recovery', recovery), ('preservation', preservation), ('startup', startup), ('call-sites', call_sites), ('native-classification', classification_init), ('default-adapter', adapter_filters), ('browser-rollback-order', guard_order)]:
         source = directory / f'{name}.cpp'
         binary = directory / name
         source.write_text(program)

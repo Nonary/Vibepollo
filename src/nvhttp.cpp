@@ -1594,7 +1594,8 @@ namespace nvhttp {
     std::optional<std::string> probe_physical_capture(
       video::config_t probe,
       const std::optional<std::string> &preferred_device = std::nullopt,
-      const std::function<bool(const std::string &, std::chrono::steady_clock::time_point)> &select_output = nullptr
+      const std::function<bool(const std::string &, std::chrono::steady_clock::time_point)> &select_output = nullptr,
+      std::optional<std::string> *first_candidate = nullptr
     ) {
       auto devices = display_helper_integration::enumerate_devices(display_device::DeviceEnumerationDetail::Minimal);
       if (!devices) {
@@ -1613,6 +1614,9 @@ namespace nvhttp {
         if (device.m_device_id.empty() || device.m_display_name.empty() || !device.m_info ||
             VDISPLAY::is_any_managed_virtual_display_output(device.m_device_id) != false) {
           continue;
+        }
+        if (first_candidate && !*first_candidate) {
+          *first_candidate = device.m_device_id;
         }
         if (std::chrono::steady_clock::now() >= deadline) {
           break;
@@ -1643,6 +1647,7 @@ namespace nvhttp {
     struct stream_display_startup_t {
       std::chrono::steady_clock::time_point deadline;
       std::optional<std::string> physical_output {};
+      std::optional<std::string> physical_candidate {};
       std::optional<std::vector<std::vector<std::string>>> physical_topology {};
       bool encoder_probe_failed = false;
 
@@ -1657,9 +1662,18 @@ namespace nvhttp {
       stream_display_startup_t &startup,
       const rtsp_stream::launch_session_t &session
     ) {
-      startup.physical_output = probe_physical_capture(session_capture_probe_config(session));
-      if (startup.physical_output) {
+      if (startup.physical_output || session.requested_resolution_only) {
+        return;
+      }
+      startup.physical_output = probe_physical_capture(
+        session_capture_probe_config(session), std::nullopt, nullptr, &startup.physical_candidate
+      );
+      // Exclusive APPLY may detach this desktop even if its first open failed.
+      // Keep its original topology, but only a verified open shortens the budget.
+      if (startup.physical_candidate && !startup.physical_topology) {
         startup.physical_topology = display_helper_integration::capture_physical_topology();
+      }
+      if (startup.physical_output) {
         startup.deadline -= display_helper_integration::kStreamStartApplyVerificationTimeout - std::chrono::seconds(5);
       }
     }
@@ -2060,8 +2074,27 @@ namespace nvhttp {
               << platf::adapter_resolution_status_name(intended_adapter.status) << ").";
           }
 
+          // Driver restart, transport open, watchdog setup and display creation
+          // must all stop retrying at the same startup deadline.
+          if (display_startup_cancelled()) {
+            launch_session->virtual_display = false;
+            launch_session->virtual_display_failed = true;
+            return;
+          }
+          std::condition_variable_any creation_timer;
+          std::mutex creation_timer_mutex;
+          std::stop_source creation_stop;
+          std::jthread stop_creation_at_deadline([&](std::stop_token timer_stop) {
+            std::unique_lock lock(creation_timer_mutex);
+            creation_timer.wait_until(lock, timer_stop, display_startup_deadline, [] { return false; });
+            if (!timer_stop.stop_requested()) {
+              creation_stop.request_stop();
+            }
+          });
+          const auto stop_token = creation_stop.get_token();
+
           if (proc::vDisplayDriverStatus.load(std::memory_order_acquire) != VDISPLAY::DRIVER_STATUS::OK) {
-            proc::initVDisplayDriver();
+            proc::initVDisplayDriver(stop_token);
             const auto driver_status = proc::vDisplayDriverStatus.load(std::memory_order_acquire);
             if (driver_status != VDISPLAY::DRIVER_STATUS::OK) {
               BOOST_LOG(warning) << "Selected virtual display driver unavailable (status=" << static_cast<int>(driver_status) << "). Continuing with best-effort virtual display creation.";
@@ -2183,25 +2216,13 @@ namespace nvhttp {
               launch_session->pre_virtual_display_refresh_rates = std::move(rates);
             }
           }
-          VDISPLAY::setWatchdogFeedingEnabled(true);
-          const char *hdr_profile = launch_session->hdr_profile ? launch_session->hdr_profile->c_str() : nullptr;
-          // Both driver providers already poll stop tokens while waiting for Windows
-          // enumeration, retrying creation, and warming up the target.
-          if (display_startup_cancelled()) {
+          if (stop_token.stop_requested() || display_startup_cancelled()) {
             launch_session->virtual_display = false;
             launch_session->virtual_display_failed = true;
             return;
           }
-          std::condition_variable_any creation_timer;
-          std::mutex creation_timer_mutex;
-          std::stop_source creation_stop;
-          std::jthread stop_creation_at_deadline([&](std::stop_token timer_stop) {
-            std::unique_lock lock(creation_timer_mutex);
-            creation_timer.wait_until(lock, timer_stop, display_startup_deadline, [] { return false; });
-            if (!timer_stop.stop_requested()) {
-              creation_stop.request_stop();
-            }
-          });
+          VDISPLAY::setWatchdogFeedingEnabled(true, stop_token);
+          const char *hdr_profile = launch_session->hdr_profile ? launch_session->hdr_profile->c_str() : nullptr;
           auto display_info = VDISPLAY::createVirtualDisplay(
             display_uuid_source.c_str(),
             client_label.c_str(),
@@ -2218,7 +2239,7 @@ namespace nvhttp {
             !shared_mode,
             preserve_owned_peers || !remote_display_topology::instance().protected_remote_monitor_client_ids().empty(),
             launch_session->requested_resolution_only,
-            creation_stop.get_token()
+            stop_token
           );
           stop_creation_at_deadline.request_stop();
           if (display_info) {
@@ -2416,8 +2437,9 @@ namespace nvhttp {
           (void) video::clear_pending_virtual_display_adapter_hint(*pending_adapter_hint);
           pending_adapter_hint.reset();
         }
-        if (startup->physical_output && startup->physical_topology &&
-            !display_device::active_display_name_for_device_id(*startup->physical_output) &&
+        const auto &preferred = startup->physical_output ? startup->physical_output : startup->physical_candidate;
+        if (preferred && startup->physical_topology &&
+            !display_device::active_display_name_for_device_id(*preferred) &&
             remote_display_topology::instance().protected_remote_monitor_client_ids().empty()) {
           // Exclusive virtual setup may have detached the working physical desktop.
           display_helper_integration::restore_physical_topology(*startup->physical_topology);
@@ -2425,7 +2447,7 @@ namespace nvhttp {
         // A virtual adapter may have failed validation or selected a different
         // capture backend. Validate the physical adapter before the final open.
         const auto physical = probe_physical_capture(
-          capture_config, startup->physical_output, [&](const std::string &device_id, auto until) {
+          capture_config, preferred, [&](const std::string &device_id, auto until) {
             pending_output_override = device_id;
             config::set_runtime_output_name_override(pending_output_override);
             return startup->validate_encoder(until);
@@ -2456,8 +2478,7 @@ namespace nvhttp {
       };
 
       const auto initial_deadline = startup ? std::optional {startup->deadline} : std::nullopt;
-      const bool keep_physical_budget = startup && startup->physical_output;
-      auto initial = keep_physical_budget && session->virtual_display_failed ?
+      auto initial = startup && startup->physical_output && session->virtual_display_failed ?
         video::capture_probe_result_e::display_unavailable : probe_session_capture(initial_deadline);
       if (initial == video::capture_probe_result_e::display_unavailable &&
           session->virtual_display && (!startup || (!startup->physical_output && platf::is_lock_screen_active())) &&
@@ -2481,6 +2502,12 @@ namespace nvhttp {
           initial != video::capture_probe_result_e::display_unavailable) {
         return true;
       }
+      // A monitor can become available during setup. Check before an exclusive
+      // recovery can detach it, keeping the original start time for the budget.
+      if (startup && !startup->physical_output && !platf::is_lock_screen_active()) {
+        resolve_physical_startup_fallback(*startup, *session);
+      }
+      const bool keep_physical_budget = startup && startup->physical_output;
       if (keep_physical_budget && session->virtual_display_failed && use_physical_fallback()) {
         return true;
       }

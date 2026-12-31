@@ -17,7 +17,6 @@
 #include <mutex>
 #include <set>
 #include <sstream>
-#include <stop_token>
 #include <string_view>
 #include <system_error>
 #include <thread>
@@ -3121,7 +3120,7 @@ namespace config {
       std::optional<std::string> output_name,
       std::optional<std::string> exclusive_private_capture = std::nullopt,
       bool replace_private_only = false,
-      std::stop_token stop_token = std::stop_token()
+      util::stop_token stop_token = util::stop_token()
     ) {
 #ifdef _WIN32
       bool should_schedule_deferred_reapply = false;
@@ -3322,7 +3321,7 @@ namespace config {
   }
 
 #ifdef _WIN32
-  runtime_output_override_lease_t publish_recovered_output(std::string output_name, std::stop_token stop_token) {
+  runtime_output_override_lease_t publish_recovered_output(std::string output_name, util::stop_token stop_token) {
     return set_runtime_output_name_override_impl(std::move(output_name), std::nullopt, false, stop_token);
   }
 
