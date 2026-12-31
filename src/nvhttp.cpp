@@ -8517,12 +8517,15 @@ namespace nvhttp {
     pairing_expiry_worker.request_stop();
     pairing_expiry_worker.join();
 
+    // An in-flight /pair handler can still retain its PIN response after
+    // io_service->stop(). Drain the handlers before releasing those responses
+    // while the servers and their connection state are still alive.
+    ssl.join();
+    tcp.join();
     {
       std::lock_guard pairing_lock {pairing_sessions_mutex};
       map_id_sess.clear();
     }
-    ssl.join();
-    tcp.join();
     https_server.stop();
     http_server.stop();
 

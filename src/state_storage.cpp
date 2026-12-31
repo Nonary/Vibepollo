@@ -700,9 +700,26 @@ namespace statefile {
         throw std::runtime_error("atomic paired state write verification failed");
       }
     }
+
+    // Another instance may finish first-run setup after our last selection.
+    // Publish each absent snapshot only if its name is still free.
+    void create_pairing_snapshot(const std::string &path, const nlohmann::json &tree) {
+      const auto staged = path + ".bootstrap-" + uuid_util::uuid_t::generate().string();
+      auto cleanup = util::fail_guard([&] {
+        std::error_code ignored;
+        fs::remove(staged, ignored);
+      });
+      write_json_atomic_direct(staged, tree);
+      if (path == sunshine_state_path() && fs::exists(fs::symlink_status(sunshine_state_backup_path()))) {
+        throw std::runtime_error("recovery snapshot appeared while staging the first pairing identity");
+      }
+      if (const auto ec = file_handler::publish_no_replace(staged, path)) {
+        throw fs::filesystem_error("Could not create pairing snapshot", path, ec);
+      }
+    }
   }
 
-  void write_sunshine_state_atomic(const nlohmann::json &tree) {
+  static void write_primary_json(const nlohmann::json &tree, bool create_only) {
     if (!nvhttp::state_policy::valid_primary_json(tree.dump())) {
       throw std::runtime_error("refusing to replace primary state with invalid client field types");
     }
@@ -714,12 +731,23 @@ namespace statefile {
     if (!policy::primary_write_allowed(candidate, backup_status, backup, valid_primary_snapshot)) {
       throw std::runtime_error("refusing to replace primary state with an invalid or partial snapshot");
     }
-    write_json_atomic_direct(sunshine_state_path(), tree);
+    if (create_only && backup_status != policy::load_result_e::missing) {
+      throw std::runtime_error("recovery snapshot appeared during pairing initialization");
+    }
+    const auto write = [&](const std::string &path) {
+      if (create_only) create_pairing_snapshot(path, tree);
+      else write_json_atomic_direct(path, tree);
+    };
+    write(sunshine_state_path());
     try {
-      write_json_atomic_direct(sunshine_state_backup_path(), tree);
+      write(sunshine_state_backup_path());
     } catch (const std::exception &e) {
       BOOST_LOG(error) << "statefile: failed to refresh Vibepollo paired state backup: " << e.what();
     }
+  }
+
+  void write_sunshine_state_atomic(const nlohmann::json &tree) {
+    write_primary_json(tree, false);
   }
 
   void write_json_atomic(const std::string &path, const nlohmann::json &tree) {
@@ -787,7 +815,7 @@ namespace statefile {
         BOOST_LOG(warning) << "Pairing state changed during initialization. Keeping the current profile.";
         return pairing_initialization_e::selection_failed;
       }
-      write_sunshine_state_atomic(candidate);
+      write_primary_json(candidate, status == json_load_result_e::missing);
       return pairing_initialization_e::initialized;
     } catch (const std::exception &e) {
       BOOST_LOG(error) << "Couldn't initialize durable Vibepollo pairing state: " << e.what();

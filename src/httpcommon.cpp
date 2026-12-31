@@ -209,6 +209,8 @@ namespace http {
   uuid_util::uuid_t uuid;
   net::net_e origin_web_ui_allowed;
 
+  static int write_creds(const std::string &pkey, const std::string &cert, const crypto::creds_t &creds);
+
   namespace {
     enum class bootstrap_phase_e { initializing, awaiting_tls, ready };
     std::atomic<bootstrap_phase_e> bootstrap_phase {bootstrap_phase_e::ready};
@@ -231,18 +233,26 @@ namespace http {
       return SSL_CTX_check_private_key(tls.native_handle()) == 1;
     }
 
-    struct bootstrap_files_t {
-      explicit bootstrap_files_t(const std::string &suffix = ".bootstrap-" + uuid_util::uuid_t::generate().string()):
-          staged_key(config::nvhttp.pkey + suffix), staged_cert(config::nvhttp.cert + suffix) {}
+    crypto::creds_t generate_creds() {
+      return crypto::gen_creds("Sunshine Gamestream Host"sv, 2048);
+    }
 
+    struct bootstrap_files_t {
+      explicit bootstrap_files_t(const std::string &key):
+          key_hash(crypto::hash(key)),
+          staged_key(config::nvhttp.pkey + suffix()),
+          staged_cert(config::nvhttp.cert + suffix()) {}
+
+      std::string suffix() const {
+        return ".bootstrap-" + util::hex(key_hash).to_string().substr(0, 32);
+      }
+
+      const crypto::sha256_t key_hash;
       const std::string staged_key;
       const std::string staged_cert;
-      crypto::sha256_t key_hash {};
       std::string certificate;
     };
 
-    // Keep both staging names across shutdown if publication stopped after
-    // the key. The surviving hard link identifies our own unfinished pair.
     void discard_bootstrap_files(std::optional<bootstrap_files_t> &pending) {
       if (!pending) return;
       std::error_code ec;
@@ -252,48 +262,38 @@ namespace http {
     }
 
     void recover_bootstrap_files(std::optional<bootstrap_files_t> &pending) {
-      const fs::path key = config::nvhttp.pkey;
-      if (!fs::is_regular_file(fs::symlink_status(key)) || fs::hard_link_count(key) < 2) return;
-      const auto name = key.filename().string();
-      for (const auto &entry : fs::directory_iterator(key.parent_path())) {
-        const auto candidate = entry.path().filename().string();
-        if (!candidate.starts_with(name + ".bootstrap-") || !fs::is_regular_file(entry.symlink_status()) ||
-            !fs::equivalent(entry.path(), key)) continue;
-        const auto suffix = candidate.substr(name.size());
-        const auto cert = config::nvhttp.cert + suffix;
-        if (!fs::is_regular_file(fs::symlink_status(cert)) || !valid_tls_pair(config::nvhttp.pkey, cert)) continue;
-        const auto key_bytes = file_handler::read_file(config::nvhttp.pkey.c_str());
-        const auto certificate = file_handler::read_file(cert.c_str());
-        if (key_bytes.empty() || certificate.empty()) return;
-        auto &files = pending.emplace(suffix);
-        files.key_hash = crypto::hash(key_bytes);
-        files.certificate = certificate;
-        return;
-      }
+      // An exclusive move consumes the staged key. Locate its certificate by
+      // the published key's digest and verify the pair before resuming.
+      const auto &key = config::nvhttp.pkey;
+      if (!fs::is_regular_file(fs::symlink_status(key))) return;
+      const auto key_bytes = file_handler::read_file(key.c_str());
+      if (key_bytes.empty()) return;
+      bootstrap_files_t files(key_bytes);
+      if (!fs::is_regular_file(fs::symlink_status(files.staged_cert)) || !valid_tls_pair(key, files.staged_cert)) return;
+      files.certificate = file_handler::read_file(files.staged_cert.c_str());
+      if (!files.certificate.empty()) pending.emplace(std::move(files));
     }
 
     bool publish_bootstrap_credentials(std::optional<bootstrap_files_t> &pending) {
       const auto &key = config::nvhttp.pkey;
       const auto &cert = config::nvhttp.cert;
-      // Finish both private files before making either visible. A link in
-      // the same directory publishes a complete file only if the name is
-      // still free, even if a restore races the last presence check.
+      // Finish both files before making either visible. Both publication
+      // methods preserve a restore that races the last presence check.
       const auto publish = [](const std::string &source, const std::string &target) {
-        std::error_code ec;
-        fs::create_hard_link(source, target, ec);
+        const auto ec = file_handler::publish_no_replace(source, target);
         if (ec && ec != std::errc::file_exists) {
           throw fs::filesystem_error("Could not publish bootstrap credentials", target, ec);
         }
         return !ec;
       };
       if (!pending) {
-        auto &files = pending.emplace();
+        auto creds = generate_creds();
+        auto &files = pending.emplace(creds.pkey);
         auto discard = util::fail_guard([&] { discard_bootstrap_files(pending); });
-        if (create_creds(files.staged_key, files.staged_cert)) return false;
-        const auto key_bytes = file_handler::read_file(files.staged_key.c_str());
-        files.certificate = file_handler::read_file(files.staged_cert.c_str());
-        if (key_bytes.empty() || files.certificate.empty()) return false;
-        files.key_hash = crypto::hash(key_bytes);
+        if (write_creds(files.staged_key, files.staged_cert, creds)) return false;
+        if (file_handler::read_file(files.staged_key.c_str()) != creds.pkey ||
+            file_handler::read_file(files.staged_cert.c_str()) != creds.x509) return false;
+        files.certificate = std::move(creds.x509);
         if (configured_tls_material_present() || !publish(files.staged_key, key)) return true;
         discard.disable();
       } else if (file_handler::read_file(pending->staged_cert.c_str()) != pending->certificate) {
@@ -515,11 +515,10 @@ namespace http {
     return 0;
   }
 
-  int create_creds(const std::string &pkey, const std::string &cert) {
+  static int write_creds(const std::string &pkey, const std::string &cert, const crypto::creds_t &creds) {
     fs::path pkey_path = pkey;
     fs::path cert_path = cert;
 
-    auto creds = crypto::gen_creds("Sunshine Gamestream Host"sv, 2048);
     if (creds.x509.empty() || creds.pkey.empty()) {
       BOOST_LOG(error) << "Couldn't generate host credentials"sv;
       return -1;
@@ -580,6 +579,10 @@ namespace http {
     }
 
     return 0;
+  }
+
+  int create_creds(const std::string &pkey, const std::string &cert) {
+    return write_creds(pkey, cert, generate_creds());
   }
 
   bool download_file(const std::string &url, const std::string &file, long ssl_version) {

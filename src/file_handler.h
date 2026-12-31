@@ -9,6 +9,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 
 /**
  * @brief Responsible for file handling functions.
@@ -80,6 +81,11 @@ namespace file_handler {
    * @examples_end
    */
   std::string read_file(const char *path);
+
+  // Atomically publish a staged file in the same directory. Never replace a
+  // concurrently created target. The caller cleans up any remaining staging
+  // name, including after successful publication by hard link.
+  std::error_code publish_no_replace(const std::filesystem::path &source, const std::filesystem::path &target);
 
   /**
    * @brief Writes a file.

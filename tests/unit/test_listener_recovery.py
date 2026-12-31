@@ -27,7 +27,14 @@ TLS_PROGRAM = r'''
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 #include "src/https_listener_startup.h"
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <stdio.h>
+#endif
 
 using namespace std::literals;
 struct Log { auto &operator<<(const auto &) { return *this; } } log_sink;
@@ -41,7 +48,7 @@ std::string read(const std::string &path) {
 }
 
 namespace config {
-  struct { std::string pkey = "credentials/host.key", cert = "credentials/host.crt"; } nvhttp;
+  struct { std::string pkey = "profile/host-private", cert = "profile/host-public"; } nvhttp;
 }
 
 void write_pair(std::string_view id) {
@@ -53,6 +60,7 @@ void write_pair(std::string_view id) {
 // the account running the tests being subject to directory permissions.
 std::function<void()> before_lock, during_generation, before_publish, before_certificate;
 bool deny_after_key = false;
+bool links_unsupported = false;
 namespace fs {
   using namespace std::filesystem;
   bool remove(const path &target, std::error_code &ec) {
@@ -65,12 +73,44 @@ namespace fs {
   void create_hard_link(const path &source, const path &target, std::error_code &ec) {
     if (target == config::nvhttp.pkey && before_publish) before_publish();
     if (target == config::nvhttp.cert && before_certificate) before_certificate();
-    if (deny_after_key && target == config::nvhttp.cert) {
-      ec = std::make_error_code(std::errc::permission_denied);
+    if (links_unsupported) {
+      ec = std::make_error_code(std::errc::operation_not_supported);
       return;
     }
     std::filesystem::create_hard_link(source, target, ec);
   }
+}
+
+namespace file_handler {
+  @PUBLISH@
+  std::error_code publish_no_replace(const fs::path &source, const fs::path &target) {
+    if (deny_after_key && target == config::nvhttp.cert) return std::make_error_code(std::errc::permission_denied);
+    return native_publish_no_replace(source, target);
+  }
+  bool fail_cert_once = false;
+  int write_file(const char *path, const std::string &contents) {
+    if (path == config::nvhttp.pkey && before_publish) before_publish();
+    if (path == config::nvhttp.cert && before_certificate) before_certificate();
+    if (path == config::nvhttp.cert && deny_after_key) return -1;
+    if (std::string_view(path).starts_with(config::nvhttp.cert) && std::exchange(fail_cert_once, false)) return -1;
+    return (std::ofstream(path) << contents) ? 0 : -1;
+  }
+  std::string read_file(const char *path) {
+    return fs::exists(path) ? read(path) : "";
+  }
+}
+
+namespace util {
+  struct hex {
+    std::string value;
+    std::string to_string() const { return value; }
+  };
+  template<class F> struct fail_guard {
+    F rollback;
+    bool active = true;
+    ~fail_guard() { if (active) rollback(); }
+    void disable() { active = false; }
+  };
 }
 
 namespace uuid_util {
@@ -110,13 +150,22 @@ namespace statefile {
     return identity.empty() ? json_load_result_e::missing : json_load_result_e::loaded;
   }
   std::string sunshine_state_path() { return "state.json"; }
+  std::string sunshine_state_backup_path() { return "state.json.bak"; }
   auto load_json(const std::string &, nlohmann::json &tree) {
     if (storage == Storage::missing_on_readback) return json_load_result_e::missing;
     tree["root"]["uniqueid"] = identity;
     return json_load_result_e::loaded;
   }
-  void write_sunshine_state_atomic(const nlohmann::json &tree) {
+  std::function<void()> during_write;
+  void write_json_atomic_direct(const std::string &path, const nlohmann::json &tree) {
     if (storage == Storage::write_denied) throw std::runtime_error("write denied");
+    std::ofstream(path) << tree.at("root").at("uniqueid").get<std::string>();
+    if (during_write) during_write();
+  }
+  @CREATE_SNAPSHOT@
+  void write_primary_json(const nlohmann::json &tree, bool create_only) {
+    if (create_only) create_pairing_snapshot(sunshine_state_path(), tree);
+    else write_json_atomic_direct(sunshine_state_path(), tree);
     identity = tree.at("root").at("uniqueid");
     ++writes;
   }
@@ -170,35 +219,12 @@ namespace boost::asio::ssl {
   return tls->cert == tls->key;
 }
 
-namespace file_handler {
-  bool fail_cert_once = false;
-  int write_file(const char *path, const std::string &contents) {
-    if (path == config::nvhttp.pkey && before_publish) before_publish();
-    if (path == config::nvhttp.cert && before_certificate) before_certificate();
-    if (path == config::nvhttp.cert && deny_after_key) return -1;
-    if (std::string_view(path).starts_with(config::nvhttp.cert) && std::exchange(fail_cert_once, false)) return -1;
-    return (std::ofstream(path) << contents) ? 0 : -1;
-  }
-  std::string read_file(const char *path) {
-    return fs::exists(path) ? read(path) : "";
-  }
-}
-
-namespace util {
-  template<class F> struct fail_guard {
-    F rollback;
-    bool active = true;
-    ~fail_guard() { if (active) rollback(); }
-    void disable() { active = false; }
-  };
-}
-
 namespace http { unsigned generated = 0; }
 namespace crypto {
   using sha256_t = std::string;
   sha256_t hash(const std::string &bytes) { return bytes; }
-  struct credentials { std::string x509, pkey; };
-  credentials gen_creds(std::string_view, int) {
+  struct creds_t { std::string x509, pkey; };
+  creds_t gen_creds(std::string_view, int) {
     assert(!statefile::identity.empty());
     ++http::generated;
     if (during_generation) during_generation();
@@ -207,15 +233,14 @@ namespace crypto {
 }
 
 namespace http {
-  int create_creds(const std::string &, const std::string &);
   bool finish_pairing_bootstrap();
   @HTTP_PRIVATE@
+  @TLS_GENERATE@
   int init() {
     const bool clean_slate = false;
 @HTTP_INIT@
   }
   @HTTP_FINISH@
-  @TLS_GENERATE@
 }
 
 struct Shutdown {
@@ -281,7 +306,23 @@ int main(int argc, char **argv) {
   assert(argc == 2);
   const std::string_view test = argv[1];
   using namespace statefile;
-  fs::create_directory("credentials");
+  fs::create_directory("profile");
+  if (test == "InFlightPairAtShutdown") {
+    std::mutex pairing_sessions_mutex;
+    std::vector<int> map_id_sess;
+    // stop() prevents new dispatch but an already executing pair handler
+    // can store the deferred PIN response up to the point that join returns.
+    struct Listener {
+      std::function<void()> finish;
+      void join() { finish(); }
+    } ssl {[] {}}, tcp {[&] {
+      std::lock_guard lock(pairing_sessions_mutex);
+      map_id_sess.push_back(1);
+    }};
+    @PAIR_SHUTDOWN@
+    assert(map_id_sess.empty());
+    return 0;
+  }
   if (test == "FreshInstallBindConflict") {
     assert(http::init() == 0 && writes == 1);
     Shutdown shutdown;
@@ -319,7 +360,15 @@ int main(int argc, char **argv) {
     assert(!nvhttp::pairing_initialization_available() && identity == "restored" && writes == 0);
     return 0;
   }
-  if (test == "RestartAfterKeyPublication") {
+  links_unsupported = test == "RestartWithoutHardLinks" || test == "RestoreWithoutHardLinks";
+  if (test == "RestoreWithoutHardLinks") {
+    before_publish = [] { write_pair("restored"); };
+    assert(http::init() == 0 && !http::pairing_bootstrap_pending());
+    assert(read(config::nvhttp.pkey) == "restored" && read(config::nvhttp.cert) == "restored");
+    assert(std::distance(fs::directory_iterator("profile"), fs::directory_iterator{}) == 2);
+    return 0;
+  }
+  if (test == "RestartAfterKeyPublication" || test == "RestartWithoutHardLinks") {
     if (!fs::exists(config::nvhttp.pkey)) {
       deny_after_key = true;
       assert(http::init() == 0 && http::pairing_bootstrap_pending());
@@ -328,7 +377,7 @@ int main(int argc, char **argv) {
       identity = "new-host";
       assert(http::init() == 0 && !http::pairing_bootstrap_pending());
       assert(read(config::nvhttp.cert) == "generated" && writes == 0 && http::generated == 0);
-      assert(std::distance(fs::directory_iterator("credentials"), fs::directory_iterator{}) == 2);
+      assert(std::distance(fs::directory_iterator("profile"), fs::directory_iterator{}) == 2);
     }
     return 0;
   }
@@ -345,6 +394,23 @@ int main(int argc, char **argv) {
     assert(http::init() == 0 && !http::pairing_bootstrap_pending());
     assert(identity.empty() && writes == 0 && http::generated == 0);
     assert(read(config::nvhttp.cert) == "restored" && read(config::nvhttp.pkey) == "restored");
+    return 0;
+  }
+  if (test == "BackupDuringFirstWrite") {
+    during_write = [] { std::ofstream(sunshine_state_backup_path()) << "backup-host"; };
+    assert(initialize_pairing_state() != pairing_initialization_e::initialized);
+    assert(writes == 0 && !fs::exists(sunshine_state_path()) && read(sunshine_state_backup_path()) == "backup-host");
+    return 0;
+  }
+  if (test == "ConcurrentFirstWrite") {
+    // Both installers selected an absent primary. The other one commits
+    // while this one is staging its first identity.
+    during_write = [] {
+      identity = "other-host";
+      std::ofstream(sunshine_state_path()) << identity;
+    };
+    assert(initialize_pairing_state() != pairing_initialization_e::initialized);
+    assert(identity == "other-host" && writes == 0 && read(sunshine_state_path()) == identity);
     return 0;
   }
   if (test == "IdentityRestoredBeforeCommit") {
@@ -472,7 +538,7 @@ int main(int argc, char **argv) {
       assert(read(config::nvhttp.pkey) == "restored" && !fs::exists(config::nvhttp.cert));
     }
     if (test == "LostStagedCertificate") {
-      for (const auto &file : fs::directory_iterator("credentials")) {
+      for (const auto &file : fs::directory_iterator("profile")) {
         if (file.path().generic_string().starts_with(config::nvhttp.cert)) std::filesystem::remove(file.path());
       }
     }
@@ -482,7 +548,7 @@ int main(int argc, char **argv) {
     const auto expected = restored ? "restored" : "generated";
     assert(read(config::nvhttp.pkey) == expected && read(config::nvhttp.cert) == expected);
     assert(!http::pairing_bootstrap_pending() && identity == "new-host" && writes == 1 && http::generated == 1);
-    assert(std::distance(fs::directory_iterator("credentials"), fs::directory_iterator{}) == 2);
+    assert(std::distance(fs::directory_iterator("profile"), fs::directory_iterator{}) == 2);
   } else if (test == "FailedTlsWriteRecovers") {
     storage = Storage::writable;
     file_handler::fail_cert_once = true;
@@ -628,7 +694,8 @@ int main(int argc, char **argv) {
 
 
 TLS_CASES = (
-    "FreshInstallBindConflict", "ConfirmedRecoveryDuringBackoff", "RecoveryRechecksSelection",
+    "FreshInstallBindConflict", "InFlightPairAtShutdown", "ConfirmedRecoveryDuringBackoff", "RecoveryRechecksSelection",
+    "RestartWithoutHardLinks", "RestoreWithoutHardLinks", "ConcurrentFirstWrite", "BackupDuringFirstWrite",
     "RestartAfterKeyPublication", "IdentityRestoredBeforeCommit", "TlsDisappearsBetweenRetries",
     "MissingAfterSelection", "TlsRestoredBeforeCommit",
     "FirstTlsWriteFailure", "RestoreDuringFirstSelection", "ExistingTlsNoIdentity", "IncompleteTlsOnEntry",
@@ -651,16 +718,21 @@ def make_program(read_source, group):
         return (TLS_PROGRAM
                 .replace("@METADATA@", section(policy, "  inline bool valid_pairing_metadata(", "\n\n"))
                 .replace("@SNAPSHOT@", section(policy, "  inline bool can_initialize_pairing_snapshot(", "\n}  // namespace"))
+                .replace("@PAIR_SHUTDOWN@", nvhttp.split("    pairing_expiry_worker.join();", 1)[1].split("    https_server.stop();", 1)[0])
                 .replace("@RECOVERY_STATE@", section(nvhttp, "    enum class pairing_recovery_e", "    std::atomic<uint32_t>"))
                 .replace("@RECOVERY_CONTROL@", section(nvhttp, "  bool pairing_initialization_available()", "  void start()"))
                 .replace("@SELECTION@", section(nvhttp, "      const auto primary = statefile::load_primary_state(tree);", "      if (!parsed->collapsed.empty())"))
                 .replace("@STATE_WAIT@", section(nvhttp, "      std::chrono::seconds retry_delay = 15s;", "\n    } else {", nvhttp.index("  void start() {")))
                 .replace("@STATE_DECL@", section(read_source("state_storage.h"), "  enum class pairing_initialization_e", "\n  /**"))
                 .replace("@STATE_INIT@", section(read_source("state_storage.cpp"), "  json_load_result_e load_primary_state(nlohmann::json &tree)", "  bool load_json_for_update("))
-                .replace("@HTTP_PRIVATE@", section(http, "  namespace {\n", "\n#ifdef _WIN32", http.index("namespace http {")))
+                .replace("@HTTP_PRIVATE@", section(http, "  static int write_creds(", "\n#ifdef _WIN32"))
                 .replace("@HTTP_INIT@", section(http, "\n\n", "\n  }", http.index("    switch (user_creds_state")))
                 .replace("@HTTP_FINISH@", section(http, "  bool pairing_bootstrap_pending", "  void refresh_origin_acl"))
-                .replace("@TLS_GENERATE@", section(http, "  int create_creds(", "  bool download_file("))
+                .replace("@CREATE_SNAPSHOT@", section(read_source("state_storage.cpp"), "    void create_pairing_snapshot(", "\n  }"))
+                .replace("@PUBLISH@", section(read_source("file_handler.cpp"), "  std::error_code publish_no_replace(", "\n  int write_file(")
+                         .replace("std::filesystem::create_hard_link", "fs::create_hard_link")
+                         .replace("publish_no_replace(", "native_publish_no_replace("))
+                .replace("@TLS_GENERATE@", section(http, "  static int write_creds(", "  bool download_file(", http.index("  bool pairing_bootstrap_pending")))
                 .replace("@CONFIG_LISTENER@", section(config, "    auto accept_and_run =", "    api_token_manager.load_api_tokens();"))
                 .replace("@CONFIG_RETRY@", section(config, "\n\n", "    configure_https_listener_diagnostics(", config.index("    auto address_family =", config.index("  void start() {")))))
 
@@ -718,7 +790,7 @@ def main():
                 work = build / case
                 work.mkdir()
                 subprocess.run([str(binary), case], cwd=work, check=True)
-                if case == "RestartAfterKeyPublication":
+                if case in ("RestartAfterKeyPublication", "RestartWithoutHardLinks"):
                     subprocess.run([str(binary), case], cwd=work, check=True)
                 print(f"PASS: {case}", flush=True)
 
