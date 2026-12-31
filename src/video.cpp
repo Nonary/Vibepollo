@@ -3919,13 +3919,20 @@ namespace video {
           }
         }
 
-        KITTY_WHILE_LOOP(auto capture_ctx = std::begin(capture_ctxs), capture_ctx != std::end(capture_ctxs), {
+        for (auto capture_ctx = capture_ctxs.begin(); capture_ctx != capture_ctxs.end();) {
           if (!capture_ctx->images->running()) {
             capture_ctx = capture_ctxs.erase(capture_ctx);
 
             continue;
           }
 
+#ifdef _WIN32
+          // display_base_t also calls back on snapshot timeout. An idle
+          // desktop is healthy even when the encoder repeats its last image.
+          if (capture_ctx->config.pyrowave_progress) {
+            capture_ctx->config.pyrowave_progress->capture_tick();
+          }
+#endif
           if (frame_captured) {
             capture_ctx->images->raise(img, disp->capture_crtc_id, disp->initial_presentation_sequence, disp->capture_output_id);
           } else {
@@ -3939,7 +3946,7 @@ namespace video {
           }
 
           ++capture_ctx;
-        })
+        }
 
         if (refresh_needed) {
           disp->request_refresh();
@@ -7129,15 +7136,23 @@ namespace video {
     params.min_parity_shards = config.pyrowave_min_parity_shards;
     params.critical_fec = params.critical_fec_percentage > 0;
 
+    const auto stage = [&](const char *name) {
+      if (config.pyrowave_progress) {
+        config.pyrowave_progress->stage.store(name, std::memory_order_relaxed);
+      }
+    };
+    stage("creating encoder");
     auto encoder = pyrowave::host::make_encoder(params, disp);
     if (!encoder) {
       BOOST_LOG(error) << "PyroWave: could not create the encoder for "sv << config.width << 'x' << config.height;
       return false;
     }
     // Serialize GPU device destruction with the other encoders' teardown.
-    auto destroy_encoder = util::fail_guard([&encoder]() {
+    auto destroy_encoder = util::fail_guard([&encoder, &stage]() {
+      stage("destroying encoder");
       std::lock_guard lg {encode_session_teardown_mutex};
       encoder.reset();
+      stage("waiting for capture reinitialization or shutdown");
     });
 
     // Independent frames recover from packet loss on the next submission. Default
@@ -7195,21 +7210,33 @@ namespace video {
       std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
       std::optional<std::chrono::steady_clock::time_point> host_processing_timestamp;
       frame_qualification_t qualification;
-      if (auto img = images->pop(max_frametime)) {
+      stage("waiting for capture");
+      auto img = pyrowave::wait_for_image(*images, max_frametime, [&] {
+        return shutdown_event->peek() || reinit_event.peek();
+      });
+      // A disconnect or display switch may have arrived while waiting. Do
+      // not submit one more synchronous GPU encode on the way out.
+      if (shutdown_event->peek() || !images->running()) {
+        return false;
+      }
+      if (reinit_event.peek()) {
+        return true;
+      }
+      if (img) {
         if (!is_placeholder_capture_image(*img)) {
           qualification = matching_qualification(config.capture_qualification, img->capture_qualification, img->capture_route);
           frame_timestamp = img->frame_timestamp;
           host_processing_timestamp = img->host_processing_timestamp;
         }
         last_img = std::move(img);
-      } else if (!images->running()) {
-        return false;
       }
       raise_touch_port_if_geometry_changed(touch_port_event, disp.get(), config);
 
+      stage("encoding");
       const auto submitted_at = std::chrono::steady_clock::now();
       encoder->on_frame(submitted_at);
       const int result = encoder->encode(*last_img, frame, critical_bytes);
+      stage("processing encoder output");
       if (result < 0) {
         BOOST_LOG(error) << "PyroWave: encoding failed; ending the video stream"sv;
         return false;
@@ -7234,14 +7261,17 @@ namespace video {
       packet->pyrowave_critical_bytes = critical_bytes;
       packet->pyrowave_detail_fec_percentage = detail_fec.percentage;
       packet->pyrowave_frame_wire_budget = detail_fec.frame_wire_budget;
+      packet->pyrowave_progress = config.pyrowave_progress;
       packet->frame_timestamp = frame_timestamp;
       packet->host_processing_timestamp = host_processing_timestamp;
       packet->packet_enqueue_timestamp = std::chrono::steady_clock::now();
       // Replace this session's pending frame when sending falls behind, without
       // discarding frames belonging to other sessions.
+      stage("queuing video packet");
       packets->raise_latest(std::move(packet), [channel_data](const packet_t &pending) {
         return pending->channel_data == channel_data;
       });
+      stage("between frames");
       if (qualification && has_payload) qualification.encoded();
 
       // While streaming check to see if the mouse is present and enable Mouse Keys to force the cursor to appear
@@ -7280,6 +7310,13 @@ namespace video {
       shutdown_event->raise(true);
     });
 
+#ifdef _WIN32
+    // A late subscriber can start sending dummy frames from an existing
+    // display even if the producer never returns to admit the subscription.
+    if (config.pyrowave_progress) {
+      config.pyrowave_progress->capture_tick();
+    }
+#endif
     if (!source_ctx.capture_ctx_queue->try_raise(capture_ctx_t {images, config, touch_port_event})) {
       BOOST_LOG(error) << "Shared capture session queue is full or stopped; rejecting the session."sv;
       return;

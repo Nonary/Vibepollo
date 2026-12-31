@@ -40,6 +40,7 @@ namespace platf {
 }
 #include "rtsp_launch_registry.h"
 #include "rtsp_pending_policy.cpp"
+#include "src/pyrowave_progress.h"
 namespace controller_speaker_pcm { constexpr int session_feature = 4; }
 using std::uint8_t;
 using std::uint32_t;
@@ -281,6 +282,11 @@ namespace stream {
   struct broadcast_t { control_server_t control_server; };
   struct session_t {
     state_t state;
+    struct { std::shared_ptr<pyrowave::progress_t> progress; } video;
+    struct {
+      std::atomic<std::uint64_t> frames_sent {0}, video_send_failures {0};
+      std::atomic<std::int64_t> last_frame_index {0};
+    } stats;
     int control_receives = 0;
     /* PRODUCTION_REASON_FIELD */
     int input = 1;
@@ -655,6 +661,77 @@ int main(int argc, char **argv) {
       require(nvhttp::released_monitors == std::vector<std::uint64_t> {101, 102, 103},
               "Devices disconnect must capture monitor ownership at the RTSP removal boundary");
       f.completed(true);
+    } else if (name == "pyrowave_stall" || name == "pyrowave_capture_stall") {
+      const bool capture_stall = name == "pyrowave_capture_stall";
+      using progress = pyrowave::progress_t;
+      const auto format = pyrowave::protocol::BITSTREAM_FORMAT;
+      require(!progress::create(format, true, 20) && !progress::create(0, false, 20),
+              "input-only or ordinary encoders must not arm the PyroWave watchdog");
+      session.pingTimeout = time_point::max();
+      session.video.progress = progress::create(format, false, 20);
+      stream::session_t other;
+      peer_t other_peer;
+      other.control.peer = &other_peer;
+      other.pingTimeout = time_point::max();
+      other.video.progress = progress::create(format, false, 20);
+      f.server._sessions->push_back(&other);
+      const auto tick = [&](auto elapsed) {
+        ++other.stats.frames_sent;
+        other.video.progress->capture_tick();
+        if (!capture_stall) session.video.progress->capture_tick();
+        stream::drain_once(&f.server, time_point {} + elapsed);
+      };
+      session.video.progress->capture_tick();
+      tick(0s);
+      tick(1h);
+      require(!session.shutdown_event->raised, "startup must not arm a mid-stream timeout");
+      session.stats.frames_sent = 300801;
+      tick(1h);
+      tick(1h + 29s);
+      require(!session.shutdown_event->raised, "allow transient reinitialization");
+      if (capture_stall) {
+        // Successful repeats cannot substitute for capture callbacks.
+        ++session.stats.frames_sent;
+        tick(1h + 30s);
+      } else {
+        ++session.stats.frames_sent;
+        tick(1h + 31s);
+        tick(1h + 61s);
+        require(!session.shutdown_event->raised, "a resumed frame must reset the timer");
+        ++session.stats.video_send_failures;
+        tick(1h + 62s);
+      }
+      f.completed(false);
+      require(session.video.progress->capture_stalled == capture_stall, "misidentified the stalled worker");
+      require(!other.shutdown_event->raised && other_peer.connected, "stall stopped a healthy peer");
+      require(!session.client_disconnected, "host video stall was blamed on the client");
+    } else if (name == "pyrowave_sparse") {
+      using progress = pyrowave::progress_t;
+      using result = progress::result_e;
+      progress p(0.025);
+      const auto check = [&](auto elapsed, int count, result expected) {
+        require(p.observe(time_point {} + elapsed, count) == expected, "unexpected sparse video timeout");
+      };
+      check(0s, 1, result::ok);
+      check(40s, 1, result::ok);
+      check(45s, 1, result::warn);
+      check(46s, 1, result::ok);
+      check(70s, 2, result::ok);
+      check(115s, 2, result::warn);
+      check(140s, 2, result::stop);
+      struct images_t {
+        std::chrono::duration<double, std::milli> elapsed {};
+        bool running() const { return true; }
+        bool pop(std::chrono::duration<double, std::milli> wait) {
+          elapsed += wait;
+          return false;
+        }
+      } images;
+      pyrowave::wait_for_image(images, 40s, [] { return true; });
+      require(images.elapsed == 250ms, "disconnect waited for an idle frame");
+      images.elapsed = 0ms;
+      pyrowave::wait_for_image(images, 1025ms, [] { return false; });
+      require(images.elapsed == 1025ms, "cancellation polling changed idle cadence");
     } else if (name == "request_ownership") {
       stream::session::graceful_stop(session);
       require(!session.controlEnd.raised, "requester published control completion prematurely");

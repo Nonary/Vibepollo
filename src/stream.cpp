@@ -11,6 +11,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <future>
@@ -60,6 +61,7 @@ extern "C" {
 #include "process.h"
 #include "pyrowave_policy.h"
 #include "pyrowave_bandwidth.h"
+#include "pyrowave_progress.h"
 #include "pyrowave_protocol.h"
 #include "remote_display_topology.h"
 #include "rtsp.h"
@@ -203,8 +205,40 @@ namespace stream {
 
     class join_deadline_t {
     public:
-      explicit join_deadline_t(std::shared_ptr<std::atomic<const char *>> hung_stage):
-          hung_stage_ {std::move(hung_stage)} {
+      join_deadline_t() {
+#ifdef _WIN32
+        // Start before capture. A wedged driver can prevent a newly created
+        // thread from entering its function during teardown.
+        try {
+          backstop_ = util::jthread([timer = timer_](util::stop_token) {
+            std::unique_lock lock {timer->mutex};
+            timer->cv.wait(lock, [&] { return timer->state != state_e::idle; });
+            if (timer->cv.wait_until(lock, timer->expires + std::chrono::seconds(2), [&] {
+                  return timer->state == state_e::completed;
+                })) {
+              return;
+            }
+            timer->state = state_e::firing;
+            lock.unlock();
+            // The diagnostic worker may itself block logging or in DebugBreak.
+            // Avoid logger, CRT and DLL shutdown locks on this last resort.
+            TerminateProcess(GetCurrentProcess(), ERROR_PROCESS_ABORTED);
+            std::_Exit(EXIT_FAILURE);
+          });
+        } catch (const std::system_error &e) {
+          BOOST_LOG(error) << "Unable to create the Windows session join backstop: " << e.what();
+        }
+#endif
+      }
+
+      void arm(std::shared_ptr<std::atomic<const char *>> hung_stage) {
+        {
+          std::lock_guard lock {timer_->mutex};
+          hung_stage_ = std::move(hung_stage);
+          timer_->expires = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+          timer_->state = state_e::armed;
+          timer_->cv.notify_all();
+        }
         try {
           worker_ = util::jthread([this](util::stop_token) {
             run();
@@ -226,11 +260,14 @@ namespace stream {
 
       void complete() {
         {
-          std::lock_guard lock {mutex_};
-          if (state_ != state_e::firing) {
-            state_ = state_e::completed;
+          std::lock_guard lock {timer_->mutex};
+          if (timer_->state == state_e::armed) {
+            // Cancel the diagnostic, but keep the Windows deadline active
+            // through worker_.join(). DLL initialization or detach can block
+            // this worker even when all the media threads have returned.
+            timer_->state = state_e::joining_worker;
+            timer_->cv.notify_all();
           }
-          cv_.notify_one();
         }
 
         // join() is always called by session cleanup, never by this worker.
@@ -238,38 +275,68 @@ namespace stream {
         if (worker_.joinable()) {
           worker_.join();
         }
+#ifdef _WIN32
+        {
+          std::lock_guard lock {timer_->mutex};
+          if (timer_->state != state_e::firing) {
+            timer_->state = state_e::completed;
+            timer_->cv.notify_all();
+          }
+        }
+        if (backstop_.joinable()) {
+          // Joining here would introduce one last unguarded wait for Windows
+          // DLL thread detach. Only the timer survives, never a session,
+          // diagnostic stage, or reference to this object.
+          backstop_.detach();
+        }
+#endif
       }
 
     private:
       enum class state_e {
+        idle,
         armed,
+        joining_worker,
         completed,
         firing,
       };
 
+      struct timer_t {
+        std::mutex mutex;
+        std::condition_variable cv;
+        state_e state {state_e::idle};
+        std::chrono::steady_clock::time_point expires {};
+      };
+
       void run() {
-        std::unique_lock lock {mutex_};
-        constexpr auto kJoinDeadline = std::chrono::seconds(10);
-        if (cv_.wait_until(lock, std::chrono::steady_clock::now() + kJoinDeadline, [this] {
-              return state_ != state_e::armed;
+        std::unique_lock lock {timer_->mutex};
+        if (timer_->cv.wait_until(lock, timer_->expires, [this] {
+              return timer_->state != state_e::armed;
             })) {
           return;
         }
 
-        // Completion and timeout are mutually exclusive under mutex_, so a
+        // Completion and timeout are mutually exclusive under the timer lock, so a
         // successful join cannot leave a stale watchdog that traps later.
-        state_ = state_e::firing;
+        timer_->state = state_e::firing;
         lock.unlock();
         BOOST_LOG(fatal) << "Hang detected! Session failed to terminate in 10 seconds. Stuck waiting for: "sv
                          << hung_stage_->load();
+#ifdef _WIN32
+        // Preserve the diagnostic before the trap when flushing is itself bounded.
+        if (backstop_.joinable()) {
+          logging::log_flush();
+        }
+#endif
         lifetime::debug_trap();
       }
 
       std::shared_ptr<std::atomic<const char *>> hung_stage_;
-      std::mutex mutex_;
-      std::condition_variable cv_;
-      state_e state_ {state_e::armed};
+      std::shared_ptr<timer_t> timer_ = std::make_shared<timer_t>();
       util::jthread worker_;
+#ifdef _WIN32
+      util::jthread backstop_;
+#endif
     };
   }  // namespace
 
@@ -628,6 +695,13 @@ namespace stream {
     control_server_t control_server;
   };
 
+  // Each queued audio packet keeps its channel alive, never the session.
+  // A separate lock lets audio continue while the video sender is stalled.
+  struct audio_channel_t {
+    std::mutex mutex;
+    session_t *session = nullptr;
+  };
+
   enum class stop_reason_e {
     none,
     abrupt,
@@ -664,6 +738,7 @@ namespace stream {
 
     std::thread audioThread;
     std::thread videoThread;
+    std::shared_ptr<join_deadline_t> join_deadline = std::make_shared<join_deadline_t>();
 
     std::chrono::steady_clock::time_point pingTimeout;
 
@@ -683,6 +758,7 @@ namespace stream {
       // Send failure reporting is owned by the video broadcast thread.
       std::chrono::steady_clock::time_point next_send_failure_log {std::chrono::steady_clock::time_point::min()};
       std::uint64_t failed_video_frames_since_log {0};
+      std::shared_ptr<pyrowave::progress_t> progress;
 #ifdef _WIN32
       // Owned by the video broadcast thread.
       video_send_fallback_t send_fallback;
@@ -725,6 +801,7 @@ namespace stream {
       util::buffer_t<uint8_t *> shards_p;
 
       audio_fec_packet_t fec_packet;
+      std::shared_ptr<audio_channel_t> channel;
       std::unique_ptr<platf::deinit_t> qos;
     } audio;
 
@@ -2204,6 +2281,25 @@ namespace stream {
             session::stop(*session);
           }
 
+          if (session->video.progress && session->state.load(std::memory_order_acquire) == session::state_e::RUNNING) {
+            auto &progress = *session->video.progress;
+            const auto result = progress.observe(now, session->stats.frames_sent.load(std::memory_order_relaxed));
+            if (result != pyrowave::progress_t::result_e::ok) {
+              const bool expired = result == pyrowave::progress_t::result_e::stop;
+              BOOST_LOG(warning) << (progress.capture_stalled ? "PyroWave: no capture callback for "sv :
+                                                               "PyroWave: no complete video frame sent for "sv)
+                                 << std::chrono::duration_cast<std::chrono::seconds>(now - progress.last_progress).count()
+                                 << "s, session="sv << session->launch_session_id
+                                 << ", video thread="sv << progress.stage.load(std::memory_order_relaxed)
+                                 << ", last frame="sv << session->stats.last_frame_index.load(std::memory_order_relaxed)
+                                 << ", send failures="sv << session->stats.video_send_failures.load(std::memory_order_relaxed)
+                                 << (expired ? "; stopping session"sv : "; waiting for recovery"sv);
+              if (expired) {
+                session::stop(*session);
+              }
+            }
+          }
+
           if (session->state.load(std::memory_order_acquire) == session::state_e::STOPPING) {
             pos = server->_sessions->erase(pos);
 
@@ -2498,6 +2594,15 @@ namespace stream {
         break;
       }
 
+      // Acquire before touching channel_data. A late packet from a retired
+      // session must be dropped even if a peer keeps this worker running.
+      std::unique_lock<std::mutex> send_guard;
+      if (packet->pyrowave_progress) {
+        send_guard = packet->pyrowave_progress->begin_send();
+        if (!send_guard) {
+          continue;
+        }
+      }
       frame_network_latency_logger.first_point_now();
 
       auto session = (session_t *) packet->channel_data;
@@ -3454,7 +3559,12 @@ namespace stream {
       }
 
       TUPLE_2D_REF(channel_data, packet_data, *packet);
-      auto session = (session_t *) channel_data;
+      auto channel = static_cast<audio_channel_t *>(channel_data.get());
+      if (!channel) {
+        continue;
+      }
+      std::lock_guard send_guard {channel->mutex};
+      auto session = channel->session;
       if (!session) {
         continue;
       }
@@ -3814,12 +3924,14 @@ namespace stream {
     auto address = session->audio.peer.address();
     session->audio.qos = platf::enable_socket_qos(ref->audio_sock.native_handle(), address, session->audio.peer.port(), platf::qos_data_type_e::audio, session->config.audioQosType != 0);
 
+    session->audio.channel = std::make_shared<audio_channel_t>();
+    session->audio.channel->session = session;
     BOOST_LOG(debug) << "Start capturing Audio"sv;
 #ifdef __linux__
     // The session broker defers bounded audio cleanup until after the join watchdog.
-    audio::capture(session->mail, session->config.audio, session, !session->audio_disabled, &session->audio_context_guard);
+    audio::capture(session->mail, session->config.audio, session->audio.channel, !session->audio_disabled, &session->audio_context_guard);
 #else
-    audio::capture(session->mail, session->config.audio, session, !session->audio_disabled);
+    audio::capture(session->mail, session->config.audio, session->audio.channel, !session->audio_disabled);
 #endif
   }
 
@@ -4338,8 +4450,35 @@ namespace stream {
       auto hung_stage = std::make_shared<std::atomic<const char *>>("video thread");
       audio::join_rtsp_capture(
         session.audio_context_guard, session.videoThread, session.audioThread,
-        [&] { session.controlEnd.view(); },
-        [hung_stage]() -> std::shared_ptr<void> { return std::make_shared<join_deadline_t>(hung_stage); },
+        [&] {
+          session.controlEnd.view();
+          // The audio producer has joined, but another client can keep the
+          // broadcast worker alive with packets from this session still queued.
+          if (session.audio.channel) {
+            hung_stage->store("audio sender");
+            std::lock_guard lock {session.audio.channel->mutex};
+            session.audio.channel->session = nullptr;
+          }
+          if (session.video.progress) {
+            hung_stage->store("PyroWave video sender");
+            session.video.progress->close_sender();
+#ifdef _WIN32
+            // The last reference joins the shared workers. Keep that wait
+            // inside the deadline, with QoS released before socket closure.
+            hung_stage->store("broadcast threads");
+            session.audio.qos.reset();
+            session.video.qos.reset();
+            session.broadcast_ref.release();
+#endif
+          }
+        },
+        [&session, hung_stage]() -> std::shared_ptr<void> {
+          // The join scope becomes the sole owner. Disarm before audio release
+          // and lifecycle cleanup, even if the session itself remains referenced.
+          auto deadline = std::move(session.join_deadline);
+          deadline->arm(hung_stage);
+          return deadline;
+        },
         [hung_stage](audio::join_stage_e stage) {
           const char *name = stage == audio::join_stage_e::video ? "video thread" :
                              stage == audio::join_stage_e::audio ? "audio thread" : "control end";
@@ -4554,6 +4693,11 @@ namespace stream {
       if (!session.broadcast_ref) {
         return -1;
       }
+
+      // Publish before registration. Only this video worker's config copy
+      // carries the stage reporter, never the config inherited by a peer.
+      session.video.progress = pyrowave::progress_t::create(monitor.videoFormat, monitor.input_only, config::video.minimum_fps_target);
+      monitor.pyrowave_progress = session.video.progress;
 
       session.control.expected_peer_address = addr_string;
       session.control.enet_recv_baseline = session.broadcast_ref->control_server._host->totalReceivedPackets;

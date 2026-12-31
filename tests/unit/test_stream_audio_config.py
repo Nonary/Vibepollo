@@ -259,6 +259,7 @@ struct config_t { bool input_only = false; };
 struct Stream {
     bool input_only = false, audio_disabled = false;
     std::thread audioThread;
+    struct { std::shared_ptr<void> channel; } audio;
     struct { audio::config_t audio; } config;
     safe::mail_t mail = std::make_shared<safe::Mail>();
 ''' + matching_lines(stream, "std::shared_ptr<void> audio_context_guard;") + r'''
