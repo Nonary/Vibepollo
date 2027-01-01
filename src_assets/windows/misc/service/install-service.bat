@@ -63,5 +63,8 @@ sc %SC_CMD% %SERVICE_NAME% binPath= "\"%SERVICE_BIN%\"" start= %SERVICE_START_TY
 rem Set the description of the service
 sc description %SERVICE_NAME% "Apollo is a self-hosted game stream host for Moonlight."
 
+rem Restart the service if it ever exits unexpectedly
+sc failure %SERVICE_NAME% reset= 86400 actions= restart/5000/restart/5000/restart/5000
+
 rem Start the new service
 net start %SERVICE_NAME%

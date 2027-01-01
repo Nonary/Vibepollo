@@ -27,6 +27,7 @@ constexpr auto SERVICE_NAME = "ApolloService";
 constexpr DWORD FAST_EXIT_WINDOW_MS = 60 * 1000;
 constexpr DWORD CRASH_LOOP_RESTART_DELAY_MS = 30 * 1000;
 constexpr DWORD CRASH_LOOP_FAST_EXIT_THRESHOLD = 3;
+constexpr DWORD CHILD_EXIT_IN_PROGRESS_TIMEOUT_MS = 2 * 60 * 1000;
 
 DWORD WINAPI HandlerEx(DWORD dwControl, DWORD dwEventType, LPVOID lpEventData, LPVOID lpContext) {
   switch (dwControl) {
@@ -499,10 +500,12 @@ VOID WINAPI ServiceMain(DWORD dwArgc, LPTSTR *lpszArgv) {
             // If it won't terminate gracefully, kill it now
             if (!TerminateProcess(process_info.hProcess, ERROR_PROCESS_ABORTED)) {
               const auto termination_error = GetLastError();
-              // Termination can fail when the child has already exited. Otherwise
-              // fail the service instead of waiting forever or reporting success;
-              // process exit also closes our kill-on-close job as a last resort.
-              if (WaitForSingleObject(process_info.hProcess, 0) != WAIT_OBJECT_0) {
+              // Termination is also refused while the child is already on its way
+              // out (a crashed process can take a while to disappear), so give that
+              // exit time to finish. Otherwise fail the service instead of waiting
+              // forever or reporting success; process exit also closes our
+              // kill-on-close job as a last resort.
+              if (WaitForSingleObject(process_info.hProcess, CHILD_EXIT_IN_PROGRESS_TIMEOUT_MS) != WAIT_OBJECT_0) {
                 ExitProcess(termination_error);
                 return;
               }
