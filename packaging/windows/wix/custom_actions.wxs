@@ -114,7 +114,16 @@
             Type="ownProcess"
             Start="auto"
             ErrorControl="normal"
-            Arguments="--service" />
+            Arguments="--service">
+          <!-- Without recovery actions an unexpected exit leaves streaming down until someone restarts it. -->
+          <util:ServiceConfig
+              xmlns:util="http://schemas.microsoft.com/wix/UtilExtension"
+              FirstFailureActionType="restart"
+              SecondFailureActionType="restart"
+              ThirdFailureActionType="restart"
+              RestartServiceDelayInSeconds="5"
+              ResetPeriodInDays="1" />
+        </ServiceInstall>
         <ServiceControl Id="StartApolloService"
             Name="ApolloService"
             Start="install"
